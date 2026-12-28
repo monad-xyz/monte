@@ -7,7 +7,7 @@
 mod atlas;
 mod avro_layout;
 pub(crate) mod based;
-mod binance;
+pub(crate) mod binance;
 pub(crate) mod binance_book;
 mod bitget;
 mod bybit;
@@ -30,6 +30,7 @@ mod lighter;
 mod okx;
 pub(crate) mod onchain;
 mod pendle_lob;
+mod phoenix;
 mod polymarket;
 #[cfg(feature = "profiling")]
 mod profile;
@@ -67,8 +68,9 @@ pub(crate) use kraken::load_test_packets as load_kraken_test_packets;
 pub use tardis_prefetch::tardis_prefetch_coverage;
 pub use generic::{HistoricalArchiveSource, HistoricalFeedSource};
 pub use size_rules::{
-    RecordedSizeRules, recorded_base_asset, recorded_kraken_futures_definition,
-    recorded_size_rules, units_per_step,
+    RecordedSizeRules, RecordedTicks, recorded_base_asset, recorded_kraken_futures_definition,
+    recorded_phoenix_size_rules, recorded_size_rules, size_units_for_step,
+    units_per_step,
 };
 
 use crate::aftermath_perps::replay::AftermathPerpsHistoricalSource;
@@ -101,6 +103,7 @@ use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use okx::OkxHistoricalSource;
 use pendle_lob::PendleLobHistoricalSource;
+use phoenix::PhoenixHistoricalSource;
 use polymarket::PolymarketHistoricalSource;
 use pyth::PythHistoricalSource;
 use qfex::QfexHistoricalSource;
@@ -599,6 +602,37 @@ impl HistoricalMarketDataReader {
         matches!(self.feed_sources.get(instrument), Some(HistoricalFeedSource { source: HistoricalArchiveSource::External, .. }))
     }
 
+    /// The tick sizes recorded in the archives this reader replays
+    /// `instrument` from over `[start_ns, end_ns)`. External and Tardis
+    /// archives record none.
+    pub fn recorded_ticks(
+        &self,
+        instrument: &InstrumentId,
+        start_ns: Timestamp,
+        end_ns: Timestamp,
+    ) -> Result<RecordedTicks> {
+        if self.is_external(instrument)
+            || tardis::find_tardis_market_dir(&self.market_data_root, instrument)?.is_some()
+        {
+            return Ok(RecordedTicks::default());
+        }
+        let mut ticks = size_rules::recorded_tick_sizes(
+            &self.market_data_root,
+            instrument.as_str(),
+            start_ns,
+            end_ns,
+        )?;
+        if !ticks.sizes.is_empty() && self.fallback_shift_ns(instrument).is_some() {
+            ticks.partial |= fallback::has_fallback_span(
+                &self.market_data_root,
+                instrument,
+                start_ns,
+                end_ns,
+            )?;
+        }
+        Ok(ticks)
+    }
+
     fn fallback_shift_ns(&self, instrument: &InstrumentId) -> Option<i64> {
         self.fallback_market_data_root.as_deref()?;
         match self.target_colo.as_deref() {
@@ -839,8 +873,11 @@ impl HistoricalMarketDataReader {
         } else {
             match exchange {
                 "KURU1" => load!(KuruHistoricalSource),
+                "ASTER" => load!(SequencedSource::single("aster", exchange)),
+                "BULLET" => load!(SequencedSource::perps("bullet", exchange)),
                 "EDGEX" => load!(SequencedSource::perps("edgex", exchange)),
                 "ONDO" => load!(SequencedSource::perps("ondo", exchange)),
+                "GUM" => load!(SequencedSource::perps("gum", exchange)),
                 "GATE" => load!(SequencedSource::both("gate", exchange)),
                 "KUCOIN" => load!(SequencedSource::both("kucoin", exchange)),
             "EXTENDED" => load!(ExtendedHistoricalSource),
@@ -848,6 +885,7 @@ impl HistoricalMarketDataReader {
             "LIGHTER" => load!(LighterHistoricalSource),
             "HELLOTRADE" => load!(HelloTradeHistoricalSource),
             "PENDLELOB" => load!(PendleLobHistoricalSource),
+            "PHOENIX" => load!(PhoenixHistoricalSource),
             "QFEX" => load!(QfexHistoricalSource),
             "KALSHI" => load!(KalshiHistoricalSource),
             "TRAVIX" => TravixHistoricalSource.load_packets(

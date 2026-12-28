@@ -1,7 +1,8 @@
 //! Shared sequenced-OBU category recorder for venues whose public venue
 //! streams pair a sequenced order-book channel (full images or incremental diffs
 //! with first/last sequence bounds) with a public trades channel on one
-//! WebSocket per market category (EdgeX, Gate, KuCoin and Ondo).
+//! WebSocket per market category (EdgeX, Gate, KuCoin and Ondo). Gum, whose full
+//! images carry no sequence, shares it too.
 //!
 //! Each venue implements [`SequencedObuVenue`] to supply its config loader,
 //! wire parser, subscribe/resubscribe frames, and heartbeat ping frame. This
@@ -15,9 +16,9 @@ use crate::config_refresh::{ConfigRefresh, recv_refresh, spawn_config_watcher};
 use crate::instrument_metadata::InstrumentMetadataCatalog;
 use crate::level_events::{ArchivedTradeSide, Level, LevelChange, LevelPayload, TradeExtra};
 use crate::live_publish::{
-    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
+    BestEffortNatsPublisher, BookSource, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
-use crate::local_book::SequenceCheck;
+use crate::local_book::{PrevSequenceCheck, SequenceCheck};
 use crate::merged_book::{DepthSpec, MergedBook, MergedUpdate};
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
 use crate::recorder_output;
@@ -200,6 +201,8 @@ pub(crate) enum ParsedMessage<E = ()> {
     Error(String),
     /// An OBU book snapshot (`full == true`) or incremental diff (`full == false`).
     Obu(ObuUpdate),
+    /// Full image with the venue's cache age at send time, when supplied.
+    CachedImage(ObuUpdate, Option<i64>),
     /// One or more public trades.
     Trades(Vec<ParsedTrade<E>>),
 }
@@ -213,6 +216,8 @@ pub(crate) struct ObuUpdate {
     /// fast channels (e.g. KuCoin `dp="1"`).
     pub(crate) incremental: bool,
     pub(crate) full: bool,
+    /// The original field, before any fallback used for continuity checks.
+    pub(crate) first_update_id: Option<i64>,
     pub(crate) first_seq: i64,
     pub(crate) last_seq: i64,
     pub(crate) timestamp_ns: i64,
@@ -259,6 +264,14 @@ pub(crate) struct ParsedTrade<E = ()> {
 pub(crate) trait SequencedObuVenue: Send + Sync + 'static {
     /// Full images on every update need neither a merged book nor synthetic images.
     const IMAGES_ONLY: bool = false;
+    /// Check exact predecessor linkage (`prev_seq == last_seq`, e.g. Bullet `pu`/`u`)
+    /// instead of range overlap (`first_seq <= last_seq + 1`). When `true`,
+    /// `ObuUpdate::first_seq` carries the predecessor update ID.
+    const CHECK_PREV_SEQUENCE: bool = false;
+    const RECORD_FIRST_UPDATE_ID: bool = false;
+    /// Write an empty snapshot ahead of a market's first row when that row is
+    /// a trade, so the trade never applies to a previous process's book.
+    const CLEAR_BOOK_BEFORE_FIRST_TRADE: bool = false;
     /// One sequence number per message, per market, on the trade channel.
     const SEQUENCED_TRADE_BATCHES: bool = false;
     const LABEL: &'static str;
@@ -270,6 +283,13 @@ pub(crate) trait SequencedObuVenue: Send + Sync + 'static {
     const DEFAULT_HEARTBEAT_PERIOD: Duration;
     /// Some feeds timestamp only trades. Use receive time on untimed books.
     const BOOK_HAS_TIMESTAMP: bool = true;
+    /// Whether book messages carry a sequence number to archive. Only a venue
+    /// with [`Self::IMAGES_ONLY`] can do without one: diffs need it to chain.
+    const BOOK_HAS_SEQUENCE: bool = true;
+    /// Change-only streams may legitimately go quiet. Alert once per quiet spell.
+    const BOOK_SILENCE_WARNING: Option<Duration> = None;
+    /// Only apply the initial lookback to venues that can send historical prints.
+    const FILTER_SUBSCRIPTION_HISTORY: bool = true;
     const RECONNECT: bool = true;
     const FIRST_SEQ_LABEL: &'static str;
     const LAST_SEQ_LABEL: &'static str;
@@ -469,6 +489,11 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                             last_message.elapsed()
                         );
                     }
+                    if let Some(limit) = V::BOOK_SILENCE_WARNING {
+                        for instrument in self.newly_quiet_markets(Instant::now(), limit) {
+                            eprintln!("{instrument} no book update for {limit:?}");
+                        }
+                    }
                     self.close_expired_writers(now_timestamp_ns()?)?;
                 }
                 _ = image_tick.tick(), if periodic_images_enabled() => {
@@ -555,7 +580,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
             } else {
                 market.book.invalidate_all()
             };
-            market.emit_merged_update(cleared, false, now_ns, None, now_ns, None)?;
+            market.emit_merged_update(cleared, false, now_ns, None, now_ns, None, None)?;
         }
         self.flush_live()?;
         Ok(self.markets.values().map(|market| market.writer.rotation_queue()).collect())
@@ -681,7 +706,11 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                 if !V::BOOK_HAS_TIMESTAMP {
                     obu.timestamp_ns = received_timestamp_ns;
                 }
-                self.handle_obu(obu, received_timestamp_ns)?;
+                self.handle_obu(obu, received_timestamp_ns, None)?;
+                Ok(Handled::MarketData)
+            }
+            ParsedMessage::CachedImage(obu, age_ms) => {
+                self.handle_obu(obu, received_timestamp_ns, age_ms)?;
                 Ok(Handled::MarketData)
             }
             ParsedMessage::Trades(trades) => {
@@ -692,7 +721,12 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         }
     }
 
-    fn handle_obu(&mut self, obu: ObuUpdate, received_timestamp_ns: i64) -> Result<()> {
+    pub(crate) fn handle_obu(
+        &mut self,
+        obu: ObuUpdate,
+        received_timestamp_ns: i64,
+        age_ms: Option<i64>,
+    ) -> Result<()> {
         if !self.depth_specs.iter().any(|spec| spec.depth == obu.depth) {
             return Ok(());
         }
@@ -700,17 +734,26 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
             return Ok(());
         };
         if V::IMAGES_ONLY {
-            return market.append_event(
+            market.silence = BookSilence::new(Instant::now());
+            return market.append_event_with_live_time(
                 obu.timestamp_ns,
                 obu.event_timestamp_ns,
                 received_timestamp_ns,
-                Some(obu.last_seq),
+                obu.timestamp_ns,
+                received_timestamp_ns,
+                age_ms,
+                V::BOOK_HAS_SEQUENCE.then_some(obu.last_seq),
+                None,
                 ObuPayload::Snapshot {
                     bids: obu.bids,
                     asks: obu.asks,
                 },
             );
         }
+        let source = obu.first_update_id.map(|first_update_id| BookSource {
+            first_update_id: Some(first_update_id),
+            ..Default::default()
+        });
         if !obu.incremental {
             let applied =
                 market
@@ -723,6 +766,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                 obu.event_timestamp_ns,
                 received_timestamp_ns,
                 Some(obu.last_seq),
+                source,
             );
         }
         if obu.full {
@@ -741,15 +785,34 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                 obu.event_timestamp_ns,
                 received_timestamp_ns,
                 Some(obu.last_seq),
+                source,
             );
         }
         if !market.book.is_depth_synced(obu.depth) {
             return Ok(());
         }
-        match market
-            .book
-            .check_sequence(obu.depth, obu.first_seq, obu.last_seq)
-        {
+        let seq_check = if V::CHECK_PREV_SEQUENCE {
+            match market
+                .book
+                .check_prev_sequence(obu.depth, Some(obu.first_seq), obu.last_seq)
+            {
+                None => None,
+                Some(PrevSequenceCheck::Stale) => Some(SequenceCheck::Stale),
+                Some(PrevSequenceCheck::Apply) => Some(SequenceCheck::Apply),
+                Some(PrevSequenceCheck::Gap {
+                    expected_prev,
+                    got_prev,
+                }) => Some(SequenceCheck::Gap {
+                    expected_next: expected_prev,
+                    got_first: got_prev.unwrap_or(-1),
+                }),
+            }
+        } else {
+            market
+                .book
+                .check_sequence(obu.depth, obu.first_seq, obu.last_seq)
+        };
+        match seq_check {
             None | Some(SequenceCheck::Stale) => return Ok(()),
             Some(SequenceCheck::Gap {
                 expected_next,
@@ -796,6 +859,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                     obu.event_timestamp_ns,
                     received_timestamp_ns,
                     None,
+                    None,
                 );
             }
             Some(SequenceCheck::Apply) => {
@@ -825,10 +889,11 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
             event_timestamp_ns,
             received_timestamp_ns,
             Some(last_seq),
+            source,
         )
     }
 
-    fn handle_trades(
+    pub(crate) fn handle_trades(
         &mut self,
         trades: Vec<ParsedTrade<V::TradeExtra>>,
         received_timestamp_ns: i64,
@@ -858,18 +923,33 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
             }
         }
         for trade in trades {
-            if trade.timestamp_ns < self.min_event_timestamp_ns {
+            if V::FILTER_SUBSCRIPTION_HISTORY && trade.timestamp_ns < self.min_event_timestamp_ns {
                 continue;
             }
             let Some(market) = self.markets.get_mut(&trade.pair) else {
                 continue;
             };
+            if V::CLEAR_BOOK_BEFORE_FIRST_TRADE && !market.wrote_row {
+                // Same receive time, so replay and live apply both as one packet.
+                market.append_event::<V::TradeExtra>(
+                    received_timestamp_ns,
+                    None,
+                    received_timestamp_ns,
+                    None,
+                    None,
+                    LevelPayload::Snapshot {
+                        bids: Vec::new(),
+                        asks: Vec::new(),
+                    },
+                )?;
+            }
             market.image_clock.trade();
             market.append_event(
                 trade.timestamp_ns,
                 trade.event_timestamp_ns,
                 received_timestamp_ns,
                 trade.source_sequence,
+                None,
                 LevelPayload::Trade {
                     side: trade.side,
                     price: trade.price,
@@ -882,7 +962,20 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         Ok(())
     }
 
-    fn write_due_images(&mut self, now_ns: i64) -> Result<()> {
+    /// Markets that have applied no depth for `limit`, once per quiet spell.
+    pub(crate) fn newly_quiet_markets(&mut self, now: Instant, limit: Duration) -> Vec<String> {
+        self.markets
+            .values_mut()
+            .filter_map(|market| {
+                market
+                    .silence
+                    .check(now, limit)
+                    .then(|| market.config.instrument.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn write_due_images(&mut self, now_ns: i64) -> Result<()> {
         for market in self.markets.values_mut() {
             if market.next_image_ns.is_none_or(|due_ns| now_ns < due_ns) {
                 continue;
@@ -910,7 +1003,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
-    fn flush_live(&mut self) -> Result<()> {
+    pub(crate) fn flush_live(&mut self) -> Result<()> {
         recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
@@ -966,8 +1059,32 @@ fn minute_image_waits_for_depth_after_a_leading_print() {
     assert_eq!(gate.image_time(), Some(59_900));
 }
 
+struct BookSilence {
+    since: Instant,
+    warned: bool,
+}
+
+impl BookSilence {
+    fn new(since: Instant) -> Self {
+        Self { since, warned: false }
+    }
+
+    fn check(&mut self, now: Instant, limit: Duration) -> bool {
+        if self.warned || now.duration_since(self.since) < limit {
+            return false;
+        }
+        self.warned = true;
+        true
+    }
+}
+
 struct MarketRuntime {
+    silence: BookSilence,
+    record_cache_age: bool,
+    record_first_update_id: bool,
     images_only: bool,
+    /// Whether this process has written a row for the market yet.
+    wrote_row: bool,
     config: MarketConfig,
     book: MergedBook,
     consecutive_gaps: u32,
@@ -1026,7 +1143,11 @@ impl MarketRuntime {
             },
         )?;
         Ok(Self {
+            silence: BookSilence::new(Instant::now()),
+            record_cache_age: matches!(schema, Schema::Record(r) if r.lookup.contains_key("lastUpdatedMs")),
+            record_first_update_id: V::RECORD_FIRST_UPDATE_ID,
             images_only: V::IMAGES_ONLY,
+            wrote_row: false,
             config,
             book: MergedBook::new(depth_specs),
             consecutive_gaps: 0,
@@ -1046,7 +1167,12 @@ impl MarketRuntime {
         event_timestamp_ns: Option<i64>,
         received_timestamp_ns: i64,
         source_sequence: Option<i64>,
+        source: Option<BookSource>,
     ) -> Result<()> {
+        // Dropped depth (stale, or before the book is synced) is not progress.
+        if accepted {
+            self.silence = BookSilence::new(Instant::now());
+        }
         let started = self.book.is_started();
         let payload = match update {
             MergedUpdate::Snapshot { bids, asks } => {
@@ -1081,6 +1207,7 @@ impl MarketRuntime {
             event_timestamp_ns,
             received_timestamp_ns,
             source_sequence,
+            source,
             payload,
         )
     }
@@ -1091,6 +1218,7 @@ impl MarketRuntime {
         event_timestamp_ns: Option<i64>,
         received_timestamp_ns: i64,
         source_sequence: Option<i64>,
+        source: Option<BookSource>,
         payload: LevelPayload<E>,
     ) -> Result<()> {
         self.append_event_with_live_time(
@@ -1099,7 +1227,9 @@ impl MarketRuntime {
             received_timestamp_ns,
             timestamp_ns,
             received_timestamp_ns,
+            None,
             source_sequence,
+            source,
             payload,
         )
     }
@@ -1117,7 +1247,9 @@ impl MarketRuntime {
             now_ns,
             live_received_ns,
             live_received_ns,
+            None,
             source_sequence,
+            None,
             payload,
         )
     }
@@ -1130,11 +1262,17 @@ impl MarketRuntime {
         received_timestamp_ns: i64,
         live_timestamp_ns: i64,
         live_received_timestamp_ns: i64,
+        cache_age_ms: Option<i64>,
         source_sequence: Option<i64>,
+        source: Option<BookSource>,
         payload: LevelPayload<E>,
     ) -> Result<()> {
+        self.wrote_row = true;
         let updates = if self.images_only {
-            image_updates(
+            if matches!(payload, LevelPayload::L2Update { .. }) {
+                bail!("unexpected delta on image stream");
+            }
+            crate::level_events::full_level_updates(
                 self.live.instrument_id(),
                 &payload,
                 live_timestamp_ns,
@@ -1148,25 +1286,39 @@ impl MarketRuntime {
                 crate::replay::venue_time(live_timestamp_ns, live_received_timestamp_ns),
             )
         };
-        let sequence_number = self.live.add(
+        let sequence_number = self.live.add_with_book_source(
             live_timestamp_ns,
             live_received_timestamp_ns,
             source_sequence,
             updates,
+            source,
         );
+        let record_cache_age = self.record_cache_age;
+        let record_first_update_id = self.record_first_update_id;
         let category = self.config.category.to_string();
         let pair = self.config.pair.clone();
         let symbol = self.config.instrument_symbol.clone();
         self.writer.hold_with(received_timestamp_ns, move || {
             let event_type = payload.event_type();
             let payload_value = payload.to_avro();
-            Value::Record(vec![
+            let mut fields = vec![
                 ("eventType".to_string(), event_type),
                 ("sequenceNumber".to_string(), Value::Long(sequence_number)),
                 (
                     "sourceSequence".to_string(),
                     optional_long_value(source_sequence),
                 ),
+            ];
+            if record_cache_age {
+                fields.push(("lastUpdatedMs".into(), optional_long_value(cache_age_ms)));
+            }
+            if record_first_update_id {
+                fields.push((
+                    "firstUpdateId".to_string(),
+                    optional_long_value(source.and_then(|s| s.first_update_id)),
+                ));
+            }
+            fields.extend([
                 (
                     "eventTimestampNs".to_string(),
                     optional_long_value(event_timestamp_ns),
@@ -1180,7 +1332,8 @@ impl MarketRuntime {
                 ("pair".to_string(), Value::String(pair)),
                 ("symbol".to_string(), Value::String(symbol)),
                 ("payload".to_string(), payload_value),
-            ])
+            ]);
+            Value::Record(fields)
         });
         Ok(())
     }
@@ -1208,43 +1361,6 @@ fn ondo_disconnect_unseeds_and_forgets_trade_sequence() {
     assert_eq!(last, None);
 }
 
-// Preserve the venue clock on each print even when LiveBatcher combines rows.
-// The flat wire variants only carry the envelope clock.
-fn image_updates<E>(
-    instrument: &monte_core::InstrumentId,
-    payload: &LevelPayload<E>,
-    venue_ns: i64,
-    received_ns: i64,
-) -> Result<Vec<crate::live_publish::LiveMarketDataUpdate>> {
-    use crate::replay::level_archive::{LevelEvent, LevelEventKind};
-    let kind = match payload {
-        LevelPayload::Snapshot { bids, asks } => LevelEventKind::Snapshot {
-            snapshot_kind: 0,
-            bids: bids.clone(),
-            asks: asks.clone(),
-        },
-        LevelPayload::Trade {
-            side, price, size, ..
-        } => LevelEventKind::Trade {
-            side: *side,
-            price: *price,
-            size: *size,
-            book_trade: true,
-            extra: Default::default(),
-        },
-        LevelPayload::L2Update { .. } => bail!("unexpected delta on image stream"),
-    };
-    let event = LevelEvent {
-        timestamp_ns: received_ns,
-        venue_timestamp_ns: crate::replay::venue_time(venue_ns, received_ns),
-        source_sequence: None,
-        kind,
-    };
-    Ok(crate::live_publish::live_updates_from_market_data_updates(
-        event.into_updates(instrument.clone())?,
-    ))
-}
-
 #[test]
 fn ondo_live_prints_preserve_common_venue_time_across_receipts() {
     use crate::live_publish::LiveMarketDataUpdate;
@@ -1256,11 +1372,30 @@ fn ondo_live_prints_preserve_common_venue_time_across_receipts() {
             trade_id: received.to_string(),
             extra: (),
         };
-        let updates = image_updates(&"ONDO.BTCUSDP".into(), &trade, 100, received).unwrap();
+        let updates =
+            crate::level_events::full_level_updates(&"ONDO.BTCUSDP".into(), &trade, 100, received)
+                .unwrap();
         let LiveMarketDataUpdate::Update(update) = &updates[0] else {
             panic!()
         };
         assert_eq!(update.header.venue_timestamp_ns, Some(100));
         assert_eq!(update.header.timestamp_ns, received as u64);
+    }
+}
+
+#[test]
+fn a_quiet_gum_market_warns_once_even_as_another_keeps_updating() {
+    let start = Instant::now();
+    let limit = Duration::from_secs(30);
+    let mut quiet = BookSilence::new(start);
+    let mut active = BookSilence::new(start);
+    for second in 1..=65 {
+        let now = start + Duration::from_secs(second);
+        assert!(!active.check(now, limit));
+        active = BookSilence::new(now);
+        assert_eq!(quiet.check(now, limit), second == 30 || second == 61);
+        if second == 31 {
+            quiet = BookSilence::new(now);
+        }
     }
 }

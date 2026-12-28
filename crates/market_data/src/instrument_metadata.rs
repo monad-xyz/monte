@@ -39,11 +39,13 @@ struct MetadataFile {
 /// `10^base_decimals`).
 const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::aftermath_perps::definition::VENUE,
+    monte_venues::aster::VENUE,
     monte_venues::atlas::VENUE,
     monte_venues::hyperliquid::VENUE,
     monte_venues::based::VENUE,
     monte_venues::binance::VENUE,
     monte_venues::bitget::VENUE,
+    monte_venues::bullet::VENUE,
     monte_venues::bybit::VENUE,
     monte_venues::cdc::VENUE,
     monte_venues::coinbase::VENUE,
@@ -59,6 +61,7 @@ const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::polymarket::VENUE,
     monte_venues::pendle::definition::VENUE,
     monte_venues::pendle_lob::VENUE,
+    monte_venues::phoenix::VENUE,
     monte_venues::univ3::definition::VENUE,
     monte_venues::univ4::definition::VENUE,
     monte_venues::slipstream::definition::VENUE,
@@ -67,6 +70,7 @@ const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::pyth::VENUE,
     monte_venues::qfex::VENUE,
     monte_venues::ondo::VENUE,
+    monte_venues::gum::VENUE,
     monte_venues::travix::VENUE,
 ];
 

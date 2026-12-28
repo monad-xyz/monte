@@ -233,6 +233,7 @@ fn live_loop<V: LiveVenue>(
 ) -> Result<String, CliError> {
     const MAX_CONSECUTIVE_BAD_ENVELOPES: u64 = 50;
     let mut consecutive_bad_envelopes: u64 = 0;
+    let mut parser = monte_market_data::live_consume::MarketDataParser::default();
     loop {
         if shutdown_requested() {
             return graceful_shutdown(runtime, stats, "signal");
@@ -309,7 +310,12 @@ fn live_loop<V: LiveVenue>(
         );
         stats.messages += 1;
 
-        match parse_market_data_envelope(&message.payload) {
+        let preview = monte_market_data::live_consume::recorder_image_preview(&message.payload);
+        let deferred = preview.as_ref().map(|_| message.payload.as_slice());
+        match preview.map_or_else(
+            || parser.parse(&message.payload),
+            |e| Ok(Some(e)),
+        ) {
             Ok(Some(envelope)) => {
                 let instrument = envelope.meta.instrument.clone();
                 let recovery = match runtime.backlog_delivery_gate(&envelope, packet_receive_ts) {
@@ -341,12 +347,18 @@ fn live_loop<V: LiveVenue>(
                     // packet: one that normalizes to nothing still accounts for
                     // its publisher sequence, and the cancels a gap forces have
                     // to reach the venue like any others.
-                    let cycles = match runtime.on_envelope(envelope, packet_receive_ts) {
-                        Ok(cycles) => cycles,
-                        Err(error) => {
-                            return Err(stop_after_error(runtime, stats, "market_data_error", error));
-                        }
-                    };
+                    let cycles =
+                        match runtime.process_envelope(envelope, packet_receive_ts, deferred) {
+                            Ok(cycles) => cycles,
+                            Err(error) => {
+                                return Err(stop_after_error(
+                                    runtime,
+                                    stats,
+                                    "market_data_error",
+                                    error,
+                                ));
+                            }
+                        };
                     if let Some(summary) = after_strategy_cycles(runtime, comms, stats, &cycles)? {
                         return Ok(summary);
                     }
@@ -801,6 +813,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         config: &RuntimeConfig,
         shutdown_grace: Duration,
     ) -> Result<Self, CliError> {
+        crate::configure_signal_graph(&mut runner.engine);
         runner.enable_wall_clock_lifecycle_timestamps();
         runner.engine.market_data.record_stale_order_removals();
         let clock_config = EventLoopClockConfig::from_signal_configs(&config.strategy.signals)
@@ -812,6 +825,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 )
             })
             .map_err(RuntimeBuildError::from)?;
+        let fill_markouts = strategy_control::FillMarkouts::for_engine(&runner.engine);
         Ok(Self {
             runner,
             event_loop: VenueEventLoop::live(clock_config),
@@ -820,7 +834,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             last_status_publish: None,
             status_dirty: false,
             action_diagnostics: strategy_control::StrategyActionDiagnostics::default(),
-            fill_markouts: strategy_control::FillMarkouts::for_strategy(&config.strategy)?,
+            fill_markouts,
             cancel_reject_policy: CancelRejectPolicy::default(),
             shutdown_grace,
             feeds_valid: false,
@@ -924,10 +938,20 @@ impl<V: LiveVenue> LiveRuntime<V> {
     /// than to the packet, and an envelope whose updates normalize to nothing
     /// carries no packet while still having consumed one, so the loop hands
     /// every envelope here and nothing else reads the sequence.
+    #[cfg(test)]
     pub(super) fn on_envelope(
         &mut self,
         envelope: ParsedEnvelope,
         packet_receive_ts: u64,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        self.process_envelope(envelope, packet_receive_ts, None)
+    }
+
+    fn process_envelope(
+        &mut self,
+        envelope: ParsedEnvelope,
+        packet_receive_ts: u64,
+        deferred: Option<&[u8]>,
     ) -> Result<Vec<StrategyEngineCycle>, CliError> {
         let mut cycles = Vec::new();
         // Everything this envelope sets off runs on the one time this process
@@ -950,7 +974,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        Some(envelope.meta.market_data_trigger())
+                    })
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
             self.record_market_cycles(&cycles);
@@ -963,21 +989,40 @@ impl<V: LiveVenue> LiveRuntime<V> {
         let Some(packet) = envelope.packet else {
             return Ok(cycles);
         };
-        cycles.extend(self.on_market_data_packet(
+        cycles.extend(self.process_market_data_packet(
             packet,
             now,
             action_lifecycle_from_envelope(&envelope.meta, packet_receive_ts),
             Some(&envelope.meta),
+            deferred,
         )?);
         Ok(cycles)
     }
 
+    #[cfg(test)]
     pub(super) fn on_market_data_packet(
         &mut self,
         packet: MarketDataPacket,
         received_ns: u64,
         action_lifecycle_timestamps: ActionLifecycleTimestamps,
         envelope: Option<&EnvelopeMeta>,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        self.process_market_data_packet(
+            packet,
+            received_ns,
+            action_lifecycle_timestamps,
+            envelope,
+            None,
+        )
+    }
+
+    fn process_market_data_packet(
+        &mut self,
+        packet: MarketDataPacket,
+        received_ns: u64,
+        action_lifecycle_timestamps: ActionLifecycleTimestamps,
+        envelope: Option<&EnvelopeMeta>,
+        deferred: Option<&[u8]>,
     ) -> Result<Vec<StrategyEngineCycle>, CliError> {
         let mut cycles = Vec::new();
         // The packet's `now_ns`, cycles, feed checks and logs all read this
@@ -1023,7 +1068,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
         }
@@ -1037,10 +1084,21 @@ impl<V: LiveVenue> LiveRuntime<V> {
             );
         }
         if let Some(packet) = packet {
+            // Health checks may retain a recorder image after a gap, a
+            // restart or an age change. Never apply the preview to the book.
+            let packet = if let Some(payload) = deferred {
+                monte_market_data::live_consume::parse_market_data_envelope(payload)
+                    .map_err(|error| CliError::Live(error.to_string()))?
+                    .and_then(|full| full.packet)
+                    .ok_or_else(|| CliError::Live("missing deferred recorder image".into()))?
+            } else {
+                packet
+            };
             let mut handler = LiveRuntimeLoopHandler {
                 runner: &mut self.runner,
                 fill_markouts: &mut self.fill_markouts,
                 action_lifecycle_timestamps,
+                envelope,
                 cycles: Vec::new(),
                 order_event_cycles: Vec::new(),
             };
@@ -1161,6 +1219,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             runner: &mut self.runner,
             fill_markouts: &mut self.fill_markouts,
             action_lifecycle_timestamps: ActionLifecycleTimestamps::default(),
+            envelope: None,
             cycles: Vec::new(),
             order_event_cycles: Vec::new(),
         };
@@ -1180,6 +1239,17 @@ impl<V: LiveVenue> LiveRuntime<V> {
         // A worker failure can coincide with late fills for pruned orders.
         // Their reconciliation details are only available in this poll.
         let poll = self.runner.poll_venue_all();
+        for payment in &poll.funding {
+            let action = if payment.quote < 0.0 { "paid" } else { "received" };
+            self.strategy_log.info(
+                payment.timestamp,
+                format!(
+                    "{action} {} funding on {}",
+                    payment.quote.abs(),
+                    payment.instrument
+                ),
+            );
+        }
         match poll.errors.as_slice() {
             [] => {
                 self.record_order_event_cycles(&poll.cycles);
@@ -1206,8 +1276,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         self.runner
             .engine
             .order_manager
-            .orders()
-            .values()
+            .unordered_values()
             .filter(|order| order.is_open())
             .count()
     }
@@ -1216,8 +1285,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         self.runner
             .engine
             .order_manager
-            .orders()
-            .values()
+            .unordered_values()
             .filter(|order| order.is_open())
             .map(|order| order.instrument.clone())
             .collect()
@@ -1369,6 +1437,7 @@ struct LiveRuntimeLoopHandler<'a, V: LiveVenue> {
     runner: &'a mut LiveRunner<V>,
     fill_markouts: &'a mut strategy_control::FillMarkouts,
     action_lifecycle_timestamps: ActionLifecycleTimestamps,
+    envelope: Option<&'a EnvelopeMeta>,
     cycles: Vec<StrategyEngineCycle>,
     order_event_cycles: Vec<StrategyEngineOrderEventCycle>,
 }
@@ -1399,9 +1468,10 @@ impl<V: LiveVenue> EventLoopHandler for LiveRuntimeLoopHandler<'_, V> {
             .extend(V::on_market_data_packet(self.runner, &packet)?);
         self.cycles.push(
             self.runner
-                .on_market_data_packet_with_action_lifecycle(
+                .on_market_data_packet_with_trigger(
                     packet,
                     self.action_lifecycle_timestamps,
+                    || self.envelope.map(EnvelopeMeta::market_data_trigger),
                 )
                 .map_err(|error| CliError::Live(format!("{error:?}")))?,
         );

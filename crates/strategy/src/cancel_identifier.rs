@@ -12,6 +12,7 @@ use monte_execution::CancelOrderIdentifier;
 pub fn cancel_identifier_for_exchange(exchange: &SourceExchange) -> CancelOrderIdentifier {
     let venue = match exchange {
         SourceExchange::AftermathPerps => "AFPERPS",
+        SourceExchange::Aster => "ASTER",
         SourceExchange::Atlas => "ATLAS",
         SourceExchange::Based => "BASED",
         SourceExchange::Binance => "BINANCE",
@@ -26,10 +27,13 @@ pub fn cancel_identifier_for_exchange(exchange: &SourceExchange) -> CancelOrderI
         SourceExchange::Kraken | SourceExchange::KrakenFutures => "KRAKEN",
         SourceExchange::Kucoin => "KUCOIN",
         SourceExchange::Ondo => "ONDO",
+        SourceExchange::Bullet => "BULLET",
+        SourceExchange::Gum => "GUM",
         SourceExchange::Kuru => "KURU1",
         SourceExchange::Kuru2 => "KURU2",
         SourceExchange::Lighter => "LIGHTER",
         SourceExchange::Okx => "OKX",
+        SourceExchange::Phoenix => "PHOENIX",
         SourceExchange::Polymarket => "POLYMARKET",
         SourceExchange::Qfex => "QFEX",
         SourceExchange::Kalshi => "KALSHI",

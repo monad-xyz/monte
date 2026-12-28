@@ -1,6 +1,34 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[test]
+fn baseline_edge_takes_a_number_or_a_known_signal_on_both_actor_types() {
+    let with_edge = |edge: &str| {
+        let json = VALID_STRATEGY
+            .replace(r#""baseline_edge_bps": 1"#, &format!(r#""baseline_edge_bps": {edge}"#))
+            .replace(r#""baseline_edge_bps": 2"#, &format!(r#""baseline_edge_bps": {edge}"#));
+        StrategyConfig::from_json(&json)
+    };
+    for (edge, expected) in [
+        ("3", EdgeConfig::Fixed(3.0)),
+        ("1e-05", EdgeConfig::Fixed(1e-5)),
+        (
+            r#""Midpoint:okx""#,
+            EdgeConfig::Signal(SignalId::from("Midpoint:okx")),
+        ),
+    ] {
+        let config = with_edge(edge).unwrap();
+        assert_eq!(config.actors.len(), 2);
+        for actor in &config.actors {
+            assert_eq!(actor.fields().baseline_edge_bps, &expected);
+        }
+    }
+    for edge in ["-1", r#""Midpoint:missing""#, "true", "null", "[2]"] {
+        let error = with_edge(edge).unwrap_err().to_string();
+        assert!(error.contains("baseline_edge_bps"), "{edge}: {error}");
+    }
+}
+
 const VALID_STRATEGY: &str = r#"
     {
       "actors": [
@@ -587,6 +615,29 @@ fn max_feed_silence_seconds_names_a_feed_and_a_positive_limit() {
 }
 
 #[test]
+fn a_strategy_sets_a_positive_silence_limit_per_feed() {
+    let with = |seconds: &str| {
+        let mut raw: serde_json::Value = serde_json::from_str(&valid_runtime_json()).unwrap();
+        raw["strategy"]["feed_settings"] = serde_json::from_str(&format!(
+            r#"{{"COINBASE.MONUSD": {{"max_feed_silence_seconds": {seconds}}}}}"#
+        ))
+        .unwrap();
+        RuntimeConfig::from_json(&raw.to_string())
+    };
+    let config = with("2.5").unwrap();
+    assert_eq!(
+        max_feed_silence_from_settings(&config.strategy.feed_settings),
+        BTreeMap::from([(InstrumentId::from("COINBASE.MONUSD"), 2.5)])
+    );
+    for bad in ["0", "-1", "86401"] {
+        assert_validation_message_contains(
+            with(bad),
+            "feed_settings.COINBASE.MONUSD.max_feed_silence_seconds: must be a positive number of seconds, at most 86400",
+        );
+    }
+}
+
+#[test]
 fn parses_kuru_order_limits() {
     let json = valid_runtime_json().replace(
         r#"  "venue": {
@@ -854,6 +905,88 @@ fn strategy_with(field: &str) -> String {
         "\"max_short_position\": 500000",
         &format!("\"max_short_position\": 500000,\n      {field}"),
     )
+}
+
+#[test]
+fn order_reference_aliases_must_agree() {
+    let config = |entries: &str| {
+        StrategyConfig::from_json(
+            &strategy_with(&format!(r#""order_reference_price": {{{entries}}}"#))
+                .replace("KURU2.MONUSDC", "KURU1.MONUSDC"),
+        )
+    };
+    for entries in [
+        r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"LinearCombination:fair""#,
+        r#""KURU1.MONUSDC":"LinearCombination:fair","KURU.MONUSDC":"Midpoint:okx""#,
+        r#""KURU1.MONUSDC":"LinearCombination:fair","KURU1.MONUSDC":"Midpoint:okx""#,
+    ] {
+        let error = config(entries).unwrap_err();
+        assert!(
+            error.to_string().contains("conflicting order_reference_price for KURU1.MONUSDC"),
+            "{error}"
+        );
+    }
+    let same = config(r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"Midpoint:okx""#).unwrap();
+    assert_eq!(same.order_reference_price.unwrap().signal_ids().len(), 1);
+}
+
+#[test]
+fn runtime_preserves_order_reference_entries_for_validation() {
+    let load = |entries: &str| {
+        let strategy = strategy_with(&format!(r#""order_reference_price": {{{entries}}}"#));
+        RuntimeConfig::from_json(&valid_runtime_json_with_strategy(&strategy))
+    };
+    for (entries, instrument) in [
+        (
+            r#""KURU2.MONUSDC":"Midpoint:okx","KURU2.MONUSDC":"LinearCombination:fair""#,
+            "KURU2.MONUSDC",
+        ),
+        (
+            r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"LinearCombination:fair""#,
+            "KURU1.MONUSDC",
+        ),
+    ] {
+        assert_json_error_contains(
+            load(entries),
+            &format!("strategy: conflicting order_reference_price for {instrument}"),
+        );
+    }
+    let same = load(r#""KURU2.MONUSDC":"Midpoint:okx","KURU2.MONUSDC":"Midpoint:okx""#).unwrap();
+    assert_eq!(
+        same.strategy
+            .order_reference_price
+            .unwrap()
+            .signal_ids()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn validates_order_reference_price() {
+    for value in [r#""Midpoint:okx""#, r#"{"KURU2.MONUSDC":"Midpoint:okx"}"#] {
+        let config = StrategyConfig::from_json(&strategy_with(&format!(
+            r#""order_reference_price": {value}"#
+        )))
+        .unwrap();
+        assert!(config.order_reference_price.is_some());
+        assert!(config.pnl_mark_signal.is_none());
+    }
+    for value in [
+        r#""Midpoint:unknown""#,
+        r#"{"OKX.MONUSDT":"Midpoint:okx"}"#,
+        "{}",
+        r#"{"KURU2.MONUSDC":"Midpoint:unknown"}"#,
+    ] {
+        let error = StrategyConfig::from_json(&strategy_with(&format!(
+            r#""order_reference_price": {value}"#
+        )))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("order_reference_price"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -2914,12 +3047,16 @@ fn venues_share_a_key_only_where_their_nonces_cannot_collide() {
 
 #[test]
 fn a_key_shares_one_account_nonce_sender_and_one_relay_signer_at_most() {
-    use KeyUse::{AccountNonce, RelayIntents, Unshared};
+    use KeyUse::{AccountNonce, RelayIntents, SolanaBlockhash, Unshared};
     assert!(KeyUse::can_share(&[Unshared]));
     assert!(KeyUse::can_share(&[RelayIntents, AccountNonce]));
+    assert!(KeyUse::can_share(&[SolanaBlockhash, SolanaBlockhash]));
     assert!(!KeyUse::can_share(&[AccountNonce, AccountNonce]));
     assert!(!KeyUse::can_share(&[RelayIntents, RelayIntents]));
     assert!(!KeyUse::can_share(&[Unshared, RelayIntents]));
+    assert!(!KeyUse::can_share(&[SolanaBlockhash, AccountNonce]));
+    assert!(!KeyUse::can_share(&[SolanaBlockhash, RelayIntents]));
+    assert!(!KeyUse::can_share(&[SolanaBlockhash, Unshared]));
 }
 
 /// Every actor trades on some venue, each instrument on one, and every venue

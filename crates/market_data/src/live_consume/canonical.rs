@@ -12,7 +12,7 @@
 //!
 //! - `{"price":P,"qty_after":Q,"side":S,"type":"BookDelta"}`
 //! - `{"price":P,"quantity":Q,"side":S,"trade_id":T,"type":"Trade"}`, with
-//!   or without `trade_id`
+//!   or without `trade_id` and `trade_ts_ns`
 //! - `{"asks":[L,...],"bids":[L,...],"type":"BookSnapshot"}`, each level
 //!   `{"price":P,"quantity":Q}`, with or without a leading `"order_count":N`
 //! - `{"key":K,"type":"Scalar"}` or `{"key":K,"type":"Scalar","value":V}`,
@@ -20,6 +20,10 @@
 //!   finite JSON number (see [`Reader::signed_number`]) or `null`
 //! - `{"message":M,"type":"Status"}`
 //! - `{"type":"RowBoundary"}`
+//! - `{"type":"MarketDataUpdate","update":U}`, a whole `MarketDataUpdate`. A
+//!   plain public trade with a venue time, which a flat `Trade` cannot carry,
+//!   is read by hand (see [`Reader::venue_time_trade`]). Serde reads any other
+//!   `U`, alone, so the updates beside it are still read by hand.
 //!
 //! where `S` is `"buy"` or `"sell"`, `T` is a printable ASCII string with no
 //! escapes or a number, `M` is a printable ASCII string with no escapes, `N`
@@ -33,6 +37,7 @@
 //! value.
 use super::wire::{FlatLevel, FlatUpdate, WireEnvelope, WireUpdate};
 use monte_core::Side;
+use monte_feed::{MarketDataUpdate, TradeUpdate};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -52,7 +57,15 @@ pub(super) fn parse_envelope(payload: &[u8]) -> Option<WireEnvelope<Vec<WireUpda
         bytes: payload,
         at: 0,
     };
-    reader.envelope()
+    reader.envelope::<false>()
+}
+
+pub(super) fn preview(payload: &[u8]) -> Option<WireEnvelope<Vec<WireUpdate>>> {
+    Reader {
+        bytes: payload,
+        at: 0,
+    }
+    .envelope::<true>()
 }
 
 /// A standalone canonical `updates` JSON array, or `None` to fall back to serde.
@@ -141,7 +154,7 @@ fn rejected_at(payload: &[u8]) -> usize {
         bytes: payload,
         at: 0,
     };
-    let _ = reader.envelope();
+    let _ = reader.envelope::<false>();
     reader.at
 }
 
@@ -194,10 +207,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Parse the entire canonical top-level envelope object in one pass without
-    /// copying header bytes or invoking `serde_json`. Any duplicate known key,
+    /// copying header bytes or invoking `serde_json` on anything but a whole
+    /// update ([`Self::whole_update`]). Any duplicate known key,
     /// escaped string, non-u64 timestamp, or whitespace returns `None` so the
     /// caller falls back to `serde_json`.
-    fn envelope(&mut self) -> Option<WireEnvelope<Vec<WireUpdate>>> {
+    fn envelope<const PREVIEW: bool>(&mut self) -> Option<WireEnvelope<Vec<WireUpdate>>> {
         self.eat(b"{")?;
         if self.eat(b"}").is_some() {
             return None;
@@ -225,7 +239,11 @@ impl<'a> Reader<'a> {
                     mark_seen(&mut seen, 1 << 0)?;
                     // The recorder writes exchange before updates.
                     let exact_levels = exchange.as_deref() == Some("PENDLELOB");
-                    updates = Some(self.updates(exact_levels)?);
+                    updates = Some(if PREVIEW {
+                        self.recorder_preview()?
+                    } else {
+                        self.updates(exact_levels)?
+                    });
                 }
                 b"packet_type" => {
                     mark_seen(&mut seen, 1 << 1)?;
@@ -277,7 +295,7 @@ impl<'a> Reader<'a> {
                 }
                 b"source" => {
                     mark_seen(&mut seen, 1 << 12)?;
-                    source = self.opt_source()?;
+                    source = self.opt_source(exchange.as_deref())?;
                 }
                 _ => self.skip_value(0)?,
             }
@@ -306,22 +324,30 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn opt_source(&mut self) -> Option<Option<super::wire::WireSource>> {
+    fn opt_source(&mut self, exchange: Option<&str>) -> Option<Option<super::wire::WireSource>> {
         if self.eat(b"null").is_some() {
             return Some(None);
         }
         self.eat(b"{")?;
         if self.eat(b"}").is_some() {
             return Some(Some(super::wire::WireSource {
+                book_rows: vec![],
                 source_sequence: None,
             }));
         }
+        let mut book_rows = Vec::new();
         let mut seen_seq = false;
         let mut source_sequence = None;
         loop {
             let key = self.string()?;
             self.eat(b":")?;
             match key {
+                b"book_rows" if exchange.is_none_or(|s| s.eq_ignore_ascii_case("BITGET")) => {
+                    let start = self.at;
+                    self.skip_value(0)?;
+                    let raw = &self.bytes[start..self.at];
+                    book_rows = serde_json::from_slice(raw).ok()?;
+                }
                 b"source_sequence" => {
                     if seen_seq {
                         return None;
@@ -343,7 +369,10 @@ impl<'a> Reader<'a> {
                 break;
             }
         }
-        Some(Some(super::wire::WireSource { source_sequence }))
+        Some(Some(super::wire::WireSource {
+            source_sequence,
+            book_rows,
+        }))
     }
 
     fn opt_ascii_string(&mut self) -> Option<Option<String>> {
@@ -506,6 +535,50 @@ impl<'a> Reader<'a> {
         Some(())
     }
 
+    // Only the single tagged image written by minute_image_live. Validate
+    // every level, preserving non-emptiness for the recovery state machine.
+    fn recorder_preview(&mut self) -> Option<Vec<WireUpdate>> {
+        use monte_feed::{BookSnapshot, MarketUpdateHeader};
+        self.eat(br#"[{"type":"MarketDataUpdate","update":{"header":"#)?;
+        let start = self.at;
+        self.skip_value(0)?;
+        let header: MarketUpdateHeader =
+            serde_json::from_slice(&self.bytes[start..self.at]).ok()?;
+        self.eat(br#","payload":{"Snapshot":{"BookSnapshot":{"timestamp":"#)?;
+        let timestamp = self.u64()?;
+        self.eat(br#","instrument":"#)?;
+        if self.string()? != header.instrument.as_str().as_bytes()
+            || timestamp != header.timestamp_ns
+        {
+            return None;
+        }
+        self.eat(br#","bids":"#)?;
+        let bid = self.preview_side()?;
+        self.eat(br#","asks":"#)?;
+        let ask = self.preview_side()?;
+        self.eat(b"}}}}}]")?;
+        let image = BookSnapshot::new(timestamp, header.instrument.clone(), [bid], [ask]);
+        let update = MarketDataUpdate::recorder_book_snapshot(image);
+        (header == update.header).then(|| vec![WireUpdate::Update(Box::new(update))])
+    }
+
+    fn preview_side(&mut self) -> Option<monte_feed::FeedBookLevel> {
+        self.eat(b"[")?;
+        let mut first = None;
+        loop {
+            self.eat(br#"{"price":"#)?;
+            let price = self.number()?;
+            self.eat(br#","orders":[{"quantity":"#)?;
+            let quantity = self.number()?;
+            self.eat(b"}]}")?;
+            first.get_or_insert_with(|| monte_feed::FeedBookLevel::aggregate(price, quantity));
+            if self.eat(b",").is_none() {
+                self.eat(b"]")?;
+                return first;
+            }
+        }
+    }
+
     fn updates(&mut self, exact_levels: bool) -> Option<Vec<WireUpdate>> {
         self.eat(b"[")?;
         let mut updates = Vec::new();
@@ -513,12 +586,58 @@ impl<'a> Reader<'a> {
             return Some(updates);
         }
         loop {
-            updates.push(WireUpdate::Flat(self.update(exact_levels)?));
+            updates.push(match self.eat(br#"{"type":"MarketDataUpdate","update":"#) {
+                Some(()) => WireUpdate::Update(Box::new(self.whole_update()?)),
+                None => WireUpdate::Flat(self.update(exact_levels)?),
+            });
             if self.eat(b",").is_none() {
                 self.eat(b"]")?;
                 return Some(updates);
             }
         }
+    }
+
+    /// The rest of a `MarketDataUpdate` entry, from its `update` value on.
+    fn whole_update(&mut self) -> Option<MarketDataUpdate> {
+        let start = self.at;
+        if let Some(trade) = self.venue_time_trade() {
+            return Some(trade);
+        }
+        self.at = start;
+        let mut values = serde_json::Deserializer::from_slice(&self.bytes[start..]).into_iter();
+        let update = values.next()?.ok()?;
+        self.at += values.byte_offset();
+        self.eat(b"}")?;
+        Some(update)
+    }
+
+    /// A plain public trade with a venue time, as level-venue recorders write
+    /// it: no other optional header field, and no venue trade type.
+    fn venue_time_trade(&mut self) -> Option<MarketDataUpdate> {
+        self.eat(br#"{"header":{"timestamp_ns":"#)?;
+        let timestamp_ns = self.u64()?;
+        self.eat(br#","instrument":"#)?;
+        let instrument = std::str::from_utf8(self.string()?).ok()?;
+        self.eat(br#","source_exchange":"#)?;
+        let start = self.at;
+        self.string()?;
+        let source_exchange = serde_json::from_slice(&self.bytes[start..self.at]).ok()?;
+        self.eat(br#","source_event_type":{"Generic":"PublicTrade"},"venue_timestamp_ns":"#)?;
+        let venue_timestamp_ns = self.u64()?;
+        self.eat(br#"},"payload":{"PublicTrade":{"TradeUpdate":{"timestamp":"#)?;
+        let timestamp = self.u64()?;
+        let side = self.side()?;
+        self.eat(b",\"price\":")?;
+        let price = self.number()?;
+        self.eat(b",\"size\":")?;
+        let size = self.number()?;
+        self.eat(b"}}}}}")?;
+        let trade = TradeUpdate::new(timestamp, side, price, size);
+        let mut update = MarketDataUpdate::trade_update(instrument, trade);
+        update.header.timestamp_ns = timestamp_ns;
+        update.header.source_exchange = source_exchange;
+        update.header.venue_timestamp_ns = Some(venue_timestamp_ns);
+        Some(update)
     }
 
     fn update(&mut self, exact_levels: bool) -> Option<FlatUpdate> {
@@ -571,14 +690,12 @@ impl<'a> Reader<'a> {
         self.eat(b",\"quantity\":")?;
         let quantity = self.number()?;
         let side = self.side()?;
-        let mut trade_id_core_seq = None;
+        let mut trade_id = None;
         if self.eat(b",\"trade_id\":").is_some() {
             match self.peek()? {
                 b'"' => {
                     let bytes = self.string()?;
-                    trade_id_core_seq = std::str::from_utf8(bytes)
-                        .ok()
-                        .and_then(crate::atlas::parse_trade_core_seq);
+                    trade_id = std::str::from_utf8(bytes).ok();
                 }
                 b'0'..=b'9' => {
                     self.number()?;
@@ -586,12 +703,20 @@ impl<'a> Reader<'a> {
                 _ => return None,
             }
         }
+        let trade_ts_ns = if self.eat(b",\"trade_ts_ns\":").is_some() {
+            Some(i64::try_from(self.u64()?).ok()?)
+        } else {
+            None
+        };
         self.eat(b",\"type\":\"Trade\"}")?;
         Some(FlatUpdate::Trade {
             side,
             price,
             quantity,
-            trade_id_core_seq,
+            parsed_trade_id: trade_id
+                .filter(|id| trade_ts_ns.is_some() || id.starts_with("core:"))
+                .map(crate::trade_order::TradeText::from_str_inline),
+            trade_ts_ns,
         })
     }
 

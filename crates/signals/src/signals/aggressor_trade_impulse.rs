@@ -28,7 +28,7 @@ use monte_feed::{
 };
 
 use crate::{
-    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, required_id,
+    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, ValueType, required_id,
     required_string_param,
 };
 
@@ -251,6 +251,13 @@ impl Signal for AggressorTradeImpulseSignal {
         }
     }
 
+    fn value_type(&self, _ctx: &SignalContext) -> ValueType {
+        match self.attr {
+            AggressorTradeAttr::AggressorKey => ValueType::Text,
+            _ => ValueType::Number,
+        }
+    }
+
     fn value(&self) -> SignalValue {
         self.value.clone()
     }
@@ -371,6 +378,14 @@ fn extract_aggressor_trade(event: &MarketDataUpdate) -> Option<(u64, TradeUpdate
                         fnv1a_key(0, trade.side, &fallback_ts.to_le_bytes(), &[])
                     }
                 }
+                PublicTradeUpdate::Gum(u) => {
+                    // Several independent transactions can share a chain second.
+                    let taker = match trade.side {
+                        Side::Buy => &u.buyer,
+                        Side::Sell => &u.seller,
+                    };
+                    fnv1a_key(7, trade.side, u.trade_id.as_bytes(), taker.as_bytes())
+                }
                 PublicTradeUpdate::Lighter(u) => {
                     let taker_order_id = match trade.side {
                         Side::Buy => u.bid_order_id,
@@ -394,6 +409,7 @@ fn extract_aggressor_trade(event: &MarketDataUpdate) -> Option<(u64, TradeUpdate
                 | PublicTradeUpdate::Bybit(_)
                 | PublicTradeUpdate::Okx(_)
                 | PublicTradeUpdate::KalshiBlock(_)
+                | PublicTradeUpdate::Rpi(_)
                 | PublicTradeUpdate::TradeUpdate(_) => {
                     fnv1a_key(0, trade.side, &fallback_ts.to_le_bytes(), &[])
                 }
@@ -678,6 +694,26 @@ mod tests {
         assert_eq!(graph.signal_value(&SignalId::from("sell_not")), Some(SignalValue::Number(10.0)));
     }
 
+    /// A KuCoin taker order can fill ordinary orders, then RPI ones.
+    #[test]
+    fn combines_ordinary_and_rpi_fills_of_one_kucoin_order() {
+        let inst = "KUCOIN.XRPUSDTP";
+        let configs = vec![cfg("qty", inst, "quantity"), cfg("cnt", inst, "count")];
+        let mut graph = SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins())
+            .expect("graph");
+        let trade = |quantity| TradeUpdate::new(10_000, Side::Sell, 0.80147, quantity);
+        for fill in [
+            PublicTradeUpdate::TradeUpdate(trade(7.0)),
+            PublicTradeUpdate::Rpi(trade(6.0)),
+        ] {
+            let mut update = MarketDataUpdate::public_trade_update(inst, fill);
+            update.header.venue_timestamp_ns = Some(9_000);
+            graph.on_market_data_update(&update);
+        }
+        assert_eq!(graph.signal_value(&SignalId::from("qty")), Some(SignalValue::Number(13.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("cnt")), Some(SignalValue::Number(2.0)));
+    }
+
     #[test]
     fn handles_hyperliquid_zero_hash_lighter_40b_hash_and_non_finite_trades() {
         let hl_inst = "HYPERLIQUID.MONUSDCP";
@@ -734,6 +770,8 @@ mod tests {
             let u = MarketDataUpdate::public_trade_update(
                 lt_inst,
                 PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                    trade_type: None,
+                    trade_id: None,
                     trade_update: TradeUpdate::new(3_000, Side::Sell, 0.01, sz),
                     tx_hash: Some(tx40),
                     is_maker_ask: Some(false),
@@ -942,6 +980,8 @@ mod tests {
         let b1 = MarketDataUpdate::public_trade_update(
             inst,
             PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                trade_type: None,
+                trade_id: None,
                 trade_update: TradeUpdate::new(100, Side::Buy, 0.04, 15.0),
                 tx_hash: Some([0x11u8; 40]),
                 is_maker_ask: Some(true),
@@ -954,6 +994,8 @@ mod tests {
         let b2 = MarketDataUpdate::public_trade_update(
             inst,
             PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                trade_type: None,
+                trade_id: None,
                 trade_update: TradeUpdate::new(101, Side::Buy, 0.041, 25.0),
                 tx_hash: Some([0x22u8; 40]),
                 is_maker_ask: Some(true),
@@ -974,6 +1016,8 @@ mod tests {
         let s1 = MarketDataUpdate::public_trade_update(
             inst,
             PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                trade_type: None,
+                trade_id: None,
                 trade_update: TradeUpdate::new(200, Side::Sell, 0.039, 10.0),
                 tx_hash: Some([0x33u8; 40]),
                 is_maker_ask: Some(false),
@@ -986,6 +1030,8 @@ mod tests {
         let s2 = MarketDataUpdate::public_trade_update(
             inst,
             PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                trade_type: None,
+                trade_id: None,
                 trade_update: TradeUpdate::new(201, Side::Sell, 0.038, 5.0),
                 tx_hash: Some([0x44u8; 40]),
                 is_maker_ask: Some(false),

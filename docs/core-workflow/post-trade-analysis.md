@@ -156,11 +156,28 @@ them:
   test whether your fills made money once the market moved, or whether faster
   traders picked off stale resting orders (**adverse selection**).
 
-Every markout in this repo uses the same canonical **markout mark**: the
-instrument's `Microprice` with `exclude_own_orders: true` (not midpoint, which
-reads a fill on the thin side of an imbalanced book as an instant loss before
-the market moves, and not the strategy's `pnl_mark_signal`). See
-[LiveViewer Markouts](live-viewer/README.md#markouts) for live horizons and
+Markouts use the same mark as the strategy's PnL. By default that is the
+traded instrument's `Microprice` with `exclude_own_orders: true`; a strategy
+that sets `pnl_mark_signal` is marked to that Signal instead. This holds live
+and in simulation.
+
+The mark changes what a markout tells you, so only compare markouts that use
+the same one:
+
+- **The default `Microprice`** weights the best bid and ask by size, so it
+  leans toward the thinner side, the one more likely to be traded through.
+- **A midpoint of the traded book** reads a fill on the thin side of an
+  imbalanced book as an instant loss, before the market moves.
+- **A price on another venue** is useful when that venue leads, but adds the
+  gap between the two venues. If the traded venue sits 5 bps (0.05%) below the
+  reference, every buy looks 5 bps better and every sell 5 bps worse.
+- **The Actor's own fair value** lets the model grade itself. Avoid it.
+
+In strategy simulations, pass `include_markouts=True` to `StrategySimulation` or
+`StrategySimulationBatch` to compute these horizons directly in `summary.json`,
+which names the mark in `instr_stats.<instrument>.pnl_mark_signal`
+(see [Fill markouts in simulations](build-a-strategy.md#fill-markouts-in-simulations)).
+See [LiveViewer Markouts](live-viewer/README.md#markouts) for live horizons and
 [Trading & Market-Making Primer](../trading-primer.md) for worked examples.
 
 ## Latency Timestamps
@@ -224,6 +241,7 @@ Columns 4 to 9 are in `actions.csv`. Where #1 to #3 come from is in
 | Polymarket | `POST /order`, `DELETE /order`, or `DELETE /cancel-market-orders` start, once EIP-712 signed, and the HTTP response | #10: when the `polymarket-oe` worker had the answer (REST reply or User WebSocket `order` / `trade`). #11: `trade.match_time_micro` (falling back to `matchtime` / `timestamp`) or `order.timestamp`; none for REST replies or local checks |
 | Ondo Perps | Signed REST dispatch only. Socket write completion unavailable | Worker receipt of REST body or private frame. Venue creation, cancellation or fill time in ns when available. |
 | QFEX | Trade WS `add_order`, `modify_order`, or `cancel_order` write start and completion | #10: when the `qfex-oe` worker received the `order_response`, `fill_response`, or `err` frame. #11: `order_response.update_time` or `fill_response.timestamp` (Unix s → ns); none for local refusals or `err` frames |
+| Phoenix | The transaction's `sendTransaction` start, after the blockhash fetch and signing, and the node's reply (none after a transport error); a cancel waiting for its order's row starts when it goes out | #10: when the `phoenix-oe` worker had the answer (a `traderState` row or trade, a confirmed signature status, or the node's refusal). #11: a fill's `tradeHistory` `timestamp` (Unix s → ns, so whole seconds); none for acks, cancels, expiries, a fill read only from an order row's size, or local refusals |
 | Kalshi | REST `POST .../orders`, `POST .../amend`, or `DELETE .../orders/{id}` write start (after signing) and HTTP reply | #10: when the `kalshi-oe` worker received the REST response or User WS `fill` / `user_orders` frame. #11: `ts_ms` / `ts` on fills and `last_updated_ts_ms` / `created_ts_ms` on `user_order` updates when reported; none for local refusals |
 | Travix | `POST /api/v1/order` or `DELETE /api/v1/order/{id}` start and HTTP response | #10: when the `travix-oe` worker had the answer (REST reply, `v1_orders` update, or `GET /api/v1/order/trades` reconciliation). #11: trade `created_at` or `v1_orders` `updated_at`; none for local refusals or REST error replies |
 

@@ -360,7 +360,24 @@ def validate_deployment(
             errors.append(f"duplicate recorder unit {service.unit_name}")
         seen_units.add(service.unit_name)
 
+        # Venues that cap active streams per WebSocket connection (2 streams per market).
+        capped_venue = {
+            "aster_recorder": ("Aster", 100),
+            "bullet_recorder": ("Bullet", 500),
+            "gum_recorder": ("Gum", 100),
+        }.get(service.binary)
+        if capped_venue is not None:
+            venue_label, max_markets = capped_venue
+            if len(service.instruments) > max_markets:
+                errors.append(
+                    f"{service.name} exceeds the {venue_label} limit of {max_markets} markets "
+                    "(two streams per market)."
+                )
+
         venue = {
+            "aster_recorder": "ASTER",
+            "bullet_recorder": "BULLET",
+            "gum_recorder": "GUM",
             "pendle_lob_recorder": "PENDLELOB",
             "kraken_futures_recorder": "KRAKEN",
         }.get(service.binary)
@@ -422,6 +439,10 @@ def wallet_lock_tmpfiles(config: DeploymentConfig) -> str:
 
 
 def recorder_unit(config: DeploymentConfig, service: RecorderService) -> str:
+    # Lighter applies websocket client-message limits per address over a
+    # one-minute window. A full window prevents a rejected connection from
+    # refreshing that limit in a tight restart loop.
+    restart_seconds = 65 if service.binary == "lighter_recorder" else 5
     lines = [
         "[Unit]",
         f"Description=monte market data recording ({service.name})",
@@ -450,7 +471,7 @@ def recorder_unit(config: DeploymentConfig, service: RecorderService) -> str:
         [
             f"ExecStart={config.repo_path}/target/release/{service.binary}",
             "Restart=always",
-            "RestartSec=5",
+            f"RestartSec={restart_seconds}",
             "KillSignal=SIGINT",
             "TimeoutStopSec=60",
             "LimitNOFILE=1048576",
@@ -602,7 +623,10 @@ def manifest_export_script(config: DeploymentConfig) -> str:
             f"MARKET_DATA_ROOT={shlex.quote(config.market_data_root)}",
             f"CATALOG_ROOT={shlex.quote(config.catalog_root)}",
             remote_note,
-            'DATE="${MONTE_MANIFEST_DATE:-$(date -u -d yesterday +%F)}"',
+            "# Files can be indexed after the day's export has run, and backfills add",
+            "# older days. A week also covers runs that failed.",
+            "DAYS=(--updated-days 7)",
+            'if [ -n "${MONTE_MANIFEST_DATE:-}" ]; then DAYS=(--date "$MONTE_MANIFEST_DATE"); fi',
             "",
             f'if [ -z "${{{DEFAULT_MARKET_DATA_SEGMENTS_DATABASE_URL_ENV}:-}}" ]; then',
             f"  echo {shlex.quote(DEFAULT_MARKET_DATA_SEGMENTS_DATABASE_URL_ENV + ' is not set; skipping manifest export')}",
@@ -612,7 +636,7 @@ def manifest_export_script(config: DeploymentConfig) -> str:
             f"{shlex.quote(config.python_bin)} scripts/market_data/metadata_db.py export-manifests \\",
             '  --market-data-root "$MARKET_DATA_ROOT" \\',
             '  --catalog-root "$CATALOG_ROOT" \\',
-            '  --date "$DATE" \\',
+            '  "${DAYS[@]}" \\',
             f"  --colo {shlex.quote(config.colo)} \\",
             f"  --table-name {shlex.quote(DEFAULT_MARKET_DATA_SEGMENTS_TABLE)}",
             "",
@@ -700,7 +724,7 @@ def env_example(config: DeploymentConfig) -> str:
         f"# {DEFAULT_MARKET_STATS_DATABASE_URL_ENV}=postgresql://user:password@host/db?sslmode=require",
         "# Optional: set to YYYY-MM-DD when rerunning the daily hourly stats job.",
         "# MONTE_STATS_DATE=2026-06-21",
-        "# Optional: set to YYYY-MM-DD when rerunning the daily manifest export job.",
+        "# Optional: set to YYYY-MM-DD when exporting only one day's manifests.",
         "# MONTE_MANIFEST_DATE=2026-06-21",
         "# Databento live client key. Required only for Databento recorders.",
         "# DATABENTO_API_KEY=replace-me",

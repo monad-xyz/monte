@@ -43,7 +43,8 @@ Key rules:
   Python wrapper with deterministic IDs, a dedicated page in
   `docs/signals/<name>.md` linked from [Signal Library](../signals/README.md),
   a sidebar entry, Rust and Python unit tests, and a signal sampling test of at least 200 rows with market
-  context columns.
+  context columns. Include the [efficiency comparison](#measuring-efficiency)
+  in your report.
 
 Read [Signals](../concepts/signals.md) first. Callback rules:
 [Signal Callbacks](../concepts/signal-callbacks.md). Samplers and specs:
@@ -53,6 +54,7 @@ Read [Signals](../concepts/signals.md) first. Callback rules:
 
 - [Setup](#setup)
 - [When To Write One](#when-to-write-one)
+- [Measuring Efficiency](#measuring-efficiency)
 - [Rust Shape](#rust-shape)
 - [Sharing Computation Across Outputs](#sharing-computation-across-outputs)
 - [Dependencies](#dependencies)
@@ -100,6 +102,55 @@ dependencies, and clear validity behavior. Its Python wrapper must produce
 deterministic IDs from its parameters, so research and production configs
 refer to the same component graph.
 
+## Measuring Efficiency
+
+For every new or changed Signal implementation, measure how much work it
+adds or saves on a representative signal sampling replay. Choose a fixture
+that exercises the relevant callbacks and runs past any warm-up.
+
+1. **Before coding**, measure the existing implementation. For a new Signal,
+   replay the same inputs with its dependencies in place and the new Signal
+   omitted. Keep the sampler independent of the new Signal so both runs
+   sample the same events.
+2. **After implementation**, repeat on the same data, time window, sampler,
+   and build settings. Follow the
+   [offline measurement steps](../checklists/performance-optimization.md)
+   with three separate release runs for each version, as described in
+   [Profiling](profiling.md).
+
+   - Count instructions with Callgrind without `--features profiling` and
+     use `callgrind_annotate` to identify expensive functions.
+   - Measure wall time outside Callgrind without `--features profiling`
+     so the timing excludes the cost of collecting counters.
+   - Collect the profile breakdown in a separate run with
+     `--features profiling` and the built-in counters enabled.
+
+3. **Report in the PR** the fixture, baseline, commands, and before-and-after
+   replay totals for Callgrind instructions and wall time. Include the
+   profile breakdown and the Signal's update count for each version.
+   Count one update per callback invocation on that Signal, including early
+   returns. A new Signal has zero updates in the baseline.
+
+   Sum the callback counts for that Signal in the `signals` profile. For
+   callbacks the profile omits, such as `on_now_changed`, `on_time_clock`,
+   `on_time_clock_cleanup`, and `on_before_end_of_packet`, add temporary
+   counters at callback entry in the profiling run only. Add those counts
+   to the profile counts and list how you counted each callback. For
+   example, count updates to `Now` each time it enters `on_now_changed`.
+
+4. **Report the change in instructions per Signal update and nanoseconds
+   per Signal update.** Subtract the baseline replay totals from the new
+   totals, then divide each difference by the new Signal update count.
+   For example, 2 million extra instructions and 3 ms of extra wall time
+   over 10,000 updates add 200 instructions and 300 ns per update.
+   If the new count is zero, use a fixture that exercises the Signal or
+   explain why the change eliminates all callbacks and report the totals
+   alone.
+
+   These estimates include changes in dispatch, downstream work, and output.
+   Explain the main costs, any change in callback frequency, and whether
+   callbacks repeat work unnecessarily.
+
 ## Rust Shape
 
 A Signal implements the `Signal` trait in
@@ -140,16 +191,16 @@ The factory key contains the Signal IDs for `input`, `clock`, `length`, and
 `num_std`. The `output` selector belongs in each Signal's deterministic ID
 but stays out of the factory key.
 
-1. Implement `SignalFactory` and `Default`. Use `register_factory` in
-   `SignalRegistry::with_builtins()`, as in
+1. Implement `monte_signals::SignalFactory` and `Default`. Call `register_factory`
+   on your extension registry or in `SignalRegistry::with_builtins()`, as in
    `registry.register_factory::<BollingerBandFactory>("BollingerBand")`.
    Each `SignalGraph` gets its own factory for that type.
 2. In `build`, look up or create one shared object per combination of parameters
    that affect the calculation or its timing. Return a lightweight Signal that
    references it, keeps its own ID, value, and validity, and reports its own
    dirty flags.
-3. Advance shared state once per relevant event. Use `PropagationGate` for
-   dependency propagation or `ctx.feed_event_id` for feed callbacks. Two
+3. Advance shared state once per relevant event. Use `monte_signals::PropagationGate` for
+   dependency propagation or `ctx.feed_event_id()` for feed callbacks. Two
    identical trades can share a timestamp and still count as separate events.
    See [`TradePacketAccumulatorImpulse`](../../crates/signals/src/signals/trade_packet_accumulator_impulse.rs)
    for accumulation and packet cleanup.
@@ -202,6 +253,20 @@ Then read inputs in callbacks with:
   non-numeric values.
 - `ctx.dependency_is_valid(&self.input)`: validity alone.
 
+Most Signals publish numbers. One that publishes `SignalValue::Integer` or
+`SignalValue::Text` must say so, because sampling to NumPy arrays picks each
+column's storage before the run starts:
+
+```rust
+fn value_type(&self, _ctx: &SignalContext) -> ValueType {
+    ValueType::Text
+}
+```
+
+A Signal that copies an input's value, as `Hold` does, returns
+`ctx.dependency_value_type(&self.input)`. The type is fixed for the run. If a valid
+value has another type, `npy` sampling fails and names the column.
+
 For a parameter holding a list of Signal IDs, as in `LinearCombination`, use
 `required_signal_id_array_param`.
 
@@ -253,6 +318,19 @@ fn on_book_update(&mut self, ctx: &SignalContext, event: &FeedBookUpdate) -> Sig
 The default `on_multi_level_book_update` calls `on_book_update` once with an
 aggregate event, so the Signal recomputes once from the final book. Override
 it only when the touched-level vector matters.
+
+If the Signal reads past the best bid and ask, say how deep with
+`book_reach()`. A feed can drop levels far from the market
+([`max_book_depth_bps`](../concepts/strategies/config.md#max_book_depth_bps)),
+and the Engine uses this to reject a config whose feed keeps too little.
+Without it, the Engine assumes the Signal reads only the best level, and the
+Signal can silently change value when levels are dropped.
+
+```rust
+fn book_reach(&self) -> BookReach {
+    BookReach::bps(self.max_depth_bps) // None means no limit
+}
+```
 
 ### Source Trade Impulse
 
@@ -324,14 +402,36 @@ When an upstream Signal is a trigger rather than a passive value, still list
 it in `dependencies()` and check it explicitly in `on_signal_update`.
 
 - `EMA` depends on `input` (value averaged), `clock` (trigger), and `length`
-  (smoothing). On any dependency change it gets `on_signal_update`, then
-  samples `input` only if `clock` is valid and nonzero.
+  (smoothing). It samples `input` on a dependency change only while `clock` is
+  valid and nonzero.
 - `TimeClock`
   ([`time_clock.rs`](../../crates/signals/src/signals/time_clock.rs)) is the
   usual clock: `1.0` on each clock interval, `0.0` after time-clock cleanup.
 - Other triggers: a trade impulse (compute only on trade packets), an
   accumulator or end-of-packet Signal (packet-final computation), a hold
   trigger (copy another Signal only when active).
+
+If the Signal does nothing at all while its trigger is off, also return the
+trigger from `gating_clock()`:
+
+```rust
+fn gating_clock(&self) -> Option<&SignalId> {
+    Some(self.clock.id())
+}
+```
+
+The graph then skips the Signal until the trigger is on. This matters when many
+averages share one slow clock: with a one-second `TimeClock`, every book change
+between ticks would otherwise call each of them for nothing. Keep the check in
+the callbacks too, because the trigger can turn off after the graph has
+scheduled the Signal.
+
+Leave `gating_clock()` out if the Signal reacts to anything while the trigger is
+off. `BollingerBand` republishes when `num_std` changes between ticks, and
+`Aggregate` must see its `sample_signal` turn off to know when it next turns on.
+If you do return a trigger, add the Signal to the configurations in
+[`dependents/tests.rs`](../../crates/signals/src/dependents/tests.rs), which
+compare the graph's results with and without skipping.
 
 ### Packet-Final Signal
 
@@ -371,6 +471,13 @@ fn on_before_end_of_packet(&mut self, ctx: &SignalContext) -> SignalUpdate {
 - **Elapsed time, not callback counts.** A value that changes per
   `on_now_changed` call diverges between signal sampling and the strategy; see
   [Event Time](../concepts/signal-callbacks.md#event-time).
+- **Changes with no input behind them.** Strategies simulated in one batch
+  share a Signal unless `sees_every_event()` says a packet or clock tick can
+  change it without changing its inputs, as each new time does to `TimeLag`.
+  The default covers `now_subscribed()`, `before_end_of_packet_subscribed()`
+  and an `on_after_packet` that runs on every packet. Return `false` from it
+  only if that cleanup does nothing when it runs twice, as when it resets an
+  impulse to `0`.
 - **Platform `libm` transcendentals.** Calling `f64`/`f32` methods such as
   `exp`, `exp_m1`, `ln`, `powf`, or trig/hyperbolic functions delegates to the
   OS C `libm`, which can round differently between Linux and macOS and break
@@ -388,7 +495,11 @@ See [Now](../signals/now.md) for a simple source and
 
 - **Overview.** Explain what the Signal measures, when to use it, and how to
   interpret the result. List dependencies, feed subscriptions, and whether
-  the output is an impulse.
+  the output is an impulse. Explain why each dependency, feed subscription,
+  and packet callback is needed, which events trigger computation, and
+  which can skip it. For an impulse, explain when consumers see it and why
+  it resets in `on_after_packet`. If the Signal reads an impulse, explain
+  whether it should recompute or retain its state when that input resets.
 - **Calculation.** Give the formula or precise algorithm for each output.
   Define variables, units, sign conventions, range, and any rounding or
   clamping that affects the result. For a direct field lookup, name the
@@ -419,6 +530,9 @@ Python example with `PYTHONPATH=src`, build with
 
 ## Checklist
 
+Before coding, justify the dependencies, subscriptions, and reset timing
+using your example event sequence. [Measure the baseline](#measuring-efficiency).
+
 1. Add the implementation under `crates/signals/src/signals/<name>.rs`, and
    declare it in `crates/signals/src/signals/mod.rs`:
    `mod <name>;` and `pub(crate) use <name>::build_<name>_signal;`.
@@ -439,6 +553,7 @@ Python example with `PYTHONPATH=src`, build with
 7. [Document the Signal](#documenting-the-signal), link it from the library
    and sidebar, and verify the example and docs build.
 8. Add tests (below).
+9. [Measure and report the implementation cost](#measuring-efficiency).
 
 ## Testing
 

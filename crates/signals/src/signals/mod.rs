@@ -3,12 +3,15 @@ mod aggregate;
 mod aggressor_trade_impulse;
 mod blockchain_attr;
 mod bollinger_band;
+mod book_activity_impulse;
 mod book_field;
 mod book_price;
+mod book_signal;
 mod candle_field;
 mod cond;
 mod constant;
 mod ema;
+mod ew_covariance;
 mod expression;
 mod external_scalar;
 mod hold;
@@ -19,11 +22,14 @@ mod market_data_counter;
 mod microprice;
 mod midpoint;
 mod now;
+mod passive_flow;
 mod passive_ofi_impulse;
 mod previous_packet;
 mod price_for_notional;
 mod price_for_resting_quantity;
 mod price_for_size;
+mod realized_apy;
+mod rolling_rank;
 mod time_clock;
 mod time_lag;
 mod time_to_expiry;
@@ -39,11 +45,13 @@ pub(crate) use aggregate::build_aggregate_signal;
 pub(crate) use aggressor_trade_impulse::AggressorTradeFactory;
 pub(crate) use blockchain_attr::build_blockchain_attr_signal;
 pub(crate) use bollinger_band::BollingerBandFactory;
+pub(crate) use book_activity_impulse::BookActivityFactory;
 pub(crate) use book_field::build_book_field_signal;
 pub(crate) use candle_field::build_candle_field_signal;
 pub(crate) use cond::build_cond_signal;
 pub(crate) use constant::build_constant_signal;
 pub(crate) use ema::build_ema_signal;
+pub(crate) use ew_covariance::EwCovarianceFactory;
 pub(crate) use expression::build_expression_signal;
 pub(crate) use external_scalar::build_external_scalar_signal;
 pub(crate) use hold::build_hold_signal;
@@ -59,6 +67,8 @@ pub(crate) use previous_packet::build_previous_packet_signal;
 pub(crate) use price_for_notional::build_price_for_notional_signal;
 pub(crate) use price_for_resting_quantity::build_price_for_resting_quantity_signal;
 pub(crate) use price_for_size::build_price_for_size_signal;
+pub(crate) use realized_apy::build_realized_apy_signal;
+pub(crate) use rolling_rank::RollingRankFactory;
 pub(crate) use time_clock::build_time_clock_signal;
 pub use time_clock::time_clock_interval_ns;
 pub(crate) use time_lag::build_time_lag_signal;
@@ -73,14 +83,14 @@ pub(crate) use weighted_ema::build_weighted_ema_signal;
 /// Deduplicates `on_signal_update` and `on_signal_valid_update` calls within a
 /// single dependency propagation pass.
 #[derive(Clone, Copy, Debug, Default)]
-struct PropagationGate {
+pub struct PropagationGate {
     last_propagation_id: Option<u64>,
 }
 
 impl PropagationGate {
     /// Returns `true` on the first call for a propagation pass and `false` on
     /// subsequent calls within the same pass.
-    fn enter(&mut self, ctx: &crate::SignalContext) -> bool {
+    pub fn enter(&mut self, ctx: &crate::SignalContext) -> bool {
         let propagation_id = ctx.propagation_id();
         if self.last_propagation_id == Some(propagation_id) {
             return false;
@@ -92,8 +102,7 @@ impl PropagationGate {
 
 /// Returns `true` when `clock` is valid, finite, and nonzero.
 fn clock_active(ctx: &crate::SignalContext, clock: &crate::Dependency) -> bool {
-    ctx.valid_finite_number(clock)
-        .is_some_and(|value| value != 0.0)
+    crate::context::is_active_clock(ctx.numeric_or_nan(clock))
 }
 
 /// Standard EMA smoothing factor `2 / (max(length, 2) + 1)`.

@@ -35,6 +35,40 @@ from monte.signal_sampling.signal_viewer_sim import (
 from monte.signals import Constant, Expression, Midpoint, PriceForSize
 
 
+def _write_single_frame_trace(path: Path, **metadata: object) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "viewer_instrument": "KURU1.MONUSDC",
+                "viewer_instruments": ["KURU1.MONUSDC"],
+                "start_ns": 1782694800000000000,
+                "end_ns": 1782694860000000000,
+                "start": "2026-06-29T01:00:00Z",
+                "end": "2026-06-29T01:01:00Z",
+                "book_depth": 2,
+                "book_depths": {"KURU1.MONUSDC": 2},
+                "signals": [],
+                **metadata,
+                "frames": [
+                    {
+                        "index": 0,
+                        "kind": "end_of_packet",
+                        "packet_index": 0,
+                        "packet_update_count": 0,
+                        "timestamp_ns": 1782694800000000000,
+                        "timestamp": "2026-06-29T01:00:00Z",
+                        "books": [],
+                        "signals": {},
+                        "notifications": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 class SignalViewerTests(unittest.TestCase):
     FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -152,36 +186,7 @@ class SignalViewerTests(unittest.TestCase):
     def test_serve_signal_viewer_trace_serves_existing_trace(self) -> None:
         with TemporaryDirectory() as root:
             trace_path = Path(root) / "trace.json"
-            trace_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "viewer_instrument": "KURU1.MONUSDC",
-                        "viewer_instruments": ["KURU1.MONUSDC"],
-                        "start_ns": 1782694800000000000,
-                        "end_ns": 1782694860000000000,
-                        "start": "2026-06-29T01:00:00Z",
-                        "end": "2026-06-29T01:01:00Z",
-                        "book_depth": 2,
-                        "book_depths": {"KURU1.MONUSDC": 2},
-                        "signals": [],
-                        "frames": [
-                            {
-                                "index": 0,
-                                "kind": "end_of_packet",
-                                "packet_index": 0,
-                                "packet_update_count": 0,
-                                "timestamp_ns": 1782694800000000000,
-                                "timestamp": "2026-06-29T01:00:00Z",
-                                "books": [],
-                                "signals": {},
-                                "notifications": [],
-                            }
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
+            _write_single_frame_trace(trace_path)
 
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
@@ -230,36 +235,7 @@ class SignalViewerTests(unittest.TestCase):
             root_path = Path(root)
             source_path = root_path / "source.trace.json"
             destination_path = root_path / "destination.trace.json"
-            source_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "viewer_instrument": "KURU1.MONUSDC",
-                        "viewer_instruments": ["KURU1.MONUSDC"],
-                        "start_ns": 1782694800000000000,
-                        "end_ns": 1782694860000000000,
-                        "start": "2026-06-29T01:00:00Z",
-                        "end": "2026-06-29T01:01:00Z",
-                        "book_depth": 2,
-                        "book_depths": {"KURU1.MONUSDC": 2},
-                        "signals": [],
-                        "frames": [
-                            {
-                                "index": 0,
-                                "kind": "end_of_packet",
-                                "packet_index": 0,
-                                "packet_update_count": 0,
-                                "timestamp_ns": 1782694800000000000,
-                                "timestamp": "2026-06-29T01:00:00Z",
-                                "books": [],
-                                "signals": {},
-                                "notifications": [],
-                            }
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
+            _write_single_frame_trace(source_path)
             indexed = _IndexedTrace.from_trace(source_path)
             indexed.close()
             shutil.copyfile(source_path, destination_path)
@@ -302,38 +278,12 @@ class SignalViewerTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            trace_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "viewer_instrument": "KURU1.MONUSDC",
-                        "viewer_instruments": ["KURU1.MONUSDC"],
-                        "start_ns": 1782694800000000000,
-                        "end_ns": 1782694860000000000,
-                        "start": "2026-06-29T01:00:00Z",
-                        "end": "2026-06-29T01:01:00Z",
-                        "book_depth": 2,
-                        "book_depths": {"KURU1.MONUSDC": 2},
-                        "signals": [
-                            {"id": item.id, "label": item.readable_str()}
-                            for item in signal.closure()
-                        ],
-                        "frames": [
-                            {
-                                "index": 0,
-                                "kind": "end_of_packet",
-                                "packet_index": 0,
-                                "packet_update_count": 0,
-                                "timestamp_ns": 1782694800000000000,
-                                "timestamp": "2026-06-29T01:00:00Z",
-                                "books": [],
-                                "signals": {},
-                                "notifications": [],
-                            }
-                        ],
-                    }
-                ),
-                encoding="utf-8",
+            _write_single_frame_trace(
+                trace_path,
+                signals=[
+                    {"id": item.id, "label": item.readable_str()}
+                    for item in signal.closure()
+                ],
             )
 
             _annotate_viewer_trace(
@@ -390,62 +340,36 @@ class SignalViewerTests(unittest.TestCase):
                 encoding="utf-8",
             )
             trace_path = root_path / "trace.json"
-            trace_path.write_text(
-                json.dumps(
+            _write_single_frame_trace(
+                trace_path,
+                signals=[
                     {
-                        "schema_version": 1,
-                        "viewer_instrument": "KURU1.MONUSDC",
-                        "viewer_instruments": ["KURU1.MONUSDC"],
-                        "start_ns": 1782694800000000000,
-                        "end_ns": 1782694860000000000,
-                        "start": "2026-06-29T01:00:00Z",
-                        "end": "2026-06-29T01:01:00Z",
-                        "book_depth": 2,
-                        "book_depths": {"KURU1.MONUSDC": 2},
-                        "signals": [
-                            {
-                                "id": "LinearCombination:aaaaaaaaaaaaaaaa",
-                                "label": "LinearCombination",
-                            },
-                            {
-                                "id": "Constant:bbbbbbbbbbbbbbbb",
-                                "label": "Constant(1)",
-                            },
-                            {
-                                "id": "Constant:cccccccccccccccc",
-                                "label": "Constant(2)",
-                            },
-                        ],
-                        "top_level_signals": [
-                            {
-                                "id": "LinearCombination:aaaaaaaaaaaaaaaa",
-                                "label": "LinearCombination",
-                            }
-                        ],
-                        "signal_tree": [
-                            {
-                                "id": "LinearCombination:aaaaaaaaaaaaaaaa",
-                                "label": "LinearCombination",
-                                "children": [],
-                            }
-                        ],
-                        "simulation_actions_source": str(actions_csv),
-                        "frames": [
-                            {
-                                "index": 0,
-                                "kind": "end_of_packet",
-                                "packet_index": 0,
-                                "packet_update_count": 0,
-                                "timestamp_ns": 1782694800000000000,
-                                "timestamp": "2026-06-29T01:00:00Z",
-                                "books": [],
-                                "signals": {},
-                                "notifications": [],
-                            }
-                        ],
+                        "id": "LinearCombination:aaaaaaaaaaaaaaaa",
+                        "label": "LinearCombination",
+                    },
+                    {
+                        "id": "Constant:bbbbbbbbbbbbbbbb",
+                        "label": "Constant(1)",
+                    },
+                    {
+                        "id": "Constant:cccccccccccccccc",
+                        "label": "Constant(2)",
+                    },
+                ],
+                top_level_signals=[
+                    {
+                        "id": "LinearCombination:aaaaaaaaaaaaaaaa",
+                        "label": "LinearCombination",
                     }
-                ),
-                encoding="utf-8",
+                ],
+                signal_tree=[
+                    {
+                        "id": "LinearCombination:aaaaaaaaaaaaaaaa",
+                        "label": "LinearCombination",
+                        "children": [],
+                    }
+                ],
+                simulation_actions_source=str(actions_csv),
             )
 
             server = serve_signal_viewer_trace(
@@ -2020,41 +1944,90 @@ class SignalViewerTests(unittest.TestCase):
         self.assertEqual(fetched["start"], start - 10_000_000_000)
         self.assertEqual(fetched["segment_window_start"], start - 10_000_000_000)
 
+    def test_cloud_fetch_reads_the_archives_the_feed_settings_select(self) -> None:
+        start = 1_782_694_800_000_000_000
+        viewer = "monte.signal_sampling.signal_viewer"
+        runner = mock.Mock()
+        runner.return_value.stdout = "default/\nbbo/\nexternal_default/\n"
+        with (
+            mock.patch(f"{viewer}._prefetch.prefetch_market_data") as fetch,
+            mock.patch(
+                f"{viewer}._builder.build_viewer_trace", side_effect=RuntimeError("stop")
+            ) as build,
+            self.assertRaisesRegex(RuntimeError, "stop"),
+        ):
+            build_signal_viewer(
+                ["KURU2.MONUSDC", "COINBASE.MONUSD", "BINANCE.MONUSDT"],
+                [Midpoint("COINBASE.MONUSD")],
+                start,
+                start + 60_000_000_000,
+                market_data_root="/data/market_data/tok",
+                feed_settings={
+                    "COINBASE.MONUSD": {"archive_source": "external"},
+                    "BINANCE.MONUSDT": {"archive_channel": "bbo"},
+                },
+                source_from_cloud=True,
+                fetch_runner=runner,
+                colo="tok",
+                remote="hetzner:team-bucket",
+                open_browser=False,
+                block=False,
+            )
+        runner.assert_called_once_with([
+            "rclone", "lsf", "--dirs-only", "hetzner:team-bucket/tok/catalog/v1/COINBASE/MONUSD"
+        ])
+        settings = build.call_args.kwargs["spec_payload"]["feed_settings"]
+        self.assertEqual(settings["COINBASE.MONUSD"]["archive_channel"], "default")
+        self.assertEqual(
+            {call.kwargs["channel"]: call.kwargs["instruments"] for call in fetch.call_args_list},
+            {
+                "default": ["KURU2.MONUSDC"],
+                "external_default": ["COINBASE.MONUSD"],
+                "bbo": ["BINANCE.MONUSDT"],
+            },
+        )
+
+    def test_cloud_fetch_resolves_external_channels_before_replay(self) -> None:
+        viewer = "monte.signal_sampling.signal_viewer"
+        instrument = "BINANCE.MONUSDT"
+        settings = {instrument: {"archive_source": "external"}}
+        start = 1_782_694_800_000_000_000
+        for listing, catalog_channel, archive_channel, error in (
+            ("default/\nbbo/\n", "bbo", "bbo", None),
+            ("external_external_bbo/\n", "external_external_bbo", "external_bbo", None),
+            ("default/\n", None, None, "no external archive"),
+            ("bbo/\ntrades/\n", None, None, "set archive_channel"),
+        ):
+            runner = mock.Mock()
+            runner.return_value.stdout = listing
+            with (
+                self.subTest(listing=listing),
+                mock.patch(f"{viewer}._prefetch.prefetch_market_data") as fetch,
+                mock.patch(
+                    f"{viewer}._builder.build_viewer_trace", side_effect=RuntimeError("stop")
+                ) as build,
+            ):
+                with self.assertRaisesRegex(ValueError if error else RuntimeError, error or "stop"):
+                    build_signal_viewer(
+                        [instrument], [Midpoint(instrument)], start, start + 60_000_000_000,
+                        feed_settings=settings, colo="tok", remote="hetzner:team-bucket",
+                        fetch_runner=runner, open_browser=False, block=False,
+                    )
+                self.assertNotIn("archive_channel", settings[instrument])
+                if error:
+                    fetch.assert_not_called()
+                    build.assert_not_called()
+                else:
+                    self.assertEqual(fetch.call_args.kwargs["channel"], catalog_channel)
+                    replay = build.call_args.kwargs["spec_payload"]["feed_settings"]
+                    self.assertEqual(replay[instrument]["archive_channel"], archive_channel)
+
     def test_signal_viewer_validates_host_origin_and_sets_security_headers(
         self,
     ) -> None:
         with TemporaryDirectory() as root:
             trace_path = Path(root) / "trace.json"
-            trace_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "viewer_instrument": "KURU1.MONUSDC",
-                        "viewer_instruments": ["KURU1.MONUSDC"],
-                        "start_ns": 1782694800000000000,
-                        "end_ns": 1782694860000000000,
-                        "start": "2026-06-29T01:00:00Z",
-                        "end": "2026-06-29T01:01:00Z",
-                        "book_depth": 2,
-                        "book_depths": {"KURU1.MONUSDC": 2},
-                        "signals": [],
-                        "frames": [
-                            {
-                                "index": 0,
-                                "kind": "end_of_packet",
-                                "packet_index": 0,
-                                "packet_update_count": 0,
-                                "timestamp_ns": 1782694800000000000,
-                                "timestamp": "2026-06-29T01:00:00Z",
-                                "books": [],
-                                "signals": {},
-                                "notifications": [],
-                            }
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
+            _write_single_frame_trace(trace_path)
             server = serve_signal_viewer_trace(
                 trace_path,
                 title="Security test",

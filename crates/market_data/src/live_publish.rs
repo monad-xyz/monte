@@ -80,10 +80,20 @@ impl BestEffortNatsPublisher {
         fields: LiveEnvelopeFields,
         updates: &[LiveMarketDataUpdate],
     ) {
+        self.publish_with_books(header, fields, updates, &[]);
+    }
+
+    fn publish_with_books(
+        &self,
+        header: &LiveEnvelopeHeader,
+        fields: LiveEnvelopeFields,
+        updates: &[LiveMarketDataUpdate],
+        books: &[batch::BookRow],
+    ) {
         let Some(inner) = &self.inner else {
             return;
         };
-        let body = match EnvelopeBody::encode(header, &fields, updates) {
+        let body = match EnvelopeBody::encode_with_books(header, &fields, updates, books) {
             Ok(body) => body,
             Err(error) => {
                 eprintln!("failed to serialize live market-data envelope: {error}");
@@ -236,6 +246,14 @@ pub enum LiveMarketDataUpdate {
         quantity: f64,
         trade_id: Option<String>,
     },
+    /// A trade in exchange order, with its own execution time.
+    TimedTrade {
+        side: LiveSide,
+        price: f64,
+        quantity: f64,
+        trade_id: String,
+        trade_ts_ns: i64,
+    },
     Scalar {
         key: String,
         value: Option<f64>,
@@ -243,9 +261,8 @@ pub enum LiveMarketDataUpdate {
     Status {
         message: String,
     },
-    /// Ends the run of book deltas before it: the deltas of two archive rows
-    /// in one envelope stay two level batches, as replay builds them (see
-    /// `LiveBatcher`). Gives no update.
+    /// Separates book delta rows or trade messages in one envelope.
+    /// Ends the current batch without emitting an engine update.
     RowBoundary,
 }
 
@@ -514,8 +531,17 @@ impl EnvelopeBody {
         fields: &LiveEnvelopeFields,
         updates: &[LiveMarketDataUpdate],
     ) -> serde_json::Result<Self> {
+        Self::encode_with_books(header, fields, updates, &[])
+    }
+
+    fn encode_with_books(
+        header: &LiveEnvelopeHeader,
+        fields: &LiveEnvelopeFields,
+        updates: &[LiveMarketDataUpdate],
+        books: &[batch::BookRow],
+    ) -> serde_json::Result<Self> {
         let mut bytes = Vec::with_capacity(ENVELOPE_CAPACITY);
-        wire::write_envelope(&header.wire, &fields.0, updates, &mut bytes)?;
+        wire::write_envelope(&header.wire, &fields.0, updates, books, &mut bytes)?;
         let closing = bytes.pop();
         debug_assert_eq!(closing, Some(b'}'));
         Ok(Self(bytes))
@@ -928,6 +954,37 @@ mod tests {
             CrystalSourceEventType, CrystalTradeOrderUpdate, Kuru2SourceEventType,
         };
         let mut cases = typed_cases();
+        cases.push((
+            "gum",
+            "BTCUSDCP",
+            MarketDataUpdate::public_trade_update(
+                "GUM.BTCUSDCP",
+                monte_feed::PublicTradeUpdate::Gum(monte_feed::GumTradeUpdate {
+                    trade_update: trade(Side::Buy, 47001.0, 0.01),
+                    trade_id: "tx".into(),
+                    buyer: "buyer".into(),
+                    seller: "seller".into(),
+                }),
+            ),
+        ));
+        cases.push((
+            "lighter",
+            "MONUSDCP",
+            MarketDataUpdate::public_trade_update(
+                "LIGHTER.MONUSDCP",
+                monte_feed::PublicTradeUpdate::Lighter(monte_feed::LighterTradeUpdate {
+                    trade_type: Some("liquidation".into()),
+                    trade_id: Some(36_478_424_203),
+                    trade_update: trade(Side::Buy, 0.0215, 4.0),
+                    tx_hash: Some([0xab; 40]),
+                    is_maker_ask: Some(true),
+                    ask_account_id: Some(10),
+                    bid_account_id: Some(11),
+                    ask_order_id: Some(100),
+                    bid_order_id: Some(101),
+                }),
+            ),
+        ));
         // A Burn can resize consumed liquidity while fees hide the whole book.
         let mut hidden = MultiLevelBookUpdate::new(T, Vec::new());
         hidden.pendle_redraw = Some(monte_feed::PendleRedraw::Liquidity { scale: 0.5 });
@@ -1528,7 +1585,7 @@ mod batch;
 mod nats;
 mod wire;
 
-pub(crate) use batch::LiveBatcher;
+pub(crate) use batch::{BookSource, LiveBatcher};
 
 #[cfg(test)]
 mod encode_bench;

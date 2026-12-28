@@ -73,6 +73,7 @@ pub(super) fn write_envelope(
     header: &Header,
     fields: &Fields,
     updates: &[LiveMarketDataUpdate],
+    books: &[super::batch::BookRow],
     out: &mut Vec<u8>,
 ) -> serde_json::Result<()> {
     use std::io::Write as _;
@@ -85,7 +86,7 @@ pub(super) fn write_envelope(
         r#"{},"received_ts_ns":{},"normalized_ts_ns":{},"source":"#,
         fields.event_ts_ns, fields.received_ts_ns, fields.normalized_ts_ns
     );
-    serde_json::to_writer(&mut *out, &Source(fields.source_sequence))?;
+    serde_json::to_writer(&mut *out, &Source(fields.source_sequence, books))?;
     out.extend_from_slice(br#","updates":"#);
     write_updates(out, updates)?;
     out.push(b'}');
@@ -134,12 +135,17 @@ impl Display for FeedId<'_> {
     }
 }
 
-/// `{"source_sequence": n}`, or `{}` without one.
-struct Source(Option<i64>);
+/// Preserve per-row metadata even when multiple frames share an envelope.
+struct Source<'a>(Option<i64>, &'a [super::batch::BookRow]);
 
-impl Serialize for Source {
+impl Serialize for Source<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut source = serializer.serialize_map(Some(usize::from(self.0.is_some())))?;
+        let mut source = serializer.serialize_map(Some(
+            usize::from(self.0.is_some()) + usize::from(!self.1.is_empty()),
+        ))?;
+        if !self.1.is_empty() {
+            source.serialize_entry("book_rows", self.1)?;
+        }
         if let Some(sequence) = &self.0 {
             source.serialize_entry("source_sequence", sequence)?;
         }
@@ -222,6 +228,24 @@ fn write_update(out: &mut Vec<u8>, update: &LiveMarketDataUpdate) -> serde_json:
                 out.extend_from_slice(br#","trade_id":"#);
                 serde_json::to_writer(&mut *out, trade_id)?;
             }
+            out.extend_from_slice(br#","type":"Trade"}"#);
+        }
+        LiveMarketDataUpdate::TimedTrade {
+            side,
+            price,
+            quantity,
+            trade_id,
+            trade_ts_ns,
+        } => {
+            out.extend_from_slice(br#"{"price":"#);
+            write_f64(out, *price);
+            out.extend_from_slice(br#","quantity":"#);
+            write_f64(out, *quantity);
+            write_side(out, *side);
+            out.extend_from_slice(br#","trade_id":"#);
+            serde_json::to_writer(&mut *out, trade_id)?;
+            out.extend_from_slice(br#","trade_ts_ns":"#);
+            let _ = CompactFormatter.write_i64(out, *trade_ts_ns);
             out.extend_from_slice(br#","type":"Trade"}"#);
         }
         LiveMarketDataUpdate::Scalar { key, value } => {
@@ -416,6 +440,16 @@ mod tests {
                     }
                     JsonValue::Object(value)
                 }
+                LiveMarketDataUpdate::TimedTrade {
+                    side,
+                    price,
+                    quantity,
+                    trade_id,
+                    trade_ts_ns,
+                } => json!({
+                    "type":"Trade", "side":side.as_str(), "price":price, "quantity":quantity,
+                    "trade_id":trade_id, "trade_ts_ns":trade_ts_ns,
+                }),
                 LiveMarketDataUpdate::Scalar { key, value } => {
                     let mut map = serde_json::Map::new();
                     map.insert("key".to_string(), json!(key));
@@ -445,7 +479,14 @@ mod tests {
 
     fn encode(meta: &LiveEnvelopeMeta, updates: &[LiveMarketDataUpdate]) -> Vec<u8> {
         let mut out = Vec::new();
-        write_envelope(&Header::new(meta), &Fields::from(meta), updates, &mut out).unwrap();
+        write_envelope(
+            &Header::new(meta),
+            &Fields::from(meta),
+            updates,
+            &[],
+            &mut out,
+        )
+        .unwrap();
         out
     }
 

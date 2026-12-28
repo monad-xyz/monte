@@ -24,8 +24,14 @@ class FundingTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.config = json.loads((FIXTURE / "simulation.json").read_text())
+        strategy = json.loads((FIXTURE / "strategy.json").read_text())
+        # Some tests hold a hedge without a feed, which the default PnL mark
+        # needs, so mark every position to the traded midpoint.
+        strategy["pnl_mark_signal"] = strategy["actors"][0]["valuation"]
+        strategy_path = self.root / "strategy.json"
+        strategy_path.write_text(json.dumps(strategy))
         self.config.update(
-            strategy_path=str(FIXTURE / "strategy.json"),
+            strategy_path=str(strategy_path),
             include_funding=True,
             funding_root=str(self.root / "univ"),
             output={"states_csv": str(self.root / "states.csv")},
@@ -37,8 +43,12 @@ class FundingTests(unittest.TestCase):
 
     def segment(self, rows, *, count=None, through=None, instrument=ID):
         day = self.start // DAY * DAY
-        stream = {ID: "binance/usdm", "BYBIT.BTCUSDTP": "bybit/linear"}[instrument]
-        path = self.root / f"univ/{stream}/funding/BTCUSDT/2026/10/22/{day}_{day + DAY}.avro"
+        stream, native = {
+            ID: ("binance/usdm", "BTCUSDT"),
+            "BYBIT.BTCUSDTP": ("bybit/linear", "BTCUSDT"),
+            "HELLOTRADE.BTCUSDCP": ("hellotrade", "BTC"),
+        }[instrument]
+        path = self.root / f"univ/{stream}/funding/{native}/2026/10/22/{day}_{day + DAY}.avro"
         path.parent.mkdir(parents=True, exist_ok=True)
         header = _avro_header(
             {
@@ -120,12 +130,19 @@ class FundingTests(unittest.TestCase):
         self.assertEqual(funding_instruments(self.config), [ID, hedge])
         self.assertEqual(self.simulate()["strategies"]["long"]["funding_quote"], -20.0)
 
+    def test_hellotrade_uses_settlement_mark_without_a_book(self):
+        instrument = "HELLOTRADE.BTCUSDCP"
+        self.config["starting_positions"] = {instrument: 2.0}
+        self.segment([])
+        self.segment([(self.time, -0.0000125, 46000.5)], instrument=instrument)
+        self.assertAlmostEqual(self.simulate()["funding_quote"], 2 * 0.0000125 * 46000.5)
+
     def test_unsupported_perpetual_fails_before_replay(self):
         from monte.market_data.funding import funding_instruments
 
         self.segment([])
-        self.config["starting_positions"] = {"HELLOTRADE.BTCUSDCP": 1}
-        error = "unsupported funding instrument HELLOTRADE.BTCUSDCP"
+        self.config["starting_positions"] = {"UNKNOWN.BTCUSDCP": 1}
+        error = "unsupported funding instrument UNKNOWN.BTCUSDCP"
         with self.assertRaisesRegex(ValueError, error):
             funding_instruments(self.config)
         self.simulate(error)
@@ -215,7 +232,7 @@ else:
         out = self.root / "collector"
         generate_deployment(DeploymentConfig.from_dict(dict(settings, colo="univ", funding_sync=True)), out)
         timer = out / "systemd/monte-funding-sync.timer"
-        self.assertIn("*:05:00 UTC", timer.read_text())
+        self.assertIn("*:20:00 UTC", timer.read_text())
         self.assertIn("*:35:00 UTC", (timer.parent / "monte-funding-health.timer").read_text())
         self.assertIn("monte.deployment.funding check", (timer.parent / "monte-funding-health.service").read_text())
         unit = (out / "systemd/monte-funding-sync.service").read_text()
@@ -284,6 +301,7 @@ else:
             "CDC": ({"instrument_name": "BTCUSD-PERP"}, "BTCUSD-PERP", "BTCUSDP"),
             "EXTENDED": ({"market": "BTC-USD"}, "BTC-USD", "BTCUSDCP"),
             "GATE": ({"category": "perp", "symbol": "BTC_USDT"}, "BTC_USDT", "BTCUSDTP"),
+            "HELLOTRADE": ({"native_id": "BTC"}, "BTC", "BTCUSDCP"),
             "KALSHI": ({"category": "perp", "ticker": "KXBTCPERP"}, "KXBTCPERP", "PERP.BTCUSDP"),
             "KUCOIN": ({"category": "perp", "symbol": "XBTUSDTM"}, "XBTUSDTM", "BTCUSDTP"),
             "LIGHTER": ({"market_index": 4097}, "4097", "PRLUSDCP"),
@@ -334,6 +352,7 @@ else:
             ("okx/swap", "BTC-USDT-SWAP", "OKX.BTCUSDTP"),
             ("qfex", "AAPL-USD", "QFEX.AAPLUSDP"),
             ("kalshi/perp", "KXBTCPERP", "KALSHI.PERP.BTCUSDP"),
+            ("hellotrade", "BTC", "HELLOTRADE.BTCUSDCP"),
             ("travix", "BTC-USDC", "TRAVIX.BTCUSDCP"),
         ]:
             path = self.root / f"{prefix}/funding/{native}/2026/10/22/{day}_{day + DAY}.avro"
@@ -382,6 +401,11 @@ else:
         self.config["include_funding"] = False
         self.assertEqual(client._funding_prefetch_commands(self.config, True), [])
 
+    def match_on_venue_time(self, response_ms):
+        model = self.config["simulator"]["latency_model"]
+        model.pop("fill_delta_vs_md_ms", None)
+        model.update(type="constant_venue", response_ms=response_ms)
+
     def test_funding_includes_executed_fill_before_delivery(self):
         # The first buy executes 266 ms into this recording.
         self.config.update(starting_positions={}, end_ns=self.start + 500_000_000)
@@ -390,7 +414,7 @@ else:
         self.segment([(self.start + ms * 1_000_000, 0.001, 100000.0) for ms in (265, 267, 280)])
         for delay in (0, 5):
             with self.subTest(delay=delay):
-                self.config["simulator"].update(clock="venue", response_latency_ms=delay)
+                self.match_on_venue_time(response_ms=delay)
                 self.assertAlmostEqual(self.simulate()["funding_quote"], -0.2)
                 with fills.open() as f:
                     fill = next(csv.DictReader(f))
@@ -500,8 +524,28 @@ else:
         self.assertFalse(issues(status, 2 * DAY))
         self.assertIn("two hours", issues(status, 2 * DAY + 2 * HOUR)[0])
 
+    def test_health_check_stops_failing_on_old_gaps(self):
+        from monte.deployment.funding_health import issues, older_gaps, update_status
+
+        path = self.root / "status.json"
+        first = 20_000 * DAY
+        second = first + 4 * DAY
+        report = dict(instrument=ID, snapshot="open", through=first + 8 * DAY, checked_from=0)
+        reports = [report | dict(withheld=[first, second])]
+        status = update_status(path, reports, False, first + 5 * DAY)
+        self.assertIn(f"['{first}', '{second}']", issues(status, first + 6 * DAY)[0])
+        self.assertIsNone(older_gaps(status, first + 6 * DAY))
+        # The first gap is now a week old. The second still needs attention.
+        self.assertIn(f"['{second}']", issues(status, first + 8 * DAY)[0])
+        self.assertIn("1 older funding days remain", older_gaps(status, first + 8 * DAY))
+        # A new failure is still reported once every gap is old.
+        status["updated_ns"] = now = second + 8 * DAY
+        self.assertEqual(issues(status, now), [])
+        status["failed"] = True
+        self.assertEqual(issues(status, now), ["funding collection or upload failed"])
+
     def test_settlement_at_start_with_venue_clock(self):
-        self.config["simulator"].update(clock="venue", response_latency_ms=5)
+        self.match_on_venue_time(response_ms=5)
         self.segment([(self.start, -0.0001, 100000.0)])
         self.assertEqual(self.simulate()["funding_quote"], 10.0)
 

@@ -79,39 +79,32 @@ fn l2_update_with_no_changes_emits_no_updates() {
 }
 
 #[test]
-fn trade_with_no_price_or_size_emits_no_updates() {
-    assert!(
-        updates(LevelEventKind::Trade {
+fn empty_or_off_book_trades_emit_no_updates() {
+    for (price, size, book_trade) in [(0.0, 0.0, true), (101.0, 3.0, false)] {
+        let trade = LevelEventKind::Trade {
             side: Side::Buy,
-            price: 0.0,
-            size: 0.0,
-            book_trade: true,
+            price,
+            size,
+            book_trade,
             extra: Default::default(),
-        })
-        .is_empty()
-    );
+        };
+        assert!(updates(trade).is_empty(), "book_trade={book_trade}");
+    }
 }
 
-#[test]
-fn trade_that_did_not_print_on_the_book_emits_no_updates() {
-    assert!(
-        updates(LevelEventKind::Trade {
-            side: Side::Buy,
-            price: 101.0,
-            size: 3.0,
-            book_trade: false,
-            extra: Default::default(),
-        })
-        .is_empty()
-    );
-}
-
-fn empty_archived_trade(side: ArchivedSide, trade_type: Option<ArchivedTradeType>) -> ArchivedPayload {
+fn empty_archived_trade(
+    side: ArchivedSide,
+    trade_type: Option<ArchivedTradeType>,
+) -> ArchivedPayload {
     ArchivedPayload::Trade {
         side,
         price: 101.0,
         size: 3.0,
+        trade_id: None,
+        buyer: None,
+        seller: None,
         trade_id_core_seq: None,
+        batch_start: false,
         trade_type,
         taker_order_id: None,
         maker_order_id: None,
@@ -125,6 +118,48 @@ fn empty_archived_trade(side: ArchivedSide, trade_type: Option<ArchivedTradeType
         ask_order_id: None,
         bid_order_id: None,
     }
+}
+
+#[test]
+fn unmarked_lighter_trades_stay_within_their_receive_time_and_book_boundaries() {
+    let print = |time, id| LevelEvent {
+        timestamp_ns: time,
+        venue_timestamp_ns: None,
+        source_sequence: id,
+        kind: event_kind(
+            &archive_without_a_book_trade_type(),
+            &trade(ArchivedSide::Buy),
+        ),
+    };
+    let mut rows = [
+        print(1, Some(8)),
+        print(1, Some(7)),
+        LevelEvent {
+            timestamp_ns: 1,
+            venue_timestamp_ns: None,
+            source_sequence: Some(99),
+            kind: LevelEventKind::L2Update { changes: vec![] },
+        },
+        print(1, Some(6)),
+        print(1, Some(5)),
+        print(2, Some(4)),
+        print(2, None),
+        print(2, Some(3)),
+    ];
+    order_trade_batches(&InstrumentId::from("LIGHTER.BTCUSDCP"), &mut rows);
+    assert_eq!(
+        rows.map(|row| row.source_sequence),
+        [
+            Some(7),
+            Some(8),
+            Some(99),
+            Some(5),
+            Some(6),
+            Some(4),
+            None,
+            Some(3)
+        ]
+    );
 }
 
 #[test]
@@ -148,10 +183,7 @@ fn an_archived_trade_type_decides_whether_a_trade_printed() {
 fn a_venue_with_no_book_trade_type_keeps_every_trade() {
     // Lighter archives `tradeType` values such as `liquidation`; reading one
     // as Binance's would drop the trade.
-    let payload = empty_archived_trade(
-        ArchivedSide::Buy,
-        Some(archived_trade_type("liquidation")),
-    );
+    let payload = empty_archived_trade(ArchivedSide::Buy, Some(archived_trade_type("liquidation")));
     match event_kind(&archive_without_a_book_trade_type(), &payload) {
         LevelEventKind::Trade { book_trade, .. } => assert!(book_trade),
         other => panic!("expected a trade, got {other:?}"),
@@ -159,7 +191,24 @@ fn a_venue_with_no_book_trade_type_keeps_every_trade() {
 }
 
 #[test]
-fn a_trade_type_too_long_to_hold_inline_matches_nothing() {
+fn trade_type_preserves_utf8_at_and_beyond_the_inline_limit() {
+    for value in [
+        String::new(),
+        "é".repeat(12),
+        format!("{}é", "x".repeat(23)),
+    ] {
+        let kind = archived_trade_type(&value);
+        assert_eq!(
+            matches!(kind, ArchivedTradeType::Inline { .. }),
+            value.len() <= crate::trade_order::INLINE_BYTES
+        );
+        assert!(kind.matches(&value));
+        assert_eq!(kind.into_string(), value);
+    }
+}
+
+#[test]
+fn a_long_trade_type_does_not_match_a_shorter_book_type() {
     assert!(!archived_trade_type(&"M".repeat(64)).matches("MARKET"));
     assert!(!archived_trade_type(&"MARKET".repeat(8)).matches("MARKET"));
 }
@@ -274,7 +323,11 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Buy,
         price: 0.04,
         size: 100.0,
+        trade_id: None,
+        buyer: None,
+        seller: None,
         trade_id_core_seq: None,
+        batch_start: false,
         trade_type: None,
         taker_order_id: Some(ArchivedUuidU128::from_str_inline(
             "550e8400-e29b-41d4-a716-446655440000",
@@ -323,8 +376,12 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Sell,
         price: 0.04,
         size: 50.0,
+        trade_id: None,
+        buyer: None,
+        seller: None,
         trade_id_core_seq: None,
-        trade_type: None,
+        batch_start: false,
+        trade_type: Some(archived_trade_type("long-unrecognized-liquidation-type")),
         taker_order_id: None,
         maker_order_id: None,
         block_trade: None,
@@ -355,6 +412,10 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
             expected[0] = 0xde;
             expected[39] = 0xad;
             assert_eq!(lt.tx_hash, Some(expected));
+            assert_eq!(
+                lt.trade_type.as_deref(),
+                Some("long-unrecognized-liquidation-type")
+            );
             assert_eq!(lt.is_maker_ask, Some(false));
             assert_eq!(lt.ask_account_id, Some(11));
             assert_eq!(lt.bid_account_id, Some(22));
@@ -371,7 +432,11 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Buy,
         price: 0.04,
         size: 120.0,
+        trade_id: None,
+        buyer: None,
+        seller: None,
         trade_id_core_seq: None,
+        batch_start: false,
         trade_type: None,
         taker_order_id: None,
         maker_order_id: None,
@@ -409,7 +474,11 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Sell,
         price: 0.04,
         size: 80.0,
+        trade_id: None,
+        buyer: None,
+        seller: None,
         trade_id_core_seq: None,
+        batch_start: false,
         trade_type: None,
         taker_order_id: None,
         maker_order_id: None,
@@ -694,4 +763,36 @@ fn atlas_source_sequence_and_legacy_trade_id_fallback_match_between_fast_and_ser
         .unwrap();
     assert!(non_atlas.iter().all(|u| u.header.source_sequence.is_none()));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gum_recording_before_cache_age_keeps_every_fill_in_both_decoders() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/market_data/gum/perp/events/ZEC");
+    let segment = root.join("2026/12/23/1798056307253879000_1798056377258239000.avro");
+    let instrument = InstrumentId::from("GUM.ZECUSDCP");
+    let archive = archive_without_a_book_trade_type();
+    let expected = replay_archive_file(&archive, &segment, &instrument).unwrap();
+    let packets = load_level_packets(
+        &archive,
+        &root,
+        &instrument,
+        1_798_056_307_253_879_000,
+        1_798_056_377_258_239_000,
+        true,
+        None,
+        #[cfg(feature = "profiling")]
+        None,
+    )
+    .unwrap();
+    let actual: Vec<_> = packets.into_iter().flat_map(|p| p.into_updates()).collect();
+    assert_eq!(actual.len(), 708);
+    assert_eq!(actual, expected);
+    let fills: Vec<_> = actual.iter().filter_map(|update| match &update.payload {
+        monte_feed::MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::Gum(t)) => Some(t),
+        _ => None,
+    }).collect();
+    assert_eq!(fills.len(), 13);
+    assert!(fills.iter().all(|t| !t.trade_id.is_empty() && !t.buyer.is_empty() && !t.seller.is_empty()));
+    assert!(fills.windows(2).any(|pair| pair[0].trade_id == pair[1].trade_id));
 }

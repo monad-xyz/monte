@@ -9,7 +9,7 @@
 use super::signing::{
     HEADER_ACCESS_KEY, HEADER_ACCESS_SIGNATURE, HEADER_ACCESS_TIMESTAMP, KalshiSigner,
 };
-use super::units::{KalshiMarketRules, parse_price_ticks, parse_qty_lots};
+use super::units::{KalshiMarketRules, parse_price_ticks};
 use super::{
     KalshiCategory, MarketDefinition, PriceRange, SCHEMA_VERSION, canonical_instrument_id,
     canonical_perp_instrument_and_quote,
@@ -20,11 +20,12 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Resolved market metadata plus parsed price/size rules.
 #[derive(Clone, Debug)]
 pub struct KalshiMarketInfo {
+    pub asset_class: Option<String>,
     pub definition: MarketDefinition,
     pub rules: KalshiMarketRules,
     pub status: String,
@@ -323,6 +324,7 @@ impl KalshiRestClient {
         };
         let rules = KalshiMarketRules::from_definition(&definition)?;
         Ok(KalshiMarketInfo {
+            asset_class: None,
             definition,
             rules,
             status: m.status.unwrap_or_default(),
@@ -382,6 +384,7 @@ impl KalshiRestClient {
         };
         let rules = KalshiMarketRules::from_definition(&definition)?;
         Ok(KalshiMarketInfo {
+            asset_class: m.asset_class,
             definition,
             rules,
             status: m.status.unwrap_or_default(),
@@ -1025,10 +1028,6 @@ fn derive_finest_tick(ranges: &[PriceRange], fallback: Option<&str>) -> String {
         .filter(|s| parse_price_ticks(s).is_ok_and(|t| t > 0))
         .unwrap_or("0.0100")
         .to_owned()
-}
-
-pub fn parse_count_or_zero(raw: Option<&str>) -> u64 {
-    raw.and_then(|s| parse_qty_lots(s).ok()).unwrap_or(0)
 }
 
 pub fn now_unix_ms() -> u64 {

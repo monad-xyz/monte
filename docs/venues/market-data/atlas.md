@@ -6,7 +6,7 @@ Live-only level-delta and trade feed for ATLAS perpetual and spot markets, from 
 | --- | --- |
 | **Products & IDs** | Perpetuals (`ATLAS.BTCUSDTP`) and spot (`ATLAS.ZROUSDT`), addressed by numeric `marketId` (a perp's is `2^32 + id`) |
 | **Book** | Real-time `bbo` (depth 1) arbitrated over `order_book` (one venue snapshot on subscribe up to 500 levels a side, then 50 ms-conflated absolute level changes); capped at `max_book_depth_bps` |
-| **Trades vs. book** | **Sequence-gated cleaning** (`trades_lead_the_book: false`, `trades_lead_the_book_by_sequence: true`) — trades lead 50 ms `order_book` ~88–90% of the time and trail ~10–12% (and trail real-time `bbo` by ~5 ms); the Engine applies a trade only when its `core:<seq>:<idx>` sequence exceeds the book's `updateId` and its venue timestamp exceeds the book's latest venue timestamp |
+| **Trades vs. book** | **Sequence-gated cleaning** (`trades_lead_the_book: false`, `trades_lead_the_book_by_sequence: true`) — trades lead 50 ms `order_book` ~88–90% of the time and trail ~10–12% (and trail real-time `bbo` by ~5 ms); the Engine applies a trade only when its `core:<seq>:<idx>` sequence exceeds the book's `updateId` and its venue timestamp exceeds the book's latest venue timestamp. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): unknown. Trades carry no flag for them |
 | **Per-event updates** | **Mixed (`bbo` event-driven; `order_book` 50 ms-conflated; `trades` per-fill)** — although `order_book` subscribes with `interval: "0ms"`, ATLAS currently serves the exact same 50 ms per-market wall-clock conflated frames as `"50ms"` and omitted `interval` (100% of `dt_vts` are exact multiples of 50 ms). `bbo` is genuinely event-driven (median `dt_vts` 3 ms, min 0 ms, up to ~48 ms ahead of `order_book`), and `trades` emits one print per fill. |
 | **Same-event correlation** | **Yes (via `core:<seq>:<idx>` and `updateId`)** — `tradeId` carries `core:<core_seq>:<fill_idx>`: multi-level fills from one taker order share `<core_seq>` with incrementing `<fill_idx>`, and `<core_seq>` lies in the same monotonic sequence space as `order_book`'s `updateId` (`prev_update_id < core_seq <= next_update_id`). The recorder parses `<core_seq>` into `sourceSequence` on trade rows (and replay falls back to parsing `tradeId` for older archives). `bbo` carries no `updateId` (`sourceSequence: null`), only millisecond `T`. |
 | **Venue time ⇒ distinct event** | **Unmeasured (assume No)** — `order_book`, `bbo`, and `trades` share the venue's millisecond wall clock, and multiple real-time `bbo` or sweep fills can share the same millisecond. |
@@ -44,7 +44,7 @@ Live-only level-delta and trade feed for ATLAS perpetual and spot markets, from 
 ### Clock and latency
 
 - **Replay clock:** the recorder's receive time (`receivedTimestampNs`). `timestampNs` is the message's `timestamp` (ms) for `order_book`, `T` (ms) for `bbo`, and the trade's `timestamp` (ms) for `trades`.
-- Simulation supports `clock: "venue"`. Clock alignment between trades and book updates remains unverified.
+- Simulation supports venue time (`ConstantVenue`). Clock alignment between trades and book updates remains unverified.
 - **Transport choice:** the venue offers one market websocket (`/market/ws`); arbitrating `bbo` over `order_book` cuts top-of-book latency by up to ~48 ms.
 
 ## Gaps and Validity
@@ -63,8 +63,13 @@ price consume that estimate first. The model treats unexplained reductions as
 cancels and estimates how much was ahead. A matching print within the lead replaces
 that estimate to avoid counting the reduction twice.
 
-The real-time BBO can show a reduction before its trade, while the 50 ms book can
-combine several changes. The lead covers both spot and perpetuals.
+On spot and perpetuals, the best bid and offer (BBO) can change before the
+trade arrives. The 50 ms depth feed can combine several changes. Within the
+15 ms window, the simulator [matches delayed trades](../../concepts/simulator-fill-model/level-venues.md#which-reduction-can-a-delayed-trade-explain)
+by exchange sequence number. If the bid at a price changed at sequences 100
+and 110, a sell at that price with sequence 107 can explain the second
+change. Sequences 100 and 111 fall outside that interval. A trade without
+a sequence number uses receipt order.
 
 ## Recording and Development
 

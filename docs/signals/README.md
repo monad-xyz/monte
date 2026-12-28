@@ -76,12 +76,13 @@ instrument's order book.
 
 | Signal | Description |
 | --- | --- |
-| [`Midpoint`](midpoint.md) | Best bid/ask midpoint: `(best_bid + best_ask) / 2`. |
+| [`Midpoint`](midpoint.md) | Best bid/ask midpoint: `(best_bid + best_ask) / 2`, optionally excluding this strategy's own resting orders. |
 | [`Microprice`](microprice.md) | Best-level quantity-weighted midpoint, optionally excluding this strategy's own resting orders. |
 | [`PriceForSize`](price-for-size.md) | Average fill price (VWAP) to execute a target base quantity, with optional `max_depth_bps`. |
 | [`PriceForNotional`](price-for-notional.md) | Average fill price (VWAP) to execute a target quote notional, with optional `max_depth_bps`. |
 | [`PriceForRestingQuantity`](price-for-resting-quantity.md) | Depth price inferred by walking opposite-side liquidity for the quantity resting on the inside levels. |
-| [`BookField`](book-field.md) | Price, quantity, or AMM curve range (`near_price`, `far_price`) at a zero-indexed aggregate book level. |
+| [`BookField`](book-field.md) | Price, quantity, or AMM curve range (`near_price`, `far_price`) at a zero-indexed aggregate book level, optionally excluding this strategy's own resting orders. |
+| [`BookActivityImpulse`](book-activity-impulse.md) | Packet additions, cancellations and net liquidity across both sides or per side, with optional trade deductions. |
 | [`PassiveOFIImpulse`](passive-ofi-impulse.md) | Packet-local passive order-flow imbalance impulse (net near-touch book additions minus cancellations, optionally excluding same-packet trades). |
 
 ## Trade And Metadata Signals
@@ -123,7 +124,9 @@ Exponential moving averages and dispersion bands over Signal inputs.
 | [`EMA`](ema.md) | Exponentially weighted moving average updated whenever a clock signal is nonzero. |
 | [`WeightedEMA`](weighted-ema.md) | Quantity- or weight-weighted exponential moving average updated on a clock signal. |
 | [`VolumeClockedEMA`](volume-clocked-ema.md) | Exponential moving average whose decay advances by observed volume (`half_life`), with optional bias correction. |
+| [`EWCovariance`](ew-covariance.md) | Clocked, exponentially weighted covariance, correlation, regression slope, residual or R² for two numeric Signals. |
 | [`BollingerBand`](bollinger-band.md) | Exponentially weighted Bollinger band output (`middle`, `upper`, `lower`, or `percent_b`) on an explicit clock. |
+| [`RollingRank`](rolling-rank.md) | Clocked percentile rank, quartiles, interquartile range, or median-centered scaling over a fixed sample window. |
 
 ## Math And Control-Flow Signals
 
@@ -133,6 +136,7 @@ Stateless arithmetic, linear and tree models, branching, and literal values.
 | --- | --- |
 | [`Expression`](expression.md) | Formula over positional child Signals (`s0`, `s1`, ...) with arithmetic, comparisons, scalar functions, and lazy `if(...)`. |
 | [`ImpliedApy`](implied-apy.md) | Annualized implied APY derived from any zero-coupon PT (or YT) price Signal and UNIX expiry timestamp. |
+| [`RealizedApy`](realized-apy.md) | Annualized growth of an index over a chosen window, such as what a Pendle asset earned over the last seven days. |
 | [`LinearCombination`](linear-combination.md) | Weighted sum `sum(weights[i] * signals[i])`, commonly used for fitted fair-value models. |
 | [`TreeEnsemble`](tree-ensemble.md) | Gradient-boosted decision tree ensemble (for example, exported XGBoost models via `monte.fitting.xgboost_to_signal`). |
 | [`Cond`](cond.md) | Branches between two Signals based on a condition Signal; the unselected branch does not affect validity. |
@@ -158,6 +162,8 @@ Start with the simplest object that can express the idea:
 | Window statistics in one row: totals, ranges, averages | [`Aggregate`](aggregate.md) with `EndSampler` |
 | Periodic sampling or decay | [`TimeClock`](time-clock.md) plus [`EMA`](ema.md) |
 | Remaining time to maturity or annualized implied APY from PT/YT prices | [`TimeToExpiry`](time-to-expiry.md) and [`ImpliedApy`](implied-apy.md) |
+| What an asset actually earned over the last hours or days | [`RealizedApy`](realized-apy.md) |
+| Percentile rank or distance from the median in interquartile ranges | [`RollingRank`](rolling-rank.md) (`rank`, `scaled`) |
 | Recent range or dispersion of a value, or where it sits in that range | [`BollingerBand`](bollinger-band.md) (`upper`, `lower`, `percent_b`) on the same clock as an [`EMA`](ema.md) |
 
 For recurring multi-Signal constructions and model features with fitting
@@ -204,7 +210,8 @@ Signals that read market data subscribe to the updates they need.
   [`Microprice`](microprice.md), [`PriceForSize`](price-for-size.md),
   [`PriceForNotional`](price-for-notional.md),
   [`PriceForRestingQuantity`](price-for-resting-quantity.md),
-  [`BookField`](book-field.md), [`PassiveOFIImpulse`](passive-ofi-impulse.md),
+  [`BookField`](book-field.md), [`BookActivityImpulse`](book-activity-impulse.md),
+  [`PassiveOFIImpulse`](passive-ofi-impulse.md),
   [`TradeImpactImpulse`](trade-impact-impulse.md),
   [`BlockchainAttr`](blockchain-attr.md),
   [`MarketDataCounter`](market-data-counter.md). Book-update subscribers receive
@@ -213,6 +220,7 @@ Signals that read market data subscribe to the updates they need.
 - **Trade-update subscribers:** [`TradeAttrImpulse`](trade-attr-impulse.md),
   [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md),
   [`TradeImpactImpulse`](trade-impact-impulse.md),
+  [`BookActivityImpulse`](book-activity-impulse.md) with `passive_only=True`,
   [`PassiveOFIImpulse`](passive-ofi-impulse.md),
   [`MarketDataCounter`](market-data-counter.md).
 - **Scalar-update subscribers:** [`ExternalScalar`](external-scalar.md).
@@ -226,13 +234,15 @@ Signals that read market data subscribe to the updates they need.
   [`Hold`](hold.md), [`PreviousPacket`](previous-packet.md),
   [`TimeLag`](time-lag.md), [`Expression`](expression.md), [`EMA`](ema.md),
   [`WeightedEMA`](weighted-ema.md), [`VolumeClockedEMA`](volume-clocked-ema.md),
-  [`BollingerBand`](bollinger-band.md),
+  [`BollingerBand`](bollinger-band.md), [`RollingRank`](rolling-rank.md),
   [`LinearCombination`](linear-combination.md),
-  [`ImpliedApy`](implied-apy.md),
+  [`ImpliedApy`](implied-apy.md), [`RealizedApy`](realized-apy.md),
   [`TreeEnsemble`](tree-ensemble.md).
 - **`now_ns` subscribers:** [`Now`](now.md), [`TimeToExpiry`](time-to-expiry.md),
-  [`TimeLag`](time-lag.md), and [`ImpliedApy`](implied-apy.md).
-- **Impulse Signals:** [`PassiveOFIImpulse`](passive-ofi-impulse.md),
+  [`TimeLag`](time-lag.md), [`ImpliedApy`](implied-apy.md), and
+  [`RealizedApy`](realized-apy.md).
+- **Impulse Signals:** [`BookActivityImpulse`](book-activity-impulse.md),
+  [`PassiveOFIImpulse`](passive-ofi-impulse.md),
   [`TradeAttrImpulse`](trade-attr-impulse.md),
   [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md),
   [`TradeImpactImpulse`](trade-impact-impulse.md), and

@@ -104,12 +104,24 @@ impl Quoter {
         )
     }
 
+    /// Whether a limit order can rest at `price`. A `PENDLELOB` order rests at
+    /// an implied rate, which only a price below 1 has.
+    fn can_rest_at(&self, price: f64) -> bool {
+        price > 0.0 && (price < 1.0 || !self.params.instrument.as_str().starts_with("PENDLELOB."))
+    }
+
     fn price_grid(&self, ctx: &ActorContext) -> f64 {
         self.level_spacing.unwrap_or(ctx.tick_size)
     }
 }
 
 impl Actor for Quoter {
+    fn cancel_side_on_blocked_submit(&self) -> bool {
+        // A missing ladder level can be a refill. Cancelling by side could
+        // then remove a different level that is still at its desired price.
+        self.num_levels == 1 && self.price_change_mode == QuoterPriceChangeMode::SubmitThenCancel
+    }
+
     fn hold_range(
         &self,
         fair: f64,
@@ -125,6 +137,7 @@ impl Actor for Quoter {
         {
             return None;
         }
+        let baseline = self.params.baseline_edge_bps?;
         let grid = self.level_spacing.unwrap_or(tick);
         if !(grid > 0.0 && grid.is_finite()) {
             return None;
@@ -143,7 +156,7 @@ impl Actor for Quoter {
                 return None;
             }
         }
-        let edges = skewed_edges(&self.params, position, None);
+        let edges = skewed_edges(&self.params, baseline, position, None);
         let sides = [
             (Side::Buy, bid, edges.buy_edge_bps),
             (Side::Sell, ask, edges.sell_edge_bps),
@@ -177,8 +190,8 @@ impl Actor for Quoter {
                     Side::Sell => round_up_to_tick(value * (1.0 + edge / 10_000.0), grid),
                 };
                 let current = edge_bps(side, price, value);
-                let (outward, inward) = self.maintain_band_bps(edge);
-                desired > 0.0
+                let (outward, inward) = self.maintain_band_bps(edge, baseline);
+                self.can_rest_at(desired)
                     && desired.is_finite()
                     && tradable(self.params.quantity, desired, &rules) > 0.0
                     && current >= outward
@@ -219,9 +232,17 @@ impl Actor for Quoter {
         }
 
         let mut intents = Vec::new();
-        let edges = skewed_edges(&self.params, ctx.instrument_position, ctx.global_position);
-        self.quote_side(ctx, Side::Buy, edges.buy_edge_bps, &mut intents);
-        self.quote_side(ctx, Side::Sell, edges.sell_edge_bps, &mut intents);
+        let Some(edge) = self.params.unskewed_edge_bps(ctx) else {
+            return self.cancel_all();
+        };
+        let edges = skewed_edges(
+            &self.params,
+            edge,
+            ctx.instrument_position,
+            ctx.global_position,
+        );
+        self.quote_side(ctx, Side::Buy, edges.buy_edge_bps, edge, &mut intents);
+        self.quote_side(ctx, Side::Sell, edges.sell_edge_bps, edge, &mut intents);
         intents
     }
 
@@ -305,6 +326,7 @@ impl Quoter {
         ctx: &ActorContext,
         side: Side,
         edge_bps: f64,
+        unskewed_edge_bps: f64,
         intents: &mut Vec<OrderIntent>,
     ) {
         let fair_value = match ctx.side_fair_value_number(side) {
@@ -314,19 +336,20 @@ impl Quoter {
                 return;
             }
         };
+        let band = self.maintain_band_bps(edge_bps, unskewed_edge_bps);
         let raw_price = match side {
             Side::Buy => fair_value * (1.0 - edge_bps / 10_000.0),
             Side::Sell => fair_value * (1.0 + edge_bps / 10_000.0),
         };
         if self.num_levels > 1 {
-            self.sync_levels(ctx, side, raw_price, edge_bps, intents);
+            self.sync_levels(ctx, side, raw_price, band, intents);
             return;
         }
         let price = match side {
             Side::Buy => round_down_to_tick(raw_price, self.price_grid(ctx)),
             Side::Sell => round_up_to_tick(raw_price, self.price_grid(ctx)),
         };
-        if !(price > 0.0) {
+        if !self.can_rest_at(price) {
             self.cancel_side(ctx, side, intents);
             return;
         }
@@ -341,7 +364,7 @@ impl Quoter {
             price,
             &ctx.order_rules,
         );
-        self.sync_limit_side(ctx, side, price, quantity, edge_bps, intents);
+        self.sync_limit_side(ctx, side, price, quantity, band, intents);
     }
 
     fn cancel_all(&self) -> Vec<OrderIntent> {
@@ -357,7 +380,7 @@ impl Quoter {
         side: Side,
         desired_price: f64,
         desired_quantity: f64,
-        submit_edge_bps: f64,
+        band: (f64, f64),
         intents: &mut Vec<OrderIntent>,
     ) {
         if desired_quantity <= 0.0 {
@@ -379,14 +402,20 @@ impl Quoter {
             }
         }
 
-        let Some(mut resting) = preferred_resting_order(&ctx.resting_orders, side) else {
+        // With one order per side there is no other candidate to prefer
+        // or cancel. Keep the usual status and acknowledgement checks below.
+        let (preferred, unique) = match ctx.resting_orders.as_ref() {
+            [a, b] if a.side != b.side => (Some(if a.side == side { a } else { b }), true),
+            orders => (preferred_resting_order(orders, side), false),
+        };
+        let Some(mut resting) = preferred else {
             self.submit_limit_side(ctx, side, desired_price, desired_quantity, intents);
             return;
         };
         let must_wait_for_ack = |order: &RestingOrder| {
             order.status == ActorOrderStatus::PendingSubmit && !ctx.can_cancel_pending_submit
         };
-        if self.price_change_mode == QuoterPriceChangeMode::CancelAndSubmit {
+        if !unique && self.price_change_mode == QuoterPriceChangeMode::CancelAndSubmit {
             // After a refused cancel, either order can match the desired quote
             // if fair value moved again. Only wait on a stale submit if neither does.
             resting = side_orders(ctx, side)
@@ -411,8 +440,7 @@ impl Quoter {
         };
 
         let resting_edge_bps = edge_bps(side, resting.price, fair_value);
-        let (cancel_outward_edge_bps, cancel_inward_edge_bps) =
-            self.maintain_band_bps(submit_edge_bps);
+        let (cancel_outward_edge_bps, cancel_inward_edge_bps) = band;
         if resting_edge_bps < cancel_outward_edge_bps
             || (resting_edge_bps > cancel_inward_edge_bps
                 && improves_quote(side, resting.price, desired_price))
@@ -432,9 +460,13 @@ impl Quoter {
     /// `(cancel_outward_edge_bps, cancel_inward_edge_bps)` around
     /// `submit_edge_bps`. For positive edges, the band scales with
     /// `submit_edge_bps`; for zero, near-zero float residue, or negative edges
-    /// (aggressive exit skew), the band width scales with `baseline_edge_bps`
+    /// (aggressive exit skew), the band width scales with the current unskewed edge
     /// so it never inverts or collapses to zero.
-    pub(super) fn maintain_band_bps(&self, submit_edge_bps: f64) -> (f64, f64) {
+    pub(super) fn maintain_band_bps(
+        &self,
+        submit_edge_bps: f64,
+        unskewed_edge_bps: f64,
+    ) -> (f64, f64) {
         const ZERO_EDGE_EPSILON: f64 = 1e-9;
         if submit_edge_bps > ZERO_EDGE_EPSILON {
             (
@@ -442,7 +474,7 @@ impl Quoter {
                 submit_edge_bps * (1.0 + self.prop_improve),
             )
         } else {
-            let scale = self.params.baseline_edge_bps.abs();
+            let scale = unskewed_edge_bps.abs();
             (
                 submit_edge_bps - scale * self.prop_maintain,
                 submit_edge_bps + scale * self.prop_improve,
@@ -639,12 +671,8 @@ fn same_grid_value(a: f64, b: f64) -> bool {
 }
 
 fn same_quote(order: &RestingOrder, desired_price: f64, desired_quantity: f64) -> bool {
-    nearly_equal(order.price, desired_price)
-        && nearly_equal(order.remaining_quantity, desired_quantity)
-}
-
-fn nearly_equal(left: f64, right: f64) -> bool {
-    (left - right).abs() <= 1e-9
+    same_grid_value(order.price, desired_price)
+        && (order.remaining_quantity - desired_quantity).abs() <= 1e-9
 }
 
 fn has_pending_submit(ctx: &ActorContext, side: Side) -> bool {

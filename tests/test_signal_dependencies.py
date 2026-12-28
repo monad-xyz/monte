@@ -4,12 +4,16 @@ from monte.signals import (
     Accumulator,
     Aggregate,
     BollingerBand,
+    RollingRank,
+    BookField,
     Cond,
     Constant,
     EMA,
+    EWCovariance,
     Expression,
     Hold,
     ImpliedApy,
+    RealizedApy,
     LinearCombination,
     Midpoint,
     PreviousPacket,
@@ -23,6 +27,27 @@ from monte.signals import (
 
 
 class SignalDependencyTests(unittest.TestCase):
+    def test_exclude_own_orders_is_a_different_signal_only_when_set(self) -> None:
+        name = "BINANCE.BTCUSDTP"
+        for plain, excluding in (
+            (Midpoint(name), Midpoint(name, exclude_own_orders=True)),
+            (
+                BookField(name, "bid", "price"),
+                BookField(name, "bid", "price", exclude_own_orders=True),
+            ),
+        ):
+            with self.subTest(signal=plain.name):
+                # Left out when unset, so existing signal IDs stay the same.
+                self.assertNotIn("exclude_own_orders", plain.params)
+                self.assertIs(excluding.params["exclude_own_orders"], True)
+                self.assertNotEqual(plain.id, excluding.id)
+                self.assertEqual(
+                    deserialize_signal(excluding.id, [excluding.to_json()]), excluding
+                )
+
+        with self.assertRaisesRegex(ValueError, "'price' and 'quantity' only"):
+            BookField(name, "bid", "near_price", exclude_own_orders=True)
+
     def test_dependencies_require_signal_instances(self) -> None:
         price = Midpoint("KURU2.MONUSDC")
         clock = TimeClock(1)
@@ -35,10 +60,14 @@ class SignalDependencyTests(unittest.TestCase):
             PreviousPacket(price),
             Cond(clock, price, weight),
             EMA(price, clock, length),
+            EWCovariance(price, weight, clock),
             WeightedEMA(price, weight, clock, length),
             BollingerBand(price, clock, length, weight, "upper"),
+            BollingerBand(price, clock, length, weight, "percent_b", min_std=weight),
+            RollingRank(price, clock, 20),
             VolumeClockedEMA(price, weight, length),
             ImpliedApy(price, expiry_s=1_900_000_000),
+            RealizedApy(price, window_s=604_800, min_window_s=3_600),
             Expression("s0 + s1", [price, weight]),
             LinearCombination([1, 2], [price, weight]),
             TreeEnsemble([price, weight], trees=[], clock=clock),

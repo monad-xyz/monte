@@ -10,9 +10,9 @@
 //! A venue with no fee confirmed has no default, so a simulation must give one.
 
 use crate::{
-    atlas, based, binance, bitget, bybit, cdc, coinbase, crystal, extended, gate, hellotrade,
-    hyperliquid, kraken, kucoin, kuru, kuru2, lighter, okx, polymarket, qfex, travix, univ3,
-    univ4,
+    aster, atlas, based, binance, bitget, bybit, cdc, coinbase, crystal, extended, gate,
+    hellotrade, hyperliquid, kraken, kucoin, kuru, kuru2, lighter, okx, phoenix, polymarket, qfex, travix,
+    univ3, univ4,
 };
 use monte_execution::FeeBps;
 
@@ -37,6 +37,8 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
     let (venue, symbol) = instrument.split_once('.')?;
     let perp = monte_core::is_perp_symbol(symbol);
     match venue {
+        // Market data only. No execution model or assumed fee tier.
+        aster::VENUE => None,
         // docs.based.trade/concepts/fees (U0 base tier, 2026-12): 1.5 bps maker / 4.5 bps taker
         // on perpetuals (matches GET /fapi/v1/commissionRate). Spot is not yet live on Based API.
         based::VENUE if perp => bps(1.5, 4.5),
@@ -67,6 +69,13 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         gate::VENUE => bps(10.0, 10.0),
         // Ondo /v1/markets makerFee and takerFee, 2026-12-21.
         crate::ondo::VENUE => bps(2.0, 5.0),
+        // Bullet GET /fapi/v1/exchangeInfo makerFeeBps/takerFeeBps (all 0) and
+        // docs.bullet.xyz/exchange/trading/fees.md, 2026-12-26.
+        // Hourly funding carries a separate 5% funding spread per side.
+        crate::bullet::VENUE => bps(0.0, 0.0),
+        // Gum GET /markets makerFeeBps and takerFeeBps, the same on all 13
+        // markets, 2026-12-23. Its published docs do not list either field.
+        crate::gum::VENUE => bps(0.5, 3.5),
         // KuCoin's VIP 0 Class A spot and futures rates (kucoin.com/vip/privilege), 2026-12.
         kucoin::VENUE if perp => bps(2.0, 6.0),
         kucoin::VENUE => bps(10.0, 10.0),
@@ -103,8 +112,9 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // Priority taker fee (10 bps) applies only when `gas_price > epoch_RGP`.
         crate::aftermath_perps::definition::VENUE => bps(-0.5, 4.5),
         // Tier 0, charged on every fill at execution; higher tiers are
-        // rebated the next day.
-        hellotrade::market::VENUE => bps(0.0, 2.0),
+        // rebated the next day (docs.hello.trade/about/trading/trading-fees,
+        // 2026-12).
+        hellotrade::market::VENUE => bps(0.0, 4.0),
         // Uniswap v3 and v4 pools encode their LP fee in pips as the symbol
         // suffix (`<chain>.<BASE><QUOTE>_<pips>`). Swappers pay the fee; LPs
         // earn it as a negative maker fee (rebate), before any protocol cut.
@@ -115,8 +125,12 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // authenticated `/api/v1/account/fee-rates/{symbol}`). Simulations
         // must specify fees explicitly until a public schedule is confirmed.
         travix::VENUE => None,
+        // Phoenix Eternal fees are configured per market on-chain (and recorded
+        // per slot in `history/v1/market_state`), so simulations specify
+        // maker/taker fees explicitly rather than assuming one flat tier.
+        phoenix::VENUE => None,
         // Polymarket fees vary per market (0% on many markets; nonlinear
-        // price-dependent taker fees `C * p * rate * (p * (1 - p))^exp` with
+        // price-dependent taker fees `C * rate * (p * (1 - p))^exp` with
         // maker rebates on fee-enabled markets, docs.polymarket.com, 2026-12),
         // so there is no single flat bps default.
         polymarket::VENUE => None,
@@ -141,8 +155,8 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // additional flat bps fee is charged on top.
         crate::pendle::definition::VENUE => bps(0.0, 0.0),
         // Pendle Limit Order Book maker fees are 0, while taker fees scale with
-        // time to expiry and implied rate on `PendleLimitRouter`, so there is
-        // no static flat bps default.
+        // time to expiry and a rate `PendleLimitRouter` sets per market, so
+        // there is no default. A simulation gives `taker_per_year`.
         crate::pendle_lob::VENUE => None,
         _ => None,
     }
@@ -156,7 +170,9 @@ fn clmm_pool_fees(symbol: &str) -> Option<FeeBps> {
         return None;
     }
     let fee_bps = f64::from(pips) / 100.0;
-    FeeBps::new(-fee_bps, fee_bps).ok()
+    FeeBps::new(-fee_bps, fee_bps)
+        .ok()
+        .map(FeeBps::with_pool_input_fee)
 }
 
 /// Tier 0 (hyperliquid.gitbook.io/hyperliquid-docs/trading/fees), 2026-11.
@@ -197,6 +213,7 @@ mod tests {
             ("BINANCE.BTCGBP", (10.0, 10.0)),
             ("BITGET.BTCUSDT", (10.0, 10.0)),
             ("BITGET.BTCUSDTP", (2.0, 6.0)),
+            ("BULLET.BTCUSDCP", (0.0, 0.0)),
             ("BYBIT.BTCUSDT", (10.0, 10.0)),
             ("CDC.BTCUSD", (25.0, 50.0)),
             ("CDC.BTCUSDP", (2.0, 4.0)),
@@ -206,6 +223,7 @@ mod tests {
             ("EXTENDED.BTCUSDCP", (0.0, 3.5)),
             ("GATE.BTCUSDT", (10.0, 10.0)),
             ("GATE.BTCUSDTP", (2.0, 5.0)),
+            ("GUM.BTCUSDCP", (0.5, 3.5)),
             ("KUCOIN.BTCUSDT", (10.0, 10.0)),
             ("KUCOIN.BTCUSDTP", (2.0, 6.0)),
             ("OKX.BTCUSDT", (8.0, 10.0)),
@@ -222,7 +240,7 @@ mod tests {
             ("KURU2.MONUSDC", (1.0, 2.0)),
             ("CRYSTAL.MONUSDC", (-0.5, 3.5)),
             ("AFPERPS.BTCUSDCP", (-0.5, 4.5)),
-            ("HELLOTRADE.BTCUSDCP", (0.0, 2.0)),
+            ("HELLOTRADE.BTCUSDCP", (0.0, 4.0)),
             ("QFEX.AAPLUSDP", (5.0, 10.0)),
             ("UNIV3.143.MONUSDC_3000", (-30.0, 30.0)),
             ("UNIV4.143.MONUSDC_500", (-5.0, 5.0)),
@@ -245,10 +263,12 @@ mod tests {
         for instrument in [
             "BASED.BTCUSDT",
             "DB.EQUSM.AAPL",
+            "PHOENIX.SOLUSDCP",
             "POLYMARKET.TEST_YES_01234567",
             "PYTH.METAL.XAUUSD",
             "NOWHERE.BTCUSD",
             "BTCUSD",
+            "ASTER.BTCUSDTP",
             "TRAVIX.BTCUSDCP",
             "UNIV3.143.MONUSDC_10000",
             // Slipstream suffixes tick spacing, not fee, and uses dynamic fees.

@@ -12,6 +12,8 @@ pub(crate) mod engine;
 pub(crate) mod event_stream;
 pub(crate) mod files;
 pub(crate) mod live;
+#[cfg(any(test, feature = "mip16-backfill"))]
+pub(crate) mod mip16;
 pub(crate) mod proposed_logs;
 pub(crate) mod resolve;
 pub(crate) mod run;
@@ -301,6 +303,17 @@ pub(crate) trait OnchainVenue {
         market: usize,
         timestamp_ns: i64,
     ) -> Option<MarketDataUpdate>;
+
+    /// Feed scalars that go with [`Self::live_snapshot`], published after it in
+    /// the same packet. Seeded consumers skip the snapshot but keep these.
+    fn live_scalars(
+        &self,
+        _state: &Self::State,
+        _market: usize,
+        _timestamp_ns: i64,
+    ) -> Vec<MarketDataUpdate> {
+        Vec::new()
+    }
 
     /// Compare the book with the chain after block `at` and repair drift.
     /// Called once per window, but not while any market is held (see

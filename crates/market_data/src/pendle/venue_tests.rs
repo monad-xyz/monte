@@ -86,7 +86,7 @@ fn sample_state() -> PendlePoolState {
     }
 }
 
-fn sample_definition(kind: PendleTokenKind) -> MarketDefinition {
+pub(super) fn sample_definition(kind: PendleTokenKind) -> MarketDefinition {
     let prefix = kind.prefix();
     MarketDefinition {
         schema_version: DEFINITION_SCHEMA_VERSION,
@@ -200,6 +200,18 @@ fn populate_fake_chain(chain: &mut FakeChain, state: &PendlePoolState) {
     chain.view(YT, "decimals()", &[], words(&[18]));
     chain.view(YT, "pyIndexCurrent()", &[], words(&[state.py_index]));
     chain.view(USDE, "symbol()", &[], hex_str("USDe"));
+}
+
+/// The `pyIndex` values `updates` publish as feed scalars.
+fn py_indexes(updates: &[MarketDataUpdate]) -> Vec<f64> {
+    updates
+        .iter()
+        .filter_map(MarketDataUpdate::as_scalar_update)
+        .map(|scalar| {
+            assert_eq!(scalar.key, "py_index");
+            scalar.finite_value().unwrap()
+        })
+        .collect()
 }
 
 #[test]
@@ -386,6 +398,14 @@ fn paired_pt_yt_venue_matches_archive_replay_and_attributes_trades_exclusively()
         1
     );
 
+    // Both publish the new index once, and only for the event that moved it.
+    for index in 0..2 {
+        assert_eq!(
+            py_indexes(&live_by_mkt[&index]),
+            [(initial.py_index + 1_000_000) as f64 / 1e18]
+        );
+    }
+
     // Exact live-vs-archive parity for both PT and YT!
     let mut replayed_pt_updates = Vec::new();
     let mut replayed_yt_updates = Vec::new();
@@ -420,6 +440,48 @@ fn paired_pt_yt_venue_matches_archive_replay_and_attributes_trades_exclusively()
             .apply_block(&mut state, &at, &malformed, &HeldMarkets::default())
             .is_err()
     );
+}
+
+/// The first index call from maturity on settles YT interest, moved or not.
+#[test]
+fn unchanged_index_calls_are_archived_from_maturity_on() {
+    let definition = sample_definition(PendleTokenKind::Yt);
+    let market = PendleMarket::from_definition(&definition).unwrap();
+    let rpc = EvmRpcClient::new("http://127.0.0.1:1".to_owned(), None, 1).unwrap();
+    let definitions = vec![serde_json::to_string(&definition).unwrap()];
+    let mut venue = PendleVenue::new(
+        MONAD_CHAIN_ID,
+        vec![market.clone()],
+        definitions,
+        rpc,
+        false,
+    );
+    let index_log = |index: u128, log_idx| {
+        let topics = vec![
+            yt_new_interest_index_topic().to_owned(),
+            format!("0x{}", hex::encode(uint_word(index))),
+        ];
+        make_log(YT, topics, "0x".to_owned(), 0, log_idx)
+    };
+    let py_index = sample_state().py_index;
+    let logs = [
+        index_log(py_index, 0),
+        index_log(py_index, 1),
+        index_log(py_index + 5, 2),
+    ];
+    for (timestamp_s, expected) in [(EXPIRY - 1, 1), (EXPIRY, 2), (EXPIRY + 551, 2)] {
+        let book = PendlePoolBook::new(market.book_market(), sample_state(), timestamp_s * 1_000_000_000);
+        let mut state = PendleStates::new(vec![book]);
+        let at = BlockRef {
+            number: 1,
+            timestamp_ns: (timestamp_s * 1_000_000_000) as i64,
+            hash: "0x0".to_owned(),
+        };
+        let applied = venue
+            .apply_block(&mut state, &at, &logs, &HeldMarkets::default())
+            .unwrap();
+        assert_eq!(applied.rows.len(), expected, "{timestamp_s}");
+    }
 }
 
 #[tokio::test]
@@ -530,12 +592,24 @@ async fn fake_chain_records_backfill_and_replays_continuous_windows() {
         "quiet boundary must not resync"
     );
     assert_eq!(proposed.sink().0, sink.0);
-    assert_eq!(sink.0.len(), 6);
+    // Each of the four snapshots carries the index after its book.
+    assert_eq!(sink.0.len(), 10);
+    let index = initial.py_index as f64 / 1e18;
+    assert_eq!(py_indexes(&sink.0), [index; 4]);
+    for pair in [0, 2, 6, 8].map(|at| &sink.0[at..at + 2]) {
+        assert!(pair[0].is_recorder_book_snapshot());
+        assert!(pair[1].as_scalar_update().is_some());
+    }
+    let books: Vec<_> = sink
+        .0
+        .iter()
+        .filter(|update| update.as_scalar_update().is_none())
+        .collect();
     // A continuous subscriber applying the diff must match a new subscriber.
     for index in 0..2 {
-        let old = sink.0[index].as_book_snapshot().unwrap();
-        let delta = sink.0[2 + index].as_multi_level_book_update().unwrap();
-        let fresh = sink.0[4 + index].as_book_snapshot().unwrap();
+        let old = books[index].as_book_snapshot().unwrap();
+        let delta = books[2 + index].as_multi_level_book_update().unwrap();
+        let fresh = books[4 + index].as_book_snapshot().unwrap();
         assert_ne!(old.bids[0].price, fresh.bids[0].price);
         for (side, before, after) in [
             (monte_core::Side::Buy, &old.bids, &fresh.bids),
@@ -589,6 +663,7 @@ async fn fake_chain_records_backfill_and_replays_continuous_windows() {
         assert!(!p1.is_empty(), "{inst_str} window 1 should seed snapshot");
         let snap = p1[0].updates()[0].as_book_snapshot().unwrap();
         assert!(snap.bids[0].price < snap.asks[0].price);
+        assert_eq!(py_indexes(p1[0].updates()), [index]);
 
         // Second window invokes `refresh_on_continue` (time-to-expiry drift redraw!).
         let p2 = PendleHistoricalSource
@@ -607,6 +682,10 @@ async fn fake_chain_records_backfill_and_replays_continuous_windows() {
             !p2.is_empty(),
             "{inst_str} window 2 should emit refresh_on_continue update for timeToExpiry drift"
         );
+        // The index did not move, so only the seed publishes it.
+        for packet in p1[1..].iter().chain(&p2) {
+            assert!(py_indexes(packet.updates()).is_empty());
+        }
     }
 }
 
@@ -732,9 +811,19 @@ async fn verify_repairs_dynamic_fee_py_index_and_core_reserve_drift_on_pt_and_yt
     assert!(outcome.state_changed);
     assert_eq!(
         outcome.updates.len(),
-        2,
-        "dynamic fee/pyIndex drift must emit redraw updates for both PT and YT"
+        4,
+        "dynamic fee/pyIndex drift must emit a redraw and the index for both PT and YT"
     );
+    for index in 0..2 {
+        let updates: Vec<_> = outcome
+            .updates
+            .iter()
+            .filter(|(market, _)| *market == index)
+            .map(|(_, update)| update.clone())
+            .collect();
+        assert!(updates[0].as_multi_level_book_update().is_some());
+        assert_eq!(py_indexes(&updates), [fee_drifted.py_index as f64 / 1e18]);
+    }
     for idx in 0..2 {
         assert_eq!(
             state.books()[idx].pool().ln_fee_rate_root,
@@ -813,6 +902,7 @@ fn replay_refuses_events_without_snapshot_and_applies_fee_jump_on_continue() {
         net_sy_to_reserve: 800_000_000_000_000,
         last_ln_implied_rate: Some(initial.last_ln_implied_rate),
         is_yt_trade: false,
+        yt_amount: None,
     };
     let ev_val = apache_avro::to_value(to_stored_event(&swap_ev, &swap_ctx).unwrap()).unwrap();
     publish_window(
@@ -1155,6 +1245,7 @@ fn replay_starting_before_first_snapshot_does_not_double_apply_same_block_event(
         net_sy_to_reserve: 8_000_000_000_000_000,
         last_ln_implied_rate: Some(after_burn.last_ln_implied_rate - 100_000_000_000),
         is_yt_trade: false,
+        yt_amount: None,
     };
     let swap_ctx = EventContext {
         timestamp_ns: (t_snap_ns + 10_000_000_000) as u64,
@@ -1211,5 +1302,121 @@ fn replay_starting_before_first_snapshot_does_not_double_apply_same_block_event(
             .count(),
         1,
         "only the post-snapshot block-101 Swap should be applied"
+    );
+}
+
+#[tokio::test]
+async fn resolve_entries_accepts_multiple_official_factories_on_ethereum_and_enforces_override() {
+    use monte_venues::evm::chains::ETHEREUM_CHAIN_ID;
+    use monte_venues::pendle::{ETHEREUM_MARKET_FACTORIES, ETHEREUM_MARKET_FACTORY, ROUTER_V4};
+
+    let initial = sample_state();
+    let v1_factory = ETHEREUM_MARKET_FACTORIES[ETHEREUM_MARKET_FACTORIES.len() - 1];
+    let market_v6 = MARKET;
+    let market_v1 = "0x34280882267ffa6383b363e278b027be083bbe3b";
+
+    let mut chain = FakeChain::new(100, BLOCK_TS_S, 110);
+    populate_fake_chain(&mut chain, &initial);
+
+    let router_b = parse_address(ROUTER_V4).unwrap();
+    let sy_b = parse_address(SY).unwrap();
+    let pt_b = parse_address(PT).unwrap();
+    let yt_b = parse_address(YT).unwrap();
+    let usde_b = parse_address(USDE).unwrap();
+
+    // Register market_v6 under Ethereum's V6 factory and market_v1 under Ethereum's V1 factory.
+    for (mkt, factory) in [(market_v6, ETHEREUM_MARKET_FACTORY), (market_v1, v1_factory)] {
+        let mkt_b = parse_address(mkt).unwrap();
+        chain.view(
+            factory,
+            "isValidMarket(address)",
+            &[address_word(&mkt_b)],
+            words(&[1]),
+        );
+        chain.view(mkt, "factory()", &[], hex_addr(factory));
+        chain.view(
+            mkt,
+            "readTokens()",
+            &[],
+            hex_words(&[
+                address_word(&sy_b),
+                address_word(&pt_b),
+                address_word(&yt_b),
+            ]),
+        );
+        chain.view(mkt, "expiry()", &[], words(&[u128::from(initial.expiry)]));
+        chain.view(
+            mkt,
+            "readState(address)",
+            &[address_word(&router_b)],
+            read_state_hex(&initial),
+        );
+        chain.view(mkt, "VERSION()", &[], words(&[7]));
+    }
+    chain.view(
+        SY,
+        "assetInfo()",
+        &[],
+        hex_words(&[uint_word(0), address_word(&usde_b), uint_word(18)]),
+    );
+
+    let rpc = EvmRpcClient::new(chain.serve(), None, 5).unwrap();
+    let defs = resolve_entries(
+        &rpc,
+        ResolveAt::Latest,
+        ETHEREUM_CHAIN_ID,
+        vec![
+            RecordedMarket {
+                chain_id: ETHEREUM_CHAIN_ID,
+                market_address: market_v6.to_owned(),
+                kind: RecordedKind::Pt,
+                factory_address: None,
+                router_address: None,
+                expected_instrument: Some("PENDLE.1.PT_SUSDE_28JAN2027_9BF15C".to_owned()),
+                expected_pt_instrument: None,
+                expected_yt_instrument: None,
+            },
+            RecordedMarket {
+                chain_id: ETHEREUM_CHAIN_ID,
+                market_address: market_v1.to_owned(),
+                kind: RecordedKind::Pt,
+                factory_address: None,
+                router_address: None,
+                expected_instrument: Some("PENDLE.1.PT_SUSDE_28JAN2027_342808".to_owned()),
+                expected_pt_instrument: None,
+                expected_yt_instrument: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(defs.len(), 2);
+    assert_eq!(defs[0].factory_address, ETHEREUM_MARKET_FACTORY);
+    assert_eq!(defs[1].factory_address, v1_factory);
+    assert_eq!(defs[0].router_address, ROUTER_V4);
+    assert_eq!(defs[1].router_address, ROUTER_V4);
+
+    // An explicit `factory_address` override pins to that single factory only.
+    let err = resolve_entries(
+        &rpc,
+        ResolveAt::Latest,
+        ETHEREUM_CHAIN_ID,
+        vec![RecordedMarket {
+            chain_id: ETHEREUM_CHAIN_ID,
+            market_address: market_v1.to_owned(),
+            kind: RecordedKind::Pt,
+            factory_address: Some(ETHEREUM_MARKET_FACTORY.to_owned()),
+            router_address: None,
+            expected_instrument: None,
+            expected_pt_instrument: None,
+            expected_yt_instrument: None,
+        }],
+    )
+    .await
+    .expect_err("explicit factory_address override must reject a market from another factory");
+    assert!(
+        format!("{err:#}").contains("not an allowed factory"),
+        "{err:#}"
     );
 }

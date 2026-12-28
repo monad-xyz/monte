@@ -59,16 +59,19 @@ and process layout.
 | Crystal | [✓](venues/market-data/crystal.md) | [✓](venues/order-entry/crystal.md) | Monad | Spot | Order by order |
 | Aero Slipstream | [✓](venues/market-data/slipstream.md) |  | Base, Elysium | Spot (AMM) | Levels, drawn from each pool |
 | Aftermath Perps | [✓](venues/market-data/aftermath-perps.md) | [✓](venues/order-entry/aftermath-perps.md) | Sui | Perpetual | Order by order |
+| Aster | [✓](venues/market-data/aster.md) |  | Off-chain | Perpetual | Levels |
 | ATLAS | [✓](venues/market-data/atlas.md) | [✓](venues/order-entry/atlas.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | Based (Atlas) | [✓](venues/market-data/based.md) | [✓](venues/order-entry/based.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | Binance | [✓](venues/market-data/binance.md) | [✓](venues/order-entry/binance.md) | CEX | Spot, perpetual | Levels |
 | Bitget | [✓](venues/market-data/bitget.md) | [✓](venues/order-entry/bitget.md) | CEX | Spot, perpetual | Levels |
+| Bullet | [✓](venues/market-data/bullet.md) |  | Bullet (Solana rollup) | Perpetual | Levels (top 100) |
 | Bybit | [✓](venues/market-data/bybit.md) | [✓](venues/order-entry/bybit.md) | CEX | Spot, perpetual | Levels |
 | Coinbase | [✓](venues/market-data/coinbase.md) | [✓](venues/order-entry/coinbase.md) | CEX | Spot | Levels |
 | Crypto.com (CDC) | [✓](venues/market-data/cdc.md) |  | CEX | Spot, perpetual | Levels |
 | EdgeX | [✓](venues/market-data/edgex.md) | [✓](venues/order-entry/edgex.md) | Off-chain | Perpetual | Levels |
 | Extended | [✓](venues/market-data/extended.md) | [✓](venues/order-entry/extended.md) | Off-chain (Arc) | Spot, perpetual | Levels |
 | Gate | [✓](venues/market-data/gate.md) |  | CEX | Spot, perpetual | Levels |
+| Gum Perps | [✓](venues/market-data/gum.md) |  | Jupnet | Perpetual | Levels (images) |
 | Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual, spot, prediction market | Levels |
 | Kalshi | [✓](venues/market-data/kalshi.md) | [✓](venues/order-entry/kalshi.md) | Off-chain | Binary event, perpetual | Levels |
 | Kraken | [✓](venues/market-data/kraken.md) | [✓](venues/order-entry/kraken.md) | CEX | Spot | Levels |
@@ -76,8 +79,9 @@ and process layout.
 | KuCoin | [✓](venues/market-data/kucoin.md) |  | CEX | Spot, perpetual | Levels |
 | Lighter | [✓](venues/market-data/lighter.md) | [✓](venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
 | OKX | [✓](venues/market-data/okx.md) | [✓](venues/order-entry/okx.md) | CEX | Spot, perpetual | Levels |
-| Pendle V2 AMM (PENDLE) | [✓](venues/market-data/pendle.md) |  | Monad | PT, YT (AMM) | Levels, drawn from each pool |
-| Pendle LOB | [✓](venues/market-data/pendle-lob.md) |  | Off-chain (Ethereum, Monad, HyperEVM, Base, Arbitrum One) | PT, YT (limit book) | Levels (images) |
+| Pendle V2 AMM (PENDLE) | [✓](venues/market-data/pendle.md) |  | many | PT, YT (AMM) | Levels, drawn from each pool |
+| Pendle LOB | [✓](venues/market-data/pendle-lob.md) |  | Off-chain (many) | PT, YT (limit book) | Levels (images) |
+| Phoenix Eternal (PHOENIX) | [✓](venues/market-data/phoenix.md) | [✓](venues/order-entry/phoenix.md) | Solana | Perpetual | Levels (images) |
 | Polymarket | [✓](venues/market-data/polymarket.md) | [✓](venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
 | Ondo Perps | [✓](venues/market-data/ondo.md) | [✓](venues/order-entry/ondo.md) | Off-chain | Perpetual | Levels |
 | QFEX | [✓](venues/market-data/qfex.md) | [✓](venues/order-entry/qfex.md) | Off-chain | Perpetual | Levels |
@@ -94,7 +98,7 @@ and process layout.
 | Databento blended markets (`EQUS.MINI`) | [✓](venues/market-data/databento.md) |  | Off-chain | US equities | Top of book |
 | Pyth Pro (price feed) | [✓](venues/market-data/pyth.md) |  | Off-chain | Metals, FX, US equities, crypto | Top of book (aggregate, no sizes) |
 
-[Tardis.dev](venues/market-data/tardis.md) provides historical backfills for 13 crypto venues. Replay can use its archive to fill gaps in primary recordings for 11 of them.
+[Tardis.dev](venues/market-data/tardis.md) provides historical backfills for 13 crypto venues. Replay can use its archive to fill gaps in primary recordings for 11 of them. [CryptoHFTData](venues/market-data/cryptohftdata.md) provides separate historical backfills for Aster USD-M perpetuals (no automatic fallback).
 
 ## Concepts
 

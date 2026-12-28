@@ -84,8 +84,11 @@ Test data from venues whose data may not be redistributed is synthetic. The
 Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid, and Lighter segments
 and the Kraken messages come from
 `tests/fixtures/synthetic_market_data/`, the Databento segments from
-`tests/fixtures/market_data/db/generate_synthetic.py`, and the Upbit segment
-from `tests/fixtures/market_data/upbit/generate_synthetic.py`. A new recording
+`tests/fixtures/market_data/db/generate_synthetic.py`, the Upbit segment
+from `tests/fixtures/market_data/upbit/generate_synthetic.py`, the Bullet
+segments from `tests/fixtures/market_data/bullet/generate_synthetic.py`, and
+the CryptoHFTData Parquet inputs from the in-test synthetic generator in
+`crates/market_data_backfill/src/bin/cryptohftdata_backfill/tests.rs`. A new recording
 from one of these venues goes through the generator (see its docstring);
 never check in the recording itself.
 
@@ -146,7 +149,7 @@ minimum-row requirement), and write its initial fixture with
 | `responses.csv` | Every simulated venue response but fills |
 | `fills.csv` | Every simulated fill, with the position after each |
 | `states.csv` | Each Strategy mode change, with PnL, high-water mark, drawdown, and valuation at that moment |
-| `result.json` | Summary: `pnl`, `closed_usd`, and per-instrument fills, volume, positions, and attempt/reject counts |
+| `result.json` | Summary: `num_actions`, `pnl`, `closed_usd`, and per-instrument fills, volume, positions, and attempt/reject counts |
 
 A batch case (several strategies over one window) has a `summary.json` and
 one subdirectory per strategy instead.

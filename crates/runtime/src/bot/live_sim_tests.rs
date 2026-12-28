@@ -152,13 +152,100 @@ fn feed_trade(
 }
 
 #[test]
+fn live_sim_quotes_at_the_constant_edge_signal() {
+    let _clock = SimulatedClock::install(BASE_NS);
+    let mut config: serde_json::Value =
+        serde_json::from_str(lighter_runtime_config_json()).unwrap();
+    let strategy = &mut config["strategy"];
+    strategy["signals"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "Constant:edge", "type": "Constant", "value": 5.0
+        }));
+    strategy["actors"][0]["baseline_edge_bps"] = serde_json::json!("Constant:edge");
+    let mut runtime = build_sim_runtime(
+        &config.to_string(),
+        Some(r#"{ "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10, "default_cancel_latency_ms": 10 }"#),
+    );
+    feed_snapshot(
+        &mut runtime,
+        "LIGHTER.ETHUSDCP",
+        BASE_NS,
+        BASE_NS,
+        1999.5,
+        2000.5,
+    );
+    let prices: Vec<_> = runtime
+        .runner
+        .engine
+        .order_manager
+        .orders()
+        .values()
+        .filter(|order| order.is_open())
+        .map(|order| order.price)
+        .collect();
+    assert_eq!(prices.len(), 2);
+    assert!(
+        prices.contains(&1999.0) && prices.contains(&2001.0),
+        "{prices:?}"
+    );
+}
+
+#[test]
+fn live_runtime_batches_actor_valuations_but_keeps_marks_eager() {
+    let _clock = SimulatedClock::install(BASE_NS);
+    let mut config: serde_json::Value =
+        serde_json::from_str(lighter_runtime_config_json()).unwrap();
+    let strategy = &mut config["strategy"];
+    strategy["signals"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "LinearCombination:fair",
+            "type": "LinearCombination",
+            "signals": ["Microprice:mid"],
+            "weights": [1.0]
+        }));
+    strategy["actors"][0]["valuation"] = serde_json::json!("LinearCombination:fair");
+    let snapshot = |bid: f64| {
+        MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            BASE_NS,
+            "LIGHTER.ETHUSDCP",
+            vec![FeedBookLevel::aggregate(bid, 5.0)],
+            vec![FeedBookLevel::aggregate(bid + 2.0, 5.0)],
+        ))
+    };
+    let fair = monte_core::SignalId::from("LinearCombination:fair");
+    for (mark, expected_updates) in [("Microprice:mid", 1), ("LinearCombination:fair", 2)] {
+        config["strategy"]["pnl_mark_signal"] = serde_json::json!(mark);
+        let mut runtime = build_sim_runtime(
+            &config.to_string(),
+            Some(r#"{"default_alo_submit_latency_ms": 12, "default_non_alo_submit_latency_ms": 12, "default_cancel_latency_ms": 12}"#),
+        );
+        let data = &mut runtime.runner.engine.market_data;
+        let packet = MarketDataPacket::new(vec![snapshot(100.0), snapshot(101.0)]);
+        let notifications = data.on_packet_signal_notifications(packet);
+        assert_eq!(
+            notifications.iter().filter(|n| n.id == fair).count(),
+            expected_updates,
+            "PnL mark {mark}"
+        );
+        assert_eq!(
+            data.signal_graph.signal_value(&fair),
+            Some(monte_signals::SignalValue::Number(102.0))
+        );
+    }
+}
+
+#[test]
 fn submit_and_cancel_latencies_are_enforced() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         lighter_runtime_config_json(),
         Some(
             r#"{
-                "default_submit_latency_ms": 50,
+                "default_alo_submit_latency_ms": 50, "default_non_alo_submit_latency_ms": 50,
                 "default_cancel_latency_ms": 0,
                 "simulators": [{"instrument": "LIGHTER.ETHUSDCP", "cancel_latency_ms": 40}]
             }"#,
@@ -242,7 +329,7 @@ fn l2_level_venue_charges_fees_and_disables_own_order_subtraction() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         lighter_runtime_config_json(),
-        Some(r#"{ "default_submit_latency_to_md_ms": 10, "default_cancel_latency_to_md_ms": 10 }"#),
+        Some(r#"{ "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10, "default_cancel_latency_ms": 10 }"#),
     );
     let comms = strategy_control::StrategyComms::offline("Strategy:l2_test");
     let mut stats = ShadowLiveStats::default();
@@ -351,7 +438,7 @@ fn recorder_clock_skew_does_not_affect_simulated_latencies() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         lighter_runtime_config_json(),
-        Some(r#"{ "default_submit_latency_to_md_ms": 50, "default_cancel_latency_to_md_ms": 50 }"#),
+        Some(r#"{ "default_alo_submit_latency_ms": 50, "default_non_alo_submit_latency_ms": 50, "default_cancel_latency_ms": 50 }"#),
     );
     let inst = InstrumentId::from("LIGHTER.ETHUSDCP");
 
@@ -416,7 +503,7 @@ fn quiet_feed_wakeup_and_graceful_shutdown_via_drive_live() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         runtime_config_json(),
-        Some(r#"{ "default_submit_latency_to_md_ms": 30, "default_cancel_latency_to_md_ms": 20 }"#),
+        Some(r#"{ "default_alo_submit_latency_ms": 30, "default_non_alo_submit_latency_ms": 30, "default_cancel_latency_ms": 20 }"#),
     );
     feed_snapshot(
         &mut runtime,
@@ -572,8 +659,8 @@ fn sim_config_validation_and_cli_parsing() {
             r#"{
                 "simulators": [{
                     "instrument": "LIGHTER.ETHUSDCP",
-                    "submit_latency_to_md_ms": 0,
-                    "cancel_latency_to_md_ms": 0
+                    "alo_submit_latency_ms": 0, "non_alo_submit_latency_ms": 0,
+                    "cancel_latency_ms": 0
                 }],
                 "starting_positions": { "LIGHTER.ETHUSDCP": 1.25 },
                 "fees_bps": { "LIGHTER.ETHUSDCP": { "maker": 0.0, "taker": 2.0 } }
@@ -606,31 +693,21 @@ fn sim_config_validation_and_cli_parsing() {
     // duplicate simulator, and unknown instrument are rejected.
     let config = RuntimeConfig::from_json(lighter_runtime_config_json()).unwrap();
     for (label, body, expected_fragment) in [
+        ("missing_all", "{}", "missing alo_submit_latency_ms"),
         (
-            "missing_both",
-            "{}",
-            "set either submit_latency_ms alone",
-        ),
-        (
-            "mixed_defaults",
-            r#"{"default_submit_latency_ms":10,"default_alo_submit_latency_ms":10}"#,
-            "default_non_alo_submit_latency_ms",
-        ),
-        (
-            "partial_override",
-            r#"{"default_submit_latency_ms":10,"default_cancel_latency_ms":10,
-                "simulators":[{"instrument":"LIGHTER.ETHUSDCP","non_alo_submit_latency_ms":150}]}"#,
-            "set either submit_latency_ms alone",
-        ),
-        (
-            "missing_submit",
-            r#"{"default_cancel_latency_to_md_ms":0}"#,
-            "set either submit_latency_ms alone",
+            "missing_non_alo_submit",
+            r#"{"default_alo_submit_latency_ms":0,"default_cancel_latency_ms":0}"#,
+            "missing non_alo_submit_latency_ms",
         ),
         (
             "missing_cancel",
-            r#"{"default_submit_latency_ms":0}"#,
+            r#"{"default_alo_submit_latency_ms":0,"default_non_alo_submit_latency_ms":0}"#,
             "missing cancel_latency_ms",
+        ),
+        (
+            "replaced_shared_submit",
+            r#"{"default_submit_latency_ms":10}"#,
+            "expected one of `default_alo_submit_latency_ms`, `default_non_alo_submit_latency_ms`",
         ),
         (
             "unknown_field",
@@ -695,8 +772,8 @@ fn fill_delta_vs_md_ms_delays_fill_notification_and_schedules_wakeup() {
         lighter_runtime_config_json(),
         Some(
             r#"{
-                "default_submit_latency_to_md_ms": 10,
-                "default_cancel_latency_to_md_ms": 10,
+                "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10,
+                "default_cancel_latency_ms": 10,
                 "default_fill_delta_vs_md_ms": 40
             }"#,
         ),
@@ -824,7 +901,7 @@ fn overdue_timer_preempts_busy_feed_without_triggering_feed_silence() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         lighter_runtime_config_json(),
-        Some(r#"{ "default_submit_latency_to_md_ms": 50, "default_cancel_latency_to_md_ms": 50 }"#),
+        Some(r#"{ "default_alo_submit_latency_ms": 50, "default_non_alo_submit_latency_ms": 50, "default_cancel_latency_ms": 50 }"#),
     );
     assert!(runtime.runner.venue.prioritizes_overdue_timers());
 
@@ -899,8 +976,8 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
         hyperliquid_runtime_config_json(),
         Some(
             r#"{
-                "default_submit_latency_to_md_ms": 10,
-                "default_cancel_latency_to_md_ms": 3000,
+                "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10,
+                "default_cancel_latency_ms": 3000,
                 "max_feed_age_seconds": 2.0,
                 "starting_positions": { "HYPERLIQUID.BTCUSDCP": 0.75 }
             }"#,
@@ -915,6 +992,7 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
         instrument: instrument.clone(),
         channel: "l2".to_owned(),
         market_type: None,
+        source_sequence: None,
         publisher_sequence: Some(seq),
         publisher_session_id: Some("sess-1".to_owned()),
         event_ts_ns: published_ns,
@@ -948,7 +1026,21 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
             .unwrap()
             .is_none()
     );
-    runtime.on_envelope(no_pub_env, BASE_NS).unwrap();
+    let cycles = runtime.on_envelope(no_pub_env, BASE_NS).unwrap();
+    let actions: Vec<_> = cycles
+        .iter()
+        .flat_map(|cycle| &cycle.action_records)
+        .collect();
+    assert!(!actions.is_empty());
+    for action in actions {
+        let trigger = action.market_data_trigger.as_ref().unwrap();
+        assert_eq!(trigger.exchange, "HYPERLIQUID");
+        assert_eq!(trigger.instrument, instrument);
+        assert_eq!(trigger.channel.as_deref(), Some("l2"));
+        assert_eq!(trigger.publisher_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(trigger.publisher_sequence, Some(1));
+        assert_eq!(trigger.source_sequence, None);
+    }
     clock.advance_to(BASE_NS + 10 * MS);
     between_messages(&mut runtime, &comms, &mut stats).unwrap();
     assert!(runtime.runner.engine.feeds_valid());
@@ -962,7 +1054,14 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
         .backlog_delivery_gate(&stale_env, stale_recv)
         .unwrap()
         .expect("stale envelope should be discarded and trigger recovery");
-    assert!(!cancel_cycles.is_empty());
+    assert_eq!(
+        cancel_cycles[0].action_records[0]
+            .market_data_trigger
+            .as_ref()
+            .unwrap()
+            .publisher_sequence,
+        Some(2)
+    );
     assert!(!runtime.runner.engine.feeds_valid());
     assert_eq!(runtime.backlog_recovery.episodes(), 1);
     assert_eq!(runtime.backlog_recovery.waiting_count(), 1);
@@ -1084,8 +1183,8 @@ fn backlog_recovery_incremental_venue_resumes_without_snapshot_and_handles_bound
         lighter_runtime_config_json(),
         Some(
             r#"{
-                "default_submit_latency_to_md_ms": 10,
-                "default_cancel_latency_to_md_ms": 10,
+                "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10,
+                "default_cancel_latency_ms": 10,
                 "max_feed_age_seconds": 2.0,
                 "starting_positions": { "LIGHTER.ETHUSDCP": 0.5 }
             }"#,
@@ -1100,6 +1199,7 @@ fn backlog_recovery_incremental_venue_resumes_without_snapshot_and_handles_bound
         instrument: instrument.clone(),
         channel: "book".to_owned(),
         market_type: None,
+        source_sequence: None,
         publisher_sequence: Some(seq),
         publisher_session_id: Some("sess-1".to_owned()),
         event_ts_ns: Some(published_ns),
@@ -1287,8 +1387,8 @@ fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
         config_json,
         Some(
             r#"{
-                "default_submit_latency_to_md_ms": 10,
-                "default_cancel_latency_to_md_ms": 10,
+                "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10,
+                "default_cancel_latency_ms": 10,
                 "max_feed_age_seconds": 2.0
             }"#,
         ),
@@ -1303,6 +1403,7 @@ fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
         instrument: inst.clone(),
         channel: "bbo".to_owned(),
         market_type: None,
+        source_sequence: None,
         publisher_sequence: Some(seq),
         publisher_session_id: Some("sess-1".to_owned()),
         event_ts_ns: Some(published_ns),
@@ -1342,6 +1443,7 @@ fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
             instrument: lighter.clone(),
             channel: "book".to_owned(),
             market_type: None,
+            source_sequence: None,
             publisher_sequence: Some(1),
             publisher_session_id: Some("sess-1".to_owned()),
             event_ts_ns: Some(BASE_NS),
@@ -1468,7 +1570,7 @@ fn kalshi_live_sim_parent_fill_before_amend_ack_leaves_no_phantom_order() {
         &config.to_string(),
         Some(
             r#"{
-            "default_submit_latency_ms": 0, "default_cancel_latency_ms": 10,
+            "default_alo_submit_latency_ms": 0, "default_non_alo_submit_latency_ms": 0, "default_cancel_latency_ms": 10,
             "fees_bps": {"KALSHI.TEST": {"maker": 0.0, "taker": 0.0}}
         }"#,
         ),
@@ -1524,4 +1626,81 @@ fn kalshi_live_sim_parent_fill_before_amend_ack_leaves_no_phantom_order() {
     let order = manager.live_order(child).unwrap();
     assert_eq!(order.filled_quantity, 2.);
     assert!(!order.is_open());
+}
+
+#[test]
+fn live_sim_config_accepts_level_queue_models_and_rejects_contradictions() {
+    // Valid risk_averse without exponent.
+    let _runtime = build_sim_runtime(
+        lighter_runtime_config_json(),
+        Some(
+            r#"{
+                "simulators": [{
+                    "instrument": "LIGHTER.ETHUSDCP",
+                    "alo_submit_latency_ms": 10, "non_alo_submit_latency_ms": 10,
+                    "cancel_latency_ms": 10,
+                    "level_queue_model": {"type": "risk_averse"}
+                }]
+            }"#,
+        ),
+    );
+    // Valid explicit power with custom exponent.
+    let _runtime = build_sim_runtime(
+        lighter_runtime_config_json(),
+        Some(
+            r#"{
+                "simulators": [{
+                    "instrument": "LIGHTER.ETHUSDCP",
+                    "alo_submit_latency_ms": 10, "non_alo_submit_latency_ms": 10,
+                    "cancel_latency_ms": 10,
+                    "level_queue_model": {"type": "power", "cancel_ahead_exponent": 3.0}
+                }]
+            }"#,
+        ),
+    );
+    // Reject risk_averse with an exponent, and pendle_front off Pendle.
+    let mut config = RuntimeConfig::from_json(lighter_runtime_config_json()).unwrap();
+    config
+        .strategy
+        .pnl_monitor_params
+        .pnl_mark_resume_delay_seconds = Some(0.0);
+    let config = isolate_live_sim_config(&config).unwrap();
+    for (model, reason) in [
+        (
+            r#"{"type": "risk_averse", "cancel_ahead_exponent": 2.0}"#,
+            "cancel_ahead_exponent",
+        ),
+        (
+            r#"{"type": "pendle_front"}"#,
+            "LIGHTER.ETHUSDCP.level_queue_model pendle_front is only supported on PENDLELOB",
+        ),
+    ] {
+        let sim_path = write_temp_sim_config(
+            "bad-queue-model",
+            &format!(
+                r#"{{
+                "simulators": [{{
+                    "instrument": "LIGHTER.ETHUSDCP",
+                    "alo_submit_latency_ms": 10, "non_alo_submit_latency_ms": 10,
+                    "cancel_latency_ms": 10,
+                    "level_queue_model": {model}
+                }}]
+            }}"#
+            ),
+        );
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let err = match live_sim_runtime(
+            &config,
+            sink,
+            Some(sim_path.as_path()),
+            &SignalRegistry::with_builtins(),
+        ) {
+            Ok(_) => panic!("expected error for {model}"),
+            Err(err) => err.to_string(),
+        };
+        if let Some(dir) = sim_path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        assert!(err.contains(reason), "{err}");
+    }
 }

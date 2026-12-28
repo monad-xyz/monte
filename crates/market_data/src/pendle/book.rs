@@ -20,7 +20,8 @@ use anyhow::Result;
 use monte_core::Side;
 use monte_engine::{BookSnapshot, MarketDataUpdate};
 use monte_feed::{
-    BlockchainAttrs, BookUpdate, FeedBookLevel, MultiLevelBookUpdate, PendleRedraw, TradeUpdate,
+    BlockchainAttrs, BookUpdate, FeedBookLevel, MultiLevelBookUpdate, PendleRedraw, ScalarUpdate,
+    TradeUpdate,
 };
 use monte_venues::pendle::definition::PendleTokenKind;
 use std::collections::BTreeMap;
@@ -44,6 +45,10 @@ const STEP_FINE_LOGIT: f64 = 0.01;
 /// Deep logit spacing for the high-APY / near-maturity fallback grid.
 const STEP_COARSE_LOGIT: f64 = 0.1;
 
+/// Key of the feed scalar that carries `pyIndex`: the accounting asset one `SY`
+/// is worth.
+pub(crate) const PY_INDEX_KEY: &str = "py_index";
+
 /// Minimum quantity delta to emit a level or level diff.
 const QTY_EPSILON: f64 = 1e-12;
 /// Minimum valid level price (guards against zero-priced YT bids at `E == feeRate`).
@@ -55,6 +60,7 @@ pub(crate) struct PendleBookMarket {
     pub instrument: String,
     pub token_kind: PendleTokenKind,
     pub pt_decimals: u8,
+    pub sy_decimals: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +120,7 @@ impl PendlePoolBook {
     ) -> Result<Vec<MarketDataUpdate>> {
         let mut updates = Vec::new();
         let old_pt = self.pool.total_pt;
+        let old_index = self.pool.py_index;
         match *event {
             PendleEvent::Swap {
                 net_pt_out,
@@ -121,10 +128,13 @@ impl PendlePoolBook {
                 net_sy_to_reserve,
                 last_ln_implied_rate,
                 is_yt_trade,
+                yt_amount,
                 ..
             } => {
+                let yt_amount = is_yt_trade
+                    .then(|| yt_amount.unwrap_or(net_pt_out.unsigned_abs()));
                 if let Some(trade) =
-                    self.trade(net_pt_out, net_sy_out, is_yt_trade, ctx.timestamp_ns)
+                    self.trade(net_pt_out, net_sy_out, yt_amount, ctx.timestamp_ns)
                 {
                     updates.push(MarketDataUpdate::trade_update(
                         self.market.instrument.as_str(),
@@ -179,6 +189,10 @@ impl PendlePoolBook {
             log_index: ctx.log_index,
             transaction_hash: Some(ctx.transaction_hash.clone()),
         };
+        let pt_out = match *event {
+            PendleEvent::Swap { net_pt_out, .. } => Some(net_pt_out),
+            _ => None,
+        };
         let cause = match event {
             PendleEvent::Swap { .. } => Some(PendleRedraw::Swap),
             PendleEvent::NewInterestIndex { .. } => Some(PendleRedraw::Reprice),
@@ -191,8 +205,44 @@ impl PendlePoolBook {
             }
             _ => None,
         };
-        updates.extend(self.redraw(ctx.timestamp_ns, attrs, cause));
+        updates.extend(self.redraw(ctx.timestamp_ns, attrs, cause, pt_out));
+        updates.extend(self.index_change(old_index, ctx.timestamp_ns));
         Ok(updates)
+    }
+
+    /// `pyIndex` as a feed scalar, for signals. `None` before the pool is read.
+    pub(crate) fn index_update(&self, timestamp_ns: u64) -> Option<MarketDataUpdate> {
+        if self.pool.py_index == 0 {
+            return None;
+        }
+        // The contract scales the index by 1e18 between raw token units.
+        let decimals = f64::from(self.market.sy_decimals) - f64::from(self.market.pt_decimals);
+        let index = self.pool.py_index as f64 / super::math::WAD * libm::pow(10.0, decimals);
+        Some(MarketDataUpdate::scalar_update(ScalarUpdate::new(
+            timestamp_ns,
+            self.market.instrument.as_str(),
+            PY_INDEX_KEY,
+            Some(index),
+        )))
+    }
+
+    fn index_change(&self, old_index: u128, timestamp_ns: u64) -> Option<MarketDataUpdate> {
+        (self.pool.py_index != old_index)
+            .then(|| self.index_update(timestamp_ns))
+            .flatten()
+    }
+
+    /// [`Self::refresh`], followed by `pyIndex` if it changed.
+    pub(crate) fn reconcile(
+        &mut self,
+        pool: PendlePoolState,
+        timestamp_ns: u64,
+        block_number: u64,
+    ) -> Vec<MarketDataUpdate> {
+        let old_index = self.pool.py_index;
+        let mut updates = Vec::from_iter(self.refresh(pool, timestamp_ns, block_number));
+        updates.extend(self.index_change(old_index, timestamp_ns));
+        updates
     }
 
     /// Replace the complete pool and reconcile against the last published levels.
@@ -216,11 +266,14 @@ impl PendlePoolBook {
         } else {
             proportional_resize(&self.pool, &pool)
         };
+        let pt_out =
+            (cause == Some(PendleRedraw::Swap)).then(|| self.pool.total_pt - pool.total_pt);
         self.pool = pool;
         self.redraw(
             timestamp_ns,
             BlockchainAttrs::new_optional(block_number, None, 0),
             cause,
+            pt_out,
         )
     }
 
@@ -229,6 +282,7 @@ impl PendlePoolBook {
         timestamp_ns: u64,
         attrs: BlockchainAttrs,
         cause: Option<PendleRedraw>,
+        pt_out: Option<i128>,
     ) -> Option<MarketDataUpdate> {
         let (bids, asks) = draw_book(&self.market, &self.pool, timestamp_ns);
         let mut changes = diff(Side::Buy, &self.bids, &bids, timestamp_ns, &attrs);
@@ -242,6 +296,8 @@ impl PendlePoolBook {
         }
         let mut update = MultiLevelBookUpdate::new(timestamp_ns, changes);
         update.pendle_redraw = cause;
+        update.pendle_pt_out =
+            pt_out.map(|raw| raw as f64 / libm::pow(10.0, f64::from(self.market.pt_decimals)));
         Some(MarketDataUpdate::multi_level_book_update(
             self.market.instrument.as_str(),
             update,
@@ -263,7 +319,7 @@ impl PendlePoolBook {
         &self,
         net_pt_out: i128,
         net_sy_out: i128,
-        is_yt_trade: bool,
+        yt_amount: Option<u128>,
         timestamp_ns: u64,
     ) -> Option<TradeUpdate> {
         if net_pt_out == 0
@@ -273,14 +329,20 @@ impl PendlePoolBook {
         {
             return None;
         }
-        // Attribute YT flash-swaps only to the YT instrument, and PT swaps only to PT.
-        match (self.market.token_kind, is_yt_trade) {
-            (PendleTokenKind::Pt, true) | (PendleTokenKind::Yt, false) => return None,
-            _ => {}
+        // Attribute YT flash-swaps only to the YT instrument, and PT swaps only
+        // to PT. A direct swap between PT and YT trades some of each.
+        let pool_pt = net_pt_out.unsigned_abs();
+        let yt_amount = yt_amount.unwrap_or(0);
+        let traded = match self.market.token_kind {
+            PendleTokenKind::Pt => pool_pt.saturating_sub(yt_amount),
+            PendleTokenKind::Yt => yt_amount,
+        };
+        if traded == 0 {
+            return None;
         }
         let pt_scale = libm::pow(10.0, f64::from(self.market.pt_decimals));
         let py_index = (self.pool.py_index as f64) / super::math::WAD;
-        let qty = (net_pt_out.unsigned_abs() as f64) / pt_scale;
+        let qty = (pool_pt as f64) / pt_scale;
         let asset_qty = (net_sy_out.unsigned_abs() as f64) * py_index / pt_scale;
         if !(qty > 0.0 && asset_qty > 0.0 && qty.is_finite() && asset_qty.is_finite()) {
             return None;
@@ -310,7 +372,12 @@ impl PendlePoolBook {
         if !(price.is_finite() && price > 0.0 && price < 1.0) {
             return None;
         }
-        Some(TradeUpdate::new(timestamp_ns, side, price, qty))
+        Some(TradeUpdate::new(
+            timestamp_ns,
+            side,
+            price,
+            traded as f64 / pt_scale,
+        ))
     }
 }
 
@@ -725,6 +792,7 @@ mod tests {
             instrument: "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C".to_owned(),
             token_kind: PendleTokenKind::Pt,
             pt_decimals: 18,
+            sy_decimals: 18,
         }
     }
 
@@ -733,6 +801,7 @@ mod tests {
             instrument: "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C".to_owned(),
             token_kind: PendleTokenKind::Yt,
             pt_decimals: 18,
+            sy_decimals: 18,
         }
     }
 
@@ -749,6 +818,31 @@ mod tests {
         }
         assert!(rem <= 1e-9, "book lacked depth: remaining {rem}");
         cost
+    }
+
+    #[test]
+    fn index_scalar_is_in_whole_tokens() {
+        // X Layer sUSDat: 18-decimal SY, 6-decimal PT. The raw index is 1.0534e6.
+        let mut state = monad_susde_state();
+        state.py_index = 1_053_400;
+        let market = PendleBookMarket {
+            pt_decimals: 6,
+            ..pt_market()
+        };
+        let mut book = PendlePoolBook::new(market, state.clone(), TS_NS);
+        let index = |update: MarketDataUpdate| update.as_scalar_update().unwrap().value.unwrap();
+        assert!((index(book.index_update(TS_NS).unwrap()) - 1.0534).abs() < 1e-12);
+
+        // Only a change is published, after the book.
+        let quiet = book.reconcile(state.clone(), TS_NS, 1);
+        assert!(quiet.iter().all(|update| update.as_scalar_update().is_none()));
+        state.py_index = 1_053_500;
+        let last = book.reconcile(state, TS_NS, 2).pop().unwrap();
+        assert!((index(last) - 1.0535).abs() < 1e-12);
+
+        // A pool that was never read has no index.
+        let empty = PendlePoolBook::new(pt_market(), PendlePoolState::empty(), 0);
+        assert!(empty.index_update(TS_NS).is_none());
     }
 
     #[test]
@@ -846,6 +940,7 @@ mod tests {
             net_sy_to_reserve: 3_048_900_000_000_000_000,
             last_ln_implied_rate: Some(48_240_849_815_084_493),
             is_yt_trade: true,
+            yt_amount: None,
         };
         let pt_updates = pt_book.apply(&yt_sell_event, &ctx).unwrap();
         let yt_updates = yt_book.apply(&yt_sell_event, &ctx).unwrap();
@@ -875,6 +970,7 @@ mod tests {
             net_sy_to_reserve: 1_200_000_000_000_000_000,
             last_ln_implied_rate: Some(48_200_000_000_000_000),
             is_yt_trade: false,
+            yt_amount: None,
         };
         let ctx2 = EventContext {
             timestamp_ns: ctx.timestamp_ns + 1_000_000_000,
@@ -898,20 +994,28 @@ mod tests {
         let state = monad_susde_state();
         let pt = PendlePoolBook::new(pt_market(), state.clone(), TS_NS);
         let yt = PendlePoolBook::new(yt_market(), state, TS_NS);
-        let trade = |book: &PendlePoolBook, is_yt| {
+        let trade = |book: &PendlePoolBook, yt_amount| {
             book.trade(
                 -15_000_000_000_000_000_000_000,
                 11_800_000_000_000_000_000_000,
-                is_yt,
+                yt_amount,
                 TS_NS,
             )
         };
-        let sell = trade(&pt, false).unwrap();
-        let buy = trade(&yt, true).unwrap();
-        assert!(trade(&yt, false).is_none() && trade(&pt, true).is_none());
+        let whole = Some(15_000_000_000_000_000_000_000);
+        let sell = trade(&pt, None).unwrap();
+        let buy = trade(&yt, whole).unwrap();
+        assert!(trade(&yt, None).is_none() && trade(&pt, whole).is_none());
         assert_eq!((sell.side, buy.side), (Side::Sell, Side::Buy));
         assert_eq!(sell.size, 15_000.0);
         assert_eq!(buy.size, sell.size);
+        assert_eq!(buy.price, 1.0 - sell.price);
+
+        // A direct swap of 1,000 PT into YT sells them with the 14,000 minted.
+        let minted = Some(14_000_000_000_000_000_000_000);
+        let (sell, buy) = (trade(&pt, minted).unwrap(), trade(&yt, minted).unwrap());
+        assert_eq!((sell.side, sell.size), (Side::Sell, 1_000.0));
+        assert_eq!((buy.side, buy.size), (Side::Buy, 14_000.0));
         assert_eq!(buy.price, 1.0 - sell.price);
     }
 
@@ -1087,10 +1191,70 @@ mod tests {
         let yt = PendlePoolBook::new(yt_market(), state, TS_NS);
 
         // 1-wei PT with 1-wei SY and pyIndex ~ 1.26 yields pt_price ~ 1.26 >= 1.0 -> dropped.
-        assert!(pt.trade(1, -1, false, TS_NS).is_none());
-        assert!(yt.trade(1, -1, true, TS_NS).is_none());
+        assert!(pt.trade(1, -1, None, TS_NS).is_none());
+        assert!(yt.trade(1, -1, Some(1), TS_NS).is_none());
         // Same-sign reserves delta cannot represent a valid swap -> dropped.
-        assert!(pt.trade(1_000, 1_000, false, TS_NS).is_none());
-        assert!(pt.trade(-1_000, -1_000, false, TS_NS).is_none());
+        assert!(pt.trade(1_000, 1_000, None, TS_NS).is_none());
+        assert!(pt.trade(-1_000, -1_000, None, TS_NS).is_none());
+    }
+
+    #[test]
+    fn mixed_sy_pt_decimals_maintain_exact_duality_trades_and_expiry() {
+        // Case A: X Layer SY-sUSDat (sy=18, pt=6, pyIndex ~ 1.0534e6 = 10^(6-18)*1e18*1.0534)
+        // Case B: Inverse (sy=6, pt=18, pyIndex ~ 1.0534e30 = 10^(18-6)*1e18*1.0534)
+        for (pt_dec, total_pt, total_sy, py_index, swap_pt, swap_sy) in [
+            (
+                6_u8,
+                500_000_i128 * 10_i128.pow(6),
+                450_000_i128 * 10_i128.pow(18),
+                1_053_400_u128,
+                -10_000_i128 * 10_i128.pow(6),
+                9_000_i128 * 10_i128.pow(18),
+            ),
+            (
+                18_u8,
+                500_000_i128 * 10_i128.pow(18),
+                450_000_i128 * 10_i128.pow(6),
+                1_053_400_000_000_000_000_000_000_000_000_u128,
+                -10_000_i128 * 10_i128.pow(18),
+                9_000_i128 * 10_i128.pow(6),
+            ),
+        ] {
+            let mut state = monad_susde_state();
+            state.total_pt = total_pt;
+            state.total_sy = total_sy;
+            state.py_index = py_index;
+
+            let mut pt_mkt = pt_market();
+            pt_mkt.pt_decimals = pt_dec;
+            let mut yt_mkt = yt_market();
+            yt_mkt.pt_decimals = pt_dec;
+
+            let mut pt = PendlePoolBook::new(pt_mkt, state.clone(), TS_NS);
+            let mut yt = PendlePoolBook::new(yt_mkt, state.clone(), TS_NS);
+
+            let pt_bid = pt.bids().values().next_back().unwrap();
+            let pt_ask = pt.asks().values().next().unwrap();
+            let yt_bid = yt.bids().values().next_back().unwrap();
+            let yt_ask = yt.asks().values().next().unwrap();
+            assert!(pt_bid.price > 0.5 && pt_bid.price < pt_ask.price && pt_ask.price < 1.0);
+            assert!((pt_bid.price + yt_ask.price - 1.0).abs() < 1e-12);
+            assert!((pt_ask.price + yt_bid.price - 1.0).abs() < 1e-12);
+            assert!((pt_bid.quantity - yt_ask.quantity).abs() < 1e-9);
+
+            // PT sell & YT flash-swap buy both price cleanly at 9000 * 1.0534 / 10000 = 0.94806.
+            let pt_trade = pt.trade(swap_pt, swap_sy, None, TS_NS).unwrap();
+            let yt_trade = yt.trade(swap_pt, swap_sy, Some(swap_pt.unsigned_abs()), TS_NS).unwrap();
+            assert!((pt_trade.size - 10_000.0).abs() < 1e-9);
+            assert!((pt_trade.price - 0.94806).abs() < 1e-9, "pt_px={}", pt_trade.price);
+            assert!((yt_trade.price - (1.0 - 0.94806)).abs() < 1e-9);
+
+            // Clearing at expiry works for both decimal scales.
+            let exp_ns = state.expiry * 1_000_000_000;
+            pt.refresh(state.clone(), exp_ns, 1);
+            yt.refresh(state, exp_ns, 1);
+            assert!(pt.bids().is_empty() && pt.asks().is_empty());
+            assert!(yt.bids().is_empty() && yt.asks().is_empty());
+        }
     }
 }

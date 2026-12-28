@@ -57,7 +57,7 @@ fn test_app_for(root: &std::path::Path, markets: Vec<MarketConfig>) -> App {
         ws_url: "ws://127.0.0.1:1".to_string(),
         data_dir: root.join("kraken"),
         run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         avro_codec: AvroCodecChoice::Null,
         book_depth: 1000,
         markets,
@@ -84,7 +84,12 @@ fn quiet_env(body: impl FnOnce()) {
 #[test]
 fn the_archive_replays_to_the_book_the_recorder_verified() {
     let root = temp_root("archive");
-    quiet_env(|| {
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let vars = [
+        ("MARKET_DATA_SEGMENT_SPOOL", Some("none")),
+        ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+    ];
+    with_env(&vars, || {
         let mut app = test_app(&root);
         for line in MESSAGES.lines() {
             app.handle_text(line, now_timestamp_ns().unwrap()).unwrap();
@@ -107,6 +112,7 @@ fn the_archive_replays_to_the_book_the_recorder_verified() {
         // `{"side":"buy","price":0.9997,"qty":222.65616526,...}`: a buyer
         // took the ask.
         assert_eq!(replayed.trades[0], (Side::Buy, 0.9997, 222.65616526));
+        crate::test_env::assert_live_matches_archive(&payloads, &root, "KRAKEN.USDCUSD");
     });
     let _ = fs::remove_dir_all(&root);
 }
@@ -450,7 +456,6 @@ fn a_failed_request_ends_the_recorder() {
 
 #[test]
 fn recorded_events_match_the_schema() {
-    let schema = Schema::parse_str(include_str!("../../schemas/kraken_market_event.avsc")).unwrap();
     let level = |price, size| Level { price, size };
     let payloads = [
         KrakenPayload::Snapshot {
@@ -481,18 +486,19 @@ fn recorded_events_match_the_schema() {
             extra: KrakenTradeExtra { ord_type: None },
         },
     ];
-    for (sequence_number, payload) in payloads.into_iter().enumerate() {
-        let value = KrakenEvent {
-            timestamp_ns: 1,
-            received_timestamp_ns: 2,
-            source_sequence: Some(3),
-            pair: PAIR.to_string(),
-            symbol: "USDCUSD".to_string(),
-            payload,
-        }
-        .to_avro(sequence_number as i64);
-        assert!(value.validate(&schema), "{value:?}");
-    }
+    let events = payloads.map(|payload| KrakenEvent {
+        timestamp_ns: 1,
+        received_timestamp_ns: 2,
+        source_sequence: Some(3),
+        pair: PAIR.to_string(),
+        symbol: "USDCUSD".to_string(),
+        payload,
+    });
+    crate::test_env::assert_event_schema(
+        include_str!("../../schemas/kraken_market_event.avsc"),
+        events,
+        KrakenEvent::to_avro,
+    );
 }
 
 /// An `AssetPairs` serving trimmed live answers for USDC/USD and DOGE/USD,
@@ -670,19 +676,16 @@ fn reloading_config_does_not_reclaim_the_archive() {
         &["USDC/USD", "DOGE/USD"],
         &[],
         |_| {
-            let config = runtime
-                .block_on(Config::from_env())
-                .expect("startup config");
+            let (config, _) = crate::test_env::startup_and_reload(
+                || runtime.block_on(Config::from_env()),
+                |config| &config.data_dir,
+            );
             let symbols: Vec<&str> = config
                 .markets
                 .iter()
                 .map(|market| market.symbol.as_str())
                 .collect();
             assert_eq!(symbols, ["USDCUSD", "DOGEUSD"]);
-            crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-            runtime
-                .block_on(Config::from_env())
-                .expect("a config reload while this process holds the archive");
         },
     );
 }

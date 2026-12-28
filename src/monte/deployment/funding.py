@@ -55,6 +55,8 @@ def registered_markets(sources: list[tuple[str, Path]]) -> str:
 def _perp_native(venue: str, item: dict) -> str | None:
     if venue == "AFPERPS":
         return item["clearing_house_id"].lower()
+    if venue == "HELLOTRADE":
+        return item["native_id"]
     if venue == "HYPERLIQUID":
         coin = item["coin"]
         return coin if not coin.startswith(("@", "#")) and "/" not in coin else None
@@ -155,6 +157,8 @@ def collect(binary: str, rclone: str, remote: str, status_path: Path) -> None:
         status = funding_health.update_status(status_path, reports, failed, now)
         for error in funding_health.issues(status, now):
             print(f"<3>{error}", file=sys.stderr)
+        if older := funding_health.older_gaps(status, now):
+            print(f"<6>{older}", file=sys.stderr)
     if status["unavailable"]:
         raise SystemExit("incomplete current funding coverage")
 
@@ -239,10 +243,10 @@ TimeoutStartSec=12h
     )
     timer.write_text(
         """[Unit]
-Description=Sync funding five minutes after each UTC hour
+Description=Sync funding twenty minutes after each UTC hour
 
 [Timer]
-OnCalendar=*-*-* *:05:00 UTC
+OnCalendar=*-*-* *:20:00 UTC
 Persistent=true
 
 [Install]

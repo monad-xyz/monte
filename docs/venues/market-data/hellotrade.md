@@ -6,12 +6,13 @@ Live-only full-snapshot level book and trade feed for HelloTrade perpetuals on M
 | --- | --- |
 | **Products & IDs** | Perpetuals only (`HELLOTRADE.BTCUSDCP`) |
 | **Book** | Full venue snapshots every message (subscribed 20 levels/side, 100 ms interval; ~10 levels seen on BTC) with order counts; not depth-capped |
-| **Trades vs. book** | **Trades lead** (~50 ms median) — the Engine applies each trade to the book on arrival |
+| **Trades vs. book** | **Trades lead** (~50 ms median) — the Engine applies each trade to the book on arrival. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **No** for book (`orderbook` sends 20-level snapshots on a 100 ms default interval); **Yes** for trades (`trades` emits one message per trade, plus negative-qty `TradeCorrection`s). |
 | **Same-event correlation** | **No** — neither book nor trade rows carry a venue sequence, trade ID, or order/match ID. |
 | **Venue time ⇒ distinct event** | **No** — `timestampNs` is local receive time (not venue time), and archived `sourceTimestampNs` reflects the 100 ms periodic book snapshot (~50 ms median behind trades), so a trade and the snapshot reflecting it have different timestamps. |
 | **Clock** | Replay on receive time (stored in `timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Every book message replays as a `BookSnapshot` (complete from first book packet, plus segment checkpoints); **live-only** (no backfill) |
+| **Funding** | [Backfill settled funding](../../operations/data-backfill/README.md#perpetual-funding) separately from the book and trades. Simulation uses the rate and mark price from each settlement. |
 | **Simulation & trading** | `Levels` queue model (book images, trades first, 0 book lead; no order modify) · [HelloTrade Order Entry](../order-entry/hellotrade.md) |
 | **Units** | Underlying base units (symbols with a contract size are refused; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — restart `monte-recorder-hellotrade` after changing instruments |

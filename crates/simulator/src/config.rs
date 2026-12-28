@@ -1,13 +1,56 @@
-use monte_core::Timestamp;
 use monte_core::fees::{MAX_FEE_BPS, valid_fee_bps};
+use monte_core::{InstrumentId, Timestamp};
+use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
 use std::{error::Error, fmt};
 
 const NS_PER_MS: Timestamp = 1_000_000;
 
-/// The default `level_cancel_ahead_exponent`: a cancel from the front tenth
-/// of a level is a hundredth of the cancels, from the front half a quarter.
-pub const DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT: f64 = 2.0;
+/// The default `cancel_ahead_exponent` of [`LevelQueueModel::Power`]: a cancel
+/// from the front tenth of a level is a hundredth of the cancels, from the
+/// front half a quarter.
+pub const DEFAULT_CANCEL_AHEAD_EXPONENT: f64 = 2.0;
+
+/// What a level (L2) venue, which shows only each level's total, is assumed to
+/// hold ahead of a simulated resting order: where the order joins, and how an
+/// unexplained cancellation splits between ahead of it and behind.
+///
+/// See `docs/concepts/simulator-fill-model/level-venues.md`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LevelQueueModel {
+    /// Share ahead is `(ahead / level) ^ cancel_ahead_exponent`. Above 1,
+    /// cancels come more from the back of the queue; 1 spreads them evenly.
+    Power { cancel_ahead_exponent: f64 },
+    /// Conservative allocation: cancels come strictly from behind first,
+    /// advancing `ahead` only when the remaining displayed quantity drops
+    /// below it.
+    RiskAverse,
+    /// PENDLELOB only: the order joins ahead of the quantity its level shows,
+    /// so no cancel can be ahead of it. The other models join behind. Pendle
+    /// publishes no rule for makers at one rate.
+    PendleFront,
+}
+
+impl LevelQueueModel {
+    /// Whether the model can be used for `instrument`. Other venues fill one
+    /// price in time order, so an order cannot join in front there.
+    pub fn supports(self, instrument: &InstrumentId) -> bool {
+        self != Self::PendleFront
+            || SourceExchange::from_instrument(instrument) == SourceExchange::PendleLob
+    }
+}
+
+impl Default for LevelQueueModel {
+    fn default() -> Self {
+        Self::Power {
+            cancel_ahead_exponent: DEFAULT_CANCEL_AHEAD_EXPONENT,
+        }
+    }
+}
+
+/// The highest annual taker fee rate Pendle sets on a limit order market, in
+/// bps: 5% a year (`LIMIT_MAX_LN_FEE_RATE_ROOT` in `PendleFeeSetter.sol`).
+pub const MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS: f64 = 500.0;
 
 /// The clock a simulator matches on. See "Venue Time" in
 /// `docs/concepts/execution-and-simulator-semantics.md`.
@@ -19,7 +62,7 @@ pub enum SimulatorClock {
     Receive,
     /// The venue's own time where supplied by replay. Request latencies run
     /// from the send to the venue stamping the request. Each response reaches the strategy
-    /// `response_latency_ms` after the venue stamped it. See [`crate::supports_venue_time`].
+    /// a response latency after the venue stamped it. See [`crate::supports_venue_time`].
     Venue,
 }
 
@@ -35,35 +78,14 @@ pub enum SimulatorTimeline {
     Venue,
 }
 
-/// A Lighter account tier, which sets Lighter's matching-engine speed bumps
-/// (added automatically only for shared submit latency).
-///
-/// - `Premium` (default): `0 ms` post-only and cancel; `+140 ms` non-post-only
-///   or IOC.
-/// - `Standard` and `Plus`: `0 ms` post-only; `+300 ms` cancel and
-///   non-post-only or IOC.
+/// A Lighter account tier. Its speed bumps are not added automatically: include
+/// them in the [`LatencyModel`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LighterAccountType {
     #[default]
     Premium,
     Standard,
     Plus,
-}
-
-impl LighterAccountType {
-    pub const fn taker_speed_bump_ms(self) -> u64 {
-        match self {
-            Self::Premium => 140,
-            Self::Standard | Self::Plus => 300,
-        }
-    }
-
-    pub const fn cancel_speed_bump_ms(self) -> u64 {
-        match self {
-            Self::Premium => 0,
-            Self::Standard | Self::Plus => 300,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,25 +95,50 @@ pub struct KrakenFuturesRules {
     pub maker_protection_millis: u64,
 }
 
-/// Request timing is either a shared base or a complete pair of totals.
+/// How long each kind of request takes, including any venue speed bump. A
+/// modify takes the longer of its submit and a cancel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmitLatency {
-    Shared(u64),
-    Explicit { alo_ms: u64, non_alo_ms: u64 },
+pub struct RequestLatency {
+    /// A post-only submit.
+    pub alo_submit_ms: u64,
+    /// Any other submit, including an IOC.
+    pub non_alo_submit_ms: u64,
+    pub cancel_ms: u64,
 }
 
-impl SubmitLatency {
-    pub fn from_fields(
-        shared: Option<u64>,
-        alo: Option<u64>,
-        non_alo: Option<u64>,
-    ) -> Result<Self, &'static str> {
-        match (shared, alo, non_alo) {
-            (Some(ms), None, None) => Ok(Self::Shared(ms)),
-            (None, Some(alo_ms), Some(non_alo_ms)) => Ok(Self::Explicit { alo_ms, non_alo_ms }),
-            _ => Err(
-                "set either submit_latency_ms alone or both alo_submit_latency_ms and non_alo_submit_latency_ms, without mixing the two forms",
-            ),
+/// How long messages between the strategy and the venue take, and so which
+/// clock the simulator matches on. On venue time, a
+/// [`LatencyTrace`](crate::LatencyTrace) can replace the constants of any leg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LatencyModel {
+    /// Match on [`SimulatorClock::Receive`]. Each request takes a fixed time to
+    /// reach the market data that shows its effect.
+    ConstantReceive {
+        request: RequestLatency,
+        /// From the market data that causes a fill to the strategy receiving
+        /// the fill. Negative when fills are reported before market data, which
+        /// each request latency must then at least match.
+        fill_delta_vs_md_ms: i64,
+    },
+    /// Match on [`SimulatorClock::Venue`]. Each request takes a fixed time to be
+    /// stamped by the venue, and each response `response_ms` to come back.
+    ConstantVenue {
+        request: RequestLatency,
+        response_ms: u64,
+    },
+}
+
+impl LatencyModel {
+    pub fn clock(self) -> SimulatorClock {
+        match self {
+            Self::ConstantReceive { .. } => SimulatorClock::Receive,
+            Self::ConstantVenue { .. } => SimulatorClock::Venue,
+        }
+    }
+
+    fn request(self) -> RequestLatency {
+        match self {
+            Self::ConstantReceive { request, .. } | Self::ConstantVenue { request, .. } => request,
         }
     }
 }
@@ -99,21 +146,17 @@ impl SubmitLatency {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderBookExchangeSimulatorConfig {
     pub kraken_futures: Option<KrakenFuturesRules>,
-    pub submit_latency: SubmitLatency,
-    pub cancel_latency_ms: u64,
-    pub fill_delta_vs_md_ms: i64,
-    /// On a level venue, the share of a level's canceled quantity that was
-    /// ahead of an order of ours is `(ahead / level) ^ exponent`. 1 spreads
-    /// cancels evenly through the queue; above 1 puts them toward the back.
-    /// See `docs/concepts/simulator-fill-model/level-venues.md`.
-    pub level_cancel_ahead_exponent: f64,
+    pub latency_model: LatencyModel,
+    /// What a level venue is assumed to hold ahead of a simulated resting
+    /// order. A model that does not support the instrument is rejected.
+    pub level_queue_model: LevelQueueModel,
     /// The fees each fill pays.
     pub fees: FeeBps,
-    pub clock: SimulatorClock,
-    /// On venue time, from the venue stamping a response to the strategy
-    /// receiving it. Must be 0 on receive time.
-    pub response_latency_ms: u64,
-    /// Lighter tier for fees and automatic speed bumps. Defaults to Premium.
+    /// On `PENDLELOB`, the market's annual taker fee rate. It replaces the
+    /// taker side of `fees` with the contract's fee, which falls with the time
+    /// left. Setting this on any other venue is rejected.
+    pub taker_fee_per_year_bps: Option<f64>,
+    /// Lighter tier. Defaults to Premium.
     /// Setting this on any other venue is rejected.
     pub lighter_account_type: Option<LighterAccountType>,
     /// Independent transaction ordering for Premium maker-only and unrestricted keys.
@@ -134,9 +177,8 @@ enum ConfigErrorKind {
         required_ms: u64,
         fill_delta_vs_md_ms: i64,
     },
-    LevelCancelAheadExponent(f64),
-    FillDeltaOnVenueClock(i64),
-    ResponseLatencyOnReceiveClock(u64),
+    CancelAheadExponent(f64),
+    TakerFeePerYear(f64),
     Fee {
         field: &'static str,
         bps: f64,
@@ -157,18 +199,15 @@ impl fmt::Display for OrderBookExchangeSimulatorConfigError {
                 "{field} must be at least {required_ms} when fill_delta_vs_md_ms is \
                  {fill_delta_vs_md_ms}; got {latency_ms}"
             ),
-            ConfigErrorKind::LevelCancelAheadExponent(exponent) => write!(
+            ConfigErrorKind::CancelAheadExponent(exponent) => write!(
                 f,
-                "level_cancel_ahead_exponent must be positive and finite; got {exponent}"
+                "level_queue_model.cancel_ahead_exponent must be positive and finite; got \
+                 {exponent}"
             ),
-            ConfigErrorKind::FillDeltaOnVenueClock(delta) => write!(
+            ConfigErrorKind::TakerFeePerYear(bps) => write!(
                 f,
-                "fill_delta_vs_md_ms must be 0 on venue time, where response_latency_ms \
-                 times every response; got {delta}"
-            ),
-            ConfigErrorKind::ResponseLatencyOnReceiveClock(latency) => write!(
-                f,
-                "response_latency_ms is only for venue time; got {latency} on receive time"
+                "taker fee per year must be from 0 to {MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS} bps; \
+                 got {bps}"
             ),
             ConfigErrorKind::Fee { field, bps } => write!(
                 f,
@@ -181,30 +220,37 @@ impl fmt::Display for OrderBookExchangeSimulatorConfigError {
 impl Error for OrderBookExchangeSimulatorConfigError {}
 
 impl OrderBookExchangeSimulatorConfig {
-    pub fn new(submit_latency_ms: u64, cancel_latency_ms: u64) -> Self {
-        Self::with_latencies(SubmitLatency::Shared(submit_latency_ms), cancel_latency_ms)
+    /// Match on receive time, with every submit taking `submit_ms`.
+    pub fn new(submit_ms: u64, cancel_ms: u64) -> Self {
+        Self::with_latency_model(LatencyModel::ConstantReceive {
+            request: RequestLatency {
+                alo_submit_ms: submit_ms,
+                non_alo_submit_ms: submit_ms,
+                cancel_ms,
+            },
+            fill_delta_vs_md_ms: 0,
+        })
     }
 
-    pub fn with_latencies(submit_latency: SubmitLatency, cancel_latency_ms: u64) -> Self {
+    pub fn with_latency_model(latency_model: LatencyModel) -> Self {
         Self {
-            submit_latency,
-            cancel_latency_ms,
-            fill_delta_vs_md_ms: 0,
-            level_cancel_ahead_exponent: DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT,
+            latency_model,
+            level_queue_model: LevelQueueModel::default(),
             fees: FeeBps::ZERO,
-            clock: SimulatorClock::Receive,
-            response_latency_ms: 0,
+            taker_fee_per_year_bps: None,
             split_maker_taker: false,
             lighter_account_type: None,
             kraken_futures: None,
         }
     }
 
-    /// Match on venue time, with responses reaching the strategy
-    /// `response_latency_ms` after the venue stamps them.
-    pub fn on_venue_time(mut self, response_latency_ms: u64) -> Self {
-        self.clock = SimulatorClock::Venue;
-        self.response_latency_ms = response_latency_ms;
+    /// Match on venue time with the same request latencies, and responses
+    /// reaching the strategy `response_ms` after the venue stamps them.
+    pub fn on_venue_time(mut self, response_ms: u64) -> Self {
+        self.latency_model = LatencyModel::ConstantVenue {
+            request: self.latency_model.request(),
+            response_ms,
+        };
         self
     }
 
@@ -213,13 +259,21 @@ impl OrderBookExchangeSimulatorConfig {
         self
     }
 
-    pub fn with_level_cancel_ahead_exponent(mut self, exponent: f64) -> Self {
-        self.level_cancel_ahead_exponent = exponent;
+    pub fn with_level_queue_model(mut self, model: LevelQueueModel) -> Self {
+        self.level_queue_model = model;
         self
     }
 
-    pub fn with_fill_delta_vs_md_ms(mut self, fill_delta_vs_md_ms: i64) -> Self {
-        self.fill_delta_vs_md_ms = fill_delta_vs_md_ms;
+    /// Set the fill delta of a [`LatencyModel::ConstantReceive`]. Panics on
+    /// venue time, which has none.
+    pub fn with_fill_delta_vs_md_ms(mut self, delta_ms: i64) -> Self {
+        match &mut self.latency_model {
+            LatencyModel::ConstantReceive {
+                fill_delta_vs_md_ms,
+                ..
+            } => *fill_delta_vs_md_ms = delta_ms,
+            LatencyModel::ConstantVenue { .. } => panic!("venue time has no fill delta"),
+        }
         self
     }
 
@@ -239,10 +293,13 @@ impl OrderBookExchangeSimulatorConfig {
                 kind: ConfigErrorKind::NotPremium,
             });
         }
-        let exponent = self.level_cancel_ahead_exponent;
-        if !(exponent.is_finite() && exponent > 0.0) {
+        if let LevelQueueModel::Power {
+            cancel_ahead_exponent: exponent,
+        } = self.level_queue_model
+            && !(exponent.is_finite() && exponent > 0.0)
+        {
             return Err(OrderBookExchangeSimulatorConfigError {
-                kind: ConfigErrorKind::LevelCancelAheadExponent(exponent),
+                kind: ConfigErrorKind::CancelAheadExponent(exponent),
             });
         }
         for (field, bps) in [
@@ -255,33 +312,20 @@ impl OrderBookExchangeSimulatorConfig {
                 });
             }
         }
-        match self.clock {
-            SimulatorClock::Venue if self.fill_delta_vs_md_ms != 0 => {
-                return Err(OrderBookExchangeSimulatorConfigError {
-                    kind: ConfigErrorKind::FillDeltaOnVenueClock(self.fill_delta_vs_md_ms),
-                });
-            }
-            SimulatorClock::Receive if self.response_latency_ms != 0 => {
-                return Err(OrderBookExchangeSimulatorConfigError {
-                    kind: ConfigErrorKind::ResponseLatencyOnReceiveClock(self.response_latency_ms),
-                });
-            }
-            _ => {}
+        if let Some(bps) = self.taker_fee_per_year_bps
+            && !(0.0..=MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS).contains(&bps)
+        {
+            return Err(OrderBookExchangeSimulatorConfigError {
+                kind: ConfigErrorKind::TakerFeePerYear(bps),
+            });
         }
         let Some(required_ms) = self.negative_fill_delta_ms() else {
             return Ok(());
         };
-        match self.submit_latency {
-            SubmitLatency::Shared(ms) => {
-                self.validate_latency("submit_latency_ms", ms, required_ms)?
-            }
-            SubmitLatency::Explicit { alo_ms, non_alo_ms } => {
-                self.validate_latency("alo_submit_latency_ms", alo_ms, required_ms)?;
-                self.validate_latency("non_alo_submit_latency_ms", non_alo_ms, required_ms)?;
-            }
-        }
-        self.validate_latency("cancel_latency_ms", self.cancel_latency_ms, required_ms)?;
-        Ok(())
+        let request = self.latency_model.request();
+        self.validate_latency("alo_submit_ms", request.alo_submit_ms, required_ms)?;
+        self.validate_latency("non_alo_submit_ms", request.non_alo_submit_ms, required_ms)?;
+        self.validate_latency("cancel_ms", request.cancel_ms, required_ms)
     }
 
     pub(crate) fn assert_valid(self) {
@@ -289,8 +333,12 @@ impl OrderBookExchangeSimulatorConfig {
             .expect("invalid order book exchange simulator config");
     }
 
+    pub fn clock(self) -> SimulatorClock {
+        self.latency_model.clock()
+    }
+
     pub fn timeline(self) -> SimulatorTimeline {
-        match self.clock {
+        match self.clock() {
             SimulatorClock::Receive => SimulatorTimeline::Receive {
                 lookahead_ns: self.fill_lookahead_ns(),
             },
@@ -299,7 +347,10 @@ impl OrderBookExchangeSimulatorConfig {
     }
 
     pub(crate) fn response_latency_ns(self) -> Timestamp {
-        self.response_latency_ms.saturating_mul(NS_PER_MS)
+        match self.latency_model {
+            LatencyModel::ConstantReceive { .. } => 0,
+            LatencyModel::ConstantVenue { response_ms, .. } => response_ms.saturating_mul(NS_PER_MS),
+        }
     }
 
     pub(crate) fn fill_lookahead_ns(self) -> Timestamp {
@@ -308,47 +359,35 @@ impl OrderBookExchangeSimulatorConfig {
             .saturating_mul(NS_PER_MS)
     }
 
-    pub(crate) fn submit_latency_ns(
-        self,
-        post_only: bool,
-        tier: Option<LighterAccountType>,
-    ) -> Timestamp {
-        let ms = match self.submit_latency {
-            SubmitLatency::Shared(ms) if post_only => ms,
-            SubmitLatency::Shared(ms) => {
-                ms.saturating_add(tier.map_or(0, LighterAccountType::taker_speed_bump_ms))
-            }
-            SubmitLatency::Explicit { alo_ms, non_alo_ms } => {
-                if post_only {
-                    alo_ms
-                } else {
-                    non_alo_ms
-                }
-            }
+    pub(crate) fn submit_latency_ns(self, post_only: bool) -> Timestamp {
+        let request = self.latency_model.request();
+        let ms = if post_only {
+            request.alo_submit_ms
+        } else {
+            request.non_alo_submit_ms
         };
         ms.saturating_mul(NS_PER_MS)
     }
 
-    pub(crate) fn cancel_latency_ns(self, tier: Option<LighterAccountType>) -> Timestamp {
-        let bump = tier
-            .filter(|_| matches!(self.submit_latency, SubmitLatency::Shared(_)))
-            .map_or(0, LighterAccountType::cancel_speed_bump_ms);
-        self.cancel_latency_ms
-            .saturating_add(bump)
+    pub(crate) fn cancel_latency_ns(self) -> Timestamp {
+        self.latency_model
+            .request()
+            .cancel_ms
             .saturating_mul(NS_PER_MS)
     }
 
-    pub(crate) fn modify_latency_ns(
-        self,
-        post_only: bool,
-        tier: Option<LighterAccountType>,
-    ) -> Timestamp {
-        self.submit_latency_ns(post_only, tier)
-            .max(self.cancel_latency_ns(tier))
+    fn fill_delta_vs_md_ms(self) -> i64 {
+        match self.latency_model {
+            LatencyModel::ConstantReceive {
+                fill_delta_vs_md_ms,
+                ..
+            } => fill_delta_vs_md_ms,
+            LatencyModel::ConstantVenue { .. } => 0,
+        }
     }
 
     pub(crate) fn fill_visible_timestamp(self, timestamp: Timestamp) -> Timestamp {
-        let delta_ns = self.fill_delta_vs_md_ms.saturating_mul(NS_PER_MS as i64);
+        let delta_ns = self.fill_delta_vs_md_ms().saturating_mul(NS_PER_MS as i64);
         if delta_ns >= 0 {
             timestamp.saturating_add(delta_ns as u64)
         } else {
@@ -370,12 +409,13 @@ impl OrderBookExchangeSimulatorConfig {
                 field,
                 latency_ms,
                 required_ms,
-                fill_delta_vs_md_ms: self.fill_delta_vs_md_ms,
+                fill_delta_vs_md_ms: self.fill_delta_vs_md_ms(),
             },
         })
     }
 
     fn negative_fill_delta_ms(self) -> Option<u64> {
-        (self.fill_delta_vs_md_ms < 0).then(|| self.fill_delta_vs_md_ms.unsigned_abs())
+        let delta_ms = self.fill_delta_vs_md_ms();
+        (delta_ms < 0).then(|| delta_ms.unsigned_abs())
     }
 }

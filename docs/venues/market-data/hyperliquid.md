@@ -6,7 +6,7 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 | --- | --- |
 | **Products & IDs** | Main-dex perps (`HYPERLIQUID.MONUSDCP`), builder-dex perps (`HYPERLIQUID.XYZ.TSLAUSDCP`), spot (`HYPERLIQUID.HYPEUSDC`), and HIP-4 outcomes (`HYPERLIQUID.OUTCOME.71338_YES`) |
 | **Book** | Top 20 aggregate levels/side from `l2` (~540 ms snapshot + diffs, materialized into `L2Book` rows) overlaid with per-block `bbo` (~80–130 ms on BTC) on perps/spot; **HIP-4 outcomes use `l2` only** (no `bbo`); not depth-capped |
-| **Trades vs. book** | **Book leads** (~0.1 ms) on perps/spot; HIP-4 outcomes use `l2` (~540 ms) + per-block `trades` — the Engine does not apply trades to the book |
+| **Trades vs. book** | **Book leads** (~0.1 ms) on perps/spot; HIP-4 outcomes use `l2` (~540 ms) + per-block `trades` — the Engine does not apply trades to the book. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **No** — block-based/conflated (`bbo` updates once per block when top changes on perps/spot; `trades` emits per-fill entries per block; `l2` conflates deeper book updates every ~540 ms). |
 | **Same-event correlation** | **Partial** — trades archive `hash` (tx hash; all-zero for TWAP slices) linking fills from one transaction, and `bbo`/`trades` share the block's `time` (`timestampNs`, grouping a block that may contain multiple transactions); no venue sequence or block number links `l2` to `bbo`/`trades`. |
 | **Venue time ⇒ distinct event** | **Yes at block granularity between `bbo` and `trades`** (shared block clock), **No across `l2` vs. `bbo`/`trades`** (`l2` refreshes every ~540 ms, so an event's deeper-book change carries a later `l2` timestamp). |
@@ -103,9 +103,17 @@ The model treats unexplained reductions as cancels and estimates how much was ah
 A matching print within the lead replaces that estimate to avoid counting the
 reduction twice.
 
-The model sees 20 levels per side. Per-block book updates can beat the trades on
-spot and perpetuals. HIP-4 outcomes lack the per-block BBO feed and use slower
-images. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#hyperliquid).
+On spot and perpetuals, best bid and offer (BBO) updates and trades from
+the same block share an exchange timestamp. Within the 5 ms window, the
+simulator [matches delayed trades](../../concepts/simulator-fill-model/level-venues.md#which-reduction-can-a-delayed-trade-explain)
+to BBO reductions with that exact timestamp. The slower 20-level snapshots
+can combine changes from several blocks, so their reductions use receipt
+order. A trade without a block timestamp also uses receipt order.
+
+HIP-4 outcomes receive only the slower snapshots. With a
+[book lead of 0 ms](../../concepts/simulator-fill-model/level-venue-measurements.md#hyperliquid),
+the simulator treats reductions as cancellations without waiting for a
+delayed trade.
 
 ## Recording and Development
 
