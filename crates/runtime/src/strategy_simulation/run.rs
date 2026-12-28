@@ -1017,19 +1017,25 @@ impl SimulatorTimelines {
             .unwrap_or(0)
     }
 
-    /// A cursor over `packets`, which are in receive order, for a run ending at
-    /// `end_ns`.
+    /// A cursor over replay's `packets` for a run ending at `end_ns`.
     fn cursor(&self, packets: &[MarketDataPacket], end_ns: Timestamp) -> SimulatorLookaheadCursor {
         let venue_time = if self.venue_time_instruments.is_empty() {
             Vec::new()
         } else {
-            // Another timeline's lookahead can load packets received later.
-            let received = packets.partition_point(|packet| packet.timestamp() < end_ns);
-            venue_time_packets(&packets[..received], |instrument| {
-                self.venue_time_instruments.contains(instrument)
-            })
+            // Another timeline's lookahead can load packets received later. They
+            // need not all come last: a feed replays in file order, in which
+            // its receive times can step back.
+            let received: Vec<_> = packets
+                .iter()
+                .filter(|packet| {
+                    packet.timestamp() < end_ns
+                        && self.venue_time_instruments.contains(packet.instrument())
+                })
+                .cloned()
+                .collect();
+            venue_time_packets(&received, |_| true)
         };
-        SimulatorLookaheadCursor::new(self.timelines.clone(), venue_time).ending_at(end_ns)
+        SimulatorLookaheadCursor::new(self.timelines.clone(), venue_time).ending_at(end_ns, packets)
     }
 
     fn venue_feeds(&self, instruments: &[InstrumentId]) -> Vec<InstrumentId> {
