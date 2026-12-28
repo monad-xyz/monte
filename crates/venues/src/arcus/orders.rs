@@ -127,8 +127,15 @@ impl Orders {
         let order = self
             .orders
             .get_mut(id)
-            .filter(|order| order.core.active())
             .ok_or_else(|| RejectReason::OrderNotLive("no such live Arcus order".into()))?;
+        if !order.core.active() {
+            // Its last fills may still be on their way.
+            return Err(if order.core.fills.total() == Some(order.core.quantity) {
+                RejectReason::OrderAlreadyFilled
+            } else {
+                RejectReason::OrderNotLive("the Arcus order already ended".into())
+            });
+        }
         let venue = order
             .venue
             .clone()

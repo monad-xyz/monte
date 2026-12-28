@@ -104,12 +104,19 @@ fn positive(market: &str, field: &str, raw: &str) -> Result<String, String> {
 }
 
 impl MarketInfo {
+    /// Refuse to trade a halted market. `POST_ONLY` still has a book: a market
+    /// reopens in it after a split.
+    pub(crate) fn check_trading(&self) -> Result<(), String> {
+        if matches!(self.status.as_str(), "ONLINE" | "POST_ONLY") {
+            return Ok(());
+        }
+        Err(format!("Arcus {} is not trading ({})", self.market_display_name, self.status))
+    }
+
+    /// The market's terms, halted or not: a recorder waits for a halted market
+    /// to reopen while it records the others.
     pub(crate) fn definition(&self) -> Result<MarketDefinition, String> {
         let market = &self.market_display_name;
-        // POST_ONLY still has a book: a market reopens in it after a split.
-        if !matches!(self.status.as_str(), "ONLINE" | "POST_ONLY") {
-            return Err(format!("Arcus {market} is not trading ({})", self.status));
-        }
         if self.kind != "PERPETUAL" {
             return Err(format!("Arcus {market} has unsupported type {}", self.kind));
         }
@@ -241,16 +248,21 @@ mod tests {
     }
 
     #[test]
-    fn a_post_only_market_still_records() {
-        let mut market = row(LISTED[0]);
-        market["status"] = json!("POST_ONLY");
-        assert!(info(market).definition().is_ok());
+    fn a_halted_market_records_beside_the_others_but_cannot_trade() {
+        for (status, trades) in [("ONLINE", true), ("POST_ONLY", true), ("OFFLINE", false)] {
+            let mut halted = row(LISTED[4]);
+            halted["status"] = json!(status);
+            let halted = info(halted);
+            assert_eq!(halted.check_trading().is_ok(), trades, "{status}");
+            let markets = [info(row(LISTED[0])), halted];
+            let defs = resolve(&[id("BTC-USD"), id("NVDA-USD")], &markets).unwrap();
+            assert_eq!(defs.len(), 2, "{status}");
+        }
     }
 
     #[test]
-    fn refuses_missing_duplicate_offline_and_invalid_markets() {
+    fn refuses_missing_duplicate_and_invalid_markets() {
         for (field, value, expected) in [
-            ("status", "OFFLINE", "not trading (OFFLINE)"),
             ("type", "SPOT", "unsupported type"),
             ("quoteAsset", "USDT", "unsupported quoteAsset"),
             ("tickSize", "0", "invalid tickSize"),

@@ -30,7 +30,7 @@ Live recording of the order book and public trades for Arcus perpetual futures: 
 
 Contracts are quoted in USD and settle in USDG, the dollar stablecoin that accounts hold as collateral. `BTC-USD` therefore becomes `ARCUS.BTCUSDGP`: base `BTC`, quote `USDG`, and `P` for perpetual. A few low-priced coins trade in thousands, and keep Arcus's name for the unit: `KBONK-USD` is `ARCUS.KBONKUSDGP`.
 
-The recorder looks up each market in `GET /v1/markets` and saves its tick sizes, quantity step and minimums in every segment. It accepts markets that are `ONLINE` or `POST_ONLY` (trading only resting orders, as after a split) and refuses `OFFLINE` ones. Arcus's numeric `marketId` differs between mainnet and testnet, so config uses the name.
+The recorder looks up each market in `GET /v1/markets` and saves its tick sizes, quantity step and minimums in every segment. A halted market (`OFFLINE`) doesn't stop the others from recording: its book stays empty until it reopens, first as `POST_ONLY` (accepting only resting orders) after a split. Order entry refuses to start on an `OFFLINE` market. Arcus's numeric `marketId` differs between mainnet and testnet, so config uses the name.
 
 The minimum price step grows with the price. BTC moves in steps of 0.1 up to $500,000 and 0.2 above that. `tick_size` in the segment header is the smallest step, and `tick_tiers` lists the rest.
 

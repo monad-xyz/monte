@@ -14,7 +14,7 @@ Live trading of Arcus perpetual futures over one signed WebSocket, with REST for
 | **Fees** | Reported per fill (`fills_report_fees: true`; fee config keys refused) |
 | **Position & margin** | Account position in the market. Leverage stays as set on Arcus |
 | **Startup** | Cancels resting orders in its own market. Orders in another market stop startup |
-| **Shutdown** | Cancels each order over REST until none is listed (up to 10 s), then reports how each ended, including last-moment fills (up to 5 s) |
+| **Shutdown** | Cancels each order over REST until all are acknowledged and none is listed (up to 10 s), then reports how each ended, including last-moment fills (up to 5 s) |
 | **Dead-man switch** | Always on: cancels the market's orders after 60 s, postponed every 20 s |
 | **Reconnect & recovery** | Resting orders stay. Order history, fills and the position must agree before trading resumes, within 60 s |
 | **Market data** | [Arcus Market Data](../market-data/arcus.md#simulation) |
@@ -88,7 +88,7 @@ Startup, before any order:
 Shutdown, and any fatal error:
 
 1. On shutdown only, waits up to 2 s for an outcome on orders just sent, so they can be canceled by ID.
-2. Cancels every order it knows of and every order Arcus lists in the market, and repeats until none is listed.
+2. Cancels every order it knows of and every order Arcus lists in the market, and repeats until every cancel is acknowledged and none is listed. The list can lag, so an empty one doesn't make up for a failed cancel.
 3. Reads order history, fills and the position, and reports how each of those orders ended. An order can trade just before its cancel arrives, so this catches fills that would otherwise be missing from the strategy's trades and position.
 4. Disarms the switch only if the list was empty and no order's outcome was unknown.
 
@@ -117,6 +117,7 @@ A lost connection can leave three questions open: whether an order arrived, whet
 | **Rate limit** (429) | Reject and back off | Orders and cancels have separate allowances, so running out of one doesn't block the other. An IP limit blocks both, and REST calls. Blocked requests are rejected with `RateLimited` until Arcus's wait is over, not queued. The wait survives a reconnect. Shutdown cancels go over REST |
 | **No report on an order or cancel for 5 s** | Recoverable | Reconnects and recovers |
 | **Disconnect, 3 s of silence, or a 5xx reply** | Recoverable | Recovers. A `Transmission` error (502) is a plain reject, since Arcus says it never reached the engine |
+| **Cancel after Arcus reported the order filled** | Reject | `OrderAlreadyFilled`. The strategy waits for the fill, which can arrive after the report |
 | **Cancel lost with the connection** | Recoverable | `CancelAccepted` if the order is gone, otherwise `CancelRejected` so the strategy can cancel again |
 | **Connection age** | Recoverable | Arcus closes connections after 24 h. The worker reconnects after 12 h once nothing is pending, or after 23 h regardless |
 | **Order never listed, position mismatch, or missing fill for 60 s** | Fatal | Cancels everything in the market and stops |

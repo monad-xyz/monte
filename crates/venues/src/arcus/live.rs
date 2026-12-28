@@ -157,16 +157,30 @@ impl RestingAtStartup for AtStartup<'_> {
 
 /// Cancel `orders` over REST. Canceling one already gone succeeds.
 async fn cancel_each(rest: &Rest, market_id: u32, orders: &[String]) -> Result<(), String> {
-    let mut replies = futures_util::stream::iter(orders)
-        .map(|order| async move { (order, rest.cancel(market_id, order).await) })
+    cancel_unacknowledged(rest, market_id, &mut orders.to_vec()).await
+}
+
+/// Cancel `orders`, keeping only those whose cancel was not acknowledged.
+async fn cancel_unacknowledged(
+    rest: &Rest,
+    market_id: u32,
+    orders: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut replies = futures_util::stream::iter(std::mem::take(orders))
+        .map(|order| async move {
+            let reply = rest.cancel(market_id, &order).await;
+            (order, reply)
+        })
         .buffer_unordered(16);
     let mut result = Ok(());
     while let Some((order, reply)) = replies.next().await {
-        match reply {
-            Ok(Answer::Acknowledged(_)) => {}
-            Ok(refused) => result = Err(format!("Arcus cancel of {order} refused: {refused:?}")),
-            Err(error) => result = Err(format!("Arcus cancel of {order} failed: {error}")),
-        }
+        let problem = match reply {
+            Ok(Answer::Acknowledged(_)) => continue,
+            Ok(refused) => format!("refused: {refused:?}"),
+            Err(error) => format!("failed: {error}"),
+        };
+        result = Err(format!("Arcus cancel of {order} {problem}"));
+        orders.push(order);
     }
     result
 }
@@ -181,6 +195,7 @@ fn start(
     let rest = Rest::new(&config.rest_url, config.account, config.key)?;
     runtime.block_on(rest.check_clock())?;
     let market = runtime.block_on(rest.market(&config.market))?;
+    market.check_trading()?;
     let definition = market.definition()?;
     if definition.instrument != config.instrument.as_str() {
         return Err(format!(
@@ -979,26 +994,26 @@ async fn settled<T>(
     read.await.ok_or(Interrupt::Shutdown)?.map_err(Interrupt::Lost)
 }
 
-/// Cancel the market's orders until the account lists none. `orders` are
-/// canceled first, listed or not, since a listing can lag.
+/// Cancel the market's orders until the account lists none and every cancel
+/// was acknowledged. `orders` are canceled listed or not: a listing can lag, so
+/// an empty one does not make up for a failed cancel. Canceling an order that
+/// is already gone changes nothing.
 async fn sweep(rest: &Rest, market_id: u32, mut orders: Vec<String>, problem: &mut String) {
     loop {
-        if !orders.is_empty()
-            && let Err(error) = cancel_each(rest, market_id, &orders).await
-        {
-            *problem = error;
-        }
+        let canceled = cancel_unacknowledged(rest, market_id, &mut orders).await;
         match rest.open_orders().await {
             Ok(rows) => {
-                orders = rows
-                    .into_iter()
-                    .filter(|row| row.market_id == market_id)
-                    .map(|row| row.order_id)
-                    .collect();
+                for row in rows {
+                    if row.market_id == market_id && !orders.contains(&row.order_id) {
+                        orders.push(row.order_id);
+                    }
+                }
                 if orders.is_empty() {
                     return;
                 }
-                *problem = format!("{} orders are still open", orders.len());
+                *problem = canceled
+                    .err()
+                    .unwrap_or_else(|| format!("{} orders are still open", orders.len()));
             }
             Err(error) => *problem = error,
         }

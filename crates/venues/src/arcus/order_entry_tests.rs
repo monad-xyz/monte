@@ -241,6 +241,31 @@ fn a_closing_report_waits_for_the_fills_it_counts() {
     next(&mut worker, &["filled b 0.002 done"]);
 }
 
+/// A filled order whose fill is still on its way must not look open again.
+#[test]
+fn a_cancel_between_the_filled_report_and_its_fill_says_so() {
+    let (server, mut worker) = connected();
+    rest(&mut worker, "a");
+    let fill = {
+        let mut venue = server.venue();
+        let fill = venue.fill(0, 0.002, "MAKER");
+        venue.report(0);
+        // Sent after the report, so its event shows the report was read.
+        venue.pay_funding("0.01", now_us());
+        fill
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.poll_funding().is_empty() {
+        assert!(Instant::now() < deadline, "no funding");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    worker.cancel(cancel("a")).unwrap();
+    let events = next(&mut worker, &["cancel-rejected a"]);
+    assert_eq!(reason(&events[0]), &RejectReason::OrderAlreadyFilled);
+    server.venue().report_fill(fill);
+    next(&mut worker, &["filled a 0.002 done"]);
+}
+
 #[test]
 fn time_in_force_follows_the_request() {
     let (server, mut worker) = connected();
@@ -818,6 +843,32 @@ fn an_unconfirmed_ending_is_a_failed_shutdown() {
         assert!(error.contains("fills may be unreported"), "{error}");
         // Nothing is open, so there is nothing for the switch to cancel.
         assert_eq!(server.venue().switch, None);
+    }
+}
+
+/// A listing can lag, so an empty one does not prove an order whose cancel
+/// failed is gone.
+#[test]
+fn an_empty_listing_does_not_excuse_a_failed_cancel() {
+    for failures in [1, usize::MAX] {
+        let (server, mut worker) = connected();
+        rest(&mut worker, "a");
+        {
+            let mut venue = server.venue();
+            venue.hide_open = true;
+            venue.failing = [("cancelOrder", failures)].into();
+        }
+        let stopped = worker.verify_shutdown();
+        let venue = server.venue();
+        if failures == 1 {
+            stopped.unwrap();
+            assert!(venue.open().is_empty());
+            assert_eq!(venue.switch, None);
+        } else {
+            let error = stopped.unwrap_err().to_string();
+            assert!(error.contains("may still be open"), "{error}");
+            assert!(venue.switch.is_some());
+        }
     }
 }
 

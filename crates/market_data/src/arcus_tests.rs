@@ -393,6 +393,46 @@ fn a_refresh_counts_the_markets_already_subscribed() {
     });
 }
 
+/// A recorder started during a halt waits for the market, and seeds its book
+/// from the first image after it reopens.
+#[test]
+fn a_halted_market_seeds_when_it_reopens() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut halted = listed();
+    halted["markets"][0]["status"] = json!("OFFLINE");
+    let rest = runtime.block_on(serve_json(move |_, _| (200, halted.clone())));
+    let t = chrono::Utc::now().timestamp_micros();
+    let empty = |channel: &str| {
+        json!({"type": "subscribed", "channel": channel, "id": "BTC-USD", "contents": {}})
+    };
+    let connection = frames([
+        empty("l2OrderbookUpdates"),
+        empty("trades"),
+        empty("l2Orderbook"),
+        delta(t, 10, json!([["90000", "1"]]), json!([])),
+        image(t, 10, json!([["90000", "1"]]), json!([["90010", "1"]])),
+    ]);
+    let socket = runtime.block_on(reconnecting_socket(
+        3,
+        Pace::Now,
+        vec![(connection, Hangup::Away)],
+    ));
+    with_recorder_env(
+        "arcus_halted",
+        &[json!({"market": "BTC-USD"})],
+        &[
+            ("ARCUS_REST_URL", Some(&rest)),
+            ("ARCUS_WS_URL", Some(&socket.url)),
+            (RECONNECT_LIMIT_ENV, Some("0")),
+        ],
+        |root| {
+            run_until_done(&runtime, run_from_env).expect_err("closed");
+            let books = reconnect_books(&root.join("market_data/arcus/perp/events/BTC-USD"));
+            assert_eq!(books[0], "Snapshot [90000.0]", "{books:?}");
+        },
+    );
+}
+
 #[test]
 fn consecutive_gaps_stop_the_recorder() {
     let runtime = tokio::runtime::Runtime::new().unwrap();

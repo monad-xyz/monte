@@ -114,6 +114,8 @@ pub(super) struct Venue {
     /// Leave fills or history out of what REST returns.
     pub(super) hide_fills: bool,
     pub(super) hide_orders: bool,
+    /// Leave every order out of the open orders, as a lagging listing does.
+    pub(super) hide_open: bool,
     /// Fill this much of an order just before its REST cancel arrives.
     pub(super) fill_before_rest_cancel: Option<f64>,
     pub(super) refuse_connections: usize,
@@ -151,6 +153,7 @@ impl Default for Venue {
             reads: vec![],
             hide_fills: false,
             hide_orders: false,
+            hide_open: false,
             fill_before_rest_cancel: None,
             refuse_connections: 0,
             connections: 0,
@@ -478,7 +481,7 @@ impl Venue {
                 "validUntil": self.key_expires_ms,
             }]}),
             "/v1/openOrders" => {
-                let mut hidden = false;
+                let mut hidden = self.hide_open;
                 if let Some(account) = &mut self.conformance {
                     if account.fail_read() {
                         return None;
