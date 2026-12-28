@@ -90,9 +90,9 @@ Shutdown, and any fatal error:
 1. On shutdown only, waits up to 2 s for an outcome on orders just sent, so they can be canceled by ID.
 2. Cancels every order it knows of and every order Arcus lists in the market, and repeats until every cancel is acknowledged and none is listed. The list can lag, so an empty one doesn't make up for a failed cancel.
 3. Reads order history, fills and the position, and reports how each of those orders ended. An order can trade just before its cancel arrives, so this catches fills that would otherwise be missing from the strategy's trades and position.
-4. Disarms the switch only if the list was empty and no order's outcome was unknown.
+4. Disarms the switch only if all of that succeeded.
 
-If orders may remain after 10 s, the worker reports a failed shutdown and leaves the switch armed, which cancels them within 60 s. If the records don't agree with the position within a further 5 s, it also reports a failed shutdown, since fills may be missing. Compare the account's fills with the strategy's before restarting.
+If orders may remain after 10 s, the worker reports a failed shutdown and leaves the switch armed, which cancels them within 60 s. If the records don't agree with the position within a further 5 s, it does the same, since fills may be missing. Compare the account's fills with the strategy's before restarting.
 
 ### Dead-man switch
 
@@ -114,7 +114,7 @@ A lost connection can leave three questions open: whether an order arrived, whet
 | --- | --- | --- |
 | **Refused before sending** (price, size, minimum value) | Reject | `InvalidPrice`, `InvalidSize` or `BelowMinimumValue` |
 | **Refused by Arcus** | Reject | `Rejected` or `CancelRejected` with Arcus's reason |
-| **Rate limit** (429) | Reject and back off | Orders and cancels have separate allowances, so running out of one doesn't block the other. An IP limit blocks both, and REST calls. Blocked requests are rejected with `RateLimited` until Arcus's wait is over, not queued. The wait survives a reconnect. Shutdown cancels go over REST |
+| **Rate limit** (429) | Reject and back off | Orders and cancels have separate allowances, so running out of one doesn't block the other. An IP limit blocks both, and REST calls. Blocked requests are rejected with `RateLimited` until Arcus's wait is over (at most 60 s at a time), not queued. The wait survives a reconnect. Shutdown cancels go over REST |
 | **No report on an order or cancel for 5 s** | Recoverable | Reconnects and recovers |
 | **Disconnect, 3 s of silence, or a 5xx reply** | Recoverable | Recovers. A `Transmission` error (502) is a plain reject, since Arcus says it never reached the engine |
 | **Cancel after Arcus reported the order filled** | Reject | `OrderAlreadyFilled`. The strategy waits for the fill, which can arrive after the report |

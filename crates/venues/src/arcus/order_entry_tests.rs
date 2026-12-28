@@ -646,7 +646,6 @@ fn activity_by_anyone_else_is_fatal() {
         drop(worker);
         let venue = server.venue();
         assert!(venue.open().iter().all(|order| order.market != 1), "{expected}: left orders");
-        assert_eq!(venue.switch, None, "{expected}");
     }
 }
 
@@ -828,7 +827,7 @@ fn an_order_that_arrives_after_the_last_cancels_is_not_left_open() {
 
 /// An order whose end or fills cannot be confirmed is a failed shutdown.
 #[test]
-fn an_unconfirmed_ending_is_a_failed_shutdown() {
+fn an_unconfirmed_ending_is_a_failed_shutdown_and_keeps_the_switch() {
     let missing_fill = |venue: &mut Venue| {
         venue.fill_before_rest_cancel = Some(0.0005);
         venue.hide_fills = true;
@@ -841,8 +840,7 @@ fn an_unconfirmed_ending_is_a_failed_shutdown() {
         fault(&mut server.venue());
         let error = worker.verify_shutdown().unwrap_err().to_string();
         assert!(error.contains("fills may be unreported"), "{error}");
-        // Nothing is open, so there is nothing for the switch to cancel.
-        assert_eq!(server.venue().switch, None);
+        assert!(server.venue().switch.is_some(), "only a confirmed ending disarms it");
     }
 }
 
@@ -880,6 +878,13 @@ fn a_failed_cleanup_is_reported_and_leaves_the_switch_armed() {
     let error = worker.verify_shutdown().unwrap_err().to_string();
     assert!(error.contains("may still be open"), "{error}");
     assert!(server.venue().switch.is_some());
+}
+
+/// The venue sizes its own pages, so a faulty one must not read forever.
+#[test]
+fn a_listing_that_never_ends_is_an_error() {
+    let error = refusal(Venue { endless_fills: true, ..Venue::default() });
+    assert!(error.contains("too long"), "{error}");
 }
 
 #[test]

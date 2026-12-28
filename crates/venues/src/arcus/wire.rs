@@ -247,6 +247,9 @@ pub(super) enum Answer {
 
 /// How long to wait when a throttle does not say.
 const DEFAULT_THROTTLE: Duration = Duration::from_secs(1);
+/// The longest wait to accept, since it can hold back cancels. Asking again
+/// too early only earns another refusal.
+const MAX_THROTTLE: Duration = Duration::from_secs(60);
 
 pub(super) fn answer(status: u16, error: ApiError, order_id: Option<String>) -> Answer {
     let text = format!("Arcus {status}: {error}");
@@ -257,7 +260,7 @@ pub(super) fn answer(status: u16, error: ApiError, order_id: Option<String>) -> 
                 Some("account_empty" | "account_partial") => ThrottleScope::Pool,
                 _ => ThrottleScope::Ip,
             },
-            error.retry_after_ms.map_or(DEFAULT_THROTTLE, Duration::from_millis),
+            error.retry_after_ms.map_or(DEFAULT_THROTTLE, Duration::from_millis).min(MAX_THROTTLE),
             RejectReason::RateLimited(text),
         ),
         // The gateway says so when it could not reach the matching engine.
@@ -617,6 +620,8 @@ mod tests {
             };
             assert_eq!((got, wait), (scope, Duration::from_millis(850)));
         }
+        let endless = answer(429, error("RateLimited", None, Some(u64::MAX)), None);
+        assert!(matches!(endless, Answer::Throttled(_, MAX_THROTTLE, _)), "{endless:?}");
         assert!(matches!(
             answer(502, error("Transmission", None, None), None),
             Answer::Refused(RejectReason::NotSent(_))

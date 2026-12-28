@@ -847,7 +847,8 @@ impl Session {
     }
 
     /// Cancel everything in the market, confirm the book is empty, report how
-    /// each order ended, and disarm the switch unless one may still arrive.
+    /// each order ended, and only then disarm the switch. It stays armed after
+    /// any failure: an order may still be open, or arrive late.
     async fn clean_up(&mut self, switch: Switch) {
         let known = self
             .orders
@@ -869,16 +870,11 @@ impl Session {
             )));
             return;
         }
-        // The sweep cannot vouch for a placement that may arrive after it.
-        let unanswered = self.orders.uncertain();
         if let Err(error) = self.settle_last().await {
             self.output.cleanup_failed(ExecutionError::new(format!(
                 "Arcus did not confirm how the last orders ended, so fills may be unreported: {error}"
             )));
-            if unanswered {
-                eprintln!("Arcus may still accept an unanswered order: leaving the dead-man switch armed");
-                return;
-            }
+            return;
         }
         switch.stop().await;
         if let Err(error) = self.rest.set_switch(self.market_id, None).await {

@@ -114,6 +114,8 @@ pub(super) struct Venue {
     /// Leave fills or history out of what REST returns.
     pub(super) hide_fills: bool,
     pub(super) hide_orders: bool,
+    /// Answer every read of fills with a full page.
+    pub(super) endless_fills: bool,
     /// Leave every order out of the open orders, as a lagging listing does.
     pub(super) hide_open: bool,
     /// Fill this much of an order just before its REST cancel arrives.
@@ -153,6 +155,7 @@ impl Default for Venue {
             reads: vec![],
             hide_fills: false,
             hide_orders: false,
+            endless_fills: false,
             hide_open: false,
             fill_before_rest_cancel: None,
             refuse_connections: 0,
@@ -502,6 +505,15 @@ impl Venue {
                     rows.clear();
                 }
                 json!({"orders": page(rows, "updatedAt")})
+            }
+            "/v1/fills" if self.endless_fills => {
+                let to = number("to").unwrap_or_else(now_us);
+                let row = |n| json!({
+                    "tradeId": format!("{to}-{n}"), "orderId": "1", "clientId": "", "marketId": 1,
+                    "side": "BUY", "size": "1", "price": "1", "fee": "0", "role": "MAKER",
+                    "createdAt": to - n,
+                });
+                json!({"fills": (0..1_000).map(row).collect::<Vec<_>>()})
             }
             "/v1/fills" => {
                 let rows = if self.hide_fills { vec![] } else { self.fills.clone() };

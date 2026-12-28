@@ -14,6 +14,8 @@ use tokio::time::{Instant, sleep_until};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// The venue's largest page.
 pub(super) const PAGE: usize = 1_000;
+/// Far more than an account does in the few minutes any listing covers.
+const MAX_ROWS: usize = 100_000;
 /// The venue refuses a signature more than 30 s from its clock.
 const MAX_CLOCK_SKEW_NS: u64 = 5_000_000_000;
 
@@ -279,6 +281,9 @@ impl Rest {
             }
             let page: Page<T> = self.get(&path).await?;
             let full = page.rows.len() >= PAGE;
+            if rows.len() + page.rows.len() > MAX_ROWS {
+                return Err(format!("the Arcus {listing} listing is too long"));
+            }
             let oldest = page.rows.iter().filter_map(|row| key(row).1).min();
             rows.extend(page.rows.into_iter().filter(|row| seen.insert(key(row).0)));
             if !full {
