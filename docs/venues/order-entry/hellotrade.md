@@ -158,7 +158,7 @@ Live-gated (`#[ignore]`) tests in `crates/venues/src/hellotrade/tests.rs`:
 - `live_deployment_takes_our_signed_orders_and_cancels`
 - `live_deployment_round_trips_an_order_through_the_venue`
 - `live_deployment_rejects_a_crossing_post_only_order`
-- `live_deployment_shares_nonces_between_orders_and_cancel_all` (pins the nonce rule behind [Orders that never arrived](#orders-that-never-arrived); not yet run against a live deployment)
+- `live_deployment_shares_nonces_between_orders_and_cancel_all` (pins the nonce rule behind [Orders that never arrived](#orders-that-never-arrived); on mainnet on 2026-12-29 both reuses got `4002`, with an unfunded wallet, so the second order was refused for margin rather than accepted)
 - `live_deployment_reports_each_order_a_cancel_all_removes` (pins per-order `Cancelled` reports on mainnet `cancelAll`)
 
 Real orders have traded live through this adapter; treat the tests above as the record (no separate dated checklist is kept).
