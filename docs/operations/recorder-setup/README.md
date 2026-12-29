@@ -75,8 +75,8 @@ disables). The others read it only at startup.
 
 ### Reconnects
 
-Arcus, Binance, Bitget, BULK, Bullet, Bybit, Gate, Gum, Hyperliquid, KuCoin, OKX,
-and Ondo recover a lost connection (closed, reset, or silent past the recorder's
+Arcus, Binance, Bitget, BULK, Bullet, Bybit, Gate, Gum, Hyperliquid, KuCoin,
+Lighter, OKX, and Ondo recover a lost connection (closed, reset, or silent past the recorder's
 limit) in process:
 
 - **No stale book:** each market gets an empty book record at the loss; only
