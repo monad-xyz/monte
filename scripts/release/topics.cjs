@@ -25,7 +25,7 @@ const SCOPES_BY_TOPIC = {
     historical-data funding stats market-stats evm onchain clmm contracts
     afperps`,
   Tools: `tools live-viewer signal-viewer market-data-viewer viewer
-    data-dashboard dashboard deployment deploy research-host docker build-info examples demo
+    data-dashboard dashboard paper deployment deploy research-host docker build-info examples demo
     onboarding python scripts profiling`,
   // `main` is the scope release-please gives its Release PRs.
   [OTHER]: 'release agents changelog docs ci deps tests main',

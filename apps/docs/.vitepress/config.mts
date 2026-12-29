@@ -276,6 +276,7 @@ const config = withMermaid({
           { text: "Trading Primer (New to Quant?)", link: "/trading-primer" },
           { text: "Quickstart (5-Min Local)", link: "/quickstart" },
           { text: "First Custom Experiment", link: "/core-workflow/first-experiment" },
+          { text: "Paper Trade on Your Laptop", link: "/core-workflow/paper-trading" },
           { text: "Quant Workflow", link: "/quant-workflow" },
           { text: "System Overview", link: "/architecture/overview" },
           { text: "Glossary", link: "/glossary" },

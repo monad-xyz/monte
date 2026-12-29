@@ -7,6 +7,7 @@ section says otherwise. For flags not shown here, run the command with `--help`.
 | --- | --- |
 | Check that a change didn't alter results | [Fixture Checks](#fixture-checks) |
 | Compute Signal values from recorded data | [Signal Sampling](#signal-sampling) |
+| Try a Strategy on live prices with simulated orders | [Paper Trade on Your Laptop](../core-workflow/paper-trading.md) |
 | Test a Strategy on recorded data | [Strategy Simulation](#strategy-simulation) |
 | See why a simulated order was sent or filled | [Signal Viewer](#signal-viewer) |
 | Print an order book from a recording | [Feed Replay](#feed-replay) |

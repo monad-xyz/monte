@@ -13,8 +13,7 @@ from unittest import mock
 from monte import _release_binaries as release
 
 STAGE = "monte-v1.2.3-x86_64-unknown-linux-gnu"
-# Like the real `strategy_simulation`, prints its usage and exits 1.
-WORKING = b"#!/bin/sh\necho 'usage: x' >&2\nexit 1\n"
+WORKING = b"#!/bin/sh\n"
 
 
 def make_fetch(script: bytes = WORKING, *, corrupt: bool = False, names=tuple(release.BINARY_ENV_VARS)):
@@ -68,13 +67,32 @@ class ReleaseBinariesTests(unittest.TestCase):
     def test_bad_downloads_install_nothing(self) -> None:
         cases = {
             "digest": make_fetch(corrupt=True),
-            "does not run here": make_fetch(b"#!/bin/sh\necho 'GLIBC not found' >&2\nexit 1\n"),
             "unpacked": make_fetch(names=("signal_sampling",)),
         }
         for message, (fetch, _) in cases.items():
             with self.subTest(message), self.assertRaisesRegex(release.ReleaseBinariesUnavailable, message):
                 self.install(fetch)
             self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_missing_library_installs_nothing(self) -> None:
+        result = subprocess.CompletedProcess([], 1, stdout="", stderr="x: version `GLIBC_2.38' not found\n")
+        with (
+            mock.patch.object(release.platform, "system", return_value="Linux"),
+            mock.patch.object(release.shutil, "which", return_value="/usr/bin/ldd"),
+            mock.patch.object(release.subprocess, "run", return_value=result),
+            self.assertRaisesRegex(release.ReleaseBinariesUnavailable, "GLIBC_2.38"),
+        ):
+            self.install(make_fetch()[0])
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_downloads_again_for_binaries_it_lacks(self) -> None:
+        fetch, calls = make_fetch(names=("signal_sampling", "strategy_simulation", "monte_bot"))
+        self.install(fetch)
+        bot = release.install_release_binaries("1.2.3", ["monte_bot"], cache_dir=self.cache, fetch=fetch)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(bot["monte_bot"].is_file())
+        self.install(fetch)
+        self.assertEqual(len(calls), 4)
 
     def test_builds_from_source_when_the_checkout_suggests_it(self) -> None:
         self.assertIsNone(release.source_build_reason(self.root, {}))
