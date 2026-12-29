@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, VecDeque};
 use tokio::time::{Duration, Instant};
 
 /// Ask for a new image once a side with levels beyond its known range has
-/// fewer than this many levels. Half the window: low enough that a refilled side
-/// takes a while to get here, with levels left to last until the images start.
-const REFILL_BELOW: usize = 50;
+/// fewer than this many levels. Low, so that the deltas do nearly all the work,
+/// but with levels left to last until the images start.
+const REFILL_BELOW: usize = 25;
 /// Deltas held while waiting for an image. At 200 a second this is over a
 /// minute; the oldest are dropped first, so a late image still bridges.
 const MAX_BUFFERED: usize = 16_384;
