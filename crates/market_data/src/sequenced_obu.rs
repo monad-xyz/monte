@@ -623,7 +623,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         for market in self.markets.values_mut() {
             market.consecutive_gaps = 0;
             if let Some(window) = &mut market.window {
-                window.reset(Instant::now());
+                window.reset();
             }
             let cleared = if market.images_only {
                 invalidate_images(&mut market.last_trade_batch)
@@ -1313,7 +1313,7 @@ impl MarketRuntime {
             record_first_update_id: V::RECORD_FIRST_UPDATE_ID,
             images_only: V::IMAGES_ONLY,
             window: V::WINDOWED.then(|| {
-                WindowedBook::new(depth_specs.last().map_or(0, |spec| spec.depth), Instant::now())
+                WindowedBook::new(depth_specs.last().map_or(0, |spec| spec.depth))
             }),
             wrote_row: false,
             config,
