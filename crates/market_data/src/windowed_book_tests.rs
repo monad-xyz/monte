@@ -1,5 +1,5 @@
 use super::*;
-use WindowedKind::{Delta, ImagesStopped, PeriodicImage, SubscribeImage};
+use WindowedKind::{Delta, ImagesStarted, ImagesStopped, PeriodicImage, SubscribeImage};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 fn levels(rows: &[(f64, f64)]) -> Vec<Level> {
@@ -383,4 +383,29 @@ fn image_requests_wait_for_the_last_one_to_take_effect() {
     assert_eq!(book.take_image_request(), None);
     book.apply(message(ImagesStopped, 0, &[], &[]));
     assert_eq!(book.take_image_request(), Some(true));
+}
+
+/// A refused stop leaves images that start late. They are stopped again, and
+/// a refused start counts as one that worked.
+#[test]
+fn refused_image_requests_correct_the_state() {
+    let gone: Vec<_> = (0..21).map(|i| (1_001.0 + f64::from(i), 0.0)).collect();
+    let mut book = full_window();
+    book.apply(message(ImagesStopped, 0, &[], &[]));
+    assert_eq!(book.take_image_request(), None);
+    let late = message(SubscribeImage, 100, &ladder(1_000.0, -1.0, 100), &ladder(1_001.0, 1.0, 100));
+    assert_eq!(book.apply(late), WindowedStep::Hold);
+    assert_eq!(book.take_image_request(), Some(false));
+    book.apply(message(ImagesStopped, 0, &[], &[]));
+
+    delta(book.apply(message(Delta, 101, &[], &gone)));
+    assert_eq!(book.take_image_request(), Some(true));
+    assert_eq!(book.apply(message(ImagesStarted, 0, &[], &[])), WindowedStep::Hold);
+    assert_eq!(book.take_image_request(), None);
+    // The refill needs no other reply.
+    delta(book.apply(message(Delta, 102, &[(1_000.0, 2.0)], &[])));
+    let mut bids = ladder(1_000.0, -1.0, 100);
+    bids[0].1 = 2.0;
+    book.apply(message(PeriodicImage, 102, &bids, &ladder(1_022.0, 1.0, 100)));
+    assert_eq!(book.take_image_request(), Some(false));
 }
