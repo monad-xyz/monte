@@ -431,8 +431,8 @@ fn binance_uncovered_days(
     // A market that slows from hourly to 8 h owes nothing until the next 8 h
     // mark, which its past settlements cannot show. The list does not say when a
     // new schedule starts. Never shorten the interval, since a faster one may not
-    // have started. If a slower one is listed early, today's snapshot can miss a
-    // late rate until the next run. Finished days are not affected.
+    // have started. If a slower one is listed early, today's snapshot can miss
+    // late rates until Binance publishes them. Finished days are not affected.
     let step = step.max(published_hours).unwrap_or(8);
     let due = (slot(last) / step + 1) * step * HOUR;
     let last_day = slot(last) * HOUR / DAY * DAY;
