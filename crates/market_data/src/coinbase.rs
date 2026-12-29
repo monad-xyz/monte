@@ -459,7 +459,8 @@ impl App {
             for market in new_markets {
                 self.add_market(&new_config, market)?;
             }
-            subscribe_l2_product_ids(ws, &new_product_ids).await?;
+            // The Exchange connection outlives the book's, so subscribe it
+            // before a failed book subscribe can return.
             if let ExchangeState::Connected(conn) = exchange
                 && let Err(err) =
                     subscribe_exchange_product_ids(&mut conn.ws, &new_product_ids).await
@@ -469,6 +470,7 @@ impl App {
                 );
                 *exchange = ExchangeState::reconnecting_after(conn);
             }
+            subscribe_l2_product_ids(ws, &new_product_ids).await?;
             for product_id in new_product_ids {
                 eprintln!("hot-added Coinbase market {product_id}");
             }

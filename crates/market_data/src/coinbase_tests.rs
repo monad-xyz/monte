@@ -1015,14 +1015,13 @@ fn refresh_config_subscribes_new_markets_on_both_websockets() {
             let (ex_server_rx, ex_ws_url) = runtime.block_on(async {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("ws://{}", listener.local_addr().unwrap());
-                let (tx, rx) = tokio::sync::oneshot::channel::<JsonValue>();
+                let (tx, rx) = std::sync::mpsc::channel::<JsonValue>();
                 tokio::spawn(async move {
                     let (stream, _) = listener.accept().await.unwrap();
                     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                    let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
-                        panic!("expected text");
-                    };
-                    let _ = tx.send(serde_json::from_str(&text).unwrap());
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let _ = tx.send(serde_json::from_str(&text).unwrap());
+                    }
                 });
                 (rx, url)
             });
@@ -1053,17 +1052,30 @@ fn refresh_config_subscribes_new_markets_on_both_websockets() {
                 .push(MarketConfig::new(btc_def).unwrap());
 
             runtime
-                .block_on(app.refresh_config(&mut l2_ws, &mut exchange, updated_config))
+                .block_on(app.refresh_config(&mut l2_ws, &mut exchange, updated_config.clone()))
                 .unwrap();
 
             let l2_sub = l2_server_rx.blocking_recv().unwrap();
             assert_eq!(l2_sub["channel"], "level2");
             assert_eq!(l2_sub["product_ids"], json!(["BTC-USD"]));
 
-            let ex_sub = ex_server_rx.blocking_recv().unwrap();
-            assert_eq!(ex_sub["channels"], json!(["matches", "heartbeat"]));
-            assert_eq!(ex_sub["product_ids"], json!(["BTC-USD"]));
+            let subscribed = || {
+                let sub = ex_server_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(sub["channels"], json!(["matches", "heartbeat"]));
+                sub["product_ids"].clone()
+            };
+            assert_eq!(subscribed(), json!(["BTC-USD"]));
             assert!(app.markets.contains_key("BTC-USD"));
+
+            // The trade connection outlives a lost book connection, so it must
+            // be subscribed even when the book subscribe fails.
+            runtime.block_on(l2_ws.close(None)).unwrap();
+            updated_config.markets[0].product_id = "ETH-USD".to_string();
+            runtime
+                .block_on(app.refresh_config(&mut l2_ws, &mut exchange, updated_config))
+                .unwrap_err();
+            assert_eq!(subscribed(), json!(["ETH-USD"]));
+            assert!(app.markets.contains_key("ETH-USD"));
 
             app.close_writers().unwrap();
         },
