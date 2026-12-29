@@ -47,7 +47,7 @@ cargo run -q -p monte-market-data-backfill --bin finalize_market_data_files -- \
 Build a skip list of open segments and pass it to the finalizer:
 
 ```sh
-lsof -Fn -c hyperliquid_recorder \
+lsof -Fn -a -p "$(pgrep -d, -f 'recorder hyperliquid$')" \
   | awk '/^n.*\.avro$/ {print substr($0,2)}' \
   > /tmp/open-avro.txt
 
