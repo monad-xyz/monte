@@ -40,9 +40,9 @@ const VENUE: &str = "Lighter";
 const LIGHTER_DATA_DIR_NAME: &str = "lighter";
 const DEFAULT_WS_URL: &str = "wss://mainnet.zklighter.elliot.ai/stream?readonly=true";
 /// Lighter allows 200 client messages per rolling minute from one address, not
-/// counting websocket ping frames. Sending just under 180 leaves room for other
-/// clients on the address.
-const WS_REQUEST_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 334 });
+/// counting websocket ping frames. Sending 150 leaves room for other clients on
+/// the address.
+const WS_REQUEST_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 400 });
 /// Consecutive book sequence gaps on one market before exiting with an error
 /// rather than resubscribing forever.
 const MAX_CONSECUTIVE_GAPS: u32 = 3;
