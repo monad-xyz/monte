@@ -372,6 +372,10 @@ and repo path.
   unchanged. (`SHA256SUMS` catches corruption and transit tampering, not a
   compromised build host.)
 - Nothing is restarted automatically; restart services when ready.
+- **Upgrading from a build with one program per recorder:** ship first, then run
+  `hosts.py --execute` for each target to rewrite its recorder units. Restarting
+  a unit written earlier still runs the old program. `hosts.py` refuses to
+  install units that start recorders while `target/release/recorder` is missing.
 - Set `"build_release": false` in target host configs so `hosts.py` does not
   build on them either.
 

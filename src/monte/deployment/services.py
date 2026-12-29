@@ -353,7 +353,11 @@ def validate_deployment(
         if viewer.book_depth is not None and viewer.book_depth <= 0:
             errors.append("viewer_service.book_depth must be positive")
 
-    runnable = recorder_names(repo_root)
+    try:
+        runnable = recorder_names(repo_root)
+    except OSError as exc:
+        errors.append(f"cannot read the recorder list; is repo_root a full checkout? {exc}")
+        runnable = None
     seen_units: set[str] = set()
     single_writers: dict[str, str] = {}
     seen_categories: dict[tuple[str, str], str] = {}
@@ -413,7 +417,7 @@ def validate_deployment(
                 )
             )
 
-        if service.binary not in runnable:
+        if runnable is not None and service.binary not in runnable:
             errors.append(f"{service.name}: {service.binary} is not a recorder in {RECORDER_SOURCE}")
 
     return errors

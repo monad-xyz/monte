@@ -1996,6 +1996,29 @@ class DeploymentServicesTests(unittest.TestCase):
         self.assertTrue(any("database_table" in error for error in errors))
         self.assertTrue(any("sample_interval_ms" in error for error in errors))
 
+    def test_validation_reports_a_repo_root_without_the_recorder_list(self) -> None:
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "rclone_remote": "bad",
+                "recorders": [
+                    {
+                        "name": "coinbase",
+                        "binary": "coinbase_recorder",
+                        "instruments": [{"product_id": "MON-USD"}],
+                    }
+                ],
+            }
+        )
+        with TemporaryDirectory() as root:
+            errors = validate_deployment(config, repo_root=root)
+
+        self.assertTrue(any("cannot read the recorder list" in error for error in errors))
+        # The other problems are still reported, and no recorder is called unknown.
+        self.assertTrue(any("rclone_remote" in error for error in errors))
+        self.assertFalse(any("is not a recorder in" in error for error in errors))
+
     def test_viewer_unit_matches_the_unit_running_in_production(self) -> None:
         """The generated unit is meant to replace a hand-installed one, so
         adopting it must not change how the viewer runs, apart from the

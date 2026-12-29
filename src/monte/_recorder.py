@@ -9,12 +9,13 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
+RECORDER_PROGRAM = "recorder"
 RECORDER_SOURCE = Path("crates/market_data_recorder/src/bin/recorder.rs")
 
 
 def recorder_command(name: str) -> list[str]:
     """The program and arguments that run `<venue>_recorder`."""
-    return ["recorder", name.removesuffix("_recorder")]
+    return [RECORDER_PROGRAM, name.removesuffix("_recorder")]
 
 
 def recorder_names(repo_root: Path) -> dict[str, str]:
