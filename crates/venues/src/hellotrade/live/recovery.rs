@@ -16,7 +16,12 @@
 //!
 //! A placement still queued when the connection dropped never went out, so it
 //! is rejected at once. One sent but never acknowledged may or may not have
-//! arrived. If history never resolves it, the worker stops.
+//! arrived, and the history lags, so not finding it there proves nothing.
+//! Recovery cancels it with the placement's own nonce, which HelloTrade
+//! accepts only once per wallet. "Order not found" means the cancel used the
+//! nonce, so the placement can never be accepted and is rejected. After any
+//! other reply, or none, only the history can resolve it, and if it never
+//! does, the worker stops.
 //!
 //! The order history has lagged the venue by up to about 6 s, which the
 //! settle window ([`RecoveryLimits::settle`]) allows for.
@@ -27,11 +32,12 @@
 //! are recorded as requested: the cancel-all already covers them.
 
 use super::{HANDSHAKE_TIMEOUT, Session, VENUE, cancel_all, open_session};
-use crate::hellotrade::orders::{CancelAction, HelloTradeOrders};
+use crate::hellotrade::orders::{CancelAction, HelloTradeOrders, ORDER_NOT_FOUND};
 #[cfg(doc)]
 use crate::live_session::RecoveryLimits;
 use crate::live_session::{
-    Interrupt, SessionEnd, Socket, fatal, next_recovery_command, post_json, retry_until,
+    Interrupt, SessionEnd, Socket, fatal, next_json, next_recovery_command, post_json, retry_until,
+    send_text,
 };
 use crate::recovery::native::{Book, Recovery};
 use crate::worker::{WorkerCommand, now_timestamp_ns};
@@ -39,7 +45,10 @@ use monte_execution::{ExecutionError, RejectReason};
 use serde_json::Value;
 
 use std::time::Duration;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
+
+/// How long to wait for the reply to a cancel that reuses a placement's nonce.
+const NONCE_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// HelloTrade's REST API for one wallet: public reads, and the signed leverage
 /// update.
@@ -250,7 +259,16 @@ impl Session {
         for id in self.orders.open_orders() {
             let record = match self.rest.order(id).await {
                 Ok(Some(record)) => record,
-                Ok(None) => continue,
+                Ok(None) => {
+                    if self.never_arrived(id).await? {
+                        let rejected = self
+                            .orders
+                            .lose(id, now_timestamp_ns())
+                            .map_err(Interrupt::Failed)?;
+                        self.output.emit(rejected);
+                    }
+                    continue;
+                }
                 Err(error) => {
                     eprintln!("HelloTrade order history read failed: {error}");
                     continue;
@@ -264,6 +282,49 @@ impl Session {
         }
         Ok(())
     }
+
+    /// Whether a cancel used the nonce of a placement the history does not
+    /// show, which proves the placement can never be accepted.
+    async fn never_arrived(&mut self, trader_order_id: u64) -> Result<bool, Interrupt> {
+        let cancel = self
+            .orders
+            .nonce_cancel(trader_order_id, now_timestamp_ns())
+            .map_err(|error| Interrupt::Failed(ExecutionError::new(error)))?;
+        let Some(cancel) = cancel else {
+            return Ok(false);
+        };
+        send_text(&mut self.socket, cancel)
+            .await
+            .map_err(Interrupt::Lost)?;
+        let reply = timeout(NONCE_CANCEL_TIMEOUT, async {
+            loop {
+                let message = next_json(&mut self.socket, VENUE).await?;
+                if message["type"] == "error"
+                    && message["traderOrderId"].as_u64() == Some(trader_order_id)
+                {
+                    return Ok(message);
+                }
+            }
+        })
+        .await;
+        match reply {
+            Ok(Ok(error)) if error["code"].as_i64() == Some(ORDER_NOT_FOUND) => Ok(true),
+            Ok(Ok(error)) => {
+                eprintln!(
+                    "HelloTrade order {trader_order_id} is not in the order history, and may have arrived: {error}"
+                );
+                Ok(false)
+            }
+            Ok(Err(reason)) => Err(Interrupt::Lost(reason)),
+            Err(_) => {
+                eprintln!(
+                    "HelloTrade order {trader_order_id} is not in the order history, and its cancel got no error reply"
+                );
+                Ok(false)
+            }
+        }
+    }
+
     async fn read_account(&mut self, recovery: &mut Recovery) -> Result<bool, Interrupt> {
         let read = self.rest.position(&self.orders).await;
         recovery

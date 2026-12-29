@@ -1478,6 +1478,113 @@ fn an_order_the_history_never_shows_ended_stops_the_venue() {
     );
 }
 
+/// Word `index` of a signed payload, after its one-byte type.
+fn payload_word(request: &Value, index: usize) -> u64 {
+    let payload = request["signature"]["payload"].as_str().unwrap();
+    let start = 4 + 64 * index;
+    u64::from_str_radix(&payload[start + 48..start + 64], 16).unwrap()
+}
+
+/// Lose the connection right after sending an order the history never shows.
+/// Returns the order's ID once recovery has tried to use its nonce.
+fn lose_a_sent_placement(
+    mock: &MockVenue,
+    rest: &RestMock,
+    settle: Duration,
+) -> (crate::worker::WorkerVenue, u64) {
+    let mut venue =
+        spawn_live_venue_with(live_config(&mock.url, rest), signer(), test_limits(settle)).unwrap();
+    mock.expect("subscribeTrading");
+    rest.reply("historic/orders", json!({"orders": []}));
+    venue
+        .submit(submit("o1", Side::Buy, 65000.5, 0.015))
+        .unwrap();
+    let placed = mock.expect("placeOrder");
+    let id = placed["traderOrderId"].as_u64().unwrap();
+    mock.close();
+    let cancel = mock.expect("cancelOrder");
+    assert_eq!(cancel["traderOrderId"], id);
+    assert_eq!(payload_word(&cancel, 3), payload_word(&placed, 4));
+    (venue, id)
+}
+
+fn cancel_error(id: u64, code: i64) -> Value {
+    json!({
+        "type": "error", "requestType": "cancelOrder", "code": code,
+        "message": "refused", "traderOrderId": id, "instrument": "BTC",
+    })
+}
+
+/// A cancel that used the placement's nonce proves the placement can no
+/// longer be accepted, so the venue keeps trading.
+#[test]
+fn a_placement_that_never_arrived_is_rejected_once_its_nonce_is_used() {
+    let mock = MockVenue::start();
+    let rest = RestMock::start();
+    let (mut venue, id) = lose_a_sent_placement(&mock, &rest, Duration::from_secs(5));
+    mock.send(cancel_error(id, 4041));
+    let events = wait_for_events(&mut venue, |events| !events.is_empty());
+    assert!(
+        matches!(
+            events.as_slice(),
+            [OrderEvent::Rejected { internal_order_id, reason: RejectReason::NotSent(_), .. }]
+                if internal_order_id.as_str() == "o1"
+        ),
+        "{events:?}"
+    );
+    assert!(venue.check_health().is_ok());
+}
+
+/// A used nonce means the placement did arrive, so an empty history is only
+/// late: the order settles once the history shows it.
+#[test]
+fn a_placement_whose_nonce_was_used_waits_for_the_history() {
+    let mock = MockVenue::start();
+    let rest = RestMock::start();
+    let (mut venue, id) = lose_a_sent_placement(&mock, &rest, Duration::from_secs(5));
+    mock.send(cancel_error(id, 4002));
+    thread::sleep(Duration::from_millis(100));
+    assert!(venue.poll().is_empty());
+    let mut record = history(id, "Cancelled", "0", "0", "0");
+    record["cancelReason"] = json!("MassCancelRequest");
+    rest.reply("historic/orders", json!({"orders": [record]}));
+    let events = wait_for_events(&mut venue, |events| events.len() >= 2);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [OrderEvent::Accepted { .. }, OrderEvent::Expired { .. }]
+        ),
+        "{events:?}"
+    );
+    assert!(venue.check_health().is_ok());
+    // The nonce was tried once, not on every poll.
+    assert!(
+        mock.try_expect("cancelOrder", Duration::from_millis(50))
+            .is_none()
+    );
+}
+
+/// Without proof either way, the order may still execute, so the venue stops.
+#[test]
+fn a_placement_with_no_proof_either_way_stops_the_venue() {
+    for code in [4002, 4000, 4029] {
+        let mock = MockVenue::start();
+        let rest = RestMock::start();
+        let (mut venue, id) = lose_a_sent_placement(&mock, &rest, Duration::from_millis(300));
+        mock.send(cancel_error(id, code));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = loop {
+            assert!(venue.poll().is_empty());
+            if let Err(error) = venue.check_health() {
+                break error;
+            }
+            assert!(Instant::now() < deadline, "the venue stayed healthy");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(error.message().contains("unresolved orders"), "{error}");
+    }
+}
+
 /// Requests go out as they come, with no local pacing; one over HelloTrade's
 /// rate limit comes back as a `rate_limited` rejection.
 #[test]

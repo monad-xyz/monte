@@ -79,11 +79,29 @@ Shutdown:
 | **Rate limits** (`4029`, `4035`) | Backoff | `rate_limited` → strategy backoff |
 | **Insufficient margin** (`4100`) | Reject | Order rejection when notional exceeds `free collateral * leverage` (not enough free collateral to reserve `notional / leverage`) |
 | **Auth `4015` / `region_restricted`** | Startup failure | Missing invite code on wallet / disallowed host region |
-| **Lost or silent connection** | Recoverable | Rejects unsent placements, refuses new submits as `Reconnecting`, reconnects (retrying for up to 60 s), sends `cancelAll`, settles each open order from `historic/orders`, and verifies the position. Fatal if any of that fails |
+| **Lost or silent connection** | Recoverable | Rejects unsent placements, refuses new submits as `Reconnecting`, reconnects (retrying for up to 60 s), sends `cancelAll`, settles each open order from `historic/orders` (see [Orders that never arrived](#orders-that-never-arrived)), and verifies the position. Fatal if any of that fails |
 | **Cancelled trade** (`TradeCancel`: a trade already reported as a fill failed to settle) | Handled | Takes the fill back out of position, PnL, and fees, like an opposite fill, and trades on. Fatal if the trade is not a fill this run reported, or its side or quantity does not fit that fill |
 | **Unknown fill** (of an order this run did not place) | Fatal | Sends `cancelAll` for the instrument and stops |
 | **Liquidation** | Fatal | Sends `cancelAll` for the instrument and stops |
 | **Orderless error** (a WS error frame with no `trader_order_id` tying it to an order) | Fatal | Sends `cancelAll` for the instrument and stops |
+
+### Orders that never arrived
+
+If the connection drops just after Monte sends an order, the order may never
+reach HelloTrade. The order history does not show it, but the history also
+lags by several seconds, so a missing order proves nothing.
+
+Every signed request carries a nonce, a number HelloTrade
+[accepts only once per wallet](https://docs.hello.trade/developer-tools/nonce-and-rate-limits).
+Monte sends a cancel signed with the missing order's own nonce, once:
+
+| Reply | Meaning | What Monte does |
+| --- | --- | --- |
+| `4041` (order not found) | The cancel used the nonce, so the order can never be accepted | Rejects the order as `not_sent` and carries on |
+| `4002` (invalid nonce) | The order probably arrived and used the nonce | Waits for the order history |
+| Anything else, or no reply | Unknown | Waits for the order history |
+
+If the history still does not show the order after 30 s, the strategy stops.
 
 ## Configuration
 
