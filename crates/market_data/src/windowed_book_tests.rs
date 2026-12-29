@@ -27,9 +27,20 @@ fn image(kind: WindowedKind, seq: i64) -> WindowedUpdate {
     message(kind, seq, BIDS, ASKS)
 }
 
+/// A time [`MIN_IMAGES_ON`] after the last one, so images may stop.
+fn later() -> Instant {
+    thread_local!(static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now()));
+    NOW.set(NOW.get() + MIN_IMAGES_ON);
+    NOW.get()
+}
+
+fn new_book(depth: u16) -> WindowedBook {
+    WindowedBook::new(depth, later())
+}
+
 /// A book of depth 100 seeded at `seq`.
 fn seeded(seq: i64) -> WindowedBook {
-    let mut book = WindowedBook::new(100);
+    let mut book = new_book(100);
     assert_eq!(book.apply(message(Delta, seq, &[(98.0, 2.0)], &[])), WindowedStep::Hold);
     assert!(matches!(book.apply(image(PeriodicImage, seq)), WindowedStep::Image(_)));
     stop_images(&mut book);
@@ -37,7 +48,7 @@ fn seeded(seq: i64) -> WindowedBook {
 }
 
 fn stop_images(book: &mut WindowedBook) {
-    assert_eq!(book.take_image_request(), Some(false));
+    assert_eq!(book.take_image_request(later()), Some(false));
     assert_eq!(book.apply(message(ImagesStopped, 0, &[], &[])), WindowedStep::Hold);
 }
 
@@ -52,22 +63,22 @@ fn delta(step: WindowedStep) -> WindowedUpdate {
 /// were never received. Only the image at 102 or later bridges.
 #[test]
 fn seeds_only_from_an_image_that_reaches_the_buffered_deltas() {
-    let mut book = WindowedBook::new(100);
+    let mut book = new_book(100);
     assert_eq!(book.apply(image(SubscribeImage, 100)), WindowedStep::Hold);
     for seq in 103..=105 {
         let size = seq as f64;
         assert_eq!(book.apply(message(Delta, seq, &[(99.0, size)], &[])), WindowedStep::Hold);
     }
     assert_eq!(book.apply(image(PeriodicImage, 101)), WindowedStep::Hold);
-    assert_eq!(book.take_image_request(), None, "images are already on");
+    assert_eq!(book.take_image_request(later()), None, "images are already on");
     let WindowedStep::Image(seed) = book.apply(image(PeriodicImage, 103)) else {
         panic!("103 bridges to 104 and 105")
     };
     assert_eq!((seed.market_seq, seed.global_seq, seed.timestamp_ns), (105, 1_050, 105_000));
     assert_eq!(seed.bids, levels(&[(99.0, 105.0), (98.0, 2.0)]));
     assert_eq!(seed.asks, levels(ASKS));
-    assert_eq!(book.take_image_request(), Some(false));
-    assert_eq!(book.take_image_request(), None);
+    assert_eq!(book.take_image_request(later()), Some(false));
+    assert_eq!(book.take_image_request(later()), None);
     // The buffered deltas apply once: a repeat is stale, the next one links.
     assert_eq!(book.apply(message(Delta, 105, &[(99.0, 1.0)], &[])), WindowedStep::Hold);
     let next = delta(book.apply(message(Delta, 106, &[(98.0, 0.0)], &[])));
@@ -78,7 +89,7 @@ fn seeds_only_from_an_image_that_reaches_the_buffered_deltas() {
 
 #[test]
 fn an_image_ahead_of_the_deltas_drops_those_it_includes() {
-    let mut book = WindowedBook::new(100);
+    let mut book = new_book(100);
     book.apply(message(Delta, 103, &[(99.0, 7.0)], &[]));
     let WindowedStep::Image(seed) = book.apply(image(PeriodicImage, 105)) else {
         panic!("not seeded")
@@ -92,7 +103,7 @@ fn an_image_ahead_of_the_deltas_drops_those_it_includes() {
 /// sequence that stands still between two periodic images does.
 #[test]
 fn a_quiet_market_seeds_from_two_periodic_images_of_one_sequence() {
-    let mut book = WindowedBook::new(100);
+    let mut book = new_book(100);
     for kind in [SubscribeImage, SubscribeImage, PeriodicImage] {
         assert_eq!(book.apply(image(kind, 100)), WindowedStep::Hold);
     }
@@ -110,7 +121,7 @@ fn a_gap_loses_the_book_until_a_new_image_bridges() {
     };
     assert!(reason.contains("expected lastSequenceId 103"), "{reason}");
     assert_eq!(book.market_seq(), None);
-    assert_eq!(book.take_image_request(), Some(true));
+    assert_eq!(book.take_image_request(later()), Some(true));
     // Neither a delta nor an image from before the gap brings it back.
     assert_eq!(book.apply(message(Delta, 105, &[], &[(101.0, 9.0)])), WindowedStep::Hold);
     assert_eq!(book.apply(image(SubscribeImage, 102)), WindowedStep::Hold);
@@ -126,7 +137,7 @@ fn a_gap_loses_the_book_until_a_new_image_bridges() {
 /// cannot bridge over it.
 #[test]
 fn a_gap_inside_the_buffer_restarts_it() {
-    let mut book = WindowedBook::new(100);
+    let mut book = new_book(100);
     book.apply(message(Delta, 100, &[], &[]));
     book.apply(message(Delta, 105, &[], &[]));
     assert_eq!(book.apply(image(PeriodicImage, 101)), WindowedStep::Hold);
@@ -148,7 +159,7 @@ fn deltas_can_share_a_global_sequence_but_not_step_back() {
 
 #[test]
 fn images_that_never_bridge_give_up_on_the_connection() {
-    let mut book = WindowedBook::new(100);
+    let mut book = new_book(100);
     book.apply(message(Delta, 100, &[], &[]));
     for _ in 1..MAX_UNUSABLE_IMAGES {
         assert_eq!(book.apply(image(PeriodicImage, 50)), WindowedStep::Hold);
@@ -162,7 +173,7 @@ fn ladder(from: f64, step: f64, count: usize) -> Vec<(f64, f64)> {
 
 /// A window of 100 seeded with both sides full, at sequence 100.
 fn full_window() -> WindowedBook {
-    let mut book = WindowedBook::new(100);
+    let mut book = new_book(100);
     book.apply(message(Delta, 100, &[], &[]));
     let full = message(PeriodicImage, 100, &ladder(1_000.0, -1.0, 100), &ladder(1_001.0, 1.0, 100));
     assert!(matches!(book.apply(full), WindowedStep::Image(_)));
@@ -194,19 +205,19 @@ fn a_thin_side_refills_from_an_image_with_the_next_delta() {
     let mut seq = 100;
     for ask in 0..20 {
         seq += 1;
-        assert_eq!(book.take_image_request(), None);
+        assert_eq!(book.take_image_request(later()), None);
         delta(book.apply(message(Delta, seq, &[], &[(1_001.0 + f64::from(ask), 0.0)])));
     }
-    assert_eq!(book.take_image_request(), None, "80 left");
+    assert_eq!(book.take_image_request(later()), None, "80 left");
     delta(book.apply(message(Delta, 121, &[], &[(1_021.0, 0.0)])));
-    assert_eq!(book.take_image_request(), Some(true));
+    assert_eq!(book.take_image_request(later()), Some(true));
     delta(book.apply(message(Delta, 122, &[], &[(1_022.0, 3.0)])));
 
     let late = message(PeriodicImage, 120, &ladder(1_000.0, -1.0, 100), &ladder(1_021.0, 1.0, 100));
     assert_eq!(book.apply(late), WindowedStep::Hold, "121 is not buffered");
     let refill = message(PeriodicImage, 121, &ladder(1_000.0, -1.0, 100), &ladder(1_022.0, 1.0, 100));
     assert_eq!(book.apply(refill), WindowedStep::Hold);
-    assert_eq!(book.take_image_request(), Some(false));
+    assert_eq!(book.take_image_request(later()), Some(false));
 
     let out = delta(book.apply(message(Delta, 123, &[], &[(1_022.0, 4.0), (1_101.0, 0.0)])));
     let mut expected = ladder(1_101.0, 1.0, 21);
@@ -220,7 +231,7 @@ fn a_refill_that_disagrees_loses_the_book() {
     let mut book = full_window();
     let gone: Vec<_> = (0..21).map(|i| (1_001.0 + f64::from(i), 0.0)).collect();
     delta(book.apply(message(Delta, 101, &[], &gone)));
-    assert_eq!(book.take_image_request(), Some(true));
+    assert_eq!(book.take_image_request(later()), Some(true));
     let mut asks = ladder(1_022.0, 1.0, 100);
     asks[3].1 = 2.0;
     let WindowedStep::Lost(reason) =
@@ -229,7 +240,7 @@ fn a_refill_that_disagrees_loses_the_book() {
         panic!("drift accepted")
     };
     assert!(reason.contains("level at 1025"), "{reason}");
-    assert_eq!(book.take_image_request(), None, "images stay on to reseed");
+    assert_eq!(book.take_image_request(later()), None, "images stay on to reseed");
 }
 
 #[test]
@@ -262,12 +273,13 @@ fn published_books_match_a_random_venue_s_best_levels() {
     };
     for seed in 0..20 {
         let mut rng = StdRng::seed_from_u64(seed);
+        let start = Instant::now();
         let mut whole: [Whole; 2] = Default::default();
         for i in 0..400 {
             whole[0].insert(key(10_000.0 - f64::from(i)), 1.0);
             whole[1].insert(key(10_001.0 + f64::from(i)), 1.0);
         }
-        let mut book = WindowedBook::new(WINDOW as u16);
+        let mut book = WindowedBook::new(WINDOW as u16, start);
         let mut published: [Whole; 2] = Default::default();
         let mut images = VecDeque::new();
         let (mut images_on, mut refills, mut checked) = (true, 0, 0);
@@ -343,7 +355,7 @@ fn published_books_match_a_random_venue_s_best_levels() {
                     }
                     lost => panic!("seed {seed} seq {seq}: {lost:?}"),
                 }
-                if let Some(on) = book.take_image_request() {
+                if let Some(on) = book.take_image_request(start + Duration::from_millis(100) * seq as u32) {
                     images_on = on;
                     refills += i32::from(on);
                     if !on {
@@ -370,19 +382,19 @@ fn image_requests_wait_for_the_last_one_to_take_effect() {
     let mut book = full_window();
     let gone: Vec<_> = (0..21).map(|i| (1_001.0 + f64::from(i), 0.0)).collect();
     delta(book.apply(message(Delta, 101, &[], &gone)));
-    assert_eq!(book.take_image_request(), Some(true));
+    assert_eq!(book.take_image_request(later()), Some(true));
     // Full again before the channel starts: stop only once an image shows it has.
     let back: Vec<_> = gone.iter().map(|&(price, _)| (price, 1.0)).collect();
     delta(book.apply(message(Delta, 102, &[], &back)));
-    assert_eq!(book.take_image_request(), None);
+    assert_eq!(book.take_image_request(later()), None);
     let image = message(SubscribeImage, 102, &ladder(1_000.0, -1.0, 100), &ladder(1_001.0, 1.0, 100));
     book.apply(image);
-    assert_eq!(book.take_image_request(), Some(false));
+    assert_eq!(book.take_image_request(later()), Some(false));
     // Thin again before it stops: start only once told that it has.
     delta(book.apply(message(Delta, 103, &[], &gone)));
-    assert_eq!(book.take_image_request(), None);
+    assert_eq!(book.take_image_request(later()), None);
     book.apply(message(ImagesStopped, 0, &[], &[]));
-    assert_eq!(book.take_image_request(), Some(true));
+    assert_eq!(book.take_image_request(later()), Some(true));
 }
 
 /// A refused stop leaves images that start late. They are stopped again, and
@@ -392,22 +404,22 @@ fn refused_image_requests_correct_the_state() {
     let gone: Vec<_> = (0..21).map(|i| (1_001.0 + f64::from(i), 0.0)).collect();
     let mut book = full_window();
     book.apply(message(ImagesStopped, 0, &[], &[]));
-    assert_eq!(book.take_image_request(), None);
+    assert_eq!(book.take_image_request(later()), None);
     let late = message(SubscribeImage, 100, &ladder(1_000.0, -1.0, 100), &ladder(1_001.0, 1.0, 100));
     assert_eq!(book.apply(late), WindowedStep::Hold);
-    assert_eq!(book.take_image_request(), Some(false));
+    assert_eq!(book.take_image_request(later()), Some(false));
     book.apply(message(ImagesStopped, 0, &[], &[]));
 
     delta(book.apply(message(Delta, 101, &[], &gone)));
-    assert_eq!(book.take_image_request(), Some(true));
+    assert_eq!(book.take_image_request(later()), Some(true));
     assert_eq!(book.apply(message(ImagesStarted, 0, &[], &[])), WindowedStep::Hold);
-    assert_eq!(book.take_image_request(), None);
+    assert_eq!(book.take_image_request(later()), None);
     // The refill needs no other reply.
     delta(book.apply(message(Delta, 102, &[(1_000.0, 2.0)], &[])));
     let mut bids = ladder(1_000.0, -1.0, 100);
     bids[0].1 = 2.0;
     book.apply(message(PeriodicImage, 102, &bids, &ladder(1_022.0, 1.0, 100)));
-    assert_eq!(book.take_image_request(), Some(false));
+    assert_eq!(book.take_image_request(later()), Some(false));
 }
 
 /// The reply to a refused start can arrive once a stop is on its way. Deltas
@@ -420,22 +432,50 @@ fn a_late_start_refusal_does_not_undo_a_stop() {
     // Images are off, as after a refused stop.
     let mut book = full_window();
     delta(book.apply(message(Delta, 101, &[], &gone)));
-    assert_eq!(book.take_image_request(), Some(true));
+    assert_eq!(book.take_image_request(later()), Some(true));
     // The original start takes effect late, with an image ahead of the book.
     let ahead = message(SubscribeImage, 102, &bids, &asks);
     assert_eq!(book.apply(ahead), WindowedStep::Hold);
-    assert_eq!(book.take_image_request(), None);
+    assert_eq!(book.take_image_request(later()), None);
     delta(book.apply(message(Delta, 102, &[], &asks[..21])));
-    assert_eq!(book.take_image_request(), Some(false));
+    assert_eq!(book.take_image_request(later()), Some(false));
     delta(book.apply(message(Delta, 103, &[], &gone)));
 
     assert_eq!(book.apply(message(ImagesStarted, 0, &[], &[])), WindowedStep::Hold);
-    assert_eq!(book.take_image_request(), None);
+    assert_eq!(book.take_image_request(later()), None);
     let behind = message(PeriodicImage, 102, &bids, &asks);
     assert_eq!(book.apply(behind), WindowedStep::Hold);
     delta(book.apply(message(Delta, 104, &[(1_000.0, 2.0)], &[])));
 
     // The stop's own reply settles the state, and the thin side refills.
     book.apply(message(ImagesStopped, 0, &[], &[]));
-    assert_eq!(book.take_image_request(), Some(true));
+    assert_eq!(book.take_image_request(later()), Some(true));
+}
+
+/// A side that hovers around the refill level asks for images once, not at
+/// every crossing, and is kept full by them in the meantime.
+#[test]
+fn images_stay_on_while_a_side_hovers_around_the_refill_level() {
+    let mut book = full_window();
+    let start = later();
+    let bids = ladder(1_000.0, -1.0, 100);
+    let gone: Vec<_> = (0..21).map(|i| (1_001.0 + f64::from(i), 0.0)).collect();
+    let back: Vec<_> = gone.iter().map(|&(price, _)| (price, 1.0)).collect();
+    delta(book.apply(message(Delta, 101, &[], &gone)));
+    assert_eq!(book.take_image_request(start), Some(true));
+    let mut seq = 101;
+    for second in 1..30 {
+        let now = start + Duration::from_secs(second);
+        let thin = message(PeriodicImage, seq, &bids, &ladder(1_022.0, 1.0, 100));
+        assert_eq!(book.apply(thin), WindowedStep::Hold);
+        assert_eq!(book.take_image_request(now), None, "refilled after {second} s");
+        delta(book.apply(message(Delta, seq + 1, &[], &back)));
+        assert_eq!(book.take_image_request(now), None);
+        delta(book.apply(message(Delta, seq + 2, &[], &gone)));
+        assert_eq!(book.take_image_request(now), None, "thin, with images still on");
+        seq += 2;
+    }
+    let refill = message(PeriodicImage, seq, &bids, &ladder(1_022.0, 1.0, 100));
+    assert_eq!(book.apply(refill), WindowedStep::Hold);
+    assert_eq!(book.take_image_request(start + MIN_IMAGES_ON), Some(false));
 }

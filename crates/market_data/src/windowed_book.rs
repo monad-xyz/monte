@@ -17,6 +17,7 @@
 use crate::level_events::Level;
 use monte_core::Side;
 use std::collections::{BTreeMap, VecDeque};
+use tokio::time::{Duration, Instant};
 
 /// Ask for a new image once a side with levels beyond its known range has
 /// fewer than this many levels.
@@ -27,6 +28,11 @@ const MAX_BUFFERED: usize = 16_384;
 /// Images that may fail to bridge before giving up on the connection: 30 s of
 /// them at one every 200 ms.
 const MAX_UNUSABLE_IMAGES: u32 = 150;
+
+/// Least time between asking for images and stopping them. A side that hovers
+/// around [`REFILL_BELOW`] would otherwise send two requests per crossing, and
+/// a few dozen such markets use up the venue's message rate limit.
+const MIN_IMAGES_ON: Duration = Duration::from_secs(30);
 
 /// Where a message came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,6 +266,8 @@ pub(crate) struct WindowedBook {
     /// Levels a refill made known, published with the next delta.
     refilled: (Vec<Level>, Vec<Level>),
     images: Images,
+    /// When images were last asked for.
+    images_since: Instant,
     /// The last periodic image's sequence while no delta has arrived.
     quiet_seq: Option<i64>,
     unusable_images: u32,
@@ -267,20 +275,21 @@ pub(crate) struct WindowedBook {
 
 impl WindowedBook {
     /// A new connection's subscription asks for images from the start.
-    pub(crate) fn new(depth: u16) -> Self {
+    pub(crate) fn new(depth: u16, now: Instant) -> Self {
         Self {
             depth: usize::from(depth),
             book: None,
             recent: VecDeque::new(),
             refilled: Default::default(),
             images: Images::Starting,
+            images_since: now,
             quiet_seq: None,
             unusable_images: 0,
         }
     }
 
-    pub(crate) fn reset(&mut self) {
-        *self = Self::new(self.depth as u16);
+    pub(crate) fn reset(&mut self, now: Instant) {
+        *self = Self::new(self.depth as u16, now);
     }
 
     pub(crate) fn global_seq(&self) -> Option<i64> {
@@ -293,8 +302,8 @@ impl WindowedBook {
     }
 
     /// Whether to start (`true`) or stop (`false`) the image channel, once per
-    /// change.
-    pub(crate) fn take_image_request(&mut self) -> Option<bool> {
+    /// change. Images stay on for at least [`MIN_IMAGES_ON`].
+    pub(crate) fn take_image_request(&mut self, now: Instant) -> Option<bool> {
         let wanted = self
             .book
             .as_ref()
@@ -302,13 +311,14 @@ impl WindowedBook {
         match (self.images, wanted) {
             (Images::Off, true) => {
                 self.images = Images::Starting;
+                self.images_since = now;
                 // Deltas buffered for an earlier request need not chain to it.
                 if self.book.is_some() {
                     self.recent.clear();
                 }
                 Some(true)
             }
-            (Images::On, false) => {
+            (Images::On, false) if now.duration_since(self.images_since) >= MIN_IMAGES_ON => {
                 self.images = Images::Stopping;
                 Some(false)
             }
