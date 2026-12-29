@@ -89,6 +89,13 @@ venue time is never ignored. The rule can also skip a genuine trade from about
 the moment of recovery: one still on its way from the venue, or one from a venue
 whose clock runs behind or counts whole seconds.
 
+Trades missed during the loss fill no order, not even one that was already
+resting when they happened and would have filled at the venue. The same goes for
+missed trades that arrive before the new book. Leaving out such fills can
+make PnL look better than it would have been, because a price that moves through
+a resting order usually costs it money. It should be rare: a Quoter cancels its
+orders once its valuation is invalid.
+
 ## Queue estimate
 
 An order of ours keeps two numbers, neither of which ever includes our own

@@ -3809,6 +3809,67 @@ fn cases_sharing_a_reseeded_book_ignore_the_same_trades() {
     }
 }
 
+/// Shadow live handles each packet some time after the recorder received it.
+/// The cutoff is still when the new book was received, as in replay: of two
+/// trades handled after it, only the one from before that is skipped.
+#[test]
+fn shadow_live_skips_the_same_missed_trades_as_replay() {
+    use monte_engine::MarketDataPacket;
+    let pair = "EXTENDED.BTCUSDCP";
+    for delay in [0, 30 * MS, 5_000 * MS] {
+        let config = explicit_latencies(0, 0, 0);
+        let mut sim =
+            MultiInstrumentOrderBookExchangeSimulator::new([(pair.into(), config)]).unwrap();
+        let handle = |sim: &mut MultiInstrumentOrderBookExchangeSimulator, update| {
+            let packet = MarketDataPacket::single(update);
+            sim.on_market_data_packet_at(&packet, packet.timestamp() + delay);
+            filled_quantities(&sim.poll())
+        };
+        for (at, quantity) in [(10 * MS, 5.), (20 * MS, 0.), (500 * MS, 5.)] {
+            handle(&mut sim, two_sided_image(pair, at, quantity));
+        }
+        sim.submit(SubmitOrderRequest {
+            timestamp: 501 * MS + delay,
+            internal_order_id: "bid".into(),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: pair.into(),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: 100.,
+            quantity: 2.,
+            post_only: true,
+            reference_price: None,
+        })
+        .unwrap();
+        let trade = |at, venue| {
+            let trade = TradeUpdate::new(at, Side::Sell, 99., 5.);
+            timed_at(MarketDataUpdate::trade_update(pair, trade), venue)
+        };
+        assert!(handle(&mut sim, trade(510 * MS, 499 * MS)).is_empty(), "{delay}");
+        let fills = handle(&mut sim, trade(535 * MS, 520 * MS));
+        assert_eq!(fills, [("bid".into(), 2.)], "{delay}");
+    }
+}
+
+/// A snapshot applied directly sets the cutoff too.
+#[test]
+fn a_direct_snapshot_reseeds_a_lost_book() {
+    let pair = "EXTENDED.BTCUSDCP";
+    let mut sim = level_simulator(pair);
+    for (at, quantity) in [(10 * MS, 5.), (20 * MS, 0.), (500 * MS, 5.)] {
+        let update = two_sided_image(pair, at, quantity);
+        sim.on_book_snapshot(update.as_book_snapshot().unwrap());
+    }
+    sim.submit_order(501 * MS, GenericOrder::new("bid", Side::Buy, 100., 2.))
+        .unwrap();
+    for (venue, filled) in [(300 * MS, vec![]), (502 * MS, vec![("bid".into(), 2.)])] {
+        let trade = TradeUpdate::new(503 * MS, Side::Sell, 99., 5.);
+        sim.on_market_data_update(&timed_at(MarketDataUpdate::trade_update(pair, trade), venue));
+        assert_eq!(filled_quantities(&sim.poll_events()), filled);
+    }
+}
+
 /// Without a loss, a trade that trails the book still fills, however late.
 #[test]
 fn a_late_trade_fills_if_the_book_was_never_lost() {

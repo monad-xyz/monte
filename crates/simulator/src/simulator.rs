@@ -982,7 +982,7 @@ impl OrderBookExchangeSimulator {
             {
                 self.apply_level_image(snapshot, origin, update.header.curve_timestamp_ns, batch);
             } else {
-                self.on_book_snapshot(snapshot);
+                self.apply_book_snapshot(snapshot);
             }
             return;
         }
@@ -1050,7 +1050,17 @@ impl OrderBookExchangeSimulator {
         }
     }
 
+    /// Apply a snapshot received at its own timestamp. One that was restamped
+    /// must go through [`Self::on_market_data_update`], whose header keeps when
+    /// it was received.
     pub fn on_book_snapshot(&mut self, snapshot: &BookSnapshot) {
+        self.apply_book_snapshot(snapshot);
+        if snapshot.instrument == self.instrument {
+            self.level_book.note_reseed(snapshot.timestamp);
+        }
+    }
+
+    fn apply_book_snapshot(&mut self, snapshot: &BookSnapshot) {
         if snapshot.instrument != self.instrument {
             return;
         }
