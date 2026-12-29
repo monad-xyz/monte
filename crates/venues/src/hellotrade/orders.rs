@@ -53,7 +53,7 @@ const TRADER_ORDER_ID_EPOCH_SECS: u64 = 1_767_225_600;
 const MAX_TRADER_ORDER_ID: u64 = (1 << 36) - 1;
 
 /// The venue's code for a cancel or replace whose order already left the book.
-pub(super) const ORDER_NOT_FOUND: i64 = 4041;
+const ORDER_NOT_FOUND: i64 = 4041;
 
 /// The venue's codes for a request over its per-second limit and over its
 /// five-minute limit on signed requests.
@@ -73,7 +73,8 @@ struct Order {
     post_only: bool,
     /// The placement has had no reply yet.
     placing: bool,
-    /// The nonce the placement was signed with, until recovery reuses it.
+    /// The nonce the placement was signed with, until recovery learns whether
+    /// the venue still accepts it.
     nonce: Option<u64>,
     cancel: CancelState,
     matches: HashMap<u64, u64>,
@@ -794,22 +795,12 @@ impl HelloTradeOrders {
     }
 
     fn cancel_message(&mut self, trader_order_id: u64, now: Timestamp) -> Result<String, String> {
-        let nonce = self.nonces.next(now / 1_000_000);
-        self.cancel_with_nonce(trader_order_id, nonce, now)
-    }
-
-    fn cancel_with_nonce(
-        &self,
-        trader_order_id: u64,
-        nonce: u64,
-        now: Timestamp,
-    ) -> Result<String, String> {
         use std::fmt::Write as _;
 
         let signature = self.signer.cancel(
             self.units.market,
             trader_order_id,
-            nonce,
+            self.nonces.next(now / 1_000_000),
             now / 1_000_000_000 + CANCEL_DEADLINE_SECS,
         )?;
         let mut out = String::with_capacity(640);

@@ -118,28 +118,33 @@ impl HelloTradeOrders {
         Ok(Some(events.into_iter().map(|e| e.event).collect()))
     }
 
-    /// A cancel of an unacknowledged placement, signed with the placement's
-    /// own nonce. HelloTrade accepts each nonce once per wallet, even for a
-    /// request it then refuses. So if this cancel gets as far as finding no
-    /// order, the placement can never be accepted. Returned once per order: a
-    /// second try could only find the nonce used, whoever used it.
-    pub(crate) fn nonce_cancel(
-        &mut self,
+    /// A `cancelAll` signed with the nonce of an unacknowledged placement.
+    /// HelloTrade accepts each nonce once per wallet, so if it accepts this,
+    /// it never accepted the placement and never can. `None` once the nonce
+    /// is [spent](Self::spend_nonce).
+    pub(crate) fn nonce_cancel_all(
+        &self,
         trader_order_id: u64,
         now: Timestamp,
     ) -> Result<Option<String>, String> {
-        let nonce = self
-            .orders
-            .get_mut(&trader_order_id)
+        self.orders
+            .get(&trader_order_id)
             .filter(|order| order.placing && !order.live.accepted())
-            .and_then(|order| order.nonce.take());
-        nonce
-            .map(|nonce| self.cancel_with_nonce(trader_order_id, nonce, now))
+            .and_then(|order| order.nonce)
+            .map(|nonce| self.cancel_all_with_nonce(nonce, now))
             .transpose()
     }
 
+    /// Stop trying a placement's nonce: another try could only find it used,
+    /// whoever used it.
+    pub(crate) fn spend_nonce(&mut self, trader_order_id: u64) {
+        if let Some(order) = self.orders.get_mut(&trader_order_id) {
+            order.nonce = None;
+        }
+    }
+
     /// Reject a placement that never reached the venue: one still in the
-    /// local outbox, or one whose nonce a cancel has used.
+    /// local outbox, or one whose nonce a cancel-all has used.
     pub(crate) fn lose(
         &mut self,
         trader_order_id: u64,

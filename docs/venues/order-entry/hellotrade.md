@@ -93,14 +93,18 @@ lags by several seconds, so a missing order proves nothing.
 
 Every signed request carries a nonce, a number HelloTrade
 [accepts only once per wallet](https://docs.hello.trade/developer-tools/nonce-and-rate-limits).
-Monte sends a cancel signed with the missing order's own nonce, once:
+Monte sends another `cancelAll`, signed with the missing order's own nonce. It
+succeeds even when there is nothing to cancel:
 
 | Reply | Meaning | What Monte does |
 | --- | --- | --- |
-| `4041` (order not found) | The cancel used the nonce, so the order can never be accepted | Rejects the order as `not_sent` and carries on |
+| `massCanceled` (success) | HelloTrade never accepted the order, and now never can | Rejects the order as `not_sent` and carries on |
 | `4002` (invalid nonce) | The order probably arrived and used the nonce | Waits for the order history |
-| Anything else, or no reply | Unknown | Waits for the order history |
+| Any other error | Unknown | Waits for the order history |
+| No reply within 2 s | Unknown | Reconnects, then waits for the order history |
+| The connection drops first | Unknown | Reconnects and tries the nonce again |
 
+Monte tries one missing order per second, which stays under the rate limit.
 If the history still does not show the order after 30 s, the strategy stops.
 
 ## Configuration
@@ -154,6 +158,7 @@ Live-gated (`#[ignore]`) tests in `crates/venues/src/hellotrade/tests.rs`:
 - `live_deployment_takes_our_signed_orders_and_cancels`
 - `live_deployment_round_trips_an_order_through_the_venue`
 - `live_deployment_rejects_a_crossing_post_only_order`
+- `live_deployment_shares_nonces_between_orders_and_cancel_all` (pins the nonce rule behind [Orders that never arrived](#orders-that-never-arrived); not yet run against a live deployment)
 - `live_deployment_reports_each_order_a_cancel_all_removes` (pins per-order `Cancelled` reports on mainnet `cancelAll`)
 
 Real orders have traded live through this adapter; treat the tests above as the record (no separate dated checklist is kept).

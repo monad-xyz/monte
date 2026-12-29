@@ -17,11 +17,11 @@
 //! A placement still queued when the connection dropped never went out, so it
 //! is rejected at once. One sent but never acknowledged may or may not have
 //! arrived, and the history lags, so not finding it there proves nothing.
-//! Recovery cancels it with the placement's own nonce, which HelloTrade
-//! accepts only once per wallet. "Order not found" means the cancel used the
-//! nonce, so the placement can never be accepted and is rejected. After any
-//! other reply, or none, only the history can resolve it, and if it never
-//! does, the worker stops.
+//! Recovery sends another cancel-all, signed with the placement's own nonce,
+//! which HelloTrade accepts only once per wallet. If it accepts the
+//! cancel-all, it never accepted the placement and never can, so the
+//! placement is rejected. If it refuses, only the history can resolve the
+//! placement, and if it never does, the worker stops.
 //!
 //! The order history has lagged the venue by up to about 6 s, which the
 //! settle window ([`RecoveryLimits::settle`]) allows for.
@@ -32,7 +32,7 @@
 //! are recorded as requested: the cancel-all already covers them.
 
 use super::{HANDSHAKE_TIMEOUT, Session, VENUE, cancel_all, open_session};
-use crate::hellotrade::orders::{CancelAction, HelloTradeOrders, ORDER_NOT_FOUND};
+use crate::hellotrade::orders::{CancelAction, HelloTradeOrders};
 #[cfg(doc)]
 use crate::live_session::RecoveryLimits;
 use crate::live_session::{
@@ -47,8 +47,9 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
-/// How long to wait for the reply to a cancel that reuses a placement's nonce.
-const NONCE_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long to wait for the reply to a cancel-all that reuses a placement's
+/// nonce.
+const NONCE_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// HelloTrade's REST API for one wallet: public reads, and the signed leverage
 /// update.
@@ -256,11 +257,25 @@ impl Session {
         Ok(recovery)
     }
     async fn read_orders(&mut self) -> Result<(), Interrupt> {
+        // One nonce a pass: a pass blocks for at most one reply, and many lost
+        // placements stay under the venue's rate limit.
+        let mut tried_nonce = false;
         for id in self.orders.open_orders() {
             let record = match self.rest.order(id).await {
                 Ok(Some(record)) => record,
                 Ok(None) => {
-                    if self.never_arrived(id).await? {
+                    if tried_nonce {
+                        continue;
+                    }
+                    let Some(cancel_all) = self
+                        .orders
+                        .nonce_cancel_all(id, now_timestamp_ns())
+                        .map_err(|error| Interrupt::Failed(ExecutionError::new(error)))?
+                    else {
+                        continue;
+                    };
+                    tried_nonce = true;
+                    if self.never_arrived(id, cancel_all).await? {
                         let rejected = self
                             .orders
                             .lose(id, now_timestamp_ns())
@@ -283,44 +298,46 @@ impl Session {
         Ok(())
     }
 
-    /// Whether a cancel used the nonce of a placement the history does not
-    /// show, which proves the placement can never be accepted.
-    async fn never_arrived(&mut self, trader_order_id: u64) -> Result<bool, Interrupt> {
-        let cancel = self
-            .orders
-            .nonce_cancel(trader_order_id, now_timestamp_ns())
-            .map_err(|error| Interrupt::Failed(ExecutionError::new(error)))?;
-        let Some(cancel) = cancel else {
-            return Ok(false);
-        };
-        send_text(&mut self.socket, cancel)
+    /// Whether HelloTrade accepts `cancel_all`, signed with the nonce of a
+    /// placement the history does not show, which proves the placement can
+    /// never be accepted. If the connection drops first, the nonce is kept to
+    /// try on the next one.
+    async fn never_arrived(
+        &mut self,
+        trader_order_id: u64,
+        cancel_all: String,
+    ) -> Result<bool, Interrupt> {
+        send_text(&mut self.socket, cancel_all)
             .await
             .map_err(Interrupt::Lost)?;
-        let reply = timeout(NONCE_CANCEL_TIMEOUT, async {
+        // Neither reply names the nonce. Nothing else is outstanding on this
+        // connection, so the first one answers this request.
+        let reply = timeout(NONCE_REPLY_TIMEOUT, async {
             loop {
                 let message = next_json(&mut self.socket, VENUE).await?;
-                if message["type"] == "error"
-                    && message["traderOrderId"].as_u64() == Some(trader_order_id)
-                {
+                if matches!(message["type"].as_str(), Some("massCanceled" | "error")) {
                     return Ok(message);
                 }
             }
         })
         .await;
         match reply {
-            Ok(Ok(error)) if error["code"].as_i64() == Some(ORDER_NOT_FOUND) => Ok(true),
+            Ok(Ok(message)) if message["type"] == "massCanceled" => Ok(true),
             Ok(Ok(error)) => {
+                self.orders.spend_nonce(trader_order_id);
                 eprintln!(
                     "HelloTrade order {trader_order_id} is not in the order history, and may have arrived: {error}"
                 );
                 Ok(false)
             }
             Ok(Err(reason)) => Err(Interrupt::Lost(reason)),
+            // A late reply would be taken for the next request's, so start
+            // over on a new connection.
             Err(_) => {
-                eprintln!(
-                    "HelloTrade order {trader_order_id} is not in the order history, and its cancel got no error reply"
-                );
-                Ok(false)
+                self.orders.spend_nonce(trader_order_id);
+                Err(Interrupt::Lost(format!(
+                    "no reply to the cancel-all for order {trader_order_id}"
+                )))
             }
         }
     }
