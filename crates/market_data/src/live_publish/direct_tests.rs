@@ -2,6 +2,7 @@ use super::super::*;
 use super::*;
 use crate::live_consume::{DirectClient, DirectRead, parse_market_data_envelope};
 use std::io::{BufRead, BufReader};
+use std::sync::mpsc;
 use std::time::Instant;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -245,6 +246,141 @@ fn stopping_the_recorder_disconnects_its_readers() {
     assert_eq!(next(&mut client).1, 1);
     let error = client.next_timeout(TIMEOUT).unwrap_err();
     assert!(error.to_string().contains("closed"), "{error:#}");
+    assert!(!path.exists() && !ring.exists());
+}
+
+/// A publisher whose rings are made only when the test says so: it sends the
+/// path of each ring asked for, and waits for whether to make it.
+fn publisher_making_rings_on_demand(
+    path: &Path,
+) -> (
+    BestEffortNatsPublisher,
+    mpsc::Receiver<PathBuf>,
+    mpsc::Sender<bool>,
+) {
+    let (asked, asks) = mpsc::channel();
+    let (go, allowed) = mpsc::channel();
+    let direct = DirectPublisher::listen_with(path, move |ring| {
+        asked.send(ring.to_owned())?;
+        match allowed.recv() {
+            Ok(false) => bail!("no room"),
+            // Also once the test has ended, so that the publisher can stop.
+            _ => RingWriter::create(ring, TEST_RING_BYTES),
+        }
+    })
+    .unwrap();
+    let publisher = BestEffortNatsPublisher {
+        inner: None,
+        direct: Some(Arc::new(direct)),
+    };
+    (publisher, asks, go)
+}
+
+fn connect_in_background(
+    path: &Path,
+    subjects: &'static [&'static str],
+) -> thread::JoinHandle<Result<DirectClient>> {
+    let path = path.to_owned();
+    thread::spawn(move || connect(&path, subjects))
+}
+
+/// While a ring is being made, which takes as long as it takes, readers
+/// asleep on other subjects are still woken and others can still subscribe.
+#[test]
+fn making_a_ring_holds_up_nobody_else() {
+    let path = socket_path("making");
+    let (publisher, asks, go) = publisher_making_rings_on_demand(&path);
+    go.send(true).unwrap();
+    let mut btc = connect(&path, &[BTC]).unwrap();
+    asks.recv_timeout(TIMEOUT).unwrap();
+
+    let eth = connect_in_background(&path, &[ETH, BTC]);
+    asks.recv_timeout(TIMEOUT).unwrap();
+    for n in 0..10 {
+        send(&publisher, "BTCUSDT", n, 0);
+        assert_eq!(next(&mut btc).1, n as u64);
+    }
+    let mut late = connect(&path, &[BTC]).unwrap();
+    send(&publisher, "BTCUSDT", 10, 0);
+    assert_eq!(next(&mut late).1, 10);
+    assert!(!eth.is_finished());
+
+    go.send(true).unwrap();
+    let mut eth = eth.join().unwrap().unwrap();
+    send(&publisher, "ETHUSDT", 0, 0);
+    send(&publisher, "BTCUSDT", 11, 0);
+    assert_eq!(next(&mut eth), (ETH.to_owned(), 0));
+    assert_eq!(next(&mut eth), (BTC.to_owned(), 11));
+}
+
+/// Readers that ask for a subject while its ring is being made share it.
+#[test]
+fn readers_waiting_for_one_subject_share_its_ring() {
+    let path = socket_path("waiting");
+    let (publisher, asks, go) = publisher_making_rings_on_demand(&path);
+    let readers = [(); 3].map(|()| connect_in_background(&path, &[BTC]));
+    asks.recv_timeout(TIMEOUT).unwrap();
+    go.send(true).unwrap();
+    let mut readers = readers.map(|reader| reader.join().unwrap().unwrap());
+    send(&publisher, "BTCUSDT", 1, 0);
+    for reader in &mut readers {
+        assert_eq!(next(reader).1, 1);
+    }
+    assert!(asks.try_recv().is_err(), "a second ring");
+}
+
+/// A reader that leaves before its rings are made leaves no ring behind, and
+/// those not started are never made.
+#[test]
+fn a_reader_that_leaves_early_leaves_no_rings() {
+    let path = socket_path("early");
+    let (publisher, asks, go) = publisher_making_rings_on_demand(&path);
+    let mut stream = UnixStream::connect(&path).unwrap();
+    write!(stream, "HELLO 1 test\nSUB {BTC}\nSUB {ETH}\n").unwrap();
+    let abandoned = asks.recv_timeout(TIMEOUT).unwrap();
+    drop(stream);
+    let sol = connect_in_background(&path, &["md.okx.solusdt.default"]);
+    go.send(true).unwrap();
+    let made = asks.recv_timeout(TIMEOUT).unwrap();
+    go.send(true).unwrap();
+    let client = sol.join().unwrap().unwrap();
+    wait_until("abandoned ring removed", || !abandoned.exists());
+    assert!(made.exists());
+    assert!(!wants(&publisher, BTC) && !wants(&publisher, ETH));
+    assert!(asks.try_recv().is_err(), "ETH was made for nobody");
+    drop(client);
+    wait_until("ring removed", || !made.exists());
+}
+
+/// A ring that cannot be made is refused to whoever waits for it, and nobody
+/// else.
+#[test]
+fn a_ring_that_cannot_be_made_is_refused() {
+    let path = socket_path("no_room");
+    let (publisher, asks, go) = publisher_making_rings_on_demand(&path);
+    go.send(true).unwrap();
+    let mut btc = connect(&path, &[BTC]).unwrap();
+    asks.recv_timeout(TIMEOUT).unwrap();
+    go.send(false).unwrap();
+    let error = connect(&path, &[BTC, ETH]).err().unwrap();
+    assert!(error.to_string().contains("no room"), "{error:#}");
+    send(&publisher, "BTCUSDT", 1, 0);
+    assert_eq!(next(&mut btc).1, 1);
+    go.send(true).unwrap();
+    assert!(connect(&path, &[ETH]).is_ok());
+}
+
+/// A recorder can stop while a ring is being made, and leaves no files.
+#[test]
+fn stopping_while_a_ring_is_made_leaves_no_files() {
+    let path = socket_path("stop_making");
+    let (publisher, asks, go) = publisher_making_rings_on_demand(&path);
+    let reader = connect_in_background(&path, &[BTC]);
+    let ring = asks.recv_timeout(TIMEOUT).unwrap();
+    let stopping = thread::spawn(move || drop(publisher));
+    assert!(reader.join().unwrap().is_err());
+    go.send(true).unwrap();
+    stopping.join().unwrap();
     assert!(!path.exists() && !ring.exists());
 }
 

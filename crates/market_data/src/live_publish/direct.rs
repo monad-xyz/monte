@@ -5,7 +5,8 @@
 //! Each subject someone subscribes to has a [`RingWriter`]. The publishing
 //! thread writes an envelope there once, however many read it, and at most
 //! wakes the server thread, so its cost does not grow with the readers. The
-//! server thread wakes the readers, one byte each on their connections.
+//! server thread wakes the readers, one byte each on their connections. It
+//! leaves making and freeing rings, which is slow, to a [`RingMaker`].
 //!
 //! A reader connects to a Unix socket and sends lines:
 //!
@@ -23,7 +24,7 @@ use super::{EnvelopeBody, now_unix_nanos};
 use crate::live_ring::RingWriter;
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     io::{ErrorKind, Read, Write},
     net::Shutdown,
     os::fd::{AsRawFd, RawFd},
@@ -109,18 +110,27 @@ impl DirectPublisher {
     }
 
     pub(super) fn listen(path: &Path, ring_bytes: u64) -> Result<Self> {
+        Self::listen_with(path, move |ring| RingWriter::create(ring, ring_bytes))
+    }
+
+    /// [`Self::listen`], with `make_ring` making the ring at each path.
+    fn listen_with(
+        path: &Path,
+        make_ring: impl Fn(&Path) -> Result<RingWriter> + Send + 'static,
+    ) -> Result<Self> {
         let socket = SocketFile::bind(path)?;
         let (wake, woken) = UnixStream::pair().context("failed to create the wake socket")?;
         wake.set_nonblocking(true)?;
         woken.set_nonblocking(true)?;
         let shared = Arc::new(Shared::default());
         let server = Server {
-            socket,
+            readers: Vec::new(),
+            maker: RingMaker::spawn(make_ring, wake.try_clone()?)?,
+            making: None,
+            next_ring: 0,
             woken,
             shared: shared.clone(),
-            readers: Vec::new(),
-            ring_bytes,
-            next_ring: 0,
+            socket,
         };
         let server = thread::Builder::new()
             .name("live-direct".to_owned())
@@ -268,13 +278,18 @@ impl Drop for SocketFile {
 }
 
 /// The server thread: it accepts readers, gives them rings, and wakes them.
+/// Fields drop in order: the socket goes last, once the rings are gone, so
+/// that nobody replaces it before.
 struct Server {
-    socket: SocketFile,
+    readers: Vec<Reader>,
+    maker: RingMaker,
+    /// The subject whose ring is being made. One at a time, so that a reader
+    /// that leaves takes the requests not started with it.
+    making: Option<String>,
+    next_ring: u64,
     woken: UnixStream,
     shared: Arc<Shared>,
-    readers: Vec<Reader>,
-    ring_bytes: u64,
-    next_ring: u64,
+    socket: SocketFile,
 }
 
 struct Reader {
@@ -283,6 +298,9 @@ struct Reader {
     stream: UnixStream,
     /// The start of a line still arriving.
     partial: Vec<u8>,
+    /// Subjects it asked for and has no answer to yet, in the order asked,
+    /// which is the order they are answered in.
+    pending: VecDeque<String>,
     subscriptions: Vec<Subscription>,
     /// The connection is over, and this is about to be removed.
     ended: bool,
@@ -309,20 +327,19 @@ impl Server {
             if ready[0] != 0 && !self.wake_readers() {
                 break;
             }
-            let mut ended = false;
+            // Ended readers are removed below, so the indices hold until then.
             for (index, _) in ready[2..].iter().enumerate().filter(|(_, r)| **r != 0) {
                 if let Err(reason) = self.serve(index) {
-                    let reader = &mut self.readers[index];
-                    eprintln!("direct reader {:?} {reason}", reader.name);
-                    // Removed below, so the indices hold until then.
-                    reader.ended = true;
-                    ended = true;
+                    self.readers[index].end(&reason);
                 }
             }
-            if ended {
+            self.take_made_ring();
+            self.answer_readers();
+            if self.readers.iter().any(|reader| reader.ended) {
                 self.readers.retain(|reader| !reader.ended);
                 self.drop_unread_rings();
             }
+            self.make_next_ring();
             if ready[1] != 0 {
                 self.accept();
             }
@@ -395,6 +412,7 @@ impl Server {
                 name: String::new(),
                 stream,
                 partial: Vec::new(),
+                pending: VecDeque::new(),
                 subscriptions: Vec::new(),
                 ended: false,
             }),
@@ -433,8 +451,7 @@ impl Server {
         }
         let reader = &mut self.readers[index];
         if let Err(reason) = handled {
-            let _ = (&reader.stream).write_all(format!("ERR {reason}\n").as_bytes());
-            return Err(format!("refused: {reason}"));
+            return Err(reader.refuse(&reason));
         }
         reader.partial = rest.to_vec();
         Ok(())
@@ -465,71 +482,147 @@ impl Server {
         if subject.split('.').any(|token| matches!(token, "*" | ">")) {
             return Err(format!("wildcard {subject}: name each subject"));
         }
-        let reader = &self.readers[index];
-        if reader.subscriptions.iter().any(|s| s.subject == subject) {
+        let reader = &mut self.readers[index];
+        if reader.subscriptions.iter().any(|s| s.subject == subject)
+            || reader.pending.iter().any(|pending| pending == subject)
+        {
             return Err(format!("{subject} subscribed twice"));
         }
-        let existing = self.shared.lock().rings.get(subject).cloned();
-        let ring = match existing {
-            Some(ring) => ring,
-            None => {
-                // Made without the lock, which a publisher would wait for.
-                let path = self.socket.ring_path(self.next_ring);
-                self.next_ring += 1;
-                let ring = RingWriter::create(&path, self.ring_bytes)
-                    .map(Arc::new)
-                    .map_err(|error| format!("{subject}: {error:#}"))?;
+        reader.pending.push_back(subject.to_owned());
+        Ok(())
+    }
+
+    /// Start writing the ring that was being made, if it is done and someone
+    /// still wants it.
+    fn take_made_ring(&mut self) {
+        let Some(made) = self.maker.made() else {
+            return;
+        };
+        let Some(subject) = self.making.take() else {
+            return;
+        };
+        let mut waiting = self
+            .readers
+            .iter_mut()
+            .filter(|reader| !reader.ended && reader.pending.contains(&subject))
+            .peekable();
+        match made {
+            Ok(ring) if waiting.peek().is_none() => self.maker.free(vec![Arc::new(ring)]),
+            Ok(ring) => {
                 let mut subjects = self.shared.lock();
-                subjects.rings.insert(subject.to_owned(), ring.clone());
+                subjects.rings.insert(subject, Arc::new(ring));
                 self.shared
                     .count
                     .store(subjects.rings.len(), Ordering::Release);
-                ring
             }
+            Err(error) => {
+                for reader in waiting {
+                    let reason = reader.refuse(&format!("{subject}: {error:#}"));
+                    reader.end(&reason);
+                }
+            }
+        }
+    }
+
+    /// Answer each reader's requests, up to the first whose ring is not made.
+    fn answer_readers(&mut self) {
+        for reader in self.readers.iter_mut().filter(|reader| !reader.ended) {
+            while let Some(subject) = reader.pending.front() {
+                let Some(ring) = self.shared.lock().rings.get(subject).cloned() else {
+                    break;
+                };
+                if let Err(reason) = reader.answer(ring) {
+                    reader.end(&reason);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Have the next ring a reader waits for made, unless one already is.
+    /// Call it after [`Self::answer_readers`], which leaves at the front of
+    /// `pending` only subjects without a ring.
+    fn make_next_ring(&mut self) {
+        if self.making.is_some() {
+            return;
+        }
+        self.making = self
+            .readers
+            .iter()
+            .find_map(|reader| reader.pending.front().cloned());
+        if self.making.is_some() {
+            self.maker.make(self.socket.ring_path(self.next_ring));
+            self.next_ring += 1;
+        }
+    }
+
+    /// Stop writing the subjects whose last reader has gone.
+    fn drop_unread_rings(&mut self) {
+        // Found without the lock, which a publisher would wait for.
+        let read: HashSet<&str> = self
+            .readers
+            .iter()
+            .flat_map(|reader| {
+                let subscribed = reader.subscriptions.iter().map(|s| s.subject.as_str());
+                subscribed.chain(reader.pending.iter().map(String::as_str))
+            })
+            .collect();
+        let mut subjects = self.shared.lock();
+        let unread: Vec<_> = subjects
+            .rings
+            .extract_if(|subject, _| !read.contains(subject.as_str()))
+            .map(|(_, ring)| ring)
+            .collect();
+        self.shared
+            .count
+            .store(subjects.rings.len(), Ordering::Release);
+        drop(subjects);
+        if !unread.is_empty() {
+            self.maker.free(unread);
+        }
+    }
+}
+
+impl Reader {
+    /// Give it `ring` for the subject it has waited longest for.
+    fn answer(&mut self, ring: Arc<RingWriter>) -> Result<(), String> {
+        let Some(subject) = self.pending.pop_front() else {
+            return Ok(());
         };
         let answer = format!("RING {subject} {}\n", ring.path().display());
-        let reader = &mut self.readers[index];
         // A reader has room for these: it reads them before anything else.
-        (&reader.stream)
+        (&self.stream)
             .write_all(answer.as_bytes())
-            .map_err(|error| format!("{subject}: {error}"))?;
-        eprintln!("direct reader {:?} reads {subject}", reader.name);
+            .map_err(|error| format!("lost: {subject}: {error}"))?;
+        eprintln!("direct reader {:?} reads {subject}", self.name);
         // From the start, so its first wake covers what is already there.
-        reader.subscriptions.push(Subscription {
-            subject: subject.to_owned(),
+        self.subscriptions.push(Subscription {
+            subject,
             ring,
             woken_at: 0,
         });
         Ok(())
     }
 
-    /// Stop writing the subjects whose last reader has gone.
-    fn drop_unread_rings(&mut self) {
-        let mut unread = Vec::new();
-        let mut subjects = self.shared.lock();
-        subjects.rings.retain(|subject, ring| {
-            let read = self
-                .readers
-                .iter()
-                .flat_map(|reader| &reader.subscriptions)
-                .any(|subscription| subscription.subject == *subject);
-            if !read {
-                unread.push(ring.clone());
-            }
-            read
-        });
-        self.shared
-            .count
-            .store(subjects.rings.len(), Ordering::Release);
-        drop(subjects);
-        // Unmapping and removing the files waits until the lock is free.
-        drop(unread);
+    /// Tell it why its connection is about to end. Returns that for the log.
+    fn refuse(&self, reason: &str) -> String {
+        let _ = (&self.stream).write_all(format!("ERR {reason}\n").as_bytes());
+        format!("refused: {reason}")
+    }
+
+    /// Mark the connection over, for the server to remove.
+    fn end(&mut self, reason: &str) {
+        eprintln!("direct reader {:?} {reason}", self.name);
+        self.ended = true;
     }
 }
 
 fn is_transient(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
 }
+
+mod ring_maker;
+use ring_maker::RingMaker;
 
 #[cfg(test)]
 #[path = "direct_tests.rs"]

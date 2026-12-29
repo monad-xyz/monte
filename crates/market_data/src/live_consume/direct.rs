@@ -111,16 +111,23 @@ impl DirectClient {
     /// published it, if there is one. Makes no system call.
     pub fn try_next(&mut self) -> Option<DirectRead> {
         let mut oldest: Option<(u64, usize)> = None;
-        for (index, subscription) in self.subscriptions.iter_mut().enumerate() {
-            match subscription.ring.peek() {
-                RingRead::Empty => {}
-                RingRead::Lapped => return Some(subscription.lapped()),
-                RingRead::Frame(stamp) => {
-                    if oldest.is_none_or(|(oldest, _)| stamp < oldest) {
-                        oldest = Some((stamp, index));
+        // A ring may be written just after it was found empty, and a later one
+        // after that but before its turn. The recorder publishes in the order
+        // of its stamps, so whatever is older than a message already seen is
+        // there for a second look.
+        for _ in 0..2 {
+            for (index, subscription) in self.subscriptions.iter_mut().enumerate() {
+                match subscription.ring.peek() {
+                    RingRead::Empty => {}
+                    RingRead::Lapped => return Some(subscription.lapped()),
+                    RingRead::Frame(stamp) => {
+                        if oldest.is_none_or(|(oldest, _)| stamp < oldest) {
+                            oldest = Some((stamp, index));
+                        }
                     }
                 }
             }
+            oldest?;
         }
         let (_, index) = oldest?;
         let subscription = &mut self.subscriptions[index];
