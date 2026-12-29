@@ -32,7 +32,7 @@ use crate::recorder_common::{
     timestamp_ms_to_ns,
 };
 use crate::recorder_websocket::{
-    DEFAULT_SILENCE_LIMIT, Handled, ReadyFrames, ReceiveClock, RecorderWebSocket,
+    DEFAULT_SILENCE_LIMIT, Handled, RateLimited, ReadyFrames, ReceiveClock, RecorderWebSocket,
     Session, bail_lost, connect_websocket, reconnect_after, record_connections_with,
     skip_interval,
 };
@@ -48,7 +48,7 @@ use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
 use tokio::time::{Duration, Instant, interval, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{
-    Message,
+    Error as WsError, Message,
     client::IntoClientRequest,
     http::{HeaderName, HeaderValue},
 };
@@ -237,6 +237,13 @@ async fn open_stream(url: &str) -> Result<(i64, RecorderWebSocket, ReceiveClock)
         );
         let connect_time_ms = now_timestamp_ns()? / 1_000_000;
         match timeout(CONNECT_LIMIT, connect_websocket(req)).await {
+            // Wait out the rate-limit window here: a restart would forget
+            // `last_trade_id`, and with it the trades to recover.
+            Ok(Err(WsError::Http(response))) if response.status().as_u16() == 429 => {
+                return Err(anyhow::Error::new(RateLimited(format!(
+                    "Extended refused {url}: too many requests (HTTP 429)"
+                ))));
+            }
             Ok(opened) => {
                 let (ws, clock) = opened.with_context(|| format!("connect Extended WS {url}"))?;
                 return Ok((connect_time_ms, ws, clock));
@@ -1505,6 +1512,26 @@ mod tests {
             }
         });
         url
+    }
+
+    #[test]
+    fn a_handshake_refused_with_429_is_rate_limited() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for (status, limited) in [("429 Too Many Requests", true), ("503 Unavailable", false)] {
+            let error = runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("ws://{}", listener.local_addr().unwrap());
+                tokio::spawn(async move {
+                    let mut stream = listener.accept().await.unwrap().0;
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let refusal = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                    stream.write_all(refusal.as_bytes()).await.unwrap();
+                });
+                open_stream(&url).await.err().expect("refused")
+            });
+            assert_eq!(error.is::<RateLimited>(), limited, "{error:#}");
+        }
     }
 
     /// Other markets take longer to connect here than a reconnect may.
