@@ -38,6 +38,7 @@ venues! {
         "based" => md::based::run_from_env,
         "binance" => md::binance::run_from_env,
         "bitget" => md::bitget::run_from_env,
+        "bulk" => md::bulk::run_from_env,
         "bullet" => md::bullet::run_from_env,
         "bybit" => md::bybit::run_from_env,
         "cdc" => md::cdc::run_from_env,
