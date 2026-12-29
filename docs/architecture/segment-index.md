@@ -94,6 +94,8 @@ every market it records, kept in its own trees:
   updates the rows a batch at a time. It stops a copy still running after 10
   minutes, or longer for a file over 60 MB. The run then fails once the rest of
   the batch is recorded, and the next run uploads that file again.
+- The upload and manifest export services turn off HTTP/2 in rclone, because
+  rclone 1.60.1, which Ubuntu ships, can retry an HTTP/2 upload forever.
 - A spool event whose segment file is missing moves to the spool's `retry/`
   directory with an error report under `retry/errors/`, and is retried on
   each ingest run.

@@ -135,6 +135,9 @@ class DeploymentServicesTests(unittest.TestCase):
             )
             self.assertIn("scripts/market_data/catalog.py build", upload_script)
             self.assertNotIn("ingest-spool", upload_script)
+            before, _, after = upload_script.partition("export RCLONE_DISABLE_HTTP2=true\n")
+            self.assertNotIn("rclone", before)
+            self.assertIn("--rclone-bin", after)
             upload_db_branch = upload_script.split("\nelse\n", 1)[0]
             self.assertIn("scripts/market_data/sync.py upload-db", upload_db_branch)
             self.assertIn('--market-data-root "$MARKET_DATA_ROOT"', upload_db_branch)
@@ -177,6 +180,7 @@ class DeploymentServicesTests(unittest.TestCase):
             )
             self.assertIn("scripts/market_data/metadata_db.py export-manifests", manifest_script)
             self.assertIn("scripts/market_data/sync.py upload-manifests", manifest_script)
+            self.assertIn("export RCLONE_DISABLE_HTTP2=true\n", manifest_script)
             self.assertIn("DAYS=(--updated-days 7)", manifest_script)
             self.assertIn('DAYS=(--date "$MONTE_MANIFEST_DATE")', manifest_script)
             self.assertEqual(manifest_script.count("--colo fal"), 2)
