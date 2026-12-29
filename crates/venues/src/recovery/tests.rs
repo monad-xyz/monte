@@ -208,12 +208,20 @@ fn lighter_split_keys_cancel_uncertain_iocs_but_not_unsent_or_accepted_ones() {
         [Action::CoverCancel("a".into())]
     );
     assert_eq!(m.pending_sweep(), None);
-    let targets = BTreeMap::from([(0, vec!["a".into()]), (1, vec!["ioc".into(), "other".into()])]);
+    let targets = BTreeMap::from([(0, vec!["a".into()]), (1, vec!["other".into()])]);
     assert_eq!(
         reply(&mut m, 1, Reply::Connected),
         [Action::CancelByKey(targets.clone()), Action::Request(2, Step::Read)]
     );
+    // A refused IOC cancel must not hold up the first read, even a slow one.
     assert_eq!(m.pending_sweep(), Some(Action::CancelByKey(targets)));
+    let mut read = snapshot(0, vec![]);
+    read.history_complete = false;
+    let targets = BTreeMap::from([(0, vec!["a".into()]), (1, vec!["ioc".into(), "other".into()])]);
+    assert_eq!(
+        reply(&mut m, 2, Reply::Snapshot(read)),
+        [Action::CancelByKey(targets), Action::Request(3, Step::Read)]
+    );
     let mut read = snapshot(
         10,
         vec![
@@ -223,7 +231,7 @@ fn lighter_split_keys_cancel_uncertain_iocs_but_not_unsent_or_accepted_ones() {
         ],
     );
     read.fills.push(fill("ioc", "t", 10));
-    let actions = reply(&mut m, 2, Reply::Snapshot(read));
+    let actions = reply(&mut m, 3, Reply::Snapshot(read));
     assert!(actions.contains(&Action::Cancel("a".into(), CancelOutcome::Accepted)));
     assert!(actions.contains(&Action::Rejected("other".into())));
     assert_eq!(m.pending_sweep(), None);

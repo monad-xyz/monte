@@ -289,6 +289,7 @@ fn run_interruption(policy: Policy, target: Step, fault: Fault) {
     let mut armed = false;
     let mut verified = false;
     let mut swept = false;
+    let mut reconnected = false;
     for now in 1..32 {
         let next = actions.pop().expect("missing recovery decision");
         for action in actions.drain(..) {
@@ -321,8 +322,9 @@ fn run_interruption(policy: Policy, target: Step, fault: Fault) {
                 Action::CancelByKey(targets) => {
                     assert_eq!(policy, Policy::SweepByKey);
                     let mut expected = BTreeMap::from([(0, vec!["buy".into()])]);
-                    // An IOC needs a cancel only until the venue accepts it.
-                    if !accepted.contains(&"sell".into()) {
+                    // An IOC needs a cancel only until the venue accepts it,
+                    // and never before the read that follows a reconnect.
+                    if !reconnected && !accepted.contains(&"sell".into()) {
                         expected.insert(1, vec!["sell".into()]);
                     }
                     assert_eq!(targets, expected);
@@ -355,6 +357,7 @@ fn run_interruption(policy: Policy, target: Step, fault: Fault) {
         };
         if !injected && step == target {
             injected = true;
+            reconnected = false;
             verified = false;
             checked = false;
             armed = false;
@@ -417,6 +420,7 @@ fn run_interruption(policy: Policy, target: Step, fault: Fault) {
             }
             Step::Connect => Reply::Connected,
         };
+        reconnected = step == Step::Connect;
         actions = m.apply(now, Input::Reply(token, reply));
     }
     panic!("complete evidence did not converge: {policy:?} {target:?} {fault:?}");

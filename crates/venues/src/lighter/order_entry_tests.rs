@@ -3535,6 +3535,46 @@ fn lost_split_key_ioc_is_resolved_by_a_cancel_on_the_taker_key() {
     assert!(venue.check_health().is_ok());
 }
 
+/// A filled IOC needs no cancel, so refused cancels must not keep recovery
+/// from reading the history that settles it.
+#[test]
+fn filled_split_key_ioc_is_settled_from_history_while_sends_fail() {
+    for failure in ["throttle", "gateway_timeout"] {
+        let socket = MockSocket::start();
+        let api = MockApi::start();
+        let mut venue = spawn(split_live_config(&socket, &api), Duration::from_secs(3)).unwrap();
+        socket.expect_subscription("account_tx");
+        venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
+        let place = socket.expect_send().txs();
+        let index = place[0].1["ClientOrderIndex"].as_i64().unwrap();
+        let now_ms = now_timestamp_ns() / 1_000_000;
+        api.reply(
+            "accountInactiveOrders",
+            json!({"code":200, "orders":[order_json(index, 700, "filled", "2500.0", "2500.0")]}),
+        );
+        api.reply(
+            "trades",
+            json!({"code":200, "trades":[
+                trade_json_at(1, index, 700, Side::Buy, "2500.0", false, now_ms)
+            ]}),
+        );
+        api.reply("account", account_reply("2500.0"));
+        api.reply("sendTx", json!(failure));
+        socket.close();
+        let events = wait_for_events(&mut venue, |events| events.len() >= 2);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [OrderEvent::Accepted { .. }, OrderEvent::Filled { quantity, .. }]
+                    if *quantity == 2500.0
+            ),
+            "{failure}: {events:?}"
+        );
+        socket.wait_for_live_heartbeat();
+        assert!(venue.check_health().is_ok(), "{failure}");
+    }
+}
+
 #[test]
 fn split_keys_renew_only_the_authenticated_socket() {
     let socket = MockSocket::start();
@@ -3656,6 +3696,15 @@ fn split_keys_recovery_targets_only_old_orders_on_each_key() {
     o.lose_connection(NOW);
     let mut recovery = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
     let actions = recovery.episode.reply(Reply::Connected).unwrap();
+    let [Action::CancelByKey(targets)] = actions.as_slice() else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(recovery.targets(&targets[&0]), [index(2)]);
+    assert_eq!(recovery.targets(&targets[&1]), [index(1)]);
+    // The first read does not settle the IOC, so the next sweep includes it.
+    let (_, actions) = recovery
+        .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+        .unwrap();
     let [Action::CancelByKey(targets)] = actions.as_slice() else {
         panic!("{actions:?}")
     };
