@@ -366,15 +366,18 @@ impl Session {
                 break Some(error);
             }
             let deadline = Instant::now() + self.recovery_limit;
+            // Outlives a recovery cut short, whose funding still counts.
+            let mut streamed = Streamed::default();
             let result = tokio::select! {
                 biased;
                 error = switch.keep() => Err(Interrupt::Failed(error)),
                 // Kept off the worker's stack.
-                result = timeout_at(deadline, Box::pin(self.recover(deadline))) => {
+                result = timeout_at(deadline, Box::pin(self.recover(deadline, &mut streamed))) => {
                     result.unwrap_or_else(|_| Err(Interrupt::Lost("timed out".into())))
                 }
             };
-            match result {
+            let funding = self.funding(streamed.funding).map_err(Interrupt::Failed);
+            match result.and(funding) {
                 Ok(()) => {}
                 Err(Interrupt::Shutdown) => break None,
                 Err(Interrupt::Failed(error)) => break Some(error),
@@ -706,10 +709,14 @@ impl Session {
 
     /// Reconnect and settle every order from the account's own records. Both
     /// a resting order and an unanswered placement are kept, never resent.
-    async fn recover(&mut self, deadline: Instant) -> Result<(), Interrupt> {
+    /// The caller reports the funding left in `streamed`, however this ends.
+    async fn recover(
+        &mut self,
+        deadline: Instant,
+        streamed: &mut Streamed,
+    ) -> Result<(), Interrupt> {
         let since = self.history_start();
         let mut recovery = Recovery::start(&self.orders, deadline).map_err(Interrupt::Failed)?;
-        let mut streamed = Streamed::default();
         let Self { rest, orders, commands, output, market_id, .. } = self;
         let market_id = *market_id;
         while let Some(step) = recovery.driver.step {
@@ -753,7 +760,7 @@ impl Session {
                         Some(read) => {
                             let read = read.map_err(Interrupt::Failed)?;
                             recovery
-                                .reconcile(read, &mut streamed, orders, output)
+                                .reconcile(read, streamed, orders, output)
                                 .map_err(Interrupt::Failed)?;
                             true
                         }
@@ -827,7 +834,7 @@ impl Session {
         }
         self.connection.last_heard = Instant::now();
         self.connection.last_heard_us = wall_us();
-        self.funding(streamed.funding).map_err(Interrupt::Failed)
+        Ok(())
     }
 
     /// Give placements still without an outcome a moment to get one, so they

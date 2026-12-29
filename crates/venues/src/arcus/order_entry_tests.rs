@@ -825,6 +825,34 @@ fn an_order_that_arrives_after_the_last_cancels_is_not_left_open() {
     }
 }
 
+/// Funding paid while recovering counts even if recovery never finishes.
+#[test]
+fn funding_during_a_recovery_cut_short_is_reported() {
+    for shutdown in [true, false] {
+        let limit = if shutdown { 20_000 } else { 1_500 };
+        let (server, mut worker, _) = connect_to(Venue::default(), Duration::from_millis(limit));
+        let reads = |venue: &Venue| {
+            venue.reads.iter().filter(|(path, _)| path == "/v1/positions").count()
+        };
+        {
+            let mut venue = server.venue();
+            // Never agrees with the fills, so recovery keeps reading.
+            venue.position = 5;
+            venue.drop_connection();
+        }
+        let before = reads(&server.venue());
+        server.wait("a recovery read", |venue| reads(venue) > before);
+        server.venue().pay_funding("0.01", now_us());
+        let after = reads(&server.venue());
+        server.wait("another", |venue| reads(venue) > after + 1);
+        if !shutdown {
+            fatal(&mut worker);
+        }
+        assert_eq!(worker.verify_shutdown().is_ok(), shutdown);
+        assert_eq!(worker.poll_funding().len(), 1, "shutdown: {shutdown}");
+    }
+}
+
 /// An order whose end or fills cannot be confirmed is a failed shutdown.
 #[test]
 fn an_unconfirmed_ending_is_a_failed_shutdown_and_keeps_the_switch() {
