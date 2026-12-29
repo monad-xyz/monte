@@ -1,7 +1,7 @@
 //! Reading the live stream from a recorder on the same host, through shared
 //! memory instead of NATS. The recorder's side, and the protocol, are in
 //! `live_publish/direct.rs`.
-use super::{NatsMessage, validate_nats_publish_subject};
+use super::{NatsMessage, validate_nats_publish_subject, wait_readable};
 use crate::live_publish::DIRECT_PROTOCOL_VERSION;
 use crate::live_ring::{RingRead, RingReader};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -152,6 +152,13 @@ impl DirectClient {
         }
     }
 
+    /// Whether [`Self::try_next`] has something to return.
+    pub fn has_pending(&mut self) -> bool {
+        self.subscriptions
+            .iter_mut()
+            .any(|subscription| !matches!(subscription.ring.peek(), RingRead::Empty))
+    }
+
     /// Take the wakes the recorder has sent, without blocking. An error means
     /// the recorder is gone and [`Self::try_next`] has nothing left.
     pub fn clear_wakes(&mut self) -> Result<()> {
@@ -189,19 +196,7 @@ impl DirectClient {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let mut fd = libc::pollfd {
-                fd: self.stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let millis = remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
-            // SAFETY: `fd` is one live pollfd for the call.
-            if unsafe { libc::poll(&raw mut fd, 1, millis) } < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != ErrorKind::Interrupted {
-                    return Err(error).context("failed to wait on the direct connection");
-                }
-            }
+            wait_readable(&[self.stream.as_raw_fd()], remaining)?;
         }
     }
 }

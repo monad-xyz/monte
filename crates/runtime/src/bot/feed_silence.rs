@@ -178,6 +178,8 @@ impl FeedSilence {
 #[derive(Debug, Default)]
 pub(super) struct FeedSequences {
     inner: live_feed_health::FeedSequences,
+    /// Feeds started over by [`Self::restart`] that have had no message since.
+    restarted: BTreeSet<InstrumentId>,
     /// Set when a hold is released or a dropped recorder snapshot makes a feed
     /// fresh again, until the loop runs the strategy cycle that prices against
     /// the feed again.
@@ -200,7 +202,22 @@ impl FeedSequences {
             envelope.as_feed_health_ref(),
             now_ns,
             FEED_GAP_HOLD_NS,
-        )?;
+        );
+        if !self.restarted.is_empty() && self.restarted.remove(&envelope.instrument) {
+            // With its sequence history gone, `observe` starts one here and
+            // reports nothing. The empty book now holds the feed instead.
+            market_data.set_feed_gapped(&envelope.instrument, false);
+            self.release_cycle_due = true;
+            return Some(FeedHold {
+                message: format!(
+                    "feed {} receiving again; it is valid once it has a new book",
+                    envelope.instrument
+                ),
+                holds: false,
+                trigger: ActionTriggerType::FeedGap,
+            });
+        }
+        let event = event?;
         Some(match event {
             SequenceEvent::SessionChanged {
                 instrument,
@@ -273,6 +290,12 @@ impl FeedSequences {
 
     pub(super) fn clear_hold(&mut self, instrument: &InstrumentId) {
         self.inner.clear_hold(instrument);
+    }
+
+    /// Forget `instrument`'s sequence, keeping it held until its next message.
+    pub(super) fn restart(&mut self, instrument: &InstrumentId) {
+        self.inner.reset_instrument(instrument);
+        self.restarted.insert(instrument.clone());
     }
 
     pub(super) fn reset_instrument(&mut self, instrument: &InstrumentId) {

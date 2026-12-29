@@ -280,8 +280,9 @@ for systemd slice setup and core selection).
 
 ## Direct Socket
 
-Off by default, and **no strategy can read it yet**: `monte_bot` still reads
-the live stream only from NATS.
+Off by default. It takes a setting on the recorder, below, and one on each
+strategy that should read it:
+[Reading a Recorder Directly](../live-strategies.md#reading-a-recorder-directly).
 
 A recorder's messages normally reach a strategy through the NATS server, a
 separate process that adds a hop and copies each message to every subscriber.
@@ -318,7 +319,8 @@ instead.
 - **A slow reader** never holds up recording, NATS, or other readers. Once it is
   a whole buffer (16 MiB by default) behind on a subject, it is told that it lost messages and continues
   from the newest.
-- **A recorder restart** disconnects its readers, which have to connect again.
+- **A recorder restart** disconnects its readers. A strategy cancels its open
+  orders, reconnects by itself, and quotes again once it has a new book.
 - **Upgrades:** the recorder and its readers must come from builds with the
   same protocol version. A mismatch is refused when the reader connects.
 - **Verification:** the recorder logs `serving direct market data at <path>` at
