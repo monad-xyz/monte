@@ -279,6 +279,92 @@ fn stopping_the_recorder_disconnects_its_readers() {
     assert!(!path.exists() && !ring.exists());
 }
 
+/// A reader hears that the recorder is gone only once it has read what the
+/// recorder published, however many wakes were waiting: 256 fill the buffer
+/// they are read into, and none are left if `connect` read ahead.
+#[test]
+fn a_recorder_that_stops_loses_no_messages() {
+    for wakes in [0, 1, 256] {
+        let path = socket_path("last_words");
+        let listener = UnixListener::bind(&path).unwrap();
+        let ring_path = path.with_extension("ring");
+        let _ = std::fs::remove_file(&ring_path);
+        let ring = RingWriter::create(&ring_path, 1024).unwrap();
+        let client = connect_in_background(&path, &[BTC]);
+        let (mut stream, _) = listener.accept().unwrap();
+        writeln!(stream, "RING {BTC} {}", ring_path.display()).unwrap();
+        let mut client = client.join().unwrap().unwrap();
+
+        assert!(ring.write(1, b"last"));
+        stream.write_all(&vec![b'\n'; wakes]).unwrap();
+        drop(stream);
+        client.clear_wakes().unwrap();
+        let Some(DirectRead::Message(message)) = client.try_next() else {
+            panic!("lost the message behind {wakes} wakes");
+        };
+        assert_eq!(message.payload, b"last");
+        assert_eq!(client.try_next(), None);
+        assert!(client.clear_wakes().is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// Failing to accept a reader, which leaves its connection waiting, neither
+/// stops the server thread nor keeps it busy, and is tried again later.
+#[test]
+fn a_reader_that_cannot_be_accepted_holds_up_nobody() {
+    let path = socket_path("accept");
+    let (mut wake, woken) = UnixStream::pair().unwrap();
+    let mut server = Server {
+        readers: Vec::new(),
+        accept_after: None,
+        maker: RingMaker::spawn(|_| bail!("unused"), wake.try_clone().unwrap()).unwrap(),
+        making: None,
+        next_ring: 0,
+        woken,
+        shared: Arc::default(),
+        socket: SocketFile::bind(&path).unwrap(),
+    };
+    let _waiting = UnixStream::connect(&path).unwrap();
+    assert_ne!(server.wait().unwrap()[1], 0);
+
+    let started = Instant::now();
+    server.add_reader(Err(std::io::Error::from_raw_os_error(libc::EMFILE)));
+    let retry = server.accept_after.unwrap();
+    assert!(retry >= started + ACCEPT_RETRY_DELAY);
+    // Far enough off that a slow machine does not reach it.
+    server.accept_after = Some(started + Duration::from_secs(60));
+    wake.write_all(&[0]).unwrap();
+    let ready = server.wait().unwrap();
+    assert!(ready[0] != 0 && ready[1] == 0, "{ready:?}");
+    assert!(server.wake_readers());
+
+    // With nothing else to do, it sleeps out the pause and then looks again.
+    server.accept_after = Some(Instant::now() + Duration::from_millis(200));
+    assert_eq!(server.wait().unwrap(), [0, 0]);
+    assert_ne!(server.wait().unwrap()[1], 0);
+    server.accept();
+    assert_eq!(server.readers.len(), 1);
+}
+
+/// A recorder given a relative path tells readers, who may run in another
+/// directory, the whole path of each ring.
+#[test]
+fn a_relative_socket_path_serves_readers_elsewhere() {
+    let path = socket_path("relative");
+    let up = std::env::current_dir().unwrap().components().count() - 1;
+    let relative = Path::new(&"../".repeat(up)).join(path.strip_prefix("/").unwrap());
+    let _publisher = publisher(&relative);
+    let mut stream = UnixStream::connect(&path).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(stream, "HELLO 1 test\nSUB {BTC}\n").unwrap();
+    let mut answer = String::new();
+    BufReader::new(&stream).read_line(&mut answer).unwrap();
+    let ring = answer.trim_end().strip_prefix(&format!("RING {BTC} "));
+    let ring = Path::new(ring.unwrap());
+    assert!(ring.is_absolute() && ring.exists(), "{answer}");
+}
+
 /// A publisher whose rings are made only when the test says so: it sends the
 /// path of each ring asked for, and waits for whether to make it.
 fn publisher_making_rings_on_demand(

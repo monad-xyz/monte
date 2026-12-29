@@ -266,6 +266,11 @@ impl RingReader {
         Ok(Self { mapping, position })
     }
 
+    /// Whether everything written has been read.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mapping.header(COMMITTED_WORD).load(Ordering::Acquire) == self.position
+    }
+
     /// The next frame's publish order, leaving the frame to be read.
     pub(crate) fn peek(&mut self) -> RingRead<u64> {
         match self.next_header() {

@@ -144,18 +144,24 @@ impl DirectClient {
     }
 
     /// Take the wakes the recorder has sent, without blocking. An error means
-    /// the recorder is gone and nothing more will come.
+    /// the recorder is gone and [`Self::try_next`] has nothing left.
     pub fn clear_wakes(&mut self) -> Result<()> {
         let mut bytes = [0; 256];
-        loop {
+        let lost = loop {
             match self.stream.read(&mut bytes) {
-                Ok(0) => bail!("the recorder closed the direct connection"),
+                Ok(0) => break anyhow!("the recorder closed the direct connection"),
                 Ok(count) if count < bytes.len() => return Ok(()),
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error).context("the direct connection failed"),
+                Err(error) => break anyhow!(error).context("the direct connection failed"),
             }
+        };
+        // What it published before it went is still in the rings. The next
+        // call fails again, once that is read.
+        match self.subscriptions.iter().all(|s| s.ring.is_empty()) {
+            true => Err(lost),
+            false => Ok(()),
         }
     }
 

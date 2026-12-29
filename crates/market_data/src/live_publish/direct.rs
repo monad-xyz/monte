@@ -38,7 +38,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The protocol's version, which a reader's `HELLO` names.
@@ -128,6 +128,7 @@ impl DirectPublisher {
         let shared = Arc::new(Shared::default());
         let server = Server {
             readers: Vec::new(),
+            accept_after: None,
             maker: RingMaker::spawn(make_ring, wake.try_clone()?)?,
             making: None,
             next_ring: 0,
@@ -211,6 +212,7 @@ impl Drop for DirectPublisher {
 /// The listening socket, whose file goes when it does.
 struct SocketFile {
     listener: UnixListener,
+    /// Absolute, since readers in other directories are told the rings' paths.
     path: PathBuf,
     inode: u64,
 }
@@ -235,13 +237,14 @@ impl SocketFile {
                 Err(error) => return Err(error).with_context(|| path.display().to_string()),
             },
         }
+        // Bound as given: a relative path may be the only one short enough.
         let listener = UnixListener::bind(path)
             .with_context(|| format!("failed to listen at {}", path.display()))?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let socket = Self {
             listener,
-            path: path.to_owned(),
+            path: std::path::absolute(path)?,
             inode: std::fs::symlink_metadata(path)?.ino(),
         };
         socket.remove_abandoned_rings()?;
@@ -260,10 +263,6 @@ impl SocketFile {
     fn remove_abandoned_rings(&self) -> Result<()> {
         let (Some(directory), Some(socket)) = (self.path.parent(), self.path.file_name()) else {
             return Ok(());
-        };
-        let directory = match directory.as_os_str().is_empty() {
-            true => Path::new("."),
-            false => directory,
         };
         let prefix = format!("{}.", socket.to_string_lossy());
         for entry in std::fs::read_dir(directory)? {
@@ -294,6 +293,8 @@ impl Drop for SocketFile {
 /// that nobody replaces it before.
 struct Server {
     readers: Vec<Reader>,
+    /// When to look for new readers again, after failing to accept one.
+    accept_after: Option<Instant>,
     maker: RingMaker,
     /// The subject whose ring is being made. One at a time, so that a reader
     /// that leaves takes the requests not started with it.
@@ -361,20 +362,29 @@ impl Server {
     }
 
     /// Wait until something is ready: the wake, the listener, then each
-    /// reader, in that order in the events returned.
+    /// reader, in that order in the events returned. The listener is left out
+    /// until `accept_after`: a connection it could not accept keeps it ready.
     fn wait(&self) -> std::io::Result<Vec<libc::c_short>> {
+        let paused = self
+            .accept_after
+            .map(|after| after.saturating_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero());
+        // `poll` skips a negative descriptor.
+        let listener = match paused {
+            Some(_) => -1,
+            None => self.socket.listener.as_raw_fd(),
+        };
+        // Rounded up, so as not to wake just before the pause ends.
+        let timeout = paused.map_or(-1, |left| left.as_millis() as libc::c_int + 1);
         let entry = |fd: RawFd| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        let mut fds = vec![
-            entry(self.woken.as_raw_fd()),
-            entry(self.socket.listener.as_raw_fd()),
-        ];
+        let mut fds = vec![entry(self.woken.as_raw_fd()), entry(listener)];
         fds.extend(self.readers.iter().map(|r| entry(r.stream.as_raw_fd())));
         // SAFETY: `fds` is a live slice of pollfd for the call.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if rc < 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() != ErrorKind::Interrupted {
@@ -419,6 +429,10 @@ impl Server {
             stream.set_nonblocking(true)?;
             Ok(stream)
         });
+        self.add_reader(accepted);
+    }
+
+    fn add_reader(&mut self, accepted: std::io::Result<UnixStream>) {
         match accepted {
             Ok(stream) => self.readers.push(Reader {
                 name: String::new(),
@@ -431,7 +445,7 @@ impl Server {
             Err(error) if is_transient(&error) => {}
             Err(error) => {
                 eprintln!("direct reader failed to connect: {error}");
-                thread::sleep(ACCEPT_RETRY_DELAY);
+                self.accept_after = Some(Instant::now() + ACCEPT_RETRY_DELAY);
             }
         }
     }
