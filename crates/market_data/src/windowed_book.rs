@@ -323,7 +323,10 @@ impl WindowedBook {
     pub(crate) fn apply(&mut self, update: WindowedUpdate) -> WindowedStep {
         match update.kind {
             WindowedKind::ImagesStarted => {
-                self.images = Images::On;
+                // A stop already sent has its own reply to come.
+                if self.images == Images::Starting {
+                    self.images = Images::On;
+                }
                 return WindowedStep::Hold;
             }
             WindowedKind::ImagesStopped => {
