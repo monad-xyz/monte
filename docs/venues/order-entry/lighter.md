@@ -190,7 +190,10 @@ Both keys share client order IDs, account subscriptions, position, fill
 deduplication and risk checks. A nonce refusal only blocks the affected key.
 Each socket writes independently with a 10-second deadline. A failed or
 timed-out write pauses both paths for account reconciliation. During
-recovery, each key cancels only its own pre-disconnect orders by client ID.
+recovery, each key cancels only its own pre-disconnect orders by client ID,
+including an IOC whose outcome is unknown. An IOC never rests, but if it was
+lost with the connection, a cancel that uses its nonce is what
+[proves it never executed](#recovering-a-submission-without-a-reply).
 A late cancel cannot remove fresh quotes. Orders never switch keys to work
 around a failure.
 

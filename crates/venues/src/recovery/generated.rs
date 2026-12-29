@@ -320,7 +320,12 @@ fn run_interruption(policy: Policy, target: Step, fault: Fault) {
                 }
                 Action::CancelByKey(targets) => {
                     assert_eq!(policy, Policy::SweepByKey);
-                    assert_eq!(targets, BTreeMap::from([(0, vec!["buy".into()])]));
+                    let mut expected = BTreeMap::from([(0, vec!["buy".into()])]);
+                    // An IOC needs a cancel only until the venue accepts it.
+                    if !accepted.contains(&"sell".into()) {
+                        expected.insert(1, vec!["sell".into()]);
+                    }
+                    assert_eq!(targets, expected);
                     swept = true;
                 }
                 other => panic!("unexpected event {other:?}"),

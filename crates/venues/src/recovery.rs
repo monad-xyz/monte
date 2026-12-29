@@ -356,7 +356,9 @@ impl RecoveryManager {
         }
         if self.config.policy == Policy::SweepByKey {
             let mut targets = BTreeMap::<usize, Vec<Id>>::new();
-            for order in orders.filter(|o| !o.ioc && o.active()) {
+            // An IOC cannot rest, but only a cancel that uses its nonce can
+            // prove that a lost one never executed.
+            for order in orders.filter(|o| o.active() && (!o.ioc || o.uncertain())) {
                 targets.entry(order.key).or_default().push(order.id.clone());
             }
             for ids in targets.values_mut() {
