@@ -1703,10 +1703,10 @@ fn a_lost_connection_reconnects_and_records_only_missed_trades() {
     });
 }
 
-/// Reconnects share one request allowance, and a handshake refused as over
-/// the rate limit exits instead of retrying.
+/// Reconnects share one request allowance, and one refused as over the rate
+/// limit waits the limit out before the next.
 #[test]
-fn reconnects_keep_the_request_pace_and_stop_on_a_rate_limit() {
+fn reconnects_keep_the_request_pace_and_wait_out_a_rate_limit() {
     use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1726,21 +1726,54 @@ fn reconnects_keep_the_request_pace_and_stop_on_a_rate_limit() {
             let _ = stream.read(&mut [0; 4096]).await.unwrap();
             let refusal = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
             stream.write_all(refusal.as_bytes()).await.unwrap();
-            times
+            drop(stream);
+            let refused = Instant::now();
+            let (stream, _) = listener.accept().await.unwrap();
+            let waited = refused.elapsed();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert_eq!(next_json(&mut ws).await["channel"], "order_book/91");
+            ws.close(None).await.unwrap();
+            (times, waited)
         });
         (url, server)
     });
     let vars = [
         ("LIGHTER_WS_URL", Some(url.as_str())),
-        (RECONNECT_LIMIT_ENV, Some("10")),
+        (RECONNECT_LIMIT_ENV, Some("4")),
     ];
     with_recorder_env(&runtime, "lighter_pace", &[91, 4510], &vars, |_| {
-        assert_recorder_stops(&runtime, run_from_env, "too many requests");
+        assert_recorder_stops(&runtime, run_from_env, "gave up after 4 reconnects");
     });
-    let times = runtime.block_on(server).unwrap();
+    let (times, waited) = runtime.block_on(server).unwrap();
     // Two intervals, less scheduling slack. The backoffs alone are 30 ms.
     let spread = times[2] - times[0];
     assert!(spread >= WS_REQUEST_INTERVAL * 3 / 2, "{spread:?}");
+    // 500 ms in tests, less scheduling slack. The backoff alone is 80 ms.
+    assert!(waited >= Duration::from_millis(400), "{waited:?}");
+}
+
+/// The first connection refused as over the rate limit exits, so the service
+/// manager waits the limit out.
+#[test]
+fn a_rate_limited_first_connection_exits() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (url, server) = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await.unwrap();
+            let refusal = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(refusal.as_bytes()).await.unwrap();
+        });
+        (url, server)
+    });
+    let vars = [("LIGHTER_WS_URL", Some(url.as_str()))];
+    with_recorder_env(&runtime, "lighter_first_429", &[91], &vars, |_| {
+        assert_recorder_stops(&runtime, run_from_env, "too many requests");
+    });
+    runtime.block_on(server).unwrap();
 }
 
 /// Paced subscriptions ask for every book and its trades before any ticker.

@@ -14,8 +14,8 @@ use crate::recorder_common::{
     timestamp_ms_to_ns, timestamp_us_to_ns,
 };
 use crate::recorder_websocket::{
-    Connection, DEFAULT_SILENCE_LIMIT, Handled, Session, bail_lost, connect_websocket,
-    drain_ready_frames, record_connections, skip_interval,
+    Connection, DEFAULT_SILENCE_LIMIT, Handled, RateLimited, Session, bail_lost,
+    connect_websocket, drain_ready_frames, record_connections, skip_interval,
 };
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use monte_core::Side;
@@ -166,10 +166,13 @@ impl App {
     /// Connect only: `record` sends the subscriptions, paced.
     async fn connect(&mut self) -> Result<Connection> {
         match connect_websocket(&self.ws_url).await {
-            // Exit rather than retry, so the service manager waits out the
-            // rate-limit window.
+            // Wait out the rate-limit window here: a restart would forget
+            // `last_trade_id`, and with it the trades to recover.
             Err(WsError::Http(response)) if response.status().as_u16() == 429 => {
-                bail!("Lighter refused {}: too many requests (HTTP 429)", self.ws_url)
+                Err(anyhow::Error::new(RateLimited(format!(
+                    "Lighter refused {}: too many requests (HTTP 429)",
+                    self.ws_url
+                ))))
             }
             result => result.with_context(|| format!("failed to connect {}", self.ws_url)),
         }
