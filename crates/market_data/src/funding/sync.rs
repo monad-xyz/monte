@@ -429,8 +429,10 @@ fn binance_uncovered_days(
         last = row;
     }
     // A market that slows from hourly to 8 h owes nothing until the next 8 h
-    // mark, which its past settlements cannot show. Never shorten the interval:
-    // the list does not say when a faster schedule starts.
+    // mark, which its past settlements cannot show. The list does not say when a
+    // new schedule starts. Never shorten the interval, since a faster one may not
+    // have started. If a slower one is listed early, today's snapshot can miss a
+    // late rate until the next run. Finished days are not affected.
     let step = step.max(published_hours).unwrap_or(8);
     let due = (slot(last) / step + 1) * step * HOUR;
     let last_day = slot(last) * HOUR / DAY * DAY;
@@ -675,8 +677,16 @@ impl Job {
                 let gaps = binance_uncovered_days(&rows, day, until, None)?;
                 if until == self.now && gaps.contains(&today) {
                     // Rarely needed, and it shares a rate limit with the history.
-                    let hours = market.binance_interval(&self.http).await?;
-                    binance_uncovered_days(&rows, day, until, hours)?
+                    match market.binance_interval(&self.http).await {
+                        Ok(hours) => binance_uncovered_days(&rows, day, until, hours)?,
+                        // Only today depends on it. Still publish finished days.
+                        Err(error) => {
+                            eprintln!(
+                                "warning: could not check {instrument} funding interval: {error:#}"
+                            );
+                            gaps
+                        }
+                    }
                 } else {
                     gaps
                 }
@@ -1176,6 +1186,51 @@ mod tests {
             );
         }
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_binance_interval_lookup_only_withholds_today() -> Result<()> {
+        // Hourly through 01:00 on the third day, so the 02:00 rate is overdue.
+        let rows: Vec<_> = (24..=73)
+            .map(|hour| Settlement {
+                timestamp_ns: hour * HOUR,
+                funding_rate: 0.0001,
+                reference_price: None,
+            })
+            .collect();
+        // A scheduled sync, then a backfill that ends before today.
+        for range in [None, Some((DAY, 3 * DAY))] {
+            let root = env::temp_dir().join(format!(
+                "monte-funding-{}",
+                crate::avro_files::spool_event_id()?
+            ));
+            let job = Job {
+                root: root.clone(),
+                // Nothing listens on this proxy, so the lookup always fails.
+                http: Client::builder()
+                    .proxy(reqwest::Proxy::all("http://127.0.0.1:1")?)
+                    .build()?,
+                now: 3 * DAY + 2 * HOUR + 20 * 60 * SECOND,
+                range,
+                spool: None,
+            };
+            let market = Market {
+                venue: "BINANCE".into(),
+                native: "SOXLUSDT".into(),
+            };
+            assert!(market.binance_interval(&job.http).await.is_err());
+            let definition = json!({"instrument": "BINANCE.SOXLUSDTP"});
+            job.sync_history(&market, &definition, None, |_, _| {
+                std::future::ready(Ok(rows.clone()))
+            })
+            .await?;
+            let dir = root.join("binance/usdm/funding/SOXLUSDT");
+            assert!(path(&dir, DAY, true).exists(), "{range:?}");
+            assert!(path(&dir, 2 * DAY, true).exists(), "{range:?}");
+            assert!(!path(&dir, 3 * DAY, false).exists(), "{range:?}");
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 
