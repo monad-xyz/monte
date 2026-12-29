@@ -84,7 +84,8 @@ limit) in process:
   snapshot) seed it again. It subscribes every market, hot-added ones included.
 - **Two connections, one book:** Bybit and OKX read shallow and deep channels
   over separate connections and merge them. Losing either one replaces both.
-  The pair counts as healthy (below) only once each has carried market data.
+  The pair counts as healthy (below) only if each connection still carried
+  market data 30 s after it opened.
 - **Whole segments:** a reconnect keeps the current 15-minute segment open.
   Rotation and writer error checks continue during backoff and connection attempts.
 - **Backoff:** 250 ms, 500 ms, 1 s, 2 s, 5 s, then 10 s between reconnects in a

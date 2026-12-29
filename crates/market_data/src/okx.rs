@@ -64,8 +64,8 @@ struct WsConn {
     receive_clock: ReceiveClock,
     last_message: Instant,
     lane: WsLane,
-    /// It has carried a book or trades.
-    carried_data: bool,
+    /// It still carried a book or trades `HEALTHY_AFTER` after it opened.
+    healthy: bool,
 }
 
 /// The fast socket and, if any channel needs it, the deep one. They feed one
@@ -242,7 +242,7 @@ impl CategoryApp {
             receive_clock,
             last_message: Instant::now(),
             lane,
-            carried_data: false,
+            healthy: false,
         })
     }
 
@@ -342,13 +342,13 @@ impl CategoryApp {
                         } else {
                             0
                         };
-                        let deep_carried = deep_conn.as_ref().is_none_or(|conn| conn.carried_data);
-                        self.drain_socket(&mut fast_conn, message, health, deep_carried)
+                        let deep_healthy = deep_conn.as_ref().is_none_or(|conn| conn.healthy);
+                        self.drain_socket(&mut fast_conn, message, health, deep_healthy)
                             .await?;
                     } else {
                         fast_streak = 0;
                         let conn = deep_conn.as_mut().expect("deep connection active");
-                        self.drain_socket(conn, message, health, fast_conn.carried_data)
+                        self.drain_socket(conn, message, health, fast_conn.healthy)
                             .await?;
                     }
                 }
@@ -400,15 +400,15 @@ impl CategoryApp {
     }
 
     /// Take every frame ready on `conn` before publishing, so the frames of
-    /// one socket read go out as one envelope per market. The connection is
-    /// healthy only once the other lane has carried data too: a lane that
-    /// never does must not reconnect forever behind a busy one.
+    /// one socket read go out as one envelope per market. The lanes are
+    /// healthy only once each is: one that keeps dying must not reconnect
+    /// forever behind a busy one.
     async fn drain_socket(
         &mut self,
         conn: &mut WsConn,
         first_message: Option<Result<Message, WsError>>,
         health: &mut ConnectionHealth,
-        other_carried: bool,
+        other_healthy: bool,
     ) -> Result<()> {
         let mut ready = ReadyFrames::new();
         let mut frame = (first_message, conn.receive_clock.last_read_ns());
@@ -462,10 +462,7 @@ impl CategoryApp {
                 ),
                 Message::Pong(_) | Message::Frame(_) => Handled::Control,
             };
-            conn.carried_data |= handled == Handled::MarketData;
-            if other_carried {
-                health.note(handled);
-            }
+            health.note_lane(handled, &mut conn.healthy, other_healthy);
             let Some(next) = ready.next(&mut conn.ws, &conn.receive_clock) else {
                 break;
             };

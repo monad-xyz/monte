@@ -1022,7 +1022,7 @@ fn losing_either_lane_reconnects_both_in_process() {
             hangup: Hangup::Drop,
         },
     ];
-    let socket = runtime.block_on(reconnecting_lanes("orderbook.200.", false, sessions));
+    let socket = runtime.block_on(reconnecting_lanes("orderbook.200.", None, sessions));
     let (nats_url, payloads) = capturing_nats();
     let vars = [
         ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),

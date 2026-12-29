@@ -459,12 +459,13 @@ pub(crate) struct LaneSession {
 
 /// A venue read over two sockets, a deep one (its first subscribe contains
 /// `deep_topic`) and a fast one. Each session takes both, sends the deep
-/// lane's frames and then the fast lane's, `idle` first if set, and hangs up
-/// one. The other stays open until the recorder drops it, which it must before
-/// the next session starts. After the last session every connection is refused.
+/// lane's frames and then the fast lane's, and hangs up one. If `early` is
+/// set, it first sends those deep and fast frames and outlasts [`IDLE`]. The
+/// other lane stays open until the recorder drops it, which it must before the
+/// next session starts. After the last session every connection is refused.
 pub(crate) async fn reconnecting_lanes(
     deep_topic: &'static str,
-    idle: bool,
+    early: Option<(Vec<Message>, Vec<Message>)>,
     sessions: Vec<LaneSession>,
 ) -> VenueSocket {
     use std::time::Duration;
@@ -484,7 +485,13 @@ pub(crate) async fn reconnecting_lanes(
                 assert!(lane.replace(socket).is_none(), "one socket per lane");
             }
             let (mut deep, mut fast) = (deep.unwrap(), fast.unwrap());
-            if idle {
+            if let Some((early_deep, early_fast)) = early.clone() {
+                for message in early_deep {
+                    deep.send(message).await.unwrap();
+                }
+                for message in early_fast {
+                    fast.send(message).await.unwrap();
+                }
                 tokio::time::sleep(IDLE).await;
             }
             for message in session.deep {
@@ -516,26 +523,29 @@ pub(crate) async fn reconnecting_lanes(
 }
 
 /// Run `record` under `WS_RECONNECT_LIMIT=1` against two-lane venues whose
-/// sessions outlast the healthy threshold. If both lanes carry data every
-/// loss starts the count over, so all three sessions are used; if only one
-/// does, the recorder gives up on losing the second.
+/// sessions outlast the healthy threshold. If both lanes carry data past it,
+/// every loss starts the count over, so all three sessions are used; if one
+/// never does, or only before it, the recorder gives up on losing the second.
 pub(crate) fn assert_both_lanes_make_health(
     runtime: &tokio::runtime::Runtime,
     deep_topic: &'static str,
     (deep, fast): (Vec<Message>, Vec<Message>),
     mut record: impl FnMut(&str) -> anyhow::Result<()>,
 ) {
-    for (deep, fast, connections) in [
-        (deep.clone(), fast.clone(), 6),
-        (deep, Vec::new(), 4),
-        (Vec::new(), fast, 4),
+    let none = Vec::new;
+    for (case, early, deep, fast, connections) in [
+        ("both late", (none(), none()), deep.clone(), fast.clone(), 6),
+        ("no fast", (none(), none()), deep.clone(), none(), 4),
+        ("no deep", (none(), none()), none(), fast.clone(), 4),
+        ("fast only early", (none(), fast.clone()), deep.clone(), none(), 4),
+        ("deep only early", (deep, none()), none(), fast, 4),
     ] {
         let session = LaneSession { deep, fast, lose_deep: true, hangup: Hangup::Away };
         let sessions = vec![session; 3];
-        let socket = runtime.block_on(reconnecting_lanes(deep_topic, true, sessions));
+        let socket = runtime.block_on(reconnecting_lanes(deep_topic, Some(early), sessions));
         let error = record(&socket.url).expect_err("gave up");
-        assert_eq!(error.to_string(), "gave up after 1 reconnects in a row", "{error:#}");
-        assert_eq!(socket.connections.load(Ordering::SeqCst), connections, "{error:#}");
+        assert_eq!(error.to_string(), "gave up after 1 reconnects in a row", "{case}: {error:#}");
+        assert_eq!(socket.connections.load(Ordering::SeqCst), connections, "{case}: {error:#}");
     }
 }
 
