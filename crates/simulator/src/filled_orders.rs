@@ -1,49 +1,41 @@
 use monte_core::InternalOrderId;
-use std::collections::BTreeSet;
-
-/// How far past the last filled order the bits may grow at once, so an ID
-/// whose number is not one of ours cannot make them allocate without bound.
-const MAX_GAP_WORDS: usize = 1 << 10;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Our orders that have fully filled, for the whole run.
 ///
 /// A batch can fill millions of orders, so each is one bit at its number. The
 /// order manager numbers a strategy's orders from 1 without gaps, whatever
 /// their Actor or side, and a simulator serves one strategy, so a number
-/// names one order.
+/// names one order. Only the numbers near a filled order take space: any
+/// number of orders can end unfilled between two that fill.
 #[derive(Debug, Default)]
 pub(crate) struct FilledOrders {
-    by_nonce: Vec<u64>,
-    /// Orders whose ID holds no usable number.
+    /// 64 orders to an entry, keyed by their number divided by 64.
+    by_nonce: BTreeMap<u64, u64>,
+    /// Orders whose ID holds no number.
     other: BTreeSet<InternalOrderId>,
 }
 
 impl FilledOrders {
     pub(crate) fn insert(&mut self, order: &InternalOrderId) {
-        match word_and_bit(order) {
-            Some((word, bit)) if word <= self.by_nonce.len() + MAX_GAP_WORDS => {
-                if word >= self.by_nonce.len() {
-                    self.by_nonce.resize(word + 1, 0);
-                }
-                self.by_nonce[word] |= bit;
-            }
-            _ => {
-                self.other.insert(order.clone());
-            }
+        if let Some((word, bit)) = word_and_bit(order) {
+            *self.by_nonce.entry(word).or_default() |= bit;
+        } else {
+            self.other.insert(order.clone());
         }
     }
 
     pub(crate) fn contains(&self, order: &InternalOrderId) -> bool {
-        word_and_bit(order)
-            .and_then(|(word, bit)| Some(self.by_nonce.get(word)? & bit != 0))
-            .unwrap_or(false)
-            || self.other.contains(order)
+        match word_and_bit(order) {
+            Some((word, bit)) => self.by_nonce.get(&word).is_some_and(|bits| bits & bit != 0),
+            None => self.other.contains(order),
+        }
     }
 }
 
-fn word_and_bit(order: &InternalOrderId) -> Option<(usize, u64)> {
+fn word_and_bit(order: &InternalOrderId) -> Option<(u64, u64)> {
     let nonce = order.nonce_hint()?;
-    Some((usize::try_from(nonce / 64).ok()?, 1 << (nonce % 64)))
+    Some((nonce / 64, 1 << (nonce % 64)))
 }
 
 #[cfg(test)]
@@ -53,29 +45,36 @@ mod tests {
     #[test]
     fn remembers_only_the_orders_that_filled() {
         let id = |text: &str| InternalOrderId::from(text);
-        let mut filled = FilledOrders::default();
-        for order in ["s|a|buy|1", "s|b|sell|64", "s|a|buy|200"] {
-            filled.insert(&id(order));
-        }
-        assert!(filled.other.is_empty());
-        // No number, and one too large to index.
-        for order in ["external", "s|a|buy|18446744073709551615"] {
-            filled.insert(&id(order));
-        }
-        assert_eq!(filled.other.len(), 2);
-        assert_eq!(filled.by_nonce.len(), 4);
-
-        for order in [
+        let orders = [
             "s|a|buy|1",
             "s|b|sell|64",
-            "s|a|buy|200",
-            "external",
             "s|a|buy|18446744073709551615",
-        ] {
+            "external",
+        ];
+        let mut filled = FilledOrders::default();
+        for order in orders {
+            filled.insert(&id(order));
+        }
+        for order in orders {
             assert!(filled.contains(&id(order)), "{order}");
         }
         for order in ["s|a|buy|2", "s|a|buy|65", "s|a|buy|9999", "unknown"] {
             assert!(!filled.contains(&id(order)), "{order}");
         }
+        assert_eq!(filled.other.len(), 1);
+    }
+
+    /// A case can send any number of orders that never fill before one does.
+    #[test]
+    fn stays_compact_after_a_long_gap() {
+        let id = |nonce: u64| InternalOrderId::from(format!("s|a|buy|{nonce}"));
+        let mut filled = FilledOrders::default();
+        for nonce in (65_600..65_728).chain(10_000_000..10_000_064) {
+            filled.insert(&id(nonce));
+        }
+        assert!(filled.other.is_empty());
+        assert_eq!(filled.by_nonce.len(), 3);
+        assert!(filled.contains(&id(65_727)));
+        assert!(!filled.contains(&id(65_728)));
     }
 }
