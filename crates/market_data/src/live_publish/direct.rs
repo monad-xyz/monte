@@ -131,7 +131,7 @@ impl DirectPublisher {
             accept_after: None,
             maker: RingMaker::spawn(make_ring, wake.try_clone()?)?,
             making: None,
-            next_ring: 0,
+            next_ring: now_unix_nanos(),
             woken,
             shared: shared.clone(),
             socket,
@@ -299,6 +299,8 @@ struct Server {
     /// The subject whose ring is being made. One at a time, so that a reader
     /// that leaves takes the requests not started with it.
     making: Option<String>,
+    /// The next ring file's number. Counts from the time this started, so that
+    /// a path given out by an earlier run never names another subject's ring.
     next_ring: u64,
     woken: UnixStream,
     shared: Arc<Shared>,

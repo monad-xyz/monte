@@ -60,7 +60,6 @@ impl DirectClient {
         }
         let mut stream = UnixStream::connect(path)
             .with_context(|| format!("failed to connect {}", path.display()))?;
-        stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         // A recorder that refuses may hang up first; its answer says why.
         let sent = stream.write_all(request.as_bytes());
@@ -69,7 +68,16 @@ impl DirectClient {
         let mut rings = Vec::with_capacity(subjects.len());
         // Bytes read ahead are only wakes, for what the rings already hold.
         let mut answers = BufReader::new(&stream);
+        let mut deadline = Instant::now() + timeout;
         while rings.len() < subjects.len() {
+            // Wakes for the rings already answered do not extend the wait.
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !left.is_zero(),
+                "no answer from the recorder at {} within {timeout:?}",
+                path.display()
+            );
+            stream.set_read_timeout(Some(left))?;
             let mut line = String::new();
             let read = answers
                 .read_line(&mut line)
@@ -88,6 +96,7 @@ impl DirectClient {
                 .and_then(|rest| rest.strip_prefix(subject.as_str())?.strip_prefix(' '))
                 .ok_or_else(|| anyhow!("unexpected answer from the recorder: {line:?}"))?;
             rings.push(PathBuf::from(ring));
+            deadline = Instant::now() + timeout;
         }
         sent.context("failed to subscribe")?;
         stream.set_nonblocking(true)?;
@@ -112,9 +121,9 @@ impl DirectClient {
     pub fn try_next(&mut self) -> Option<DirectRead> {
         let mut oldest: Option<(u64, usize)> = None;
         // A ring may be written just after it was found empty, and a later one
-        // after that but before its turn. The recorder numbers
-        // messages as it publishes them, so whatever is older than a message
-        // already seen is there for a second look.
+        // after that but before its turn. The recorder numbers messages
+        // as it publishes them, so whatever is older than a message already
+        // seen is there for a second look.
         for _ in 0..2 {
             for (index, subscription) in self.subscriptions.iter_mut().enumerate() {
                 match subscription.ring.peek() {

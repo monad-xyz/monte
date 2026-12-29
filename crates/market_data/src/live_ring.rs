@@ -10,10 +10,12 @@
 //!
 //! A frame is its payload's length and its publish order, a word each, then
 //! the payload padded to a word. The publish order is the writer's to choose: a
-//! reader of several rings compares it to tell which frame came first. The reader copies a frame while the writer may be
-//! overwriting it, then checks whether it was: `reserved` moves before the
-//! first byte of a frame is written, `committed` after the last. Both sides
-//! copy whole atomic words, so the race is defined.
+//! reader of several rings compares it to tell which frame came first.
+//!
+//! The reader copies a frame while the writer may be overwriting it, then
+//! checks whether it was: `reserved` moves before the first byte of a frame is
+//! written, `committed` after the last. Both sides copy whole atomic words, so
+//! the race is defined.
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{File, OpenOptions},

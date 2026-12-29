@@ -16,6 +16,34 @@ fn socket_path(name: &str) -> PathBuf {
     path
 }
 
+/// The ring files beside the socket at `path`, oldest first.
+fn rings(path: &Path) -> Vec<PathBuf> {
+    let prefix = format!("{}.", path.display());
+    let mut found: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|file| {
+            let file = file.to_str().unwrap_or_default();
+            file.starts_with(&prefix) && file.ends_with(RING_SUFFIX)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Subscribe to `subject` at `path` and stop at the answer: the connection,
+/// and the ring it names.
+fn ask_for_ring(path: &Path, subject: &str) -> (UnixStream, PathBuf) {
+    let mut stream = UnixStream::connect(path).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(stream, "HELLO 1 test\nSUB {subject}\n").unwrap();
+    let mut answer = String::new();
+    BufReader::new(&stream).read_line(&mut answer).unwrap();
+    let ring = answer.trim_end().strip_prefix(&format!("RING {subject} "));
+    let ring = PathBuf::from(ring.unwrap());
+    (stream, ring)
+}
+
 fn listen(path: &Path) -> Option<Arc<DirectPublisher>> {
     Some(Arc::new(
         DirectPublisher::listen(path, TEST_RING_BYTES).unwrap(),
@@ -243,16 +271,15 @@ fn a_subject_is_written_only_while_someone_reads_it() {
     let path = socket_path("leaves");
     let publisher = publisher(&path);
     assert!(!wants(&publisher, BTC));
-    let ring = |n: u64| PathBuf::from(format!("{}.{n}.ring", path.display()));
     let first = connect(&path, &[BTC]).unwrap();
     let second = connect(&path, &[BTC, ETH]).unwrap();
-    assert!(ring(0).exists() && ring(1).exists() && !ring(2).exists());
+    assert_eq!(rings(&path).len(), 2);
     drop(second);
     wait_until("ETH forgotten", || !wants(&publisher, ETH));
     assert!(wants(&publisher, BTC));
     drop(first);
     wait_until("BTC forgotten", || !wants(&publisher, BTC));
-    wait_until("rings removed", || !ring(0).exists() && !ring(1).exists());
+    wait_until("rings removed", || rings(&path).is_empty());
     send(&publisher, "BTCUSDT", 1, 0);
     let mut client = connect(&path, &[BTC]).unwrap();
     send(&publisher, "BTCUSDT", 2, 0);
@@ -266,7 +293,7 @@ fn stopping_the_recorder_disconnects_its_readers() {
     let path = socket_path("stops");
     let publisher = publisher(&path);
     let mut client = connect(&path, &[BTC]).unwrap();
-    let ring = PathBuf::from(format!("{}.0.ring", path.display()));
+    let ring = rings(&path).remove(0);
     for file in [&path, &ring] {
         let mode = std::fs::metadata(file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -355,14 +382,52 @@ fn a_relative_socket_path_serves_readers_elsewhere() {
     let up = std::env::current_dir().unwrap().components().count() - 1;
     let relative = Path::new(&"../".repeat(up)).join(path.strip_prefix("/").unwrap());
     let _publisher = publisher(&relative);
-    let mut stream = UnixStream::connect(&path).unwrap();
-    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-    write!(stream, "HELLO 1 test\nSUB {BTC}\n").unwrap();
-    let mut answer = String::new();
-    BufReader::new(&stream).read_line(&mut answer).unwrap();
-    let ring = answer.trim_end().strip_prefix(&format!("RING {BTC} "));
-    let ring = Path::new(ring.unwrap());
-    assert!(ring.is_absolute() && ring.exists(), "{answer}");
+    let (_stream, ring) = ask_for_ring(&path, BTC);
+    assert!(ring.is_absolute() && ring.exists(), "{}", ring.display());
+}
+
+/// A reader told of a ring just before the recorder restarts cannot open one
+/// that the new run made for another subject.
+#[test]
+fn a_restart_does_not_reuse_ring_paths() {
+    let path = socket_path("restart");
+    let before = publisher(&path);
+    let (_stream, offered) = ask_for_ring(&path, BTC);
+    drop(before);
+    let _after = publisher(&path);
+    let _eth = connect(&path, &[ETH]).unwrap();
+    assert_eq!(rings(&path).len(), 1);
+    assert!(!offered.exists(), "{}", offered.display());
+}
+
+/// Wakes for a subject already answered do not put off giving up on one that
+/// is not.
+#[test]
+fn wakes_do_not_extend_the_wait_for_an_answer() {
+    let path = socket_path("wait");
+    let (publisher, asks, go) = publisher_making_rings_on_demand(&path);
+    go.send(true).unwrap();
+    let (done, result) = mpsc::channel();
+    let socket = path.clone();
+    let client = thread::spawn(move || {
+        let subjects = [BTC.to_owned(), ETH.to_owned()];
+        let timeout = Duration::from_millis(300);
+        done.send(DirectClient::connect(&socket, "test", &subjects, timeout).err())
+    });
+    // ETH's ring is asked for only once BTC's is answered, and never made.
+    for _ in 0..2 {
+        asks.recv_timeout(TIMEOUT).unwrap();
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    let error = loop {
+        assert!(Instant::now() < deadline, "still waiting");
+        send(&publisher, "BTCUSDT", 0, 0);
+        if let Ok(error) = result.recv_timeout(Duration::from_millis(5)) {
+            break error.expect("ETH was never answered");
+        }
+    };
+    assert!(error.to_string().contains("no answer"), "{error:#}");
+    client.join().unwrap().unwrap();
 }
 
 /// A publisher whose rings are made only when the test says so: it sends the
