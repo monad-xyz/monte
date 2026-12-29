@@ -316,6 +316,8 @@ struct Reader {
     /// Subjects it asked for and has no answer to yet, in the order asked,
     /// which is the order they are answered in.
     pending: VecDeque<String>,
+    /// The number of the last ring made on its turn, 0 before the first.
+    last_ring: u64,
     subscriptions: Vec<Subscription>,
     /// The connection is over, and this is about to be removed.
     ended: bool,
@@ -441,6 +443,7 @@ impl Server {
                 stream,
                 partial: Vec::new(),
                 pending: VecDeque::new(),
+                last_ring: 0,
                 subscriptions: Vec::new(),
                 ended: false,
             }),
@@ -569,19 +572,20 @@ impl Server {
 
     /// Have the next ring a reader waits for made, unless one already is.
     /// Call it after [`Self::answer_readers`], which leaves at the front of
-    /// `pending` only subjects without a ring.
+    /// `pending` only subjects without a ring. Readers take turns, so that one
+    /// asking for many does not keep the others waiting for all of them.
     fn make_next_ring(&mut self) {
         if self.making.is_some() {
             return;
         }
-        self.making = self
-            .readers
-            .iter()
-            .find_map(|reader| reader.pending.front().cloned());
-        if self.making.is_some() {
-            self.maker.make(self.socket.ring_path(self.next_ring));
-            self.next_ring += 1;
-        }
+        let waiting = self.readers.iter_mut().filter(|r| !r.pending.is_empty());
+        let Some(reader) = waiting.min_by_key(|reader| reader.last_ring) else {
+            return;
+        };
+        reader.last_ring = self.next_ring;
+        self.making = reader.pending.front().cloned();
+        self.maker.make(self.socket.ring_path(self.next_ring));
+        self.next_ring += 1;
     }
 
     /// Stop writing the subjects whose last reader has gone.

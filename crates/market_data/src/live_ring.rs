@@ -40,6 +40,10 @@ const COMMITTED_WORD: usize = 32;
 /// The words of a frame before its payload.
 const FRAME_HEADER_BYTES: u64 = 2 * WORD as u64;
 
+/// The most a new ring must leave free on its filesystem: `/run`, in a
+/// deployment, which other services need too. A small one keeps a quarter.
+const MAX_RESERVE_BYTES: u64 = 1 << 30;
+
 /// A mapped ring file.
 struct Mapping {
     words: *const AtomicU64,
@@ -118,6 +122,31 @@ fn frame_bytes(payload: usize) -> u64 {
     FRAME_HEADER_BYTES + payload.next_multiple_of(WORD) as u64
 }
 
+/// Refuse `bytes` more on `file`'s filesystem if that would leave too little
+/// for everything else that writes there.
+fn ensure_room(file: &File, bytes: u64) -> Result<()> {
+    // SAFETY: all zeros is a valid `statvfs`, which the call fills in.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: an open descriptor and a live `statvfs` for the call.
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), &raw mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to check for room");
+    }
+    let unit = stat.f_frsize as u64;
+    let (total, free) = (stat.f_blocks as u64 * unit, stat.f_bavail as u64 * unit);
+    ensure!(
+        has_room(total, free, bytes),
+        "too little room: {} of {} MiB free, some of which is kept for other services",
+        free >> 20,
+        total >> 20
+    );
+    Ok(())
+}
+
+fn has_room(total: u64, free: u64, bytes: u64) -> bool {
+    // A tmpfs without a size limit reports no size.
+    total == 0 || free >= bytes + (total / 4).min(MAX_RESERVE_BYTES)
+}
+
 /// The recorder's end. Dropping it removes the file; readers keep what they
 /// mapped.
 pub(crate) struct RingWriter {
@@ -129,7 +158,8 @@ pub(crate) struct RingWriter {
 
 impl RingWriter {
     /// Make a ring file at `path`, for this user only, with room for
-    /// `capacity` bytes of frames.
+    /// `capacity` bytes of frames. Fails if the filesystem would be left with
+    /// too little free.
     pub(crate) fn create(path: &Path, capacity: u64) -> Result<Self> {
         ensure!(
             capacity > 0 && capacity.is_multiple_of(WORD as u64),
@@ -143,6 +173,7 @@ impl RingWriter {
             .open(path)
             .with_context(|| format!("failed to create {}", path.display()))?;
         let filled = || -> Result<Mapping> {
+            ensure_room(&file, HEADER_BYTES as u64 + capacity)?;
             // Take the memory now: a page the filesystem has no room for
             // would otherwise kill the recorder when it is first written.
             let zeros = vec![0; 1 << 20];
@@ -373,6 +404,18 @@ mod tests {
         for n in 16..19 {
             assert_eq!(late.read(), RingRead::Frame(frame(n).to_vec()));
         }
+    }
+
+    /// A new ring leaves a quarter of a small filesystem free, and a fixed
+    /// amount of a large one.
+    #[test]
+    fn a_ring_leaves_room_for_others() {
+        const MIB: u64 = 1 << 20;
+        for (total, least) in [(1600, 400 + 16), (64 << 10, 1024 + 16)] {
+            assert!(has_room(total * MIB, least * MIB, 16 * MIB));
+            assert!(!has_room(total * MIB, least * MIB - 1, 16 * MIB));
+        }
+        assert!(has_room(0, 0, 16 * MIB), "no size limit");
     }
 
     #[test]

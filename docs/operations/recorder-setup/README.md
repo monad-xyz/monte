@@ -309,8 +309,11 @@ instead.
 - **Subscribing:** a reader names each subject it wants, such as
   `md.binance.btcusdtp.default`. Wildcards are refused.
 - **Memory:** each subject someone reads takes 16 MiB under `/run`, however
-  many read it, until its last reader leaves. If `/run` has no room, the
-  subscription is refused.
+  many read it, until its last reader leaves. `/run` is in memory, and other
+  services on the host need it too. So a subscription is refused if its ring
+  would leave less than a quarter of `/run` free, or less than 1 GiB on a host
+  where a quarter is more than that. Names aren't checked: a misspelled subject
+  takes 16 MiB as well, and never delivers anything.
 - **A slow reader** never holds up recording, NATS, or other readers. Once it is
   16 MiB behind on a subject, it is told that it lost messages and continues
   from the newest.

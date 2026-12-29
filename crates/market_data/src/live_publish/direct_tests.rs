@@ -494,6 +494,33 @@ fn making_a_ring_holds_up_nobody_else() {
     assert_eq!(next(&mut eth), (BTC.to_owned(), 11));
 }
 
+/// A reader that asks for one subject waits for the ring being made and its
+/// own, not for everything a reader before it asked for.
+#[test]
+fn readers_take_turns_having_rings_made() {
+    let path = socket_path("turns");
+    let (_publisher, asks, go) = publisher_making_rings_on_demand(&path);
+    let mut long = UnixStream::connect(&path).unwrap();
+    let subs: String = (0..20)
+        .map(|n| format!("SUB md.okx.{n}.default\n"))
+        .collect();
+    write!(long, "HELLO 1 long\n{subs}").unwrap();
+    asks.recv_timeout(TIMEOUT).unwrap();
+
+    let mut short = UnixStream::connect(&path).unwrap();
+    short.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(short, "HELLO 1 short\nSUB {BTC}\n").unwrap();
+    // Once a later reader is refused, the recorder has read `short`'s request.
+    assert!(connect(&path, &[ETH, ETH]).is_err());
+
+    for _ in 0..2 {
+        go.send(true).unwrap();
+    }
+    let mut answer = String::new();
+    BufReader::new(&short).read_line(&mut answer).unwrap();
+    assert!(answer.starts_with(&format!("RING {BTC} ")), "{answer}");
+}
+
 /// Readers that ask for a subject while its ring is being made share it.
 #[test]
 fn readers_waiting_for_one_subject_share_its_ring() {
