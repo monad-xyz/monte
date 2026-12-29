@@ -169,6 +169,9 @@ from monte.signal_sampling import (
   at that timestamp. Back-to-back runs, such as one per day, therefore sample
   the boundary between them exactly once, in the later run. Internally these are
   timer-clock tokens on the shared `VenueEventLoop`.
+  - Without warmup (`init_ts` equal to `start_ts`), the row at `start_ts` may be
+    blank or, on older on-chain recordings, include blocks not yet received. Set
+    `init_ts` at least 10 seconds earlier, or drop that row.
 - `EOPSignalSampler`: checks a Signal at packet end. Input and threshold must
   both be valid numeric Signals.
   - Absolute mode fires when `abs(input) >= threshold`.
