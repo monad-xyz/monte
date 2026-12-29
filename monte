@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Run monte's command-line tools from a checkout: `./monte paper`."""
+
+import os
+import sys
+
+if sys.version_info < (3, 10):
+    raise SystemExit(
+        "monte needs Python 3.10 or newer; this is {}. Re-run with a newer one, such as "
+        "`python3.12 monte paper`.".format(sys.version.split()[0])
+    )
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+
+if __name__ == "__main__":
+    if sys.argv[1:2] != ["paper"]:
+        raise SystemExit("usage: ./monte paper [--help]")
+    from monte.paper.cli import main
+
+    raise SystemExit(main(sys.argv[2:]))

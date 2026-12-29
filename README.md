@@ -140,7 +140,15 @@ scripts/test_python.sh
 
 > **Tip:** For research runs over large real datasets, set `MONTE_CARGO_PROFILE=release` so the Python wrappers build and run release binaries (5–7× faster, identical output). Leave it unset for test runs.
 
-### 3. Run the Live Stack Locally (Docker Compose)
+### 3. Paper Trade on Live Prices
+
+```sh
+./monte paper
+```
+
+This opens a page where you can edit a strategy while it quotes live Hyperliquid MON prices with simulated orders. It needs no server, Docker, or API keys. See [Paper Trade on Your Laptop](docs/core-workflow/paper-trading.md).
+
+### 4. Run the Live Stack Locally (Docker Compose)
 
 Spin up NATS, five live MON recorders (`COINBASE.MONUSD`, `HYPERLIQUID.MONUSDCP`, `KRAKEN.MONUSD`, `KURU2.MONUSDC`, `LIGHTER.MONUSDCP`), and **LiveViewer** on your laptop with one command (no API keys or cloud server required):
 
@@ -151,7 +159,7 @@ docker compose -f docker/docker-compose.yml up --build
 
 Finalized 15-minute Avro segments are written to `./.docker-data/market_data` and can be replayed directly with `MARKET_DATA_ROOT=./.docker-data/market_data`. See [docker/README.md](docker/README.md) for details—this Docker setup is an optional local testing sandbox; production hosts run native `systemd` services.
 
-### 4. Try the Interactive Signal Viewer Demo
+### 5. Try the Interactive Signal Viewer Demo
 
 Step through a real Rust `signal_sampling` + `strategy_simulation` trace in your browser (multi-venue order books, fitted valuation signal tree, and simulated submits, cancels, and fills — no backend or API keys required):
 
@@ -162,7 +170,7 @@ python3 -m http.server 8000 --directory demo
 
 To regenerate the demo from the Rust binary and fixtures, run `python3 scripts/build_demo.py`.
 
-### 5. End-to-End Production Recording, Modeling & Live Trading
+### 6. End-to-End Production Recording, Modeling & Live Trading
 
 Follow the [Production Setup Guide](docs/operations/production-setup.md) to deploy recorders, inspect coverage in the Data Dashboard, sample signals, fit a valuation model ([examples/build_strategy.ipynb](examples/build_strategy.ipynb)), simulate, and run a strategy in shadow mode and live mode watched in LiveViewer.
 

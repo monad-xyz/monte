@@ -273,6 +273,7 @@ fit together:
 
 ## Where to go next
 
+- **Run a strategy on live prices:** [Paper Trade on Your Laptop](core-workflow/paper-trading.md) — `./monte paper` opens a page where you can edit a strategy while it trades with simulated orders.
 - **Try writing your own local experiment:** [Your First Custom Experiment (Local)](core-workflow/first-experiment.md) — build a custom Signal and sweep `baseline_edge_bps` on these same bundled fixtures.
 - New to trading concepts? Read the [Trading & Market-Making Primer](trading-primer.md).
 - Understand the core abstractions: [Market Data](concepts/market-data.md) →
