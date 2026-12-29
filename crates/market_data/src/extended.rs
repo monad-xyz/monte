@@ -33,7 +33,8 @@ use crate::recorder_common::{
 };
 use crate::recorder_websocket::{
     DEFAULT_SILENCE_LIMIT, Handled, ReadyFrames, ReceiveClock, RecorderWebSocket,
-    Session, bail_lost, connect_websocket, record_connections, skip_interval,
+    Session, bail_lost, connect_websocket, reconnect_after, record_connections_with,
+    skip_interval,
 };
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -201,7 +202,9 @@ struct MarketRuntime {
     merger: ExtendedBookMerger,
     sequence_number: i64,
     last_trade_id: Option<u64>,
-    connect_time_ms: i64,
+    /// When the first trades stream connected. Trades from well before it are
+    /// history; later ones a reconnect missed.
+    first_connect_ms: Option<i64>,
     last_received_ns: i64,
     last_flushed_received_ns: i64,
 }
@@ -249,7 +252,6 @@ async fn open_stream(url: &str) -> Result<(i64, RecorderWebSocket, ReceiveClock)
 impl App {
     fn from_config(config: Config, schema: &'static Schema) -> Result<Self> {
         let recording_start_ns = now_timestamp_ns()?;
-        let connect_time_ms = recording_start_ns / 1_000_000;
         let publisher = BestEffortNatsPublisher::from_env("extended-market-data-writer");
         let publisher_session_id = new_publisher_session_id("extended");
         let connecting = Arc::new(Semaphore::new(MARKETS_CONNECTING));
@@ -284,7 +286,7 @@ impl App {
                     merger: ExtendedBookMerger::new(),
                     sequence_number: 0,
                     last_trade_id: None,
-                    connect_time_ms,
+                    first_connect_ms: None,
                     last_received_ns: 0,
                     last_flushed_received_ns: 0,
                 })
@@ -338,16 +340,32 @@ impl App {
 impl MarketRuntime {
     async fn run(&mut self, run_seconds: Option<Duration>) -> Result<()> {
         let name = self.definition.market_name.clone();
-        let steps = (Self::connect, Self::record, Self::forget_book);
-        record_connections(run_seconds, self, (), steps)
+        let steps = (Self::connect_in_turn, Self::record, Self::forget_book);
+        record_connections_with(run_seconds, self, (), steps)
             .await
             .with_context(|| format!("Extended {name} recording ended"))
+    }
+
+    /// Wait `delay`, if reconnecting, then for a turn, then connect. Waiting for
+    /// a turn is no part of the attempt: it neither times out nor uses up a
+    /// reconnect. Nor does a market hold a turn during its `delay`.
+    async fn connect_in_turn(
+        &mut self,
+        (): &mut (),
+        delay: Option<Duration>,
+    ) -> Result<Vec<StreamConn>> {
+        tokio::time::sleep(delay.unwrap_or_default()).await;
+        let connecting = self.connecting.clone();
+        let _turn = connecting.acquire().await?;
+        match delay {
+            None => self.connect().await,
+            Some(_) => reconnect_after(Duration::ZERO, self.connect()).await,
+        }
     }
 
     /// Open the market's three streams, together to finish before Extended
     /// closes the first; see `CONNECT_LIMIT`.
     async fn connect(&mut self) -> Result<Vec<StreamConn>> {
-        let _permit = self.connecting.acquire().await?;
         let opening = [StreamKind::FullBook, StreamKind::Bbo, StreamKind::Trades].map(|kind| {
             let url = kind.url(&self.ws_url, &self.definition.market_name);
             async move {
@@ -365,7 +383,7 @@ impl MarketRuntime {
         let mut conns = Vec::with_capacity(3);
         for (connect_time_ms, conn) in try_join_all(opening).await? {
             if conn.kind == StreamKind::Trades {
-                self.connect_time_ms = connect_time_ms;
+                self.first_connect_ms.get_or_insert(connect_time_ms);
             }
             conns.push(conn);
         }
@@ -689,7 +707,8 @@ impl MarketRuntime {
                 let mut trades = msg.data;
                 retain_fresh_trades(&mut trades, &mut market.last_trade_id);
                 for trade in trades {
-                    if seq == 1 && trade.t_ms + 2_000 < market.connect_time_ms {
+                    let history = |first_ms| trade.t_ms + 2_000 < first_ms;
+                    if seq == 1 && market.first_connect_ms.is_some_and(history) {
                         continue;
                     }
                     let side = match trade.side.as_str() {
@@ -1472,6 +1491,96 @@ mod tests {
                 assert_eq!(btc, 3 * sessions, "{case}");
             });
         }
+    }
+
+    /// A venue that accepts every stream, and sends nothing.
+    async fn silent_venue() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                let stream = listener.accept().await.unwrap().0;
+                open.push(tokio_tungstenite::accept_async(stream).await.unwrap());
+            }
+        });
+        url
+    }
+
+    /// Other markets take longer to connect here than a reconnect may.
+    #[test]
+    fn waiting_for_a_turn_does_not_time_out_a_reconnect() {
+        use crate::recorder_websocket::RECONNECT_TIMEOUT;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ws_url = runtime.block_on(silent_venue());
+        crate::test_env::with_recorder_env::<serde_json::Value>("extended_turn", &[], &[], |root| {
+            let mut app = test_app(root, ws_url);
+            let connecting = app.markets[0].connecting.clone();
+            let wait = RECONNECT_TIMEOUT + Duration::from_millis(500);
+            let turns = connecting.clone().try_acquire_many_owned(MARKETS_CONNECTING as u32);
+            let others = turns.unwrap();
+            let started = Instant::now();
+            let streams = runtime.block_on(async {
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    drop(others);
+                });
+                let state = &mut ();
+                let reconnect = app.markets[0].connect_in_turn(state, Some(Duration::ZERO));
+                timeout(wait * 3, reconnect).await.expect("gets a turn")
+            });
+            assert_eq!(streams.unwrap().len(), 3);
+            assert!(started.elapsed() >= wait, "connected out of turn");
+            assert_eq!(connecting.available_permits(), MARKETS_CONNECTING);
+            app.close_writers().unwrap();
+        });
+    }
+
+    /// Extended resends recent trades on subscribe. A new connection keeps all
+    /// those since the first one, however long the market was cut off.
+    #[test]
+    fn a_reconnect_recovers_every_trade_resent_since_the_first_connection() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ws_url = runtime.block_on(silent_venue());
+        crate::test_env::with_recorder_env::<serde_json::Value>(
+            "extended_recovered_trades",
+            &[],
+            &[],
+            |root| {
+                let mut app = test_app(root, ws_url);
+                let market = &mut app.markets[0];
+                runtime.block_on(market.connect()).unwrap();
+                let now = now_timestamp_ns().unwrap();
+                // As if that was a minute ago.
+                let first_ms = market.first_connect_ms.unwrap() - 60_000;
+                market.first_connect_ms = Some(first_ms);
+                let backlog = |trades: &[(u64, i64)]| {
+                    let rows: Vec<_> = trades
+                        .iter()
+                        .map(|(id, after_first_ms)| {
+                            serde_json::json!({"i": id, "S": "BUY", "tT": "TRADE",
+                                "T": first_ms + after_first_ms, "p": "200", "q": "1"})
+                        })
+                        .collect();
+                    serde_json::json!({"ts": now / 1_000_000, "seq": 1, "data": rows}).to_string()
+                };
+                let first = backlog(&[(2, -1_000), (1, -5_000)]);
+                market.handle_text_message(StreamKind::Trades, &first, now).unwrap();
+                runtime.block_on(market.connect()).unwrap();
+                let resent = backlog(&[(4, 59_000), (3, 10_000), (2, -1_000), (1, -5_000)]);
+                market.handle_text_message(StreamKind::Trades, &resent, now + 1).unwrap();
+                app.flush_live().unwrap();
+                app.close_writers().unwrap();
+
+                let events = root.join("extended/perp/events/BTCUSDCP");
+                let rows = crate::test_env::archived_rows(&crate::test_env::segment_files(&events)[0]);
+                let ids: Vec<_> = rows
+                    .iter()
+                    .map(|row| row["payload"]["tradeId"].as_str().unwrap())
+                    .collect();
+                assert_eq!(ids, ["2", "4", "3"]);
+            },
+        );
     }
 
     #[test]
