@@ -297,8 +297,8 @@ impl LiveFeed for DirectFeed {
     fn has_pending_data(&mut self) -> anyhow::Result<bool> {
         let direct = self
             .readers
-            .iter_mut()
-            .filter_map(|reader| reader.client.as_mut())
+            .iter()
+            .filter_map(|reader| reader.client.as_ref())
             .any(DirectClient::has_pending);
         Ok(direct
             || match &mut self.nats {

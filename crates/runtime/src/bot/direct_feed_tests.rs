@@ -337,7 +337,9 @@ fn a_message_ends_the_wait() {
     }
 }
 
-/// A loop that falls a whole buffer behind is told which feeds lost messages.
+/// A loop that falls a whole buffer behind is told which feeds lost messages,
+/// also when it asked first whether anything was waiting, as it does before a
+/// timed event.
 #[test]
 fn falling_a_buffer_behind_is_reported() {
     let path = socket_path();
@@ -351,6 +353,7 @@ fn falling_a_buffer_behind_is_reported() {
     for _ in 0..200 {
         recorder.publish(OKX, vec![deep()]);
     }
+    assert!(feed.has_pending_data().unwrap());
     let read = next_read(&mut feed);
     let LiveRead::Direct(DirectEvent::Lapped { instruments, .. }) = read else {
         panic!("not told: {read:?}");

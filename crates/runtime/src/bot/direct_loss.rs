@@ -3,15 +3,15 @@
 //!
 //! Either way messages are missing, and how many is unknown. The feed starts
 //! over as if the strategy had just subscribed: orders are canceled, the book
-//! is discarded, and the venue's ordinary seeding rule decides when there is a
-//! book to quote against again. Keeping the old book would be wrong for a
-//! venue that sends a whole book only when its recorder subscribes: a level
-//! that vanished meanwhile would stay in it.
+//! and scalars are discarded, and the venue's ordinary seeding rule decides
+//! when there is a book to quote against again. Keeping the old book would be
+//! wrong for a venue that sends a whole book only when its recorder subscribes:
+//! a level that vanished meanwhile would stay in it.
 
 use super::*;
 use crate::bot::direct_feed::DirectEvent;
-use monte_engine::BookSnapshot;
-use monte_feed::FeedBookLevel;
+use monte_engine::{BookSnapshot, MarketDataUpdate};
+use monte_feed::{FeedBookLevel, ScalarUpdate};
 
 impl<V: LiveVenue> LiveRuntime<V> {
     /// Act on `event`, returning the cycles it ran.
@@ -110,20 +110,44 @@ impl<V: LiveVenue> LiveRuntime<V> {
         for instrument in instruments {
             self.feed_sequences.restart(instrument);
             self.feed_silence.reset_packet_ts(instrument);
+            let Some(feed) = self.runner.engine.market_data.feeds.get(instrument) else {
+                continue;
+            };
+            // Any of its scalars may have changed unseen, and the next message
+            // need not carry them all. Signals keep their own copy of a value,
+            // so each is invalidated as its publisher would.
+            let mut updates: Vec<_> = feed
+                .scalars()
+                .iter()
+                .filter(|(_, value)| value.is_some())
+                .map(|(key, _)| {
+                    MarketDataUpdate::scalar_update(ScalarUpdate::new(
+                        now,
+                        instrument.clone(),
+                        key,
+                        None,
+                    ))
+                })
+                .collect();
             // A scalar-only feed has no book, and an empty one would keep its
-            // scalars from seeding it. Its next message replaces the value.
-            let has_book = self
-                .runner
-                .engine
-                .market_data
-                .feeds
-                .get(instrument)
-                .is_some_and(|feed| !feed.seed_on_scalar());
-            if !has_book {
+            // scalars from seeding it.
+            if !feed.seed_on_scalar() {
+                // Even a feed that a level update makes valid again needs the
+                // next whole book, for the levels that do not change.
+                self.feed_sequences.mark_reseeding(instrument.clone());
+                // An empty book is how a recorder says it lost its own, so
+                // signals and the simulated venue already know what to make of
+                // it.
+                updates.push(MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                    now,
+                    instrument.clone(),
+                    Vec::<FeedBookLevel>::new(),
+                    Vec::<FeedBookLevel>::new(),
+                )));
+            }
+            if updates.is_empty() {
                 continue;
             }
-            // An empty book is how a recorder says it lost its own, so signals
-            // and the simulated venue already know what to make of it.
             let mut handler = LiveRuntimeLoopHandler {
                 runner: &mut self.runner,
                 fill_markouts: &mut self.fill_markouts,
@@ -133,16 +157,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 order_event_cycles: Vec::new(),
             };
             self.event_loop
-                .process_live_packet(
-                    MarketDataPacket::book_snapshot(BookSnapshot::new(
-                        now,
-                        instrument.clone(),
-                        Vec::<FeedBookLevel>::new(),
-                        Vec::<FeedBookLevel>::new(),
-                    )),
-                    now,
-                    &mut handler,
-                )
+                .process_live_packet(MarketDataPacket::new(updates), now, &mut handler)
                 .map_err(|error| CliError::Live(format!("{error:?}")))?;
             let order_event_cycles = handler.order_event_cycles;
             cycles.extend(handler.cycles);

@@ -152,11 +152,12 @@ impl DirectClient {
         }
     }
 
-    /// Whether [`Self::try_next`] has something to return.
-    pub fn has_pending(&mut self) -> bool {
+    /// Whether [`Self::try_next`] has something to return. Moves no reader:
+    /// a ring says only once that it lapped one, and that is for `try_next`.
+    pub fn has_pending(&self) -> bool {
         self.subscriptions
-            .iter_mut()
-            .any(|subscription| !matches!(subscription.ring.peek(), RingRead::Empty))
+            .iter()
+            .any(|subscription| !subscription.ring.is_empty())
     }
 
     /// Take the wakes the recorder has sent, without blocking. An error means

@@ -3,7 +3,9 @@ use super::*;
 use crate::bot::direct_feed::tests::{
     BINANCE, OKX, Recorder, expect_connected, next_read, socket_path, source,
 };
-use monte_market_data::live_consume::MarketDataParser;
+use monte_engine::{BookSnapshot, MarketDataUpdate};
+use monte_market_data::live_consume::{MarketDataParser, market_data_subject_for_instrument};
+use monte_market_data::live_publish::LiveMarketDataUpdate;
 
 const KURU2: &str = "KURU2.XAUT0USDC";
 
@@ -19,8 +21,13 @@ struct Bot {
 impl Bot {
     /// A strategy with resting quotes, reading OKX and Binance from `path`.
     fn quoting(path: &Path) -> Self {
+        Self::quoting_with(path, runtime_config_json())
+    }
+
+    /// [`Self::quoting`] on `config_json`, a variant of `runtime_config_json`.
+    fn quoting_with(path: &Path, config_json: &str) -> Self {
         let venue = ThreadedVenue::default();
-        let mut runtime = quoting_runtime(&venue);
+        let mut runtime = quoting_runtime_with(&venue, config_json);
         let comms = strategy_control::StrategyComms::offline("Strategy:test");
         let mut stats = ShadowLiveStats::default();
         acknowledge_submits(&venue, &mut runtime, &comms, &mut stats);
@@ -51,6 +58,21 @@ impl Bot {
             }
             read => panic!("{read:?}"),
         }
+        between_messages(&mut self.runtime, &self.comms, &mut self.stats).unwrap();
+    }
+
+    /// Handle falling a buffer behind on `instrument` as the loop does.
+    fn lap(&mut self, instrument: &str) {
+        let instrument = InstrumentId::from(instrument);
+        self.runtime
+            .on_direct_event(
+                DirectEvent::Lapped {
+                    subject: market_data_subject_for_instrument(&instrument, "default"),
+                    instruments: vec![instrument],
+                },
+                now_timestamp_ns(),
+            )
+            .unwrap();
         between_messages(&mut self.runtime, &self.comms, &mut self.stats).unwrap();
     }
 
@@ -124,16 +146,7 @@ fn a_lapped_feed_restarts_from_the_next_book() {
         panic!("the message this strategy never sees");
     };
 
-    bot.runtime
-        .on_direct_event(
-            DirectEvent::Lapped {
-                subject: "md.binance.xautusdtp.default".to_owned(),
-                instruments: vec![InstrumentId::from(BINANCE)],
-            },
-            now_timestamp_ns(),
-        )
-        .unwrap();
-    between_messages(&mut bot.runtime, &bot.comms, &mut bot.stats).unwrap();
+    bot.lap(BINANCE);
     assert_eq!(bot.runtime.open_order_count(), 0);
     assert!(!bot.feed_is_valid(BINANCE) && bot.feed_is_valid(OKX));
 
@@ -141,6 +154,100 @@ fn a_lapped_feed_restarts_from_the_next_book() {
     bot.step();
     assert!(bot.feed_is_valid(BINANCE));
     assert_eq!(bot.runtime.feed_sequences.next_hold_expiry_ns(), None);
+}
+
+/// A feed that one level update makes valid still takes the next whole book,
+/// for the levels that have not changed since the loss. Later ones are
+/// redundant again.
+#[test]
+fn an_immediately_seeded_feed_is_repaired_by_the_next_minute_image() {
+    let mut config: Value = serde_json::from_str(runtime_config_json()).unwrap();
+    config["feed_overrides"] = serde_json::json!({BINANCE: {"seeding_mode": "immediate"}});
+    let path = socket_path();
+    let recorder = Recorder::start(&path, "only");
+    let mut bot = Bot::quoting_with(&path, &config.to_string());
+    let publish_image = |bid: f64| {
+        let image = MarketDataUpdate::recorder_book_snapshot(BookSnapshot::new(
+            now_timestamp_ns(),
+            BINANCE,
+            vec![monte_feed::FeedBookLevel::aggregate(bid, 1.0)],
+            vec![monte_feed::FeedBookLevel::aggregate(2401.0, 1.0)],
+        ));
+        recorder.publish(BINANCE, vec![LiveMarketDataUpdate::Update(Box::new(image))]);
+    };
+    recorder.publish_book(BINANCE, 2400.0, 2401.0);
+    bot.step();
+
+    bot.lap(BINANCE);
+    recorder.publish_level(BINANCE, 2390.0, 1.0);
+    bot.step();
+    assert!(bot.feed_is_valid(BINANCE));
+    assert_eq!(bot.bid(BINANCE, 2400.0), 0.0);
+
+    publish_image(2400.0);
+    bot.step();
+    assert_eq!(bot.bid(BINANCE, 2400.0), 1.0, "the image fills in the book");
+    publish_image(2399.0);
+    bot.step();
+    assert_eq!(bot.bid(BINANCE, 2399.0), 0.0, "one is enough");
+}
+
+/// A scalar from before the loss is not used after it, by a signal or from the
+/// feed, until the recorder sends that key again.
+#[test]
+fn scalars_from_before_a_loss_are_forgotten() {
+    let mut config: Value = serde_json::from_str(runtime_config_json()).unwrap();
+    for key in ["fast", "slow"] {
+        config["strategy"]["signals"].as_array_mut().unwrap().push(serde_json::json!({
+            "id": format!("ExternalScalar:{key}"),
+            "type": "ExternalScalar",
+            "instrument": OKX,
+            "key": key,
+        }));
+    }
+    for scalar_only in [true, false] {
+        let path = socket_path();
+        let recorder = Recorder::start(&path, "only");
+        let mut bot = Bot::quoting_with(&path, &config.to_string());
+        let okx = InstrumentId::from(OKX);
+        bot.runtime
+            .runner
+            .engine
+            .market_data
+            .set_feed_seed_on_scalar(&okx, scalar_only);
+        let publish = |key: &str, value: f64| {
+            recorder.publish(
+                OKX,
+                vec![LiveMarketDataUpdate::Scalar {
+                    key: key.to_owned(),
+                    value: Some(value),
+                }],
+            );
+        };
+        let read = |bot: &Bot, key: &str| {
+            let market_data = &bot.runtime.runner.engine.market_data;
+            let signal = monte_core::SignalId::from(format!("ExternalScalar:{key}"));
+            (
+                market_data.feeds[&okx].scalar(key),
+                market_data.signal_graph.is_valid(&signal),
+            )
+        };
+        publish("fast", 1.0);
+        publish("slow", 2.0);
+        bot.step();
+        bot.step();
+        assert_eq!(read(&bot, "slow"), (Some(2.0), true));
+
+        bot.lap(OKX);
+        publish("fast", 3.0);
+        bot.step();
+        assert_eq!(read(&bot, "fast"), (Some(3.0), true));
+        assert_eq!(read(&bot, "slow"), (None, false), "scalar_only={scalar_only}");
+        assert_eq!(bot.feed_is_valid(OKX), scalar_only, "a book feed needs its book");
+        publish("slow", 4.0);
+        bot.step();
+        assert_eq!(read(&bot, "slow"), (Some(4.0), true));
+    }
 }
 
 /// The whole loop makes the same of a stream read directly as of the same

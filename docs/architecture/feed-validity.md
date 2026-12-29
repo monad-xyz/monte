@@ -451,8 +451,10 @@ mean messages were lost, without saying how many:
   not read.
 
 Either way the strategy cancels every open order (action trigger `feed_gap`),
-marks the feed gapped, and discards its book. The gapped mark clears at the
-feed's next message. The feed is then [not yet seeded](#not-yet-seeded), as at
+marks the feed gapped, and discards its book and scalars. The gapped mark clears
+at the feed's next message. A signal that reads a scalar stays invalid until the
+recorder sends that scalar again, which can take a while for one sent only when
+it changes. The feed is then [not yet seeded](#not-yet-seeded), as at
 startup, and becomes valid by its venue's usual rule, with no 10-second hold.
 
 For example, a Binance feed waits for its recorder's next whole book, at most a
@@ -460,6 +462,10 @@ minute away. A Coinbase recorder only gets a whole book when it subscribes. If
 the strategy is not reading by then, the feed counts as seeded after 30 level
 updates and lacks the levels that have not changed since. Starting a strategy
 beside a running Coinbase recorder has the same effect.
+
+With `"seeding_mode": "immediate"`, the first level update makes the feed valid
+with only that level in its book. The next whole book, from the venue or the
+recorder, then fills in the rest.
 
 Through NATS, a recorder restart leaves orders resting, because the strategy
 never stops listening and misses nothing the new run sends.
