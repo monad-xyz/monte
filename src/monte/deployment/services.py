@@ -546,11 +546,6 @@ def viewer_unit(config: DeploymentConfig) -> str:
     return "\n".join(lines)
 
 
-# rclone 1.60.1, which Ubuntu ships, can retry an upload forever with an empty
-# body after the server closes an HTTP/2 connection.
-RCLONE_HTTP2_LINE = "export RCLONE_DISABLE_HTTP2=true"
-
-
 def catalog_upload_script(config: DeploymentConfig) -> str:
     if not config.rclone_remote:
         remote_note = "REMOTE=${MONTE_RCLONE_REMOTE:?set MONTE_RCLONE_REMOTE}"
@@ -564,7 +559,6 @@ def catalog_upload_script(config: DeploymentConfig) -> str:
             f"export PYTHONPATH={shlex.quote(config.repo_path + '/src')}",
             f"MARKET_DATA_ROOT={shlex.quote(config.market_data_root)}",
             f"CATALOG_ROOT={shlex.quote(config.catalog_root)}",
-            RCLONE_HTTP2_LINE,
             remote_note,
             *funding.publish_lines(config),
             "",
@@ -631,7 +625,6 @@ def manifest_export_script(config: DeploymentConfig) -> str:
             f"export PYTHONPATH={shlex.quote(config.repo_path + '/src')}",
             f"MARKET_DATA_ROOT={shlex.quote(config.market_data_root)}",
             f"CATALOG_ROOT={shlex.quote(config.catalog_root)}",
-            RCLONE_HTTP2_LINE,
             remote_note,
             "# Files can be indexed after the day's export has run, and backfills add",
             "# older days. A week also covers runs that failed.",
