@@ -77,6 +77,18 @@ nonempty snapshot arrives. On feeds that can seed from level changes, each
 side can also recover once a change restores resting liquidity on that side.
 Until then, trades against the missing side cannot fill orders.
 
+A recorder can also recover trades it missed while disconnected, as Lighter's
+and Extended's do. For example, the book is lost at 12:00:00 and its new snapshot arrives at
+12:00:50, followed by a trade from 12:00:25. An order sent at 12:00:51 did not
+exist when that trade happened, and the new snapshot already shows the book
+after it. So once a side recovers, the simulator ignores trades against it whose
+venue time is before the recorder received the update that restored it. This
+holds on receive time and on [venue time](../execution-and-simulator-semantics.md#venue-time).
+Signals still see these trades when they arrive, as they do live. A trade with no
+venue time is never ignored. The rule can also skip a genuine trade from about
+the moment of recovery: one still on its way from the venue, or one from a venue
+whose clock runs behind or counts whole seconds.
+
 ## Queue estimate
 
 An order of ours keeps two numbers, neither of which ever includes our own
