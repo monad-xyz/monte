@@ -10,6 +10,10 @@ in `src/monte/fitting/xgboost.py`:
     /tmp/xgb/bin/python tests/fixtures/xgboost/generate.py
 
 XGBoost releases before 2.0 also need `numpy<2`.
+
+If `gbtree_dropout` fails on a new release, check whether its exports moved
+`weight_drop` before raising `_NEWEST_TESTED_VERSION`. The converter cannot tell
+missing dropout weights from a model trained without dropout.
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ CASES = {
     "logitraw_negative_base_score": ({"objective": "binary:logitraw", "base_score": -1.5}, BINARY),
     "gamma": ({"objective": "reg:gamma"}, np.exp(TARGET / 2)),
     "dart": (DART, TARGET),
+    "gbtree_dropout": ({"rate_drop": 0.5, "skip_drop": 0.0}, TARGET),
     "dart_without_drops": ({"booster": "dart"}, TARGET),
     "forest": ({"num_parallel_tree": 3, "subsample": 0.6}, TARGET),
     "forest_early_stopping": ({"num_parallel_tree": 2, "subsample": 0.6, "eta": 0.9}, NOISE),
@@ -48,6 +53,7 @@ CASES = {
     "poisson_tiny_base_score": ({"objective": "count:poisson", "base_score": 1e-7}, BINARY),
     "poisson_all_zero_labels": ({"objective": "count:poisson"}, np.zeros(ROWS)),
     "tweedie_tiny_base_score": ({"objective": "reg:tweedie", "base_score": 1e-7}, BINARY),
+    "gamma_tiny_base_score": ({"objective": "reg:gamma", "base_score": 1e-7}, np.exp(TARGET / 2)),
 }
 
 
