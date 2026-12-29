@@ -14,7 +14,8 @@ use crate::recorder_common::{
 };
 use crate::recorder_websocket::{
     Connection, DEFAULT_SILENCE_LIMIT, Handled, ReceiveClock, RecorderWebSocket, Session, bail_lost,
-    connect_websocket, drain_ready_frames, record_connections,
+    connect_websocket, drain_ready_frames, reconnect_after, record_connections_with,
+    skip_interval,
 };
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -116,6 +117,19 @@ impl ExchangeState {
         Self::reconnecting_with(delay)
     }
 
+    /// Replace a connection that has sent nothing for [`DEFAULT_SILENCE_LIMIT`].
+    fn reconnect_if_silent(&mut self) {
+        if let Self::Connected(conn) = self
+            && conn.last_message.elapsed() > DEFAULT_SILENCE_LIMIT
+        {
+            eprintln!(
+                "Coinbase Exchange websocket silent for {}s; reconnecting",
+                DEFAULT_SILENCE_LIMIT.as_secs()
+            );
+            *self = Self::reconnecting_after(conn);
+        }
+    }
+
     fn abort_connecting(&mut self) {
         if let Self::Connecting { task, .. } = self {
             task.abort();
@@ -201,36 +215,43 @@ impl App {
         validate_ws_url(&self.config.exchange_ws_url)?;
         // Editing the recorded instruments file adds its new products.
         let refresh = spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
-        // Kept while the book connection is replaced: its trades wait on the
-        // socket meanwhile. It first connects once the book connection has.
+        // Kept, and still read, while the book connection is replaced. It first
+        // connects once the book connection has.
         let exchange = ExchangeState::Reconnecting {
             retry_at: Instant::now(),
             backoff: EXCHANGE_RECONNECT_INITIAL_DELAY,
         };
         let steps = (Self::connect, Self::record, Self::forget_books);
-        record_connections(self.config.run_seconds, self, (refresh, exchange), steps).await
+        record_connections_with(self.config.run_seconds, self, (refresh, exchange), steps).await
     }
 
     /// Connect to Advanced Trade, and subscribe the book of every product
-    /// recorded, hot-added ones included.
-    async fn connect(&mut self) -> Result<Connection> {
-        let (mut ws, receive_clock) = connect_websocket(&self.config.ws_url)
-            .await
-            .with_context(|| format!("failed to connect {}", self.config.ws_url))?;
-
-        let product_ids = self.current_product_ids();
-        subscribe_l2_product_ids(&mut ws, &product_ids).await?;
-        ws.send(Message::Text(
-            json!({
-                "type": "subscribe",
-                "channel": "heartbeats",
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .context("failed to subscribe Coinbase heartbeats")?;
-        Ok((ws, receive_clock))
+    /// recorded, hot-added ones included. While a reconnect waits and connects,
+    /// the Exchange connection's trades are still recorded and published. They
+    /// follow the empty `Snapshot` of [`Self::forget_books`], and a trade never
+    /// makes a book feed valid, so consumers hold until the new book arrives.
+    async fn connect(
+        &mut self,
+        (_, exchange): &mut (ConfigRefresh<Config>, ExchangeState),
+        delay: Option<Duration>,
+    ) -> Result<Connection> {
+        let book = connect_and_subscribe_book(self.config.ws_url.clone(), self.current_product_ids());
+        let Some(delay) = delay else {
+            return book.await;
+        };
+        let book = reconnect_after(delay, book);
+        tokio::pin!(book);
+        let mut silence_tick = skip_interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                connection = &mut book => return connection,
+                _ = silence_tick.tick() => exchange.reconnect_if_silent(),
+                event = exchange.next_event() => {
+                    self.handle_exchange_event(exchange, event).await;
+                    self.flush_live()?;
+                }
+            }
+        }
     }
 
     /// Record until the book connection is lost or the recorder stops. The
@@ -241,11 +262,6 @@ impl App {
         (config_refresh, exchange): &mut (ConfigRefresh<Config>, ExchangeState),
         (shutdown, stop_at, health): Session<'_>,
     ) -> Result<()> {
-        // Nothing read it while the book connection was replaced, which is not
-        // the venue's silence.
-        if let ExchangeState::Connected(conn) = exchange {
-            conn.last_message = Instant::now();
-        }
         let mut rotate_tick = tokio::time::interval(Duration::from_secs(1));
         rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_message = Instant::now();
@@ -258,15 +274,7 @@ impl App {
                             DEFAULT_SILENCE_LIMIT.as_secs()
                         );
                     }
-                    if let ExchangeState::Connected(conn) = &*exchange
-                        && conn.last_message.elapsed() > DEFAULT_SILENCE_LIMIT
-                    {
-                        eprintln!(
-                            "Coinbase Exchange websocket silent for {}s; reconnecting",
-                            DEFAULT_SILENCE_LIMIT.as_secs()
-                        );
-                        *exchange = ExchangeState::reconnecting_after(conn);
-                    }
+                    exchange.reconnect_if_silent();
                     self.close_expired_writers(now_timestamp_ns()?)?;
                 }
                 refresh = recv_refresh(config_refresh) => {
@@ -298,103 +306,107 @@ impl App {
                     )
                     .await?;
                 }
-                event = exchange.next_event() => {
-                    match event {
-                        ExchangeEvent::Message(message) => {
-                            let ExchangeState::Connected(conn) = &mut *exchange else {
-                                unreachable!();
-                            };
-                            conn.last_message = Instant::now();
-                            if let Err(err) = drain_ready_frames(
-                                &mut conn.ws,
-                                &conn.receive_clock,
-                                message,
-                                "Coinbase Exchange",
-                                |text, received_timestamp_ns| {
-                                    self.handle_exchange_text(text, received_timestamp_ns)
-                                },
-                            )
-                            .await
-                            {
-                                eprintln!(
-                                    "Coinbase Exchange websocket disconnected ({err:#}); reconnecting"
-                                );
-                                *exchange = ExchangeState::reconnecting_after(conn);
-                            }
-                        }
-                        ExchangeEvent::RetryDue => {
-                            let ExchangeState::Reconnecting { backoff, .. } = *exchange else {
-                                unreachable!();
-                            };
-                            let url = self.config.exchange_ws_url.clone();
-                            let subscribed_products = self.current_product_ids();
-                            let task = tokio::spawn(connect_and_subscribe_exchange(
-                                url,
-                                subscribed_products.clone(),
-                            ));
-                            *exchange = ExchangeState::Connecting {
-                                task,
-                                subscribed_products,
-                                backoff,
-                            };
-                        }
-                        ExchangeEvent::Connected(connect_result) => {
-                            let ExchangeState::Connecting {
-                                ref subscribed_products,
-                                backoff,
-                                ..
-                            } = std::mem::replace(
-                                exchange,
-                                ExchangeState::reconnecting_with(EXCHANGE_RECONNECT_INITIAL_DELAY),
-                            )
-                            else {
-                                unreachable!();
-                            };
-                            match connect_result {
-                                Ok(Ok((mut exchange_ws, exchange_clock))) => {
-                                    let missing: Vec<String> = self
-                                        .current_product_ids()
-                                        .into_iter()
-                                        .filter(|id| !subscribed_products.contains(id))
-                                        .collect();
-                                    if !missing.is_empty()
-                                        && let Err(err) =
-                                            subscribe_exchange_product_ids(&mut exchange_ws, &missing)
-                                                .await
-                                    {
-                                        eprintln!(
-                                            "Coinbase Exchange subscribe for hot-added markets failed ({err:#}); retrying in {backoff:?}"
-                                        );
-                                        *exchange = ExchangeState::reconnecting_with(backoff);
-                                    } else {
-                                        *exchange = ExchangeState::Connected(
-                                            ExchangeConnection::new(
-                                                exchange_ws,
-                                                exchange_clock,
-                                                backoff,
-                                            ),
-                                        );
-                                    }
-                                }
-                                Ok(Err(err)) => {
-                                    eprintln!(
-                                        "Coinbase Exchange websocket reconnect failed ({err:#}); retrying in {backoff:?}"
-                                    );
-                                    *exchange = ExchangeState::reconnecting_with(backoff);
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "Coinbase Exchange reconnect task failed ({err}); retrying in {backoff:?}"
-                                    );
-                                    *exchange = ExchangeState::reconnecting_with(backoff);
-                                }
-                            }
-                        }
-                    }
-                }
+                event = exchange.next_event() => self.handle_exchange_event(exchange, event).await,
             }
             // Publish what the frames, timers and snapshots just handled gathered.
             self.flush_live()?;
+        }
+    }
+
+    /// Record what the Exchange connection sent, or move it along its reconnect.
+    /// Losing it never ends the book connection.
+    async fn handle_exchange_event(&mut self, exchange: &mut ExchangeState, event: ExchangeEvent) {
+        match event {
+            ExchangeEvent::Message(message) => {
+                let ExchangeState::Connected(conn) = exchange else {
+                    unreachable!();
+                };
+                conn.last_message = Instant::now();
+                if let Err(err) = drain_ready_frames(
+                    &mut conn.ws,
+                    &conn.receive_clock,
+                    message,
+                    "Coinbase Exchange",
+                    |text, received_timestamp_ns| {
+                        self.handle_exchange_text(text, received_timestamp_ns)
+                    },
+                )
+                .await
+                {
+                    eprintln!(
+                        "Coinbase Exchange websocket disconnected ({err:#}); reconnecting"
+                    );
+                    *exchange = ExchangeState::reconnecting_after(conn);
+                }
+            }
+            ExchangeEvent::RetryDue => {
+                let ExchangeState::Reconnecting { backoff, .. } = *exchange else {
+                    unreachable!();
+                };
+                let url = self.config.exchange_ws_url.clone();
+                let subscribed_products = self.current_product_ids();
+                let task = tokio::spawn(connect_and_subscribe_exchange(
+                    url,
+                    subscribed_products.clone(),
+                ));
+                *exchange = ExchangeState::Connecting {
+                    task,
+                    subscribed_products,
+                    backoff,
+                };
+            }
+            ExchangeEvent::Connected(connect_result) => {
+                let ExchangeState::Connecting {
+                    ref subscribed_products,
+                    backoff,
+                    ..
+                } = std::mem::replace(
+                    exchange,
+                    ExchangeState::reconnecting_with(EXCHANGE_RECONNECT_INITIAL_DELAY),
+                )
+                else {
+                    unreachable!();
+                };
+                match connect_result {
+                    Ok(Ok((mut exchange_ws, exchange_clock))) => {
+                        let missing: Vec<String> = self
+                            .current_product_ids()
+                            .into_iter()
+                            .filter(|id| !subscribed_products.contains(id))
+                            .collect();
+                        if !missing.is_empty()
+                            && let Err(err) =
+                                subscribe_exchange_product_ids(&mut exchange_ws, &missing)
+                                    .await
+                        {
+                            eprintln!(
+                                "Coinbase Exchange subscribe for hot-added markets failed ({err:#}); retrying in {backoff:?}"
+                            );
+                            *exchange = ExchangeState::reconnecting_with(backoff);
+                        } else {
+                            *exchange = ExchangeState::Connected(
+                                ExchangeConnection::new(
+                                    exchange_ws,
+                                    exchange_clock,
+                                    backoff,
+                                ),
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        eprintln!(
+                            "Coinbase Exchange websocket reconnect failed ({err:#}); retrying in {backoff:?}"
+                        );
+                        *exchange = ExchangeState::reconnecting_with(backoff);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "Coinbase Exchange reconnect task failed ({err}); retrying in {backoff:?}"
+                        );
+                        *exchange = ExchangeState::reconnecting_with(backoff);
+                    }
+                }
+            }
         }
     }
 
@@ -703,6 +715,24 @@ fn validate_ws_url(url: &str) -> Result<()> {
         "Coinbase Exchange websocket URL {url} must use ws:// or wss://"
     );
     Ok(())
+}
+
+async fn connect_and_subscribe_book(url: String, product_ids: Vec<String>) -> Result<Connection> {
+    let (mut ws, receive_clock) = connect_websocket(&url)
+        .await
+        .with_context(|| format!("failed to connect {url}"))?;
+    subscribe_l2_product_ids(&mut ws, &product_ids).await?;
+    ws.send(Message::Text(
+        json!({
+            "type": "subscribe",
+            "channel": "heartbeats",
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .context("failed to subscribe Coinbase heartbeats")?;
+    Ok((ws, receive_clock))
 }
 
 async fn connect_and_subscribe_exchange(

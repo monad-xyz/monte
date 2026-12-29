@@ -823,21 +823,23 @@ fn exchange_websocket_reconnects_in_place_without_restarting_l2() {
 }
 
 /// Losing the book connection replaces it in process: the archive and the live
-/// stream both get an empty book, and the segment stays whole. The Exchange
-/// connection stays, so a trade sent meanwhile is still recorded.
+/// stream both get an empty book, and the segment stays whole. Meanwhile the
+/// Exchange connection is still read, and replaced if lost too: its trades are
+/// published before the book is back, and leave the feed invalid.
 #[test]
 fn a_lost_book_connection_reconnects_in_process_and_keeps_the_trades() {
     use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
     use crate::test_env::{
-        assert_live_replay_equivalence, captured_envelopes, capturing_nats, parity_signals,
-        reconnect_books, run_until_done,
+        assert_live_replay_equivalence, captured_envelopes, capturing_nats, decoded_envelopes,
+        parity_signals, reconnect_books, run_until_done,
     };
     use tokio::sync::oneshot::channel;
+    let (nats_url, payloads) = capturing_nats();
+    let published = payloads.clone();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (seeded_tx, seeded_rx) = channel::<()>();
     let (first_trade_tx, first_trade_rx) = channel::<()>();
-    let (lost_tx, lost_rx) = channel::<()>();
-    let (second_trade_tx, second_trade_rx) = channel::<()>();
+    let (gap_trades_tx, gap_trades_rx) = channel::<()>();
 
     let l2_url = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -858,10 +860,10 @@ fn a_lost_book_connection_reconnects_in_process_and_keeps_the_trades() {
             seeded_tx.send(()).unwrap();
             first_trade_rx.await.unwrap();
             drop(ws);
-            lost_tx.send(()).unwrap();
 
+            // No handshake is answered until the gap's trades were read.
+            gap_trades_rx.await.unwrap();
             let mut ws = accept().await;
-            second_trade_rx.await.unwrap();
             let second = snapshot("AAVE-USD").to_string().replace("101.5", "100.5");
             ws.send(Message::Text(second.into())).await.unwrap();
             ping_barrier(&mut ws).await;
@@ -873,10 +875,13 @@ fn a_lost_book_connection_reconnects_in_process_and_keeps_the_trades() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            // It accepts only one connection.
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            ws.next().await.unwrap().unwrap();
+            let accept = async || {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                ws.next().await.unwrap().unwrap();
+                ws
+            };
+            let mut ws = accept().await;
             let trade = |id: u64| {
                 let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
                 let trade = json!({
@@ -890,16 +895,22 @@ fn a_lost_book_connection_reconnects_in_process_and_keeps_the_trades() {
             ws.send(trade(301)).await.unwrap();
             ping_barrier(&mut ws).await;
             first_trade_tx.send(()).unwrap();
-            lost_rx.await.unwrap();
+            // The snapshot, the trade, then the empty snapshot of the loss.
+            while decoded_envelopes(&published).len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             ws.send(trade(302)).await.unwrap();
             ping_barrier(&mut ws).await;
-            second_trade_tx.send(()).unwrap();
+            drop(ws);
+            let mut ws = accept().await;
+            ws.send(trade(303)).await.unwrap();
+            ping_barrier(&mut ws).await;
+            gap_trades_tx.send(()).unwrap();
             while let Some(Ok(_)) = ws.next().await {}
         });
         url
     });
 
-    let (nats_url, payloads) = capturing_nats();
     with_recorder_env(
         &runtime,
         "coinbase_reconnect",
@@ -916,22 +927,39 @@ fn a_lost_book_connection_reconnects_in_process_and_keeps_the_trades() {
             assert_eq!(error.to_string(), "gave up after 2 reconnects in a row", "{error:#}");
             let events = root.join("market_data/coinbase/events/AAVE-USD");
             let rows = reconnect_books(&events);
-            let middle = &rows[2..4];
-            assert_eq!(rows.len(), 6, "{rows:?}");
-            assert_eq!(rows[..2], ["Snapshot [101.5]", "Trade []"]);
-            // The trade can be read before the loss of the other connection is.
-            assert!(
-                middle == ["Snapshot []", "Trade []"] || middle == ["Trade []", "Snapshot []"],
-                "{rows:?}"
+            assert_eq!(
+                rows,
+                [
+                    "Snapshot [101.5]",
+                    "Trade []",
+                    "Snapshot []",
+                    "Trade []",
+                    "Trade []",
+                    "Snapshot [100.5]",
+                    "Snapshot []"
+                ]
             );
-            assert_eq!(rows[4..], ["Snapshot [100.5]", "Snapshot []"]);
             let trades = read_trade_rows(&segment_files(&events)[0], None);
             let ids: Vec<&str> = trades.iter().map(|trade| trade.trade_id.as_str()).collect();
-            assert_eq!(ids, ["301", "302"]);
+            assert_eq!(ids, ["301", "302", "303"]);
 
             let name = "COINBASE.AAVEUSD";
             let instrument = monte_core::InstrumentId::from(name);
             let live = captured_envelopes(&payloads, name, rows.len());
+            let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
+                &parity_signals(name),
+                [instrument.clone()],
+                &monte_signals::SignalRegistry::with_builtins(),
+            )
+            .unwrap();
+            let valid: Vec<bool> = captured_envelopes(&payloads, name, rows.len())
+                .into_iter()
+                .map(|envelope| {
+                    engine.on_packet(envelope.packet.unwrap());
+                    engine.feed_is_valid(&instrument)
+                })
+                .collect();
+            assert_eq!(valid, [true, true, false, false, false, true, false]);
             let replay =
                 crate::replay::HistoricalMarketDataReader::new(Some(root.join("market_data")))
                     .unwrap()
