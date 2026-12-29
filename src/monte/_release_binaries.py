@@ -12,7 +12,7 @@ falls back to Cargo.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 import hashlib
 import os
 from pathlib import Path
@@ -50,12 +50,18 @@ class ReleaseBinariesUnavailable(Exception):
     """Release binaries cannot be used here; the message says why."""
 
 
-def run_example(repo_root: Path, run: Callable[[], object], *, build: bool = False) -> None:
-    """Call `run` with release binaries when they suit the checkout, or Cargo.
+def run_example(
+    repo_root: Path,
+    run: Callable[[], object],
+    *,
+    names: Iterable[str] = tuple(BINARY_ENV_VARS),
+    build: bool = False,
+) -> None:
+    """Call `run`, which needs the `names` binaries, with a release's if they suit the checkout.
 
     `build` always uses Cargo.
     """
-    released = use_release_binaries(repo_root, build=build)
+    released = use_release_binaries(repo_root, names, build=build)
     try:
         run()
     except (RuntimeError, subprocess.CalledProcessError) as error:
@@ -71,16 +77,20 @@ def run_example(repo_root: Path, run: Callable[[], object], *, build: bool = Fal
         raise
 
 
-def use_release_binaries(repo_root: Path, *, build: bool = False) -> bool:
+def use_release_binaries(
+    repo_root: Path, names: Iterable[str] = tuple(BINARY_ENV_VARS), *, build: bool = False
+) -> bool:
     """Point this process at release binaries if they suit the checkout.
 
     Returns whether they were selected. Otherwise the wrappers use the caller's
     own binaries or build with Cargo; exits with install guidance when they
     need Cargo and it is missing.
     """
-    if not build and all(os.environ.get(name, "").strip() for name in BINARY_ENV_VARS.values()):
+    names = tuple(names)
+    env = _wrapper_env(repo_root)
+    if not build and all(env.get(BINARY_ENV_VARS[name], "").strip() for name in names):
         return False
-    reason = "--build was passed" if build else source_build_reason(repo_root)
+    reason = "--build was passed" if build else source_build_reason(repo_root, env, names)
     if reason is None:
         try:
             binaries = install_release_binaries(release_version(repo_root))
@@ -91,8 +101,9 @@ def use_release_binaries(repo_root: Path, *, build: bool = False) -> bool:
                 os.environ[BINARY_ENV_VARS[name]] = str(path)
             return True
     if build:
-        for name in BINARY_ENV_VARS.values():
-            os.environ.pop(name, None)
+        # Blank rather than unset, which would let a `.env` value through.
+        for name in names:
+            os.environ[BINARY_ENV_VARS[name]] = ""
 
     if shutil.which("cargo") is None:
         raise SystemExit(
@@ -104,15 +115,29 @@ def use_release_binaries(repo_root: Path, *, build: bool = False) -> bool:
     return False
 
 
-def source_build_reason(repo_root: Path, env: Mapping[str, str] | None = None) -> str | None:
+def _wrapper_env(repo_root: Path) -> dict[str, str]:
+    """The settings the wrappers will see: signal sampling also reads `.env`."""
+    from monte.signal_sampling.sampling import _dotenv_values
+
+    env = _dotenv_values(repo_root / ".env")
+    env.pop(STRATEGY_SIMULATION_BINARY_ENV, None)  # Simulation does not.
+    return env | os.environ
+
+
+def source_build_reason(
+    repo_root: Path,
+    env: Mapping[str, str] | None = None,
+    names: Iterable[str] = tuple(BINARY_ENV_VARS),
+) -> str | None:
     """Why this checkout should build from source, or None if it need not."""
-    source = os.environ if env is None else env
-    for name in (*BINARY_ENV_VARS.values(), CARGO_MANIFEST_PATH_ENV, CARGO_PROFILE_ENV):
+    source = _wrapper_env(repo_root) if env is None else env
+    names = tuple(names)
+    for name in (*(BINARY_ENV_VARS[name] for name in names), CARGO_MANIFEST_PATH_ENV, CARGO_PROFILE_ENV):
         if source.get(name, "").strip():
             return f"{name} is set"
     target_dir = Path(source.get("CARGO_TARGET_DIR", "").strip() or "target")
     profile_dir = repo_root / target_dir / cargo_profile_dir(source)
-    if all((profile_dir / name).is_file() for name in BINARY_ENV_VARS):
+    if all((profile_dir / name).is_file() for name in names):
         return "this checkout has built them before"
     if _has_rust_edits(repo_root):
         return "this checkout has uncommitted Rust changes"

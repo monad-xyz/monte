@@ -239,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     # directories (strategy_path against the spec's own directory, outputs
     # against the repo root), so a relative --out would point elsewhere.
     out_dir = args.out.resolve()
-    run_example(REPO_ROOT, lambda: run_experiment(out_dir), build=args.build)
+    run_example(REPO_ROOT, lambda: run_experiment(out_dir), names=["strategy_simulation"], build=args.build)
     return 0
 
 

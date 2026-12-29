@@ -118,7 +118,21 @@ class ReleaseBinariesTests(unittest.TestCase):
             self.assertFalse(release.use_release_binaries(self.root))
         with mock.patch.object(release.shutil, "which", return_value="/usr/bin/cargo"):
             self.assertFalse(release.use_release_binaries(self.root, build=True))
-        self.assertNotIn("MONTE_SIGNAL_SAMPLING_BINARY", os.environ)
+        self.assertEqual(os.environ["MONTE_SIGNAL_SAMPLING_BINARY"], "")
+
+    def test_needs_only_the_named_binaries(self) -> None:
+        os.environ["MONTE_STRATEGY_SIMULATION_BINARY"] = "/mine"
+        with mock.patch.object(release.shutil, "which", return_value=None):
+            self.assertFalse(release.use_release_binaries(self.root, ["strategy_simulation"]))
+            with self.assertRaises(SystemExit):
+                release.use_release_binaries(self.root)
+
+    def test_reads_sampling_settings_from_dotenv(self) -> None:
+        dotenv = self.root / ".env"
+        dotenv.write_text("MONTE_CARGO_PROFILE=release\n", encoding="utf-8")
+        self.assertIn("MONTE_CARGO_PROFILE", release.source_build_reason(self.root))
+        dotenv.write_text("MONTE_SIGNAL_SAMPLING_BINARY=/mine\n", encoding="utf-8")
+        self.assertIn("MONTE_SIGNAL_SAMPLING_BINARY", release.source_build_reason(self.root))
 
 
 class ReleaseTargetTests(unittest.TestCase):
