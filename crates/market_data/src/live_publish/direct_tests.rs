@@ -91,6 +91,36 @@ fn each_reader_gets_only_what_it_asked_for_in_order() {
     assert!(!wants(&publisher, "md.okx.solusdt.default"));
 }
 
+/// Messages stay in the order they were published in across subjects when the
+/// clock steps back between them, each still stamped with the time it was.
+#[test]
+fn a_clock_that_steps_back_does_not_reorder_messages() {
+    let path = socket_path("clock");
+    let publisher = publisher(&path);
+    let mut client = connect(&path, &[ETH, BTC]).unwrap();
+    let direct = publisher.direct.as_ref().unwrap();
+    let sent = [("BTCUSDT", BTC, 2_000), ("ETHUSDT", ETH, 1_000)];
+    for (instrument, subject, now) in sent {
+        let meta = LiveEnvelopeMeta::new("okx", instrument, 0, "session-1", 1, 2);
+        let body = EnvelopeBody::encode_with_books(
+            &LiveEnvelopeHeader::new(&meta),
+            &LiveEnvelopeFields::from(&meta),
+            &[],
+            &[],
+        )
+        .unwrap();
+        direct.publish_with_clock(subject, &body, || now);
+    }
+    for (_, subject, now) in sent {
+        let Some(DirectRead::Message(message)) = client.next_timeout(TIMEOUT).unwrap() else {
+            panic!("no message on {subject}");
+        };
+        assert_eq!(message.subject, subject);
+        let envelope: JsonValue = serde_json::from_slice(&message.payload).unwrap();
+        assert_eq!(envelope["published_ts_ns"], json!(now));
+    }
+}
+
 /// Readers asleep when a message comes are woken for it, every time.
 #[test]
 fn sleeping_readers_are_woken_for_every_message() {

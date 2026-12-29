@@ -28,7 +28,7 @@ from tempfile import TemporaryDirectory
 
 from monte._recorder import RECORDER_PROGRAM
 from monte._subprocess import with_cleanup as with_cleanup
-from . import cpu_isolation, recorded_instruments, segment_compaction
+from . import cpu_isolation, direct_socket, recorded_instruments, segment_compaction
 from .cpu_weights import DROPIN_FILE_NAME, DROPINS
 from .market_stats_job import (
     MARKET_STATS_TIMER,
@@ -204,7 +204,8 @@ def _check_name(name: str, pattern: re.Pattern[str], kind: str) -> None:
 
 def env_file_roots_check(services_config: DeploymentConfig, become: str) -> str:
     """Fail unless the installed env file's roots, if it sets them, are this
-    config's colo trees, and it sets nothing `segment_compaction` does.
+    config's colo trees, and it sets nothing `segment_compaction` does, nor a
+    direct socket, which every recorder on the host would then try to serve.
 
     Units load the env file with `EnvironmentFile=`, whose settings override
     the units' own `Environment=`, and the env file is installed only once. A
@@ -246,6 +247,15 @@ def env_file_roots_check(services_config: DeploymentConfig, become: str) -> str:
             checks.append(
                 f"if {become}grep -qs '^{key}=' {env_file}; then echo {message} >&2; exit 1; fi"
             )
+    message = shlex.quote(
+        f"{services_config.env_file} sets {direct_socket.DIRECT_SOCKET_ENV}, which would "
+        "give every recorder the same socket: remove it, and set direct_socket on "
+        "the recorders that need one"
+    )
+    checks.append(
+        f"if {become}grep -qs '^{direct_socket.DIRECT_SOCKET_ENV}=' {env_file}; "
+        f"then echo {message} >&2; exit 1; fi"
+    )
     # The install joins its commands as `(cmd) && (cmd)`. A check that opened
     # with its own parenthesis would start `((`, which bash reads as arithmetic.
     return "; ".join(checks)

@@ -8,8 +8,9 @@
 //! next frame overwritten, says so ([`RingRead::Lapped`]), and carries on from
 //! the newest.
 //!
-//! A frame is its payload's length and its stamp, a word each, then the
-//! payload padded to a word. The reader copies a frame while the writer may be
+//! A frame is its payload's length and its publish order, a word each, then
+//! the payload padded to a word. The publish order is the writer's to choose: a
+//! reader of several rings compares it to tell which frame came first. The reader copies a frame while the writer may be
 //! overwriting it, then checks whether it was: `reserved` moves before the
 //! first byte of a frame is written, `committed` after the last. Both sides
 //! copy whole atomic words, so the race is defined.
@@ -176,7 +177,7 @@ impl RingWriter {
 
     /// Append `payload`. False if it is too long for the ring: more than half
     /// of it, which would lap readers that are barely behind.
-    pub(crate) fn write(&self, stamp: u64, payload: &[u8]) -> bool {
+    pub(crate) fn write(&self, publish_order: u64, payload: &[u8]) -> bool {
         let mapping = &self.mapping;
         let size = frame_bytes(payload.len());
         if size > mapping.capacity / 2 {
@@ -193,7 +194,7 @@ impl RingWriter {
             at += WORD as u64;
         };
         push(payload.len() as u64);
-        push(stamp);
+        push(publish_order);
         let (words, tail) = payload.as_chunks::<WORD>();
         for word in words {
             push(u64::from_ne_bytes(*word));
@@ -265,10 +266,10 @@ impl RingReader {
         Ok(Self { mapping, position })
     }
 
-    /// The next frame's stamp, leaving the frame to be read.
+    /// The next frame's publish order, leaving the frame to be read.
     pub(crate) fn peek(&mut self) -> RingRead<u64> {
         match self.next_header() {
-            RingRead::Frame((_, stamp)) => RingRead::Frame(stamp),
+            RingRead::Frame((_, publish_order)) => RingRead::Frame(publish_order),
             RingRead::Empty => RingRead::Empty,
             RingRead::Lapped => RingRead::Lapped,
         }
@@ -295,7 +296,7 @@ impl RingReader {
         RingRead::Frame(payload)
     }
 
-    /// The next frame's payload length and stamp, both known to be whole.
+    /// The next frame's payload length and publish order, both known to be whole.
     fn next_header(&mut self) -> RingRead<(usize, u64)> {
         let committed = self.mapping.header(COMMITTED_WORD).load(Ordering::Acquire);
         if committed == self.position {
@@ -303,11 +304,11 @@ impl RingReader {
         }
         let word = |at| self.mapping.word(at).load(Ordering::Relaxed);
         let length = word(self.position);
-        let stamp = word(self.position + WORD as u64);
+        let publish_order = word(self.position + WORD as u64);
         if self.mapping.overwritten(self.position) {
             return self.lapped();
         }
-        RingRead::Frame((length as usize, stamp))
+        RingRead::Frame((length as usize, publish_order))
     }
 
     fn lapped<T>(&mut self) -> RingRead<T> {

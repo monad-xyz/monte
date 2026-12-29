@@ -81,6 +81,9 @@ struct Subjects {
     rings: HashMap<String, Arc<RingWriter>>,
     /// Scratch for an envelope's payload, kept to reuse its allocation.
     payload: Vec<u8>,
+    /// The last envelope's place in the order they were published in, across
+    /// subjects. Not a time, since the clock can step back.
+    publish_order: u64,
 }
 
 impl Shared {
@@ -156,19 +159,28 @@ impl DirectPublisher {
     /// Write the envelope for `subject`'s readers, if it has any, stamped as
     /// it goes out.
     pub(super) fn publish(&self, subject: &str, body: &EnvelopeBody) {
+        self.publish_with_clock(subject, body, now_unix_nanos);
+    }
+
+    /// [`Self::publish`], with `now` telling the time.
+    fn publish_with_clock(&self, subject: &str, body: &EnvelopeBody, now: impl FnOnce() -> u64) {
         if self.shared.count.load(Ordering::Acquire) == 0 {
             return;
         }
         let written = {
             let mut subjects = self.shared.lock();
-            let Subjects { rings, payload } = &mut *subjects;
+            let Subjects {
+                rings,
+                payload,
+                publish_order,
+            } = &mut *subjects;
             let Some(ring) = rings.get(subject) else {
                 return;
             };
-            let stamp = now_unix_nanos();
+            *publish_order += 1;
             payload.clear();
-            body.write_payload(stamp, payload);
-            ring.write(stamp, payload)
+            body.write_payload(now(), payload);
+            ring.write(*publish_order, payload)
                 .then_some(())
                 .ok_or(payload.len())
         };

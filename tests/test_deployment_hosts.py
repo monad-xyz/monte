@@ -1275,6 +1275,22 @@ class EnvFileRootsCheckTests(unittest.TestCase):
                 self.assertNotIn("next", result.stdout)
                 self.assertIn(line.split("=")[0], result.stderr)
 
+    def test_refuses_a_direct_socket_shared_by_every_recorder(self) -> None:
+        # Refused whether or not a recorder has direct_socket: either way, all
+        # of them would try to serve this one path.
+        recorder = {
+            "name": "atlas",
+            "binary": "atlas_recorder",
+            "instruments": [{"market_id": 0}],
+            "direct_socket": True,
+        }
+        for overrides in ({}, {"recorders": [recorder]}):
+            with self.subTest(overrides=overrides):
+                result = self._check("MARKET_DATA_DIRECT_SOCKET=/tmp/md.sock\n", **overrides)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("next", result.stdout)
+                self.assertIn("MARKET_DATA_DIRECT_SOCKET", result.stderr)
+
 
 class RecorderProgramCheckTests(unittest.TestCase):
     """An install must not restart recorders into a program nobody built."""

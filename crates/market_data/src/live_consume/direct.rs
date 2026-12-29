@@ -107,22 +107,22 @@ impl DirectClient {
         })
     }
 
-    /// The oldest message waiting on any subject, by when the recorder
-    /// published it, if there is one. Makes no system call.
+    /// The oldest message waiting on any subject, by the order the recorder
+    /// published them in, if there is one. Makes no system call.
     pub fn try_next(&mut self) -> Option<DirectRead> {
         let mut oldest: Option<(u64, usize)> = None;
         // A ring may be written just after it was found empty, and a later one
-        // after that but before its turn. The recorder publishes in the order
-        // of its stamps, so whatever is older than a message already seen is
-        // there for a second look.
+        // after that but before its turn. The recorder numbers
+        // messages as it publishes them, so whatever is older than a message
+        // already seen is there for a second look.
         for _ in 0..2 {
             for (index, subscription) in self.subscriptions.iter_mut().enumerate() {
                 match subscription.ring.peek() {
                     RingRead::Empty => {}
                     RingRead::Lapped => return Some(subscription.lapped()),
-                    RingRead::Frame(stamp) => {
-                        if oldest.is_none_or(|(oldest, _)| stamp < oldest) {
-                            oldest = Some((stamp, index));
+                    RingRead::Frame(order) => {
+                        if oldest.is_none_or(|(oldest, _)| order < oldest) {
+                            oldest = Some((order, index));
                         }
                     }
                 }
