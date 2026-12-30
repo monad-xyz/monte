@@ -43,9 +43,15 @@ use std::{
 
 /// The protocol's version, which a reader's `HELLO` names.
 pub(crate) const PROTOCOL_VERSION: u32 = 1;
-/// How much of a subject a reader may fall behind before it loses envelopes.
-/// The largest, a minute image of a deep book, is about a megabyte.
-const RING_BYTES: u64 = 16 << 20;
+/// How much of a subject a reader may fall behind before it loses envelopes,
+/// in MiB, unless [`RING_MIB_ENV`] says otherwise. The largest envelope, a
+/// minute image of a deep book, is about a megabyte.
+const DEFAULT_RING_MIB: u64 = 16;
+/// Overrides [`DEFAULT_RING_MIB`] for every subject this recorder serves.
+pub(super) const RING_MIB_ENV: &str = "MARKET_DATA_DIRECT_RING_MIB";
+/// The sizes allowed, in MiB. An envelope over half a ring is dropped, so the
+/// least still takes one twice the largest expected.
+const RING_MIB_RANGE: std::ops::RangeInclusive<u64> = 4..=256;
 /// The longest line a reader may send.
 const MAX_LINE_BYTES: usize = 4 << 10;
 /// How long to leave a failing `accept`, such as one out of file
@@ -53,6 +59,25 @@ const MAX_LINE_BYTES: usize = 4 << 10;
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// What ends the name of every ring file, after the socket's own name.
 const RING_SUFFIX: &str = ".ring";
+
+/// A ring's size in bytes, from what [`RING_MIB_ENV`] holds, if it is set.
+pub(super) fn ring_bytes(mib: Option<&str>) -> Result<u64> {
+    let mib = match mib {
+        None => DEFAULT_RING_MIB,
+        Some(value) => value
+            .parse()
+            .ok()
+            .filter(|mib| RING_MIB_RANGE.contains(mib))
+            .with_context(|| {
+                format!(
+                    "{RING_MIB_ENV}={value:?} must be a whole number from {} to {}",
+                    RING_MIB_RANGE.start(),
+                    RING_MIB_RANGE.end()
+                )
+            })?,
+    };
+    Ok(mib << 20)
+}
 
 /// Serves envelopes to the readers connected to one Unix socket. Dropping it
 /// disconnects them and removes the socket and the rings.
@@ -96,7 +121,8 @@ impl DirectPublisher {
     /// The process's publisher at `path`, listening from now on. An on-chain
     /// recorder publishes finalized and proposed blocks through a publisher
     /// each, and both serve the same readers.
-    pub(super) fn shared(path: &Path) -> Result<Arc<Self>> {
+    /// The first to ask sets the rings' size.
+    pub(super) fn shared(path: &Path, ring_bytes: u64) -> Result<Arc<Self>> {
         static LISTENING: Mutex<Vec<Weak<DirectPublisher>>> = Mutex::new(Vec::new());
         let mut listening = LISTENING.lock().unwrap_or_else(PoisonError::into_inner);
         listening.retain(|publisher| publisher.strong_count() > 0);
@@ -107,7 +133,7 @@ impl DirectPublisher {
         {
             return Ok(publisher);
         }
-        let publisher = Arc::new(Self::listen(path, RING_BYTES)?);
+        let publisher = Arc::new(Self::listen(path, ring_bytes)?);
         listening.push(Arc::downgrade(&publisher));
         Ok(publisher)
     }

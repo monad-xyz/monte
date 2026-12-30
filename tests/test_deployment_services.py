@@ -2288,12 +2288,31 @@ class DirectSocketTests(unittest.TestCase):
         )
         self.assertLess(unit.index("RuntimeDirectory="), unit.index("ExecStart="))
 
+    def test_a_ring_size_reaches_the_recorder_only_when_set(self) -> None:
+        default = self.config(direct_socket=True)
+        self.assertNotIn("RING_MIB", recorder_unit(default, default.recorders[0]))
+        config = self.config(direct_socket=True, direct_ring_mib=4)
+        self.assertEqual(self.errors(config), [])
+        unit = recorder_unit(config, config.recorders[0])
+        self.assertIn("\nEnvironment=MARKET_DATA_DIRECT_RING_MIB=4\n", unit)
+
+    def test_a_bad_ring_size_is_refused(self) -> None:
+        for size in (0, 3, 257, 4.0, "4", True):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, "whole number from 4 to 256"):
+                    self.config(direct_socket=True, direct_ring_mib=size)
+
     def test_settings_that_cannot_work_are_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "direct_socket must be true or false"):
             self.config(direct_socket="/tmp/md.sock")
         by_hand = {"BINANCE_CATEGORY": "perp", "MARKET_DATA_DIRECT_SOCKET": "/tmp/md.sock"}
         for recorder, fragment in (
             ({"extra_env": by_hand}, "sets MARKET_DATA_DIRECT_SOCKET"),
+            (
+                {"extra_env": {"BINANCE_CATEGORY": "perp", "MARKET_DATA_DIRECT_RING_MIB": "4"}},
+                "give it direct_ring_mib",
+            ),
+            ({"direct_ring_mib": 4}, "direct_ring_mib needs direct_socket"),
             ({"direct_socket": True, "name": "binance/../perp"}, "needs a name of letters"),
             ({"direct_socket": True, "name": "b" * 100}, "name too long"),
         ):

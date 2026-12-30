@@ -1306,6 +1306,12 @@ class EnvFileRootsCheckTests(unittest.TestCase):
                 self.assertNotIn("next", result.stdout)
                 self.assertIn("MARKET_DATA_DIRECT_SOCKET", result.stderr)
 
+    def test_refuses_a_ring_size_shared_by_every_recorder(self) -> None:
+        result = self._check("MARKET_DATA_DIRECT_RING_MIB=4\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("next", result.stdout)
+        self.assertIn("MARKET_DATA_DIRECT_RING_MIB", result.stderr)
+
 
 class RecorderProgramCheckTests(unittest.TestCase):
     """An install must not restart recorders into a program nobody built."""

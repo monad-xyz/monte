@@ -662,14 +662,14 @@ fn only_what_a_recorder_abandoned_is_replaced() {
 #[test]
 fn publishers_in_one_process_share_a_socket() {
     let path = socket_path("shared");
-    let finalized = DirectPublisher::shared(&path).unwrap();
-    let proposed = DirectPublisher::shared(&path).unwrap();
+    let finalized = DirectPublisher::shared(&path, TEST_RING_BYTES).unwrap();
+    let proposed = DirectPublisher::shared(&path, TEST_RING_BYTES).unwrap();
     assert!(Arc::ptr_eq(&finalized, &proposed));
     drop(finalized);
     assert!(path.exists());
     drop(proposed);
     assert!(!path.exists());
-    drop(DirectPublisher::shared(&path).unwrap());
+    drop(DirectPublisher::shared(&path, TEST_RING_BYTES).unwrap());
 }
 
 /// Delivery time from the recorder's publish to each reader's read, and how
@@ -705,7 +705,9 @@ fn direct_delivery_cost() {
                     }
                     _ => BestEffortNatsPublisher {
                         inner: None,
-                        direct: Some(DirectPublisher::shared(&path).unwrap()),
+                        direct: Some(
+                            DirectPublisher::shared(&path, ring_bytes(None).unwrap()).unwrap(),
+                        ),
                     },
                 };
                 let count = rounds * burst;
@@ -776,4 +778,32 @@ fn direct_delivery_cost() {
             }
         }
     }
+}
+
+#[test]
+fn ring_size_comes_from_the_setting_within_limits() {
+    assert_eq!(ring_bytes(None).unwrap(), 16 << 20);
+    assert_eq!(ring_bytes(Some("4")).unwrap(), 4 << 20);
+    assert_eq!(ring_bytes(Some("256")).unwrap(), 256 << 20);
+    for bad in ["0", "3", "257", "-4", "4.5", "4MiB", "x"] {
+        let error = ring_bytes(Some(bad)).unwrap_err().to_string();
+        assert!(error.contains(RING_MIB_ENV), "{bad}: {error}");
+    }
+}
+
+/// A reader learns the size from the ring, and an envelope twice the largest
+/// expected fits the smallest one allowed.
+#[test]
+fn the_smallest_ring_carries_a_large_envelope() {
+    let path = socket_path("smallest_ring");
+    let bytes = ring_bytes(Some("4")).unwrap();
+    let publisher = BestEffortNatsPublisher {
+        inner: None,
+        direct: Some(DirectPublisher::shared(&path, bytes).unwrap()),
+    };
+    let mut client = connect(&path, &[BTC]).unwrap();
+    let ring = std::fs::metadata(&rings(&path)[0]).unwrap().len();
+    assert_eq!(ring, bytes + 4096);
+    send(&publisher, "BTCUSDT", 7, 2_000_000);
+    assert_eq!(next(&mut client), (BTC.to_owned(), 7));
 }
