@@ -432,7 +432,8 @@ What counts:
   accepts a new recorder book snapshot even if already seeded. On level
   feeds, a nonempty venue snapshot can reseed the book first.
 - A new session starting at zero normally leaves orders in place. Kraken
-  Futures holds the feed until the book is restored even at sequence zero.
+  Futures holds the feed, and cancels open orders, until the book is restored
+  even at sequence zero.
   If the first observed sequence of a new session is above zero, the
   runtime reports a gap (`publisher_sequence began a new session at <seen>`).
 - The runtime trusts publisher session IDs. On an unauthenticated NATS

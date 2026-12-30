@@ -23,6 +23,24 @@ pub(super) const FRESH_FEED_AGE_NS_BOT: u64 = FRESH_FEED_AGE_NS;
 /// How long a feed stays invalid after messages were lost on the way here.
 pub(super) const FEED_GAP_HOLD_NS: u64 = DEFAULT_FEED_GAP_HOLD_NS;
 
+/// The hold to report when preparing a packet marked `instrument` gapped: a
+/// restarted Kraken Futures recorder, whose feed waits for its new session's
+/// book. `None` if `gapped_before`, as its orders were cancelled then.
+pub(super) fn restarted_feed_hold(
+    market_data: &MarketDataEngine,
+    instrument: &InstrumentId,
+    gapped_before: bool,
+) -> Option<FeedHold> {
+    (!gapped_before && market_data.feed_is_gapped(instrument)).then(|| FeedHold {
+        message: format!(
+            "feed {instrument} restarted without its book; cancelling open orders and holding \
+             until the book arrives"
+        ),
+        holds: true,
+        trigger: ActionTriggerType::FeedGap,
+    })
+}
+
 /// Format a shared [`FeedAgeChange`] into `monte_bot`'s [`FeedHold`].
 pub(super) fn feed_age_change_to_hold(change: FeedAgeChange) -> FeedHold {
     match change {

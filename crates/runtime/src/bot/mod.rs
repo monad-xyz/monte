@@ -78,7 +78,7 @@ use feed_silence::{
 };
 use feed_silence::{
     FeedSequences, FeedSilence, STALE_FEED_AGE_NS, feed_age_change_to_hold, is_unexpected_snapshot,
-    out_of_order_drop_message, unexpected_snapshot_message,
+    out_of_order_drop_message, restarted_feed_hold, unexpected_snapshot_message,
 };
 #[cfg(test)]
 use kuru_live::KuruLiveSafetyVenue;
@@ -1080,6 +1080,8 @@ impl ShadowRuntime {
         // one time, not the recorder's clock the packet carries.
         let now = self.runner.engine.market_data.set_live_now_ns(received_ns);
         let crossed_before = self.runner.engine.crossed_feeds().clone();
+        let instrument = packet.instrument().clone();
+        let gapped_before = self.runner.engine.market_data.feed_is_gapped(&instrument);
         let (packet, age_change, unexpected_snapshots) = match self.feed_sequences.prepare_packet(
             &mut self.runner.engine.market_data,
             packet,
@@ -1111,6 +1113,25 @@ impl ShadowRuntime {
                 &mut self.status_dirty,
                 now,
             )
+        {
+            cycles.push(
+                self.runner
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
+                    .map_err(|error| CliError::Shadow(format!("{error:?}")))?,
+            );
+        }
+        if let Some(hold) =
+            restarted_feed_hold(&self.runner.engine.market_data, &instrument, gapped_before)
+            && let Some(trigger) = report_feed_hold(
+                &hold,
+                "shadow-live",
+                &mut self.strategy_log,
+                &mut self.status_dirty,
+                now,
+            )
+            && cycles.is_empty()
         {
             cycles.push(
                 self.runner
@@ -2184,7 +2205,7 @@ mod tests {
 
     /// An envelope meta as the live stream carries it, for the sequence the
     /// gap tracker reads.
-    fn envelope_meta(
+    pub(in crate::bot) fn envelope_meta(
         instrument: &str,
         publisher_sequence: Option<u64>,
         session: &str,
