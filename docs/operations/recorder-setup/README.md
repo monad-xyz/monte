@@ -306,7 +306,9 @@ instead.
   every strategy that reads it. Direct readers get theirs first.
 - **Access:** only the user the recorder runs as (`monte`) can open the socket
   and the shared memory. There are no passwords, so NATS permissions don't
-  apply.
+  apply. If you choose the path yourself, use a directory only the recorder's
+  user can write to, not `/tmp`: anyone who can put a socket there first can
+  send a strategy false prices.
 - **Subscribing:** a reader names each subject it wants, such as
   `md.binance.btcusdtp.default`. Wildcards are refused.
 - **Memory:** each subject someone reads takes 16 MiB under `/run`, however
