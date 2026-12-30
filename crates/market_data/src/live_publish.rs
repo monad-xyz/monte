@@ -69,8 +69,10 @@ impl BestEffortNatsPublisher {
     fn direct_from_env() -> Option<Arc<direct::DirectPublisher>> {
         let path = env_var_any(&[DIRECT_SOCKET_ENV])?;
         let ring_mib = env_var_any(&[direct::RING_MIB_ENV]);
-        let publisher = direct::ring_bytes(ring_mib.as_deref())
-            .and_then(|bytes| direct::DirectPublisher::shared(Path::new(&path), bytes));
+        let overrides = env_var_any(&[direct::RING_MIB_OVERRIDES_ENV]);
+        let publisher =
+            direct::RingSizes::from_settings(ring_mib.as_deref(), overrides.as_deref())
+                .and_then(|sizes| direct::DirectPublisher::shared(Path::new(&path), sizes));
         match publisher {
             Ok(publisher) => {
                 eprintln!("serving direct market data at {path}");
