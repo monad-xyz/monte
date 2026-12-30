@@ -1633,6 +1633,13 @@ fn shadow_subjects(
     config: &RuntimeConfig,
     configured_subjects: &[String],
 ) -> Result<Vec<String>, CliError> {
+    resolved_shadow_subjects(config, configured_subjects).map(|resolved| resolved.subscribe)
+}
+
+fn resolved_shadow_subjects(
+    config: &RuntimeConfig,
+    configured_subjects: &[String],
+) -> Result<crate::live_feed_health::ResolvedSubjects, CliError> {
     let mut instruments = Vec::with_capacity(config.strategy.feeds.len());
     for feed in &config.strategy.feeds {
         let Some(instrument) = feed.params.get("instrument").and_then(Value::as_str) else {
@@ -1653,7 +1660,6 @@ fn shadow_subjects(
         crate::live_feed_health::SubjectCheckPolicy::bot(),
         "shadow-live requires at least one strategy feed or --subject",
     )
-    .map(|resolved| resolved.subscribe)
     .map_err(CliError::Shadow)
 }
 

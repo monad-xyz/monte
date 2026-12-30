@@ -104,7 +104,8 @@ pub(super) fn run_live<V: LiveVenue>(
 ) -> Result<String, CliError> {
     install_shutdown_signal_handlers();
     let sink = open_post_trade_sink(config, &output)?;
-    let subjects = shadow_subjects(config, &settings.subjects)?;
+    let resolved = resolved_shadow_subjects(config, &settings.subjects)?;
+    let subjects = &resolved.subscribe;
     let mut runtime = build(sink)?;
     runtime.apply_initial_mode(settings.initial_strategy_mode);
 
@@ -129,7 +130,7 @@ pub(super) fn run_live<V: LiveVenue>(
         settings.nats_label,
         subjects.join(",")
     );
-    let mut client = NatsClient::connect(&settings.nats_addr, "monte-live-bot", &subjects)
+    let mut client = NatsClient::connect(&settings.nats_addr, "monte-live-bot", subjects)
         .map_err(|error| CliError::Live(format!("{error:#}")))?;
     // Venue threads wake the loop when they queue an ack, fill, or failure, so
     // it need not wait for the next market data message to take it.
@@ -146,7 +147,14 @@ pub(super) fn run_live<V: LiveVenue>(
         &output,
         runtime.runner.venue.starts_wallet_monitors(),
     )?;
-    drive_live(&mut runtime, &mut client, &comms, &settings, &startup_line)
+    drive_live(
+        &mut runtime,
+        &mut client,
+        &comms,
+        &settings,
+        &startup_line,
+        Some(&resolved.expected_by_instrument),
+    )
 }
 
 pub(super) trait LiveFeed {
@@ -176,6 +184,7 @@ pub(super) fn drive_live<V: LiveVenue>(
     comms: &strategy_control::StrategyComms,
     settings: &ShadowLiveSettings,
     startup_line: &str,
+    expected_subjects: Option<&BTreeMap<InstrumentId, String>>,
 ) -> Result<String, CliError> {
     let mut stats = ShadowLiveStats::default();
     runtime.strategy_log.attach(comms);
@@ -186,7 +195,7 @@ pub(super) fn drive_live<V: LiveVenue>(
     pin_loop_thread(settings.pin_cpu)?;
 
     shut_down_on_panic(runtime, &mut stats, |runtime, stats| {
-        live_loop(runtime, &mut *feed, comms, stats, settings)
+        live_loop(runtime, &mut *feed, comms, stats, settings, expected_subjects)
     })
 }
 
@@ -230,9 +239,11 @@ fn live_loop<V: LiveVenue>(
     comms: &strategy_control::StrategyComms,
     stats: &mut ShadowLiveStats,
     settings: &ShadowLiveSettings,
+    expected_subjects: Option<&BTreeMap<InstrumentId, String>>,
 ) -> Result<String, CliError> {
     const MAX_CONSECUTIVE_BAD_ENVELOPES: u64 = 50;
     let mut consecutive_bad_envelopes: u64 = 0;
+    let mut unexpected_subject_drops: u64 = 0;
     let mut parser = monte_market_data::live_consume::MarketDataParser::default();
     loop {
         if shutdown_requested() {
@@ -312,11 +323,19 @@ fn live_loop<V: LiveVenue>(
 
         let preview = monte_market_data::live_consume::recorder_image_preview(&message.payload);
         let deferred = preview.as_ref().map(|_| message.payload.as_slice());
-        match preview.map_or_else(
-            || parser.parse(&message.payload),
-            |e| Ok(Some(e)),
-        ) {
-            Ok(Some(envelope)) => {
+        match parse_bound_envelope(&mut parser, &message, expected_subjects, preview) {
+            Ok(BoundEnvelope::Unexpected(instrument)) => {
+                unexpected_subject_drops += 1;
+                if unexpected_subject_drops.is_power_of_two() {
+                    eprintln!(
+                        "live bot ignored envelope for {} on unexpected subject {} \
+                         ({unexpected_subject_drops} so far)",
+                        instrument, message.subject,
+                    );
+                }
+                consecutive_bad_envelopes = 0;
+            }
+            Ok(BoundEnvelope::Parsed(Some(envelope))) => {
                 let instrument = envelope.meta.instrument.clone();
                 let recovery = match runtime.backlog_delivery_gate(&envelope, packet_receive_ts) {
                     Ok(recovery) => recovery,
@@ -371,7 +390,7 @@ fn live_loop<V: LiveVenue>(
                     consecutive_bad_envelopes = 0;
                 }
             }
-            Ok(None) => {
+            Ok(BoundEnvelope::Parsed(None)) => {
                 stats.heartbeats += 1;
                 stats.busy.set_cause(envelope_timing::BusyCause::Heartbeat);
                 consecutive_bad_envelopes = 0;
@@ -420,6 +439,43 @@ fn live_loop<V: LiveVenue>(
             return graceful_shutdown(runtime, stats, "signal");
         }
     }
+}
+
+enum BoundEnvelope {
+    Unexpected(InstrumentId),
+    Parsed(Option<monte_market_data::live_consume::ParsedEnvelope>),
+}
+
+fn parse_bound_envelope(
+    parser: &mut monte_market_data::live_consume::MarketDataParser,
+    message: &monte_market_data::live_consume::NatsMessage,
+    expected_subjects: Option<&BTreeMap<InstrumentId, String>>,
+    preview: Option<monte_market_data::live_consume::ParsedEnvelope>,
+) -> anyhow::Result<BoundEnvelope> {
+    if let Some(expected) = expected_subjects {
+        // Inspect the header before the stateful parser sees a sequence number.
+        if let Some(instrument) =
+            monte_market_data::live_consume::envelope_instrument(&message.payload)?
+            && expected.get(&instrument).map(String::as_str) != Some(message.subject.as_str())
+        {
+            return Ok(BoundEnvelope::Unexpected(instrument));
+        }
+    }
+    let parsed = match preview {
+        Some(envelope) => Some(envelope),
+        None => parser.parse(&message.payload)?,
+    };
+    if let (Some(_), Some(envelope)) = (expected_subjects, &parsed) {
+        if envelope.packet.as_ref().is_some_and(|packet| {
+            packet
+                .updates()
+                .iter()
+                .any(|update| update.instrument() != &envelope.meta.instrument)
+        }) {
+            return Ok(BoundEnvelope::Unexpected(envelope.meta.instrument.clone()));
+        }
+    }
+    Ok(BoundEnvelope::Parsed(parsed))
 }
 
 /// What follows the cycles a packet or clock tick ran: count them, take the

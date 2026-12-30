@@ -577,7 +577,7 @@ fn quiet_feed_wakeup_and_graceful_shutdown_via_drive_live() {
         max_messages: Some(1),
         ..ShadowLiveSettings::default()
     };
-    let summary = drive_live(&mut runtime, &mut feed, &comms, &settings, "test").unwrap();
+    let summary = drive_live(&mut runtime, &mut feed, &comms, &settings, "test", None).unwrap();
     assert_eq!(feed.observed_first_timeout, Some(Duration::from_millis(30)));
     assert!(
         summary.contains("open_orders=0"),
@@ -955,7 +955,7 @@ fn overdue_timer_preempts_busy_feed_without_triggering_feed_silence() {
         max_messages: Some(1),
         ..ShadowLiveSettings::default()
     };
-    drive_live(&mut runtime, &mut feed, &comms, &settings, "test").unwrap();
+    drive_live(&mut runtime, &mut feed, &comms, &settings, "test", None).unwrap();
     assert_eq!(feed.reads, 1);
     assert!(
         runtime
