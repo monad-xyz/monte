@@ -22,6 +22,18 @@ pub enum DirectRead {
     },
 }
 
+/// Why [`DirectClient::connect`] failed when nothing serves the socket, as while
+/// a recorder restarts. Any other failure is one a recorder did work for, or a
+/// setup mistake.
+#[derive(Debug)]
+pub struct NotListening(PathBuf);
+
+impl std::fmt::Display for NotListening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "nothing is listening at {}", self.0.display())
+    }
+}
+
 /// A connection to one recorder, subscribed to some of its subjects.
 ///
 /// To wait on it beside other sources: call [`Self::clear_wakes`], then
@@ -42,7 +54,7 @@ impl DirectClient {
     /// Connect to the recorder whose socket is at `path` and subscribe to
     /// `subjects`, each a market's exact subject. Everything published on
     /// them once this returns is delivered. `timeout` bounds each wait for the
-    /// recorder's answer.
+    /// recorder's answer. The error is [`NotListening`] if there is no recorder.
     pub fn connect(
         path: &Path,
         client_name: &str,
@@ -58,8 +70,12 @@ impl DirectClient {
             validate_nats_publish_subject(subject, "subject")?;
             request.push_str(&format!("SUB {subject}\n"));
         }
-        let mut stream = UnixStream::connect(path)
-            .with_context(|| format!("failed to connect {}", path.display()))?;
+        let mut stream = UnixStream::connect(path).map_err(|error| match error.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+                anyhow!(error).context(NotListening(path.to_owned()))
+            }
+            _ => anyhow!(error).context(format!("failed to connect {}", path.display())),
+        })?;
         stream.set_write_timeout(Some(timeout))?;
         // A recorder that refuses may hang up first; its answer says why.
         let sent = stream.write_all(request.as_bytes());
@@ -109,7 +125,13 @@ impl DirectClient {
                     ring: RingReader::open(ring)?,
                 })
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<_>>()
+            .with_context(|| {
+                format!(
+                    "can't read the shared memory of the recorder at {}",
+                    path.display()
+                )
+            })?;
         Ok(Self {
             stream,
             subscriptions,

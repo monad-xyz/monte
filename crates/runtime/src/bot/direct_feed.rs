@@ -17,8 +17,8 @@ use super::*;
 use crate::live_feed_health::{SubjectCheckPolicy, resolve_subjects};
 use anyhow::Context;
 use monte_market_data::live_consume::{
-    DirectClient, DirectRead, live_channels, market_data_subject_for_instrument, subject_matches,
-    wait_readable,
+    DirectClient, DirectRead, NotListening, live_channels, market_data_subject_for_instrument,
+    subject_matches, wait_readable,
 };
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
@@ -485,7 +485,7 @@ impl Connector {
     fn run(&self, requests: &Receiver<()>) {
         while requests.recv().is_ok() {
             let mut report_at: Option<Instant> = None;
-            let mut last_error = String::new();
+            let mut last_cause = Default::default();
             let mut retry = RETRY_ABSENT;
             let client = loop {
                 if self.stop.load(Ordering::Acquire) {
@@ -500,20 +500,20 @@ impl Connector {
                     Ok(client) => break client,
                     Err(error) => error,
                 };
-                let absent = error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                    matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    )
-                });
+                // Only then is a retry free: the recorder makes rings for a
+                // connection that fails later, and frees them again.
+                let absent = error.is::<NotListening>();
+                // Without what lies between, which can name the ring files:
+                // those differ on every attempt.
+                let cause = (error.to_string(), error.root_cause().to_string());
                 let error = format!("{error:#}");
                 let now = Instant::now();
                 let grace = if absent { ABSENT_GRACE } else { Duration::ZERO };
                 let due = now >= *report_at.get_or_insert(now + grace)
-                    || (!absent && error != last_error);
+                    || (!absent && cause != last_cause);
                 if due {
                     report_at = Some(now + REPORT_INTERVAL);
-                    last_error.clone_from(&error);
+                    last_cause = cause;
                     if self.news.send(ConnectNews::Failed(error)).is_err() {
                         return;
                     }

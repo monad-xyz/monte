@@ -24,7 +24,7 @@ mod parse_bench;
 mod permissions;
 pub mod subjects;
 mod wire;
-pub use direct::{DirectClient, DirectRead};
+pub use direct::{DirectClient, DirectRead, NotListening};
 pub use permissions::{PermissionDenials, PermissionsViolation};
 pub use subjects::{
     FeedSubjectOverride, ResolvedSubjects, SubjectCheckPolicy, check_configured_subjects,

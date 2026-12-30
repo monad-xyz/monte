@@ -389,3 +389,46 @@ fn a_feed_that_never_sends_is_pointed_out() {
     assert_eq!(subject, "md.binance.xautusdtp.default");
     assert!(feed.readers[0].events.is_empty() && feed.readers[0].quiet_at.is_none());
 }
+
+/// A recorder that answers but whose rings can't be opened, as when a container
+/// has the socket and not the files beside it, makes rings for every attempt. So
+/// attempts back off, and the reports do not repeat for each ring's new name.
+#[test]
+fn rings_that_cannot_be_opened_are_retried_slowly() {
+    use std::io::{BufRead, BufReader, Write};
+    let path = socket_path();
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&attempts);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let attempt = counted.fetch_add(1, Ordering::Relaxed);
+            let subscribe = BufReader::new(&stream).lines().nth(1).unwrap().unwrap();
+            let subject = subscribe.strip_prefix("SUB ").unwrap();
+            writeln!(stream, "RING {subject} /nonexistent/md.sock.{attempt}.ring").unwrap();
+        }
+    });
+    let mut feed = DirectFeed::start(None, vec![source(&path, &[OKX])], "test").unwrap();
+    let LiveRead::Direct(DirectEvent::Unavailable { error, .. }) = next_read(&mut feed) else {
+        panic!("no report");
+    };
+    assert!(
+        error.contains("shared memory") && error.contains(".ring"),
+        "{error}"
+    );
+
+    // From 20 ms, doubling: the sixth retry comes 1.26 s after the first try.
+    let end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < end {
+        match feed.next_message(Duration::from_millis(50), false).unwrap() {
+            LiveRead::Idle => {}
+            LiveRead::VenueWoke => {
+                live_wake::installed().unwrap().take();
+            }
+            read => panic!("reported again: {read:?}"),
+        }
+    }
+    let attempts = attempts.load(Ordering::Relaxed);
+    assert!((2..=7).contains(&attempts), "{attempts} attempts");
+}
