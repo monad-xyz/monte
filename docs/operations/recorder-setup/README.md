@@ -398,12 +398,18 @@ Give it an [isolated core](../host-tuning.md#cpu-isolation) at the top level of
 }
 ```
 
-- **Strategies need no change**, and don't know whether there is a waker.
+- **Before turning it on**, deploy a Monte version that has the direct waker and
+  restart every strategy that reads a recorder directly. An older strategy can
+  miss that its recorder was killed while the waker hangs, and leave its orders
+  resting until the waker is restarted.
+- **Strategies need no config change**, and don't know whether there is a waker.
   Deploying this restarts the recorders, as any deploy does.
 - **If it stops or hangs**, each recorder wakes its own readers again, within
   about a quarter of a second, and tries the waker again every second. Nothing
-  is lost, and strategies stay connected. A strategy still notices if its
-  recorder is killed while the waker hangs, because it also watches the recorder's process.
+  is lost, and strategies stay connected. systemd restarts a waker that stops
+  after a second, and one that hangs after about five. A strategy still notices
+  if its recorder is killed while the waker hangs, because it also watches the
+  recorder's process.
 - **Many strategies on one feed** are woken one after another, a few
   microseconds each, so the last waits for those before it.
 - **With `--busy-poll`**, a strategy never sleeps, so the waker doesn't make

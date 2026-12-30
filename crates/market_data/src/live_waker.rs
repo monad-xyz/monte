@@ -22,6 +22,9 @@
 //! END <id>
 //! ```
 //!
+//! One `WATCHING` can answer several `WATCH`es, and one that does not fit in the
+//! socket is sent later.
+//!
 //! Anything else is answered by `ERR <reason>` and the end of the connection.
 //! Empty lines from here say that this process is still running. A recorder that
 //! hears none for a while, or loses the connection, wakes its readers itself
@@ -45,7 +48,9 @@ use std::{
 
 mod link;
 pub(crate) mod pass_fd;
+mod watchdog;
 pub(crate) use link::{Answer, WakerLink};
+use watchdog::Watchdog;
 
 /// The protocol's version, which a recorder's `HELLO` names.
 const PROTOCOL_VERSION: u32 = 1;
@@ -76,7 +81,8 @@ pub fn run_from_env() -> Result<()> {
             .with_context(|| format!("{CPU_ENV}={cpu}"))?;
         eprintln!("pinned to cpu {cpu}");
     }
-    let waker = Waker::listen(Path::new(&path))?;
+    let mut waker = Waker::listen(Path::new(&path))?;
+    waker.watchdog = Watchdog::from_env()?;
     eprintln!("waking direct readers for the recorders that connect at {path}");
     waker.run(&AtomicBool::new(false));
     Ok(())
@@ -85,6 +91,8 @@ pub fn run_from_env() -> Result<()> {
 pub(crate) struct Waker {
     recorders: Vec<Recorder>,
     socket: SocketFile,
+    /// Restarts this process if it hangs, where systemd runs it.
+    watchdog: Option<Watchdog>,
     /// How many readers it has, for a test to look at.
     #[cfg(test)]
     reader_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -105,6 +113,8 @@ struct Reader {
     id: u64,
     stream: UnixStream,
     rings: Vec<RingWatch>,
+    /// How many of them the recorder has been told of.
+    answered: usize,
     /// A ring could not be opened. Later ones are left to the recorder too, so
     /// that a count says which ones are watched.
     failed: bool,
@@ -115,6 +125,7 @@ impl Waker {
         Ok(Self {
             recorders: Vec::new(),
             socket: SocketFile::bind(path)?,
+            watchdog: None,
             #[cfg(test)]
             reader_count: Default::default(),
         })
@@ -127,6 +138,9 @@ impl Waker {
             let watching = self.wake_readers();
             let now = Instant::now();
             if now >= serve_at {
+                if let Some(watchdog) = &mut self.watchdog {
+                    watchdog.tend(now);
+                }
                 let heartbeat = now >= heartbeat_at;
                 if heartbeat {
                     heartbeat_at = now + HEARTBEAT_EVERY;
@@ -219,7 +233,25 @@ impl Recorder {
                 return Err(format!("refused: {reason}"));
             }
         }
+        self.answer();
         Ok(self.received.contains(&b'\n'))
+    }
+
+    /// Tell the recorder how many rings are watched for each reader, where that
+    /// changed. What does not fit in the socket goes on a later turn: until the
+    /// recorder hears it, it wakes the server thread for every message.
+    fn answer(&mut self) {
+        for reader in &mut self.readers {
+            let rings = reader.rings.len();
+            if rings == reader.answered {
+                continue;
+            }
+            let answer = format!("WATCHING {} {rings}\n", reader.id);
+            if (&self.stream).write(answer.as_bytes()).is_err() {
+                break;
+            }
+            reader.answered = rings;
+        }
     }
 
     fn receive(&mut self) -> Result<(), String> {
@@ -269,6 +301,7 @@ impl Recorder {
                     id,
                     stream,
                     rings: Vec::new(),
+                    answered: 0,
                     failed: false,
                 });
             }
@@ -281,19 +314,18 @@ impl Recorder {
                 if reader.failed {
                     return Ok(());
                 }
-                let answer = match RingWatch::open(Path::new(file)) {
-                    Ok(ring) => {
-                        reader.rings.push(ring);
-                        format!("WATCHING {id} {}\n", reader.rings.len())
-                    }
+                match RingWatch::open(Path::new(file)) {
+                    // `Self::answer` says so.
+                    Ok(ring) => reader.rings.push(ring),
                     Err(error) => {
                         reader.failed = true;
-                        format!("FAILED {id} {error:#}\n")
+                        // Says which ring failed: the one after those watched.
+                        self.answer();
+                        // Only for the recorder's log, so it may be lost.
+                        let answer = format!("FAILED {id} {error:#}\n");
+                        let _ = (&self.stream).write(answer.as_bytes());
                     }
-                };
-                // An answer that does not fit leaves the recorder waking the
-                // reader too, which costs time but loses nothing.
-                let _ = (&self.stream).write(answer.as_bytes());
+                }
             }
             "END" => self.readers.retain(|reader| reader.id != id),
             _ => return Err(format!("unknown command {command:?}")),

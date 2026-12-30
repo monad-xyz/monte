@@ -1,6 +1,7 @@
 //! The waker by itself, and [`TestWaker`] for the recorder's tests, which cover
 //! the two together (`live_publish/direct_tests.rs`).
 use super::*;
+use crate::live_ring::RingWriter;
 use std::{
     io::{BufRead, BufReader},
     path::PathBuf,
@@ -101,6 +102,74 @@ fn a_recorder_that_does_not_speak_the_protocol_is_refused() {
             "{sent:?}: {answer}"
         );
     }
+}
+
+/// A recorder that is slow to read still hears of every ring, once.
+#[test]
+fn an_answer_that_does_not_fit_is_sent_later() {
+    use std::{io::Read, os::fd::AsFd};
+    let file = std::env::temp_dir().join(format!("waker_answer_{}.ring", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let ring = RingWriter::create(&file, 1024).unwrap();
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    let (_reader, socket) = UnixStream::pair().unwrap();
+    ours.set_nonblocking(true).unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    while (&theirs).write(b"\n").is_ok() {}
+    let mut recorder = Recorder {
+        name: "slow".to_owned(),
+        stream: theirs,
+        received: Vec::new(),
+        sockets: VecDeque::new(),
+        readers: Vec::new(),
+    };
+    let watch = format!("WATCH 1 {}\n", ring.path().display());
+    let lines = format!("READER 1\n{watch}{watch}");
+    pass_fd::send(&ours, lines.as_bytes(), socket.as_fd()).unwrap();
+    let mut heard = || {
+        let mut text = Vec::new();
+        let error = ours.read_to_end(&mut text).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        String::from_utf8(text).unwrap().trim_start().to_owned()
+    };
+    assert_eq!(recorder.serve(), Ok(false));
+    assert_eq!(recorder.readers[0].rings.len(), 2);
+    assert_eq!(heard(), "");
+    assert_eq!(recorder.serve(), Ok(false));
+    assert_eq!(heard(), "WATCHING 1 2\n");
+    assert_eq!(recorder.serve(), Ok(false));
+    assert_eq!(heard(), "");
+}
+
+/// Systemd hears from a waker that runs, and not from one that has stopped.
+#[test]
+fn systemd_hears_that_it_runs() {
+    let path = std::env::temp_dir().join(format!("waker_notify_{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let systemd = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    systemd
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let unstarted = TestWaker::unstarted();
+    let mut waker = Waker::listen(unstarted.path()).unwrap();
+    waker.watchdog = Some(Watchdog::new(&path, Duration::from_millis(50)).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = std::thread::spawn({
+        let stop = stop.clone();
+        move || waker.run(&stop)
+    });
+    let mut bytes = [0; 32];
+    for _ in 0..3 {
+        let count = systemd.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"WATCHDOG=1");
+    }
+    stop.store(true, Ordering::Relaxed);
+    thread.join().unwrap();
+    systemd.set_nonblocking(true).unwrap();
+    while systemd.recv(&mut bytes).is_ok() {}
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(systemd.recv(&mut bytes).is_err());
+    std::fs::remove_file(&path).unwrap();
 }
 
 /// A message with more descriptors than the protocol has leaves none open here

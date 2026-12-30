@@ -2432,8 +2432,12 @@ class DirectWakerTests(unittest.TestCase):
             "AllowedCPUs=0-6",
             "ExecStart=/srv/monte/target/release/direct_waker",
             "Restart=always",
+            "WatchdogSec=5",
+            "WatchdogSignal=SIGKILL",
         ):
             self.assertIn(f"\n{line}\n", unit)
+        # Keeps trying however often it fails. Only `[Unit]` takes this.
+        self.assertIn("StartLimitIntervalSec=0", unit.split("[Service]")[0])
         self.assertIn(f"sudo systemctl restart {self.UNIT}", self.install(config))
 
     def test_settings_that_cannot_work_are_refused(self) -> None:

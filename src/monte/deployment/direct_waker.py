@@ -23,6 +23,9 @@ UNIT_NAME = "monte-direct-waker.service"
 DIRECT_WAKER_ENV = "MARKET_DATA_DIRECT_WAKER"
 _DIRECTORY = "monte-direct-waker"
 SOCKET_PATH = f"/run/{_DIRECTORY}/waker.sock"
+# While it hangs, the memory of rings its recorders have dropped stays in use,
+# and connections it has copies of stay open.
+_WATCHDOG_SECONDS = 5
 
 
 @dataclass(frozen=True)
@@ -74,6 +77,8 @@ def waker_unit(config: "DeploymentConfig") -> str:
         [
             "[Unit]",
             "Description=monte waker for strategies that read recorders directly",
+            # By default systemd gives up on a unit that starts 5 times in 10 s.
+            "StartLimitIntervalSec=0",
             "",
             "[Service]",
             f"User={config.user}",
@@ -89,6 +94,11 @@ def waker_unit(config: "DeploymentConfig") -> str:
             f"ExecStart={config.repo_path}/target/release/direct_waker",
             "Restart=always",
             "RestartSec=1",
+            # Restart one that hangs. It says that it runs every second.
+            # SIGKILL, since a stopped process acts on no other signal.
+            f"WatchdogSec={_WATCHDOG_SECONDS}",
+            "WatchdogSignal=SIGKILL",
+            "NotifyAccess=main",
             "LimitNOFILE=1048576",
             cpu_weight_line(RECORDER_CPU_WEIGHT),
             "",
