@@ -3430,6 +3430,31 @@ fn an_early_nonce_read_waits_for_transactions_still_executing() {
     assert!(!o.early_refresh_needed(0), "the maker key's nonce is known");
 }
 
+/// A recovery cancel can still execute after trading resumes, so an early
+/// read waits for it even once another cancel on the key was dropped.
+#[test]
+fn an_early_nonce_read_waits_for_recovery_cancels_still_pending() {
+    let mut o = split_orders();
+    o.lose_connection(NOW);
+    let mut r = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
+    r.episode.reply(Reply::Connected).unwrap();
+    o.reset_nonce(0, 40);
+    o.reset_nonce(1, 80);
+    let first = o.cancel_indexes(1, &[index(1)], NOW).unwrap();
+    let second = o.cancel_indexes(1, &[index(2)], NOW).unwrap();
+    r.reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+        .unwrap();
+    r.episode.reply(Reply::Position(0)).unwrap();
+    r.episode.reply(Reply::Drained).unwrap();
+    r.finish(&mut o);
+    events(&mut o, tx_outcome(&second.txs[0].hash, 0, ""));
+    assert!(o.nonce_unknown(1));
+    assert!(!o.early_refresh_needed(1), "the first cancel may still execute");
+    assert!(!o.early_refresh_needed(0), "the maker key's nonce is known");
+    events(&mut o, tx_outcome(&first.txs[0].hash, 2, ""));
+    assert!(o.early_refresh_needed(1));
+}
+
 /// Start with two keys, reconnect, and return once both keys' nonces have
 /// been asked for, with no order sent.
 fn reconnect_idle_split_keys(
@@ -3481,6 +3506,36 @@ fn a_failed_early_nonce_read_waits_for_an_order_and_keeps_the_session() {
     assert_eq!(socket.expect_send().txs()[0].1["Nonce"], 90);
     assert!(venue.check_health().is_ok());
     assert_eq!(socket.connection_count(), 4, "reconnected only once");
+}
+
+/// An order queued during an early read needs its answer, so a failure then
+/// triggers recovery at once instead of waiting for another read.
+#[test]
+fn an_early_nonce_read_failing_with_an_order_waiting_reconnects() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(split_live_config(&socket, &api), Duration::from_secs(3)).unwrap();
+    socket.expect_subscription("account_tx");
+    for _ in 0..2 {
+        api.expect("nextNonce");
+    }
+    // One key's early read fails at once; the other's fails once released.
+    api.reply("nextNonce", json!("throttle"));
+    let held = api.hold_next("nextNonce");
+    socket.close();
+    for _ in 0..2 {
+        api.expect("nextNonce");
+    }
+    socket.wait_for_live_heartbeat();
+    api.reply("nextNonce", json!({"nonce":90}));
+    // Queue an order on each key. The one whose early read already failed
+    // reads again and goes out; the other waits for the held read.
+    venue.submit(submit("make", Side::Buy, 0.0098, 2500.)).unwrap();
+    venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
+    assert_eq!(socket.expect_send().txs()[0].1["Nonce"], 90);
+    thread::sleep(Duration::from_millis(50));
+    drop(held);
+    socket.expect_subscription("account_tx");
 }
 
 #[test]

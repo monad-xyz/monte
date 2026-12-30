@@ -553,8 +553,12 @@ impl Session {
                     early_failed[key] = early && result.is_err();
                     match result {
                         Ok(nonce) => self.orders.reset_nonce(key, nonce),
-                        // An order queued meanwhile starts its own read.
-                        Err(error) if early => eprintln!("Lighter early nonce read failed: {error}"),
+                        // Only harmless while no order waits for the nonce.
+                        // One queued meanwhile triggers recovery, as for any
+                        // read it needs.
+                        Err(error) if early && !self.orders.refresh_needed(key) => {
+                            eprintln!("Lighter early nonce read failed: {error}")
+                        }
                         Err(error) => return disconnected(format!("Lighter nonce read failed: {error}")),
                     }
                 }
