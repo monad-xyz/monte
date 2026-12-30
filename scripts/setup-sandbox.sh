@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install what a new cloud sandbox (Amazon Linux 2023) needs to build and test
-# Monte. Conductor runs this when it creates a workspace, if the repository's
-# setup script there is `bash scripts/setup-sandbox.sh`. Safe to run again.
+# Monte. Have your agent harness run it when it sets up a new workspace. Safe to
+# run again.
 #
 # It does not build Monte: that takes minutes, and not every task needs it.
 set -euo pipefail
@@ -21,5 +21,10 @@ rustc --version
 rustup component add clippy rustfmt
 
 # scripts/test_python.sh finds .venv by itself.
-[[ -x .venv/bin/python ]] || python3.12 -m venv .venv
+[[ -e .venv ]] || python3.12 -m venv .venv
+if ! .venv/bin/python -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+    # Do not replace it: it may hold packages someone installed for notebooks.
+    echo "setup-sandbox.sh: .venv needs Python 3.10 or newer; delete it and run this again" >&2
+    exit 1
+fi
 .venv/bin/python -m pip install -q --disable-pip-version-check -r requirements-ci.txt
