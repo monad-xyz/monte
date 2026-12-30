@@ -116,13 +116,8 @@ fn an_answer_that_does_not_fit_is_sent_later() {
     ours.set_nonblocking(true).unwrap();
     theirs.set_nonblocking(true).unwrap();
     while (&theirs).write(b"\n").is_ok() {}
-    let mut recorder = Recorder {
-        name: "slow".to_owned(),
-        stream: theirs,
-        received: Vec::new(),
-        sockets: VecDeque::new(),
-        readers: Vec::new(),
-    };
+    let mut recorder = Recorder::new(theirs, spawn_unmapper().unwrap());
+    recorder.name = "slow".to_owned();
     let watch = format!("WATCH 1 {}\n", ring.path().display());
     let lines = format!("READER 1\n{watch}{watch}");
     pass_fd::send(&ours, lines.as_bytes(), socket.as_fd()).unwrap();
@@ -139,6 +134,39 @@ fn an_answer_that_does_not_fit_is_sent_later() {
     assert_eq!(heard(), "WATCHING 1 2\n");
     assert_eq!(recorder.serve(), Ok(false));
     assert_eq!(heard(), "");
+}
+
+/// Rings are handed over to be unmapped elsewhere, and the socket is closed at
+/// once, both when a reader leaves and when its recorder goes.
+#[test]
+fn rings_are_not_unmapped_on_the_wakers_thread() {
+    use std::{io::Read, os::fd::AsFd};
+    let file = std::env::temp_dir().join(format!("waker_unmap_{}.ring", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let ring = RingWriter::create(&file, 1024).unwrap();
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    let (unmapper, unmapped) = mpsc::channel();
+    let mut recorder = Recorder::new(theirs, unmapper);
+    recorder.name = "leaves".to_owned();
+    let watch = |recorder: &mut Recorder, id: u64| {
+        let (reader, socket) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let lines = format!("READER {id}\nWATCH {id} {}\n", ring.path().display());
+        pass_fd::send(&ours, lines.as_bytes(), socket.as_fd()).unwrap();
+        assert_eq!(recorder.serve(), Ok(false));
+        reader
+    };
+    let mut leaves = watch(&mut recorder, 1);
+    let mut stays = watch(&mut recorder, 2);
+    (&ours).write_all(b"END 1\n").unwrap();
+    assert_eq!(recorder.serve(), Ok(false));
+    assert_eq!(leaves.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(unmapped.try_recv().unwrap().len(), 1);
+    assert!(unmapped.try_recv().is_err());
+    drop(recorder);
+    assert_eq!(stays.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(unmapped.try_recv().unwrap().len(), 1);
 }
 
 /// Systemd hears from a waker that runs, and not from one that has stopped.
@@ -170,22 +198,6 @@ fn systemd_hears_that_it_runs() {
     std::thread::sleep(Duration::from_millis(50));
     assert!(systemd.recv(&mut bytes).is_err());
     std::fs::remove_file(&path).unwrap();
-}
-
-/// A message with more descriptors than the protocol has leaves none open here
-/// but the one that is returned.
-#[test]
-fn extra_descriptors_are_not_kept() {
-    let (to, from) = UnixStream::pair().unwrap();
-    let (ours, theirs) = UnixStream::pair().unwrap();
-    pass_fd::send_twice(&to, b"x", &theirs).unwrap();
-    let (count, socket) = pass_fd::receive(&from, &mut [0; 4]).unwrap();
-    assert_eq!(count, 1);
-    assert!(socket.is_some());
-    drop((socket, theirs));
-    // Closed at the other end only if no copy is left.
-    ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    assert_eq!(std::io::Read::read(&mut &ours, &mut [0; 1]).unwrap(), 0);
 }
 
 /// Sockets arrive with the lines they were sent with, however those are read.

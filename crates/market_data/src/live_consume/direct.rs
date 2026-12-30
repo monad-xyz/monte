@@ -51,7 +51,8 @@ pub struct DirectClient {
     stream: UnixStream,
     /// The recorder's process, readable once it has ended. The connection alone
     /// does not show that: the host's waker may hold a copy of the recorder's
-    /// end, and keep it open if it hangs. `None` where the system can't say.
+    /// end, and keep it open if it hangs. `None` only off Linux, where there is
+    /// no waker.
     process: Option<OwnedFd>,
     /// When to look at `process` next.
     check_process_at: Instant,
@@ -90,15 +91,14 @@ impl DirectClient {
             _ => anyhow!(error).context(format!("failed to connect {}", path.display())),
         })?;
         // Before the recorder's answers, which show it had not ended by now, so
-        // this is its process and not a later one with the same number.
-        let process = peer_process::open(&stream)
-            .inspect_err(|error| {
-                eprintln!(
-                    "can't watch the process of the recorder at {}: {error}",
-                    path.display()
-                );
-            })
-            .unwrap_or_default();
+        // this is its process and not a later one with the same number. Without
+        // it a strategy could keep quoting after the recorder was killed.
+        let process = peer_process::open(&stream).with_context(|| {
+            format!(
+                "can't watch the process of the recorder at {}",
+                path.display()
+            )
+        })?;
         stream.set_write_timeout(Some(timeout))?;
         // A recorder that refuses may hang up first; its answer says why.
         let sent = stream.write_all(request.as_bytes());

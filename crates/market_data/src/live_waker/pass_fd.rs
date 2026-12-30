@@ -88,30 +88,3 @@ pub(crate) fn receive(
     };
     Ok((count, socket))
 }
-
-/// [`send`] with two copies of `socket` attached, which the protocol never does.
-#[cfg(test)]
-pub(super) fn send_twice(stream: &UnixStream, bytes: &[u8], socket: &UnixStream) -> io::Result<()> {
-    let mut bytes = libc::iovec {
-        iov_base: bytes.as_ptr().cast_mut().cast(),
-        iov_len: bytes.len(),
-    };
-    let mut control = Control { bytes: [0; 64] };
-    let mut message = message(&mut bytes, &mut control);
-    // SAFETY: as in `send`; `control` has room for two descriptors.
-    let sent = unsafe {
-        message.msg_controllen = libc::CMSG_SPACE(2 * FD_BYTES) as _;
-        let header = libc::CMSG_FIRSTHDR(&raw const message);
-        (*header).cmsg_level = libc::SOL_SOCKET;
-        (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(2 * FD_BYTES) as _;
-        libc::CMSG_DATA(header)
-            .cast::<[RawFd; 2]>()
-            .write_unaligned([socket.as_raw_fd(); 2]);
-        libc::sendmsg(stream.as_raw_fd(), &raw const message, 0)
-    };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}

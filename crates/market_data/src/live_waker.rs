@@ -42,7 +42,11 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::net::UnixStream,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -91,12 +95,19 @@ pub fn run_from_env() -> Result<()> {
 pub(crate) struct Waker {
     recorders: Vec<Recorder>,
     socket: SocketFile,
+    unmapper: Unmapper,
     /// Restarts this process if it hangs, where systemd runs it.
     watchdog: Option<Watchdog>,
     /// How many readers it has, for a test to look at.
     #[cfg(test)]
     reader_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// Where rings go to be unmapped, off the waker's thread. A recorder that has
+/// gone can leave the waker with the last mapping of its rings, and unmapping
+/// one then frees all its memory, which takes a millisecond or more. Every other
+/// recorder's readers would wait for that.
+type Unmapper = mpsc::Sender<Vec<RingWatch>>;
 
 struct Recorder {
     /// As its `HELLO` names it; empty until then.
@@ -107,8 +118,11 @@ struct Recorder {
     /// Sockets whose `READER` line has not been acted on, in the order sent.
     sockets: VecDeque<UnixStream>,
     readers: Vec<Reader>,
+    unmapper: Unmapper,
 }
 
+/// Dropping it closes its socket at once, and leaves its rings to the
+/// [`Unmapper`].
 struct Reader {
     id: u64,
     stream: UnixStream,
@@ -118,6 +132,26 @@ struct Reader {
     /// A ring could not be opened. Later ones are left to the recorder too, so
     /// that a count says which ones are watched.
     failed: bool,
+    unmapper: Unmapper,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        // Without the thread, they are unmapped here.
+        let _ = self.unmapper.send(std::mem::take(&mut self.rings));
+    }
+}
+
+fn spawn_unmapper() -> Result<Unmapper> {
+    let (unmapper, rings) = mpsc::channel::<Vec<RingWatch>>();
+    thread::Builder::new()
+        .name("waker-unmap".to_owned())
+        .spawn(move || {
+            crate::feed_thread::leave_feed_cpu();
+            rings.into_iter().for_each(drop);
+        })
+        .context("failed to spawn the thread that unmaps rings")?;
+    Ok(unmapper)
 }
 
 impl Waker {
@@ -125,6 +159,7 @@ impl Waker {
         Ok(Self {
             recorders: Vec::new(),
             socket: SocketFile::bind(path)?,
+            unmapper: spawn_unmapper()?,
             watchdog: None,
             #[cfg(test)]
             reader_count: Default::default(),
@@ -151,7 +186,7 @@ impl Waker {
                 std::hint::spin_loop();
             } else {
                 // Nobody to be quick for.
-                std::thread::sleep(SERVE_EVERY);
+                thread::sleep(SERVE_EVERY);
             }
         }
     }
@@ -180,13 +215,8 @@ impl Waker {
     fn serve(&mut self, heartbeat: bool) -> bool {
         while let Ok((stream, _)) = self.socket.listener.accept() {
             if stream.set_nonblocking(true).is_ok() {
-                self.recorders.push(Recorder {
-                    name: String::new(),
-                    stream,
-                    received: Vec::new(),
-                    sockets: VecDeque::new(),
-                    readers: Vec::new(),
-                });
+                self.recorders
+                    .push(Recorder::new(stream, self.unmapper.clone()));
             }
         }
         let mut more = false;
@@ -216,6 +246,17 @@ impl Waker {
 }
 
 impl Recorder {
+    fn new(stream: UnixStream, unmapper: Unmapper) -> Self {
+        Self {
+            name: String::new(),
+            stream,
+            received: Vec::new(),
+            sockets: VecDeque::new(),
+            readers: Vec::new(),
+            unmapper,
+        }
+    }
+
     /// Act on a few lines. Returns whether there are more, or why the
     /// connection ends.
     fn serve(&mut self) -> Result<bool, String> {
@@ -303,6 +344,7 @@ impl Recorder {
                     rings: Vec::new(),
                     answered: 0,
                     failed: false,
+                    unmapper: self.unmapper.clone(),
                 });
             }
             "WATCH" => {

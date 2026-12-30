@@ -1054,6 +1054,31 @@ fn readers_see_a_killed_recorder_while_the_waker_hangs() {
     }
 }
 
+/// A strategy that could not tell that its recorder was killed does not read
+/// from it. Here that is because the process that listens has already ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_recorder_whose_process_cannot_be_watched_is_refused() {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let path = socket_path("unwatched");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let fd = listener.as_raw_fd();
+    let mut child = std::process::Command::new("true");
+    // A socket names the last process that called `listen` on it.
+    // SAFETY: `listen` is safe to call between fork and exec, and `fd` is open.
+    unsafe {
+        child.pre_exec(move || match libc::listen(fd, 8) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        })
+    };
+    assert!(child.status().unwrap().success());
+    let error = connect(&path, &[BTC]).err().unwrap();
+    assert!(error.to_string().contains("can't watch"), "{error:#}");
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// More rings than a socket holds lines for are handed over all the same, and
 /// what is sent after them arrives in order.
 #[test]

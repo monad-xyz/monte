@@ -409,7 +409,9 @@ Give it an [isolated core](../host-tuning.md#cpu-isolation) at the top level of
   is lost, and strategies stay connected. systemd restarts a waker that stops
   after a second, and one that hangs after about five. A strategy still notices
   if its recorder is killed while the waker hangs, because it also watches the
-  recorder's process.
+  recorder's process. That needs Linux 5.3 or newer. A strategy that can't watch
+  it doesn't read from that recorder, with or without a waker. It logs
+  `can't watch the process of the recorder` and keeps trying.
 - **Many strategies on one feed** are woken one after another, a few
   microseconds each, so the last waits for those before it.
 - **With `--busy-poll`**, a strategy never sleeps, so the waker doesn't make
