@@ -1951,3 +1951,244 @@ fn resting_order_keeps_recovered_trades_through_live_cancel_and_second_disconnec
     assert_eq!(second.episode.step, Some(Step::Position));
     orders.check_position(0.002).unwrap();
 }
+
+/// A trade as the live API sends it: identified by `match_id`, with both `fee`
+/// and `actual_fee`, and no client order ID. Field names and types are real.
+fn live_trade(match_id: &str, order_id: &str, quantity: &str, created_at: u64) -> Value {
+    json!({
+        "match_id": match_id, "pair_name": "BTC-USDC",
+        "price": "50000.000000000000000000", "quantity": quantity,
+        "fee": "0.006000000000000000", "is_maker": true,
+        "created_at": created_at.to_string(), "order_id": order_id, "side": 1,
+        "closed_pnl": "0", "actual_fee": "0.006000000000000000",
+        "actual_rebate": "0.000000000000000000",
+        "fee_balance_delta": "-0.006000000000000000",
+        "position_scope": 0, "position_instance_id": "0", "tx_hash": "AB12"
+    })
+}
+
+fn live_trades(rows: impl IntoIterator<Item = Value>) -> Vec<super::rest::UserTradeRecord> {
+    serde_json::from_value(rows.into_iter().collect()).unwrap()
+}
+
+fn push_live_order(server: &FakeTravixServer, order_id: &str, status: u8, filled: &str) {
+    server.push_ws(json!({
+        "type": "channel_data", "channel": "v1_orders/42",
+        "contents": {
+            "order_id": order_id, "pair_id": 1, "pair_name": "BTC-USDC",
+            "status": status, "filled_quantity": filled
+        }
+    }));
+}
+
+/// Connect to a server that already holds one trade from an earlier session.
+fn connect_with_old_trade() -> (FakeTravixServer, crate::WorkerVenue) {
+    let server = FakeTravixServer::start(FakeState {
+        trades: vec![live_trade("1000", "4611686018800000000", "0.005", 1_798_672_000_000)],
+        ..Default::default()
+    });
+    let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
+    let limits = RecoveryLimits { poll: Duration::from_millis(20), ..Default::default() };
+    let venue = spawn_live_venue_with(test_config(&server), signer, limits).unwrap();
+    (server, venue)
+}
+
+fn accept_order(venue: &mut crate::WorkerVenue, id: &str, quantity: f64) -> String {
+    venue.submit(submit_req(id, Side::Buy, 50000.0, quantity, true)).unwrap();
+    let events = wait_events(venue, 1);
+    match &events[0].event {
+        OrderEvent::Accepted { venue_order_id, .. } => venue_order_id.as_str().to_owned(),
+        other => panic!("expected Accepted, got {other:?}"),
+    }
+}
+
+fn assert_live_fill(event: &OrderEvent, id: &str, size: f64, last: bool) {
+    let OrderEvent::Filled {
+        fill_id, liquidity, side, price, quantity, fee_quote, left_book, ..
+    } = event
+    else {
+        panic!("expected Filled, got {event:?}");
+    };
+    assert_eq!(fill_id, id);
+    assert_eq!(*liquidity, monte_execution::FillLiquidity::Passive);
+    assert_eq!(*side, Side::Buy);
+    assert_eq!(*price, 50000.0);
+    assert_eq!(*quantity, size);
+    assert_eq!(*fee_quote, 0.006);
+    assert_eq!(*left_book, last);
+}
+
+#[test]
+fn live_match_ids_publish_partial_and_final_fills_once() {
+    let (server, mut venue) = connect_with_old_trade();
+    let oid = accept_order(&mut venue, "maker", 0.003);
+
+    server.state.lock().unwrap().trades.push(live_trade("1001", &oid, "0.0012", 1_798_672_313_948));
+    push_live_order(&server, &oid, 1, "0.0012");
+    let events = wait_events(&mut venue, 1);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_live_fill(&events[0].event, "1001", 0.0012, false);
+    assert_eq!(events[0].timing.venue_ts, Some(1_798_672_313_948_000_000));
+
+    // Repeating the report rereads a page that still holds the old and first
+    // trades. The final fill proves that the worker handled the repeat.
+    push_live_order(&server, &oid, 1, "0.0012");
+    {
+        let mut st = server.state.lock().unwrap();
+        st.trades.push(live_trade("1002", &oid, "0.0018", 1_798_672_314_948));
+        st.open_orders.clear();
+    }
+    push_live_order(&server, &oid, 2, "0.003");
+    let events = wait_events(&mut venue, 1);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_live_fill(&events[0].event, "1002", 0.0018, true);
+    push_live_order(&server, &oid, 2, "0.003");
+    accept_order(&mut venue, "next", 0.002);
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn live_match_ids_recover_a_fill_missed_while_disconnected() {
+    let (server, mut venue) = connect_with_old_trade();
+    let oid = accept_order(&mut venue, "maker", 0.003);
+    {
+        let mut st = server.state.lock().unwrap();
+        st.trades.push(live_trade("1001", &oid, "0.003", 1_798_672_313_948));
+        st.open_orders.clear();
+        st.positions = vec![json!({"pair_name": "BTC-USDC", "side": 1, "quantity": "0.003"})];
+    }
+    server.drop_ws();
+    let events = wait_events(&mut venue, 1);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_live_fill(&events[0].event, "1001", 0.003, true);
+
+    // The position check runs only once recovery has accounted for the order.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.state.lock().unwrap().position_reads < 2 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(venue.poll().is_empty());
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn a_repeated_poll_or_recovery_does_not_republish_a_live_match_id() {
+    let mut orders = test_orders();
+    let body = orders.prepare_submit(&submit_req("a", Side::Buy, 50000.0, 0.003, true)).unwrap();
+    let open = || serde_json::from_value(json!({
+        "order_id": "7", "client_order_id": body.client_order_id
+    })).unwrap();
+    read(&mut recovery(&orders), &mut orders, &[open()], &[]);
+    let page = live_trades([live_trade("1001", "7", "0.0012", 1_798_672_313_948)]);
+    let events = orders.apply_trades(&page, 1).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_live_fill(&events[0].event, "1001", 0.0012, false);
+    assert!(orders.apply_trades(&page, 2).unwrap().is_empty());
+    assert!(read(&mut recovery(&orders), &mut orders, &[open()], &page).is_empty());
+    orders.check_position(0.0012).unwrap();
+}
+
+/// Without a client order ID on the trade, `order_id` is the only link to a
+/// submit whose ack was lost. The fill waits until history identifies it.
+#[test]
+fn live_trade_waits_for_history_to_identify_an_uncertain_submit() {
+    let mut orders = test_orders();
+    let body = orders.prepare_submit(&submit_req("lost", Side::Buy, 50000.0, 0.002, true)).unwrap();
+    let mut rec = recovery(&orders);
+    let page = live_trades([live_trade("1001", "7", "0.002", 1_798_672_313_948)]);
+    assert!(read(&mut rec, &mut orders, &[], &page).is_empty());
+    assert_eq!(rec.episode.step, Some(Step::Read));
+    assert!(rec.needs_history(&[], &orders));
+    rec.remember_history(vec![serde_json::from_value(json!({
+        "order_id": "7", "client_order_id": body.client_order_id, "status": 2
+    })).unwrap()]);
+    let events = read(&mut rec, &mut orders, &[], &page);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+    assert_live_fill(&events[1].event, "1001", 0.002, true);
+    assert_eq!(rec.episode.step, Some(Step::Position));
+    orders.check_position(0.002).unwrap();
+}
+
+/// If two of our orders trade with each other, both sides may share a match ID.
+#[test]
+fn two_own_orders_sharing_a_match_id_both_fill() {
+    for recovering in [false, true] {
+        let mut orders = test_orders();
+        let mut open = Vec::new();
+        for (id, venue, side) in [("buy", "7", Side::Buy), ("sell", "8", Side::Sell)] {
+            let body = orders.prepare_submit(&submit_req(id, side, 50000.0, 0.002, false)).unwrap();
+            open.push(serde_json::from_value(json!({
+                "order_id": venue, "client_order_id": body.client_order_id
+            })).unwrap());
+        }
+        read(&mut recovery(&orders), &mut orders, &open, &[]);
+        let page = live_trades(
+            ["7", "8"].map(|order| live_trade("1001", order, "0.002", 1_798_672_313_948)),
+        );
+        let events = if recovering {
+            read(&mut recovery(&orders), &mut orders, &[], &page)
+        } else {
+            orders.apply_trades(&page, 1).unwrap()
+        };
+        let sides: Vec<_> = events.iter().map(|event| match &event.event {
+            OrderEvent::Filled { fill_id, side, left_book: true, .. } if fill_id == "1001" => *side,
+            other => panic!("expected a complete fill, got {other:?}"),
+        }).collect();
+        assert_eq!(sides, [Side::Buy, Side::Sell]);
+        assert!(orders.apply_trades(&page, 2).unwrap().is_empty());
+        orders.check_position(0.0).unwrap();
+    }
+}
+
+#[test]
+fn a_trade_without_a_usable_id_is_an_error() {
+    let mut row = live_trade("", "7", "0.002", 1_798_672_313_948);
+    for id in [Some(json!("")), Some(Value::Null), None] {
+        match id {
+            Some(id) => row["match_id"] = id,
+            None => drop(row.as_object_mut().unwrap().remove("match_id")),
+        }
+        let page = live_trades([row.clone()]);
+        let mut orders = test_orders();
+        let error = orders.apply_trades(&page, 1).unwrap_err();
+        assert!(error.to_string().contains("no usable trade ID"), "{error}");
+        let mut rec = recovery(&orders);
+        let snapshot = rec.open(&mut orders, &[], &[]).unwrap();
+        let error = rec.reconcile(&mut orders, snapshot, &page, &mut vec![], 1).unwrap_err();
+        assert!(error.to_string().contains("no usable trade ID"), "{error}");
+    }
+
+    // Startup could not tell this trade from a new fill later.
+    let server = FakeTravixServer::start(FakeState { trades: vec![row], ..Default::default() });
+    let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
+    let Err(error) = spawn_live_venue_with(test_config(&server), signer, RecoveryLimits::default())
+    else {
+        panic!("expected startup to refuse a trade without an ID");
+    };
+    assert!(error.to_string().contains("no usable trade ID"), "{error}");
+}
+
+#[test]
+fn trade_records_accept_every_id_name_alone_or_together() {
+    let id = |row: Value| {
+        serde_json::from_value::<super::rest::UserTradeRecord>(row).unwrap().trade_id_str()
+    };
+    for name in ["match_id", "matchId", "trade_id", "tradeId", "id"] {
+        assert_eq!(id(json!({ name: "5" })), "5", "{name}");
+        assert_eq!(id(json!({ name: 5 })), "5", "{name}");
+    }
+    assert_eq!(id(json!({"id": "3", "trade_id": "2", "match_id": "1"})), "1");
+    assert_eq!(id(json!({"id": "3", "tradeId": "2", "match_id": ""})), "2");
+    assert_eq!(id(json!({"id": "3", "trade_id": null})), "3");
+}
+
+#[test]
+fn trade_fee_prefers_actual_fee_over_fee() {
+    let fee = |row: Value| {
+        serde_json::from_value::<super::rest::UserTradeRecord>(row).unwrap().net_fee_quote()
+    };
+    assert_eq!(fee(json!({"fee": "0.5", "actual_fee": "0.25", "actual_rebate": "0"})), 0.25);
+    assert_eq!(fee(json!({"fee": "0.5"})), 0.5);
+}
