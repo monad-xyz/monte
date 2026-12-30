@@ -358,7 +358,9 @@ resets at the packet boundary.
 Consumers:
 
 - **Strategy**:
-  `StrategyRuntime::collect_actor_intents_from_end_of_packet_updates`. Actors
+  `StrategyRuntime::collect_actor_intents_from_end_of_packet_updates`. A PnL
+  mark that changed in this phase is applied first, so a loss limit it crosses
+  sets the mode, and wakes every Actor, before any order is placed. Actors
   whose valuation or edge Signal changed in this phase receive
   `on_signal_update`, so they reprice now: the next packet starts from the new
   value and sees no change. Returned intents go through the same gating and

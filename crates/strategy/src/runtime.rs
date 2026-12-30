@@ -883,15 +883,21 @@ impl StrategyRuntime {
         })
     }
 
+    /// Actors whose pricing changed at the end of the packet, or every Actor
+    /// when `mode_changed`: the next cycle starts in the new mode, so it would
+    /// not wake them.
     pub fn collect_actor_intents_from_end_of_packet_updates(
         &self,
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
         signal_notifications: &[SignalNotification],
+        mode_changed: bool,
     ) -> Vec<OrderIntent> {
-        if !signal_notifications.iter().any(|notification| {
-            notification.update.value_dirty || notification.update.validity_changed
-        }) {
+        if !mode_changed
+            && !signal_notifications.iter().any(|notification| {
+                notification.update.value_dirty || notification.update.validity_changed
+            })
+        {
             return Vec::new();
         }
 
@@ -906,9 +912,10 @@ impl StrategyRuntime {
                 // The next packet starts from these values and sees no change,
                 // so quotes at the old ones must be rechecked now. A changed
                 // order reference wakes the next decision instead.
-                if slot
-                    .pricing_signals()
-                    .any(|signal_id| signal_changed_for(signal_notifications, signal_id))
+                if mode_changed
+                    || slot
+                        .pricing_signals()
+                        .any(|signal_id| signal_changed_for(signal_notifications, signal_id))
                 {
                     slot.actor.on_signal_update(ctx)
                 } else {

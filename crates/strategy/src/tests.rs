@@ -2867,6 +2867,7 @@ fn a_valuation_change_at_end_of_packet_updates_its_actor() {
             &fair_values,
             &books(),
             &notifications,
+            false,
         ),
         vec![OrderIntent::Cancel {
             actor_id: ActorId::from("Actor:probe"),
@@ -3306,6 +3307,10 @@ fn an_edge_signal_change_at_end_of_packet_reprices_and_pulls_quotes() {
 /// plus a tenth of the Coinbase volume so far, which an `Accumulator` adds at
 /// the end of each packet. The Actor's first quotes, if any, rest.
 fn tail_fair_engine(actor: Value) -> StrategyEngine {
+    tail_fair_engine_marked_at(actor, None)
+}
+
+fn tail_fair_engine_marked_at(actor: Value, pnl_mark: Option<&str>) -> StrategyEngine {
     let mut config = serde_json::json!({
         "actors": [{"id":"Actor:a","instrument":"KURU2.MONUSDC","quantity":10,
             "baseline_edge_bps":100,"prop_skew_entry":0,"prop_skew_exit":0,"iterations_max":4}],
@@ -3325,6 +3330,7 @@ fn tail_fair_engine(actor: Value) -> StrategyEngine {
         ],
         "feeds": [{"instrument":"KURU2.MONUSDC"},{"instrument":"COINBASE.MONUSD"},
             {"instrument":"OKX.MONUSDT"}],
+        "pnl_mark_signal": pnl_mark,
         "pnl_monitor_params": {"drawdown_reduce":500,"drawdown_shutdown":1500,
             "pnl_mark_resume_delay_seconds":0}
     });
@@ -3353,19 +3359,23 @@ fn tail_fair_engine(actor: Value) -> StrategyEngine {
             [FeedBookLevel::aggregate(ask, 10.)],
         ));
         let cycle = engine.on_market_data_packet(packet).unwrap();
-        for request in &cycle.order_requests {
-            let id = request.internal_order_id();
-            engine
-                .on_order_event(OrderEvent::Accepted {
-                    timestamp,
-                    internal_order_id: id.clone(),
-                    venue_order_id: VenueOrderId::from(id.to_string()),
-                    transaction_hash: None,
-                })
-                .unwrap();
-        }
+        accept_submits(&mut engine, timestamp, &cycle.order_requests);
     }
     engine
+}
+
+fn accept_submits(engine: &mut StrategyEngine, timestamp: u64, requests: &[OrderRequest]) {
+    for request in requests {
+        let id = request.internal_order_id();
+        engine
+            .on_order_event(OrderEvent::Accepted {
+                timestamp,
+                internal_order_id: id.clone(),
+                venue_order_id: VenueOrderId::from(id.to_string()),
+                transaction_hash: None,
+            })
+            .unwrap();
+    }
 }
 
 /// The requests answering a Coinbase trade, which moves only signals that
@@ -3427,6 +3437,98 @@ fn a_fair_value_change_at_end_of_packet_only_cancels_in_a_stopped_strategy() {
     let requests = tail_trade(&mut engine, 5, 20.);
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert!(requests.iter().all(|r| matches!(r, OrderRequest::Cancel(_))));
+}
+
+/// A loss limit crossed by a mark that moves at the end of a packet applies
+/// before any Actor runs, and also to an Actor whose fair value did not move:
+/// the next packet starts in the new mode, so nothing else would wake it.
+#[test]
+fn a_loss_limit_crossed_at_end_of_packet_cancels_instead_of_requoting() {
+    for (valuation, batch) in [
+        ("Expression:flow", false),
+        ("Midpoint:ref", false),
+        ("Expression:flow", true),
+        ("Midpoint:ref", true),
+    ] {
+        let quoter = serde_json::json!({"type":"Quoter","valuation":valuation});
+        let mut engine = tail_fair_engine_marked_at(quoter, Some("Expression:flow"));
+        let sell = engine.strategy.actors()[0]
+            .resting_orders
+            .iter()
+            .find(|order| order.side == Side::Sell)
+            .unwrap()
+            .internal_order_id
+            .clone();
+        let requests = engine
+            .on_order_event(OrderEvent::Filled {
+                timestamp: 4,
+                internal_order_id: sell,
+                fill_id: "fill".to_owned(),
+                liquidity: FillLiquidity::Passive,
+                side: Side::Sell,
+                price: 101.,
+                quantity: 10.,
+                fee_quote: 0.,
+                transaction_hash: None,
+                left_book: true,
+            })
+            .unwrap()
+            .order_requests;
+        accept_submits(&mut engine, 4, &requests);
+        engine.strategy.state.drawdown_params.drawdown_shutdown = 5.;
+        // Short 10 from 101: a mark of 102 loses 10.
+        let requests = if batch {
+            batch_tail_trade(&mut engine, 5, 20.)
+        } else {
+            tail_trade(&mut engine, 5, 20.)
+        };
+        let case = format!("{valuation}, batch {batch}: {requests:?}");
+        assert!(!requests.is_empty(), "{case}");
+        assert!(requests.iter().all(|r| matches!(r, OrderRequest::Cancel(_))), "{case}");
+        assert_eq!(engine.strategy.state.mode, StrategyMode::Stopped, "{case}");
+    }
+}
+
+/// [`tail_trade`] through the calls of a batch run, which shares its market data.
+fn batch_tail_trade(engine: &mut StrategyEngine, ts: u64, quantity: f64) -> Vec<OrderRequest> {
+    let unused = MarketDataEngine::from_signal_configs(
+        &[],
+        Vec::<InstrumentId>::new(),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let mut shared = std::mem::replace(&mut engine.market_data, unused);
+    let trade = TradeUpdate::new(ts, Side::Buy, 101., quantity);
+    let notifications = shared
+        .on_packet_signal_notifications(MarketDataPacket::trade_update("COINBASE.MONUSD", trade));
+    let fair_values = shared.signal_snapshots_for(engine.fair_value_signal_ids());
+    let books = shared.aggregate_books_for(engine.actor_instruments());
+    let mut cycle = engine
+        .on_shared_market_data_cycle(
+            ts,
+            0,
+            &notifications,
+            &fair_values,
+            &books,
+            SharedFeeds::for_batch(&shared),
+        )
+        .unwrap();
+    assert!(cycle.order_requests.is_empty(), "{:?}", cycle.order_requests);
+    let notifications = shared.on_before_end_of_packet();
+    let fair_values = shared.signal_snapshots_for(engine.fair_value_signal_ids());
+    engine
+        .on_shared_signal_tail(
+            ts,
+            0,
+            &mut cycle,
+            &notifications,
+            ActionTriggerType::EndOfPacket,
+            &fair_values,
+            &books,
+            &shared,
+        )
+        .unwrap();
+    cycle.order_requests.into_vec()
 }
 
 #[test]
