@@ -499,6 +499,8 @@ impl Session {
         // other key and account updates while it is outstanding.
         let mut refreshes = futures_util::stream::FuturesUnordered::new();
         let mut refreshing = [false; 2];
+        // A key whose early read failed waits until an order needs its nonce.
+        let mut early_failed = [false; 2];
         let mut transport = Transport::default();
         loop {
             if let Err(end) = self.flush(&mut transport).await {
@@ -508,10 +510,12 @@ impl Session {
                 .chain(self.taker.iter().map(|t| &t.rest))
                 .enumerate()
             {
-                if !refreshing[key] && self.orders.refresh_needed(key) {
+                let needed = self.orders.refresh_needed(key);
+                let early = !needed && !early_failed[key] && self.orders.early_refresh_needed(key);
+                if !refreshing[key] && (needed || early) {
                     refreshing[key] = true;
                     let rest = rest.clone();
-                    refreshes.push(async move { (key, rest.next_nonce().await) });
+                    refreshes.push(async move { (key, early, rest.next_nonce().await) });
                 }
             }
             let orders = &self.orders;
@@ -544,10 +548,13 @@ impl Session {
                         return SessionEnd::Shutdown;
                     }
                 },
-                Some((key, result)) = refreshes.next(), if !refreshes.is_empty() => {
+                Some((key, early, result)) = refreshes.next(), if !refreshes.is_empty() => {
                     refreshing[key] = false;
+                    early_failed[key] = early && result.is_err();
                     match result {
                         Ok(nonce) => self.orders.reset_nonce(key, nonce),
+                        // An order queued meanwhile starts its own read.
+                        Err(error) if early => eprintln!("Lighter early nonce read failed: {error}"),
                         Err(error) => return disconnected(format!("Lighter nonce read failed: {error}")),
                     }
                 }

@@ -3405,6 +3405,84 @@ fn split_keys_drop_before_reply_invalidates_only_the_originating_key() {
     assert!(events(&mut o, tx_outcome(&batch.txs[0].hash, 0, "")).is_empty());
 }
 
+/// A transaction accepted but not yet executed may still use its nonce or be
+/// dropped, so an early read waits for it. A queued order does not wait.
+#[test]
+fn an_early_nonce_read_waits_for_transactions_still_executing() {
+    let mut o = split_orders();
+    let mut batches = Vec::new();
+    for id in ["first", "second"] {
+        o.submit(&ioc(id, Side::Buy, 0.0102, 2500.), NOW).unwrap();
+        batches.push(o.take_for(1, NOW).unwrap().unwrap());
+    }
+    events(&mut o, tx_outcome(&batches[0].txs[0].hash, 0, ""));
+    assert!(o.nonce_unknown(1));
+    assert!(!o.early_refresh_needed(1), "both sends await a reply");
+    for batch in &batches {
+        o.on_send_reply_for(&batch.id, accepted(batch), NOW).unwrap();
+    }
+    assert!(!o.early_refresh_needed(1), "the second is still executing");
+    o.submit(&ioc("third", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    assert!(o.refresh_needed(1));
+    events(&mut o, tx_outcome(&batches[1].txs[0].hash, 0, ""));
+    assert!(o.early_refresh_needed(1));
+    assert!(!o.early_refresh_needed(0), "the maker key's nonce is known");
+}
+
+/// Start with two keys, reconnect, and return once both keys' nonces have
+/// been asked for, with no order sent.
+fn reconnect_idle_split_keys(
+    socket: &MockSocket,
+    api: &MockApi,
+    nonce: Value,
+) -> crate::worker::WorkerVenue {
+    let venue = spawn(split_live_config(socket, api), Duration::from_secs(3)).unwrap();
+    socket.expect_subscription("account_tx");
+    for _ in 0..2 {
+        api.expect("nextNonce");
+    }
+    api.reply("nextNonce", nonce);
+    socket.close();
+    for _ in 0..2 {
+        api.expect("nextNonce");
+    }
+    venue
+}
+
+#[test]
+fn a_reconnect_rereads_nonces_before_an_order_needs_them() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = reconnect_idle_split_keys(&socket, &api, json!({"nonce":90}));
+    socket.wait_for_live_heartbeat();
+    venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
+    assert_eq!(socket.expect_send().txs()[0].1["Nonce"], 90);
+    assert!(
+        api.try_expect("nextNonce", Duration::from_millis(100))
+            .is_none(),
+        "the order caused another read"
+    );
+}
+
+#[test]
+fn a_failed_early_nonce_read_waits_for_an_order_and_keeps_the_session() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = reconnect_idle_split_keys(&socket, &api, json!("throttle"));
+    socket.wait_for_live_heartbeat();
+    assert!(
+        api.try_expect("nextNonce", Duration::from_millis(100))
+            .is_none(),
+        "retried without an order"
+    );
+    api.reply("nextNonce", json!({"nonce":90}));
+    venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
+    assert_eq!(socket.expect_send().txs()[0].1["Nonce"], 90);
+    assert!(venue.check_health().is_ok());
+    assert_eq!(socket.connection_count(), 4, "reconnected only once");
+}
+
 #[test]
 fn split_keys_cancel_all_cannot_overtake_a_taker_gtc() {
     let mut o = split_orders();
