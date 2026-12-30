@@ -27,7 +27,7 @@ cd monte
 python3 examples/local_quickstart.py
 ```
 
-The first run downloads monte's Rust binaries (about 200 MB), or compiles them
+The first run downloads monte's Rust binaries (about 90 MB), or compiles them
 if your machine can't use the download, which can take several minutes. Later runs
 finish in a few seconds. Each run prints:
 

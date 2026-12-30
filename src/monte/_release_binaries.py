@@ -226,7 +226,7 @@ def _download(version: str, stage: str, tmp: Path, fetch: Callable[[str, Path], 
     if archive_name not in digests:
         raise ReleaseBinariesUnavailable(f"v{version} has no {archive_name}")
 
-    print(f"Downloading monte v{version} release binaries (about 200 MB, first run only)...", flush=True)
+    print(f"Downloading monte v{version} release binaries (about 90 MB, first run only)...", flush=True)
     archive = tmp / archive_name
     fetch(f"{url}/{archive_name}", archive)
     digest = hashlib.sha256()
