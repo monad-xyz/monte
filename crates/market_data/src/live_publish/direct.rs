@@ -23,8 +23,10 @@
 //! Anything else is answered by `ERR <reason>` and the end of the connection.
 //! After that the recorder sends only empty lines, each saying that a ring
 //! may hold something new. The connection is what keeps a subscription, so
-//! there is nothing to renew, and a recorder that stops ends every one. The
-//! reader's side is `live_consume::DirectClient`.
+//! there is nothing to renew, and a recorder that stops ends every one. A
+//! waker's copy can outlive a recorder that is killed, so a reader also watches
+//! for the end of the recorder's process. The reader's side is
+//! `live_consume::DirectClient`.
 use super::{EnvelopeBody, now_unix_nanos};
 use crate::live_consume::market_data_subject_for_instrument;
 use crate::live_ring::RingWriter;
@@ -515,8 +517,11 @@ impl Server {
             events: libc::POLLIN,
             revents: 0,
         };
-        let waker = self.waker.as_ref().map_or(-1, WakerLink::fd);
-        let mut fds = vec![entry(self.woken.as_raw_fd()), entry(listener), entry(waker)];
+        let mut waker = entry(self.waker.as_ref().map_or(-1, WakerLink::fd));
+        if self.waker.as_ref().is_some_and(WakerLink::has_unsent) {
+            waker.events |= libc::POLLOUT;
+        }
+        let mut fds = vec![entry(self.woken.as_raw_fd()), entry(listener), waker];
         fds.extend(self.readers.iter().map(|r| entry(r.stream.as_raw_fd())));
         // SAFETY: `fds` is a live slice of pollfd for the call.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
@@ -592,17 +597,26 @@ impl Server {
                 reader.handed_over = reader.subscriptions.len();
             }
         }
+        waker.flush();
         // Also when handing over just failed.
+        let mut lost_cover = false;
         if !waker.is_connected() {
             for reader in &mut self.readers {
+                lost_cover |= reader.waker_covers > 0;
                 (reader.handed_over, reader.waker_covers) = (0, 0);
             }
         }
-        self.set_waker_covers(self.readers.iter().all(Reader::is_covered));
+        let covers = self.readers.iter().all(Reader::is_covered);
+        self.set_waker_covers(covers, lost_cover);
     }
 
-    fn set_waker_covers(&mut self, covers: bool) {
-        if self.shared.waker_covers.swap(covers, Ordering::Relaxed) == covers || covers {
+    /// Say whether the waker covers every reader. `lost_cover` is whether it
+    /// covered any that it no longer does.
+    fn set_waker_covers(&mut self, covers: bool, lost_cover: bool) {
+        let changed = self.shared.waker_covers.swap(covers, Ordering::Relaxed) != covers;
+        // Losing cover matters even when nothing changed: while the waker
+        // covers only some readers, `wake_readers` leaves those to it.
+        if covers || !(changed || lost_cover) {
             return;
         }
         // Pairs with the fence in `publish_with_clock`. An envelope published

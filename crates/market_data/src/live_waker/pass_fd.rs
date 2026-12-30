@@ -56,7 +56,7 @@ pub(super) fn send(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io:
 
 /// Read into `bytes`, with the socket attached to them, if any. One read never
 /// returns bytes that two sockets came with.
-pub(super) fn receive(
+pub(crate) fn receive(
     stream: &UnixStream,
     bytes: &mut [u8],
 ) -> io::Result<(usize, Option<UnixStream>)> {
@@ -66,6 +66,10 @@ pub(super) fn receive(
     };
     let mut control = Control { bytes: [0; 64] };
     let mut message = message(&mut bytes, &mut control);
+    // Without the padding after it, which has room for a second descriptor
+    // that nothing would close.
+    // SAFETY: computes a size, and touches no memory.
+    message.msg_controllen = unsafe { libc::CMSG_LEN(FD_BYTES) } as _;
     // SAFETY: `message` points at live buffers of the lengths it gives.
     let count = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut message, 0) };
     let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
@@ -83,4 +87,31 @@ pub(super) fn receive(
             })
     };
     Ok((count, socket))
+}
+
+/// [`send`] with two copies of `socket` attached, which the protocol never does.
+#[cfg(test)]
+pub(super) fn send_twice(stream: &UnixStream, bytes: &[u8], socket: &UnixStream) -> io::Result<()> {
+    let mut bytes = libc::iovec {
+        iov_base: bytes.as_ptr().cast_mut().cast(),
+        iov_len: bytes.len(),
+    };
+    let mut control = Control { bytes: [0; 64] };
+    let mut message = message(&mut bytes, &mut control);
+    // SAFETY: as in `send`; `control` has room for two descriptors.
+    let sent = unsafe {
+        message.msg_controllen = libc::CMSG_SPACE(2 * FD_BYTES) as _;
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(2 * FD_BYTES) as _;
+        libc::CMSG_DATA(header)
+            .cast::<[RawFd; 2]>()
+            .write_unaligned([socket.as_raw_fd(); 2]);
+        libc::sendmsg(stream.as_raw_fd(), &raw const message, 0)
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }

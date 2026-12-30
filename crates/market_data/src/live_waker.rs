@@ -27,9 +27,10 @@
 //! hears none for a while, or loses the connection, wakes its readers itself
 //! again. The recorder's side is [`WakerLink`].
 //!
-//! A copy of a reader's socket is held here, so a recorder that is killed ends
-//! its readers' connections only once this process has let go of them too, which
-//! it does as soon as it sees that the recorder is gone.
+//! A copy of a reader's socket is held here, so when a recorder is killed, its
+//! readers' connections stay open until this process lets go of them too. It does
+//! so as soon as it sees that the recorder is gone, but not if it hangs, so
+//! readers also watch the recorder's process (`live_consume::DirectClient`).
 use crate::live_publish::SocketFile;
 use crate::live_ring::RingWatch;
 use anyhow::{Context, Result};
@@ -43,7 +44,7 @@ use std::{
 };
 
 mod link;
-mod pass_fd;
+pub(crate) mod pass_fd;
 pub(crate) use link::{Answer, WakerLink};
 
 /// The protocol's version, which a recorder's `HELLO` names.

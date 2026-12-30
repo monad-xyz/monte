@@ -103,6 +103,22 @@ fn a_recorder_that_does_not_speak_the_protocol_is_refused() {
     }
 }
 
+/// A message with more descriptors than the protocol has leaves none open here
+/// but the one that is returned.
+#[test]
+fn extra_descriptors_are_not_kept() {
+    let (to, from) = UnixStream::pair().unwrap();
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    pass_fd::send_twice(&to, b"x", &theirs).unwrap();
+    let (count, socket) = pass_fd::receive(&from, &mut [0; 4]).unwrap();
+    assert_eq!(count, 1);
+    assert!(socket.is_some());
+    drop((socket, theirs));
+    // Closed at the other end only if no copy is left.
+    ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(std::io::Read::read(&mut &ours, &mut [0; 1]).unwrap(), 0);
+}
+
 /// Sockets arrive with the lines they were sent with, however those are read.
 #[test]
 fn sockets_keep_their_order() {

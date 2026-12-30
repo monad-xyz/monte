@@ -2,6 +2,7 @@
 use super::{PROTOCOL_VERSION, SILENT_AFTER, pass_fd};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
+    collections::VecDeque,
     io::{self, ErrorKind, Read, Write},
     mem::{size_of, zeroed},
     os::{
@@ -42,6 +43,16 @@ struct Connection {
     /// The start of a line still arriving.
     partial: Vec<u8>,
     heard_at: Instant,
+    /// What has not been sent yet, in order.
+    unsent: VecDeque<Unsent>,
+}
+
+struct Unsent {
+    lines: String,
+    /// How many bytes of `lines` have gone.
+    sent: usize,
+    /// The socket to go with the first of them.
+    socket: Option<UnixStream>,
 }
 
 impl WakerLink {
@@ -75,6 +86,13 @@ impl WakerLink {
             })
     }
 
+    /// Whether [`Self::flush`] left something for when the waker has read more.
+    pub(crate) fn has_unsent(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| !connection.unsent.is_empty())
+    }
+
     /// Connect if it is time to, and take the waker's answers. Afterwards
     /// [`Self::is_connected`] says whether there is a waker.
     pub(crate) fn tend(&mut self) -> Vec<Answer> {
@@ -101,6 +119,7 @@ impl WakerLink {
     }
 
     /// Hand over a reader's `rings`, with its `socket` if these are its first.
+    /// They go at the next [`Self::flush`].
     pub(crate) fn watch<'a>(
         &mut self,
         id: u64,
@@ -114,19 +133,34 @@ impl WakerLink {
         for ring in rings {
             lines.push_str(&format!("WATCH {id} {}\n", ring.display()));
         }
-        self.send(&lines, socket);
+        self.queue(lines, socket);
     }
 
-    /// Stop waking a reader that has gone.
+    /// Stop waking a reader that has gone, from the next [`Self::flush`].
     pub(crate) fn end(&mut self, id: u64) {
-        self.send(&format!("END {id}\n"), None);
+        self.queue(format!("END {id}\n"), None);
     }
 
-    fn send(&mut self, lines: &str, socket: Option<&UnixStream>) {
-        let Some(connection) = &self.connection else {
+    fn queue(&mut self, lines: String, socket: Option<&UnixStream>) {
+        let Some(connection) = &mut self.connection else {
             return;
         };
-        if let Err(error) = connection.send(lines, socket) {
+        match socket.map(UnixStream::try_clone).transpose() {
+            Ok(socket) => connection.unsent.push_back(Unsent {
+                lines,
+                sent: 0,
+                socket,
+            }),
+            Err(error) => {
+                self.lost(&anyhow!(error).context("failed to copy a reader's socket"));
+            }
+        }
+    }
+
+    /// Send as much as fits of what is waiting to go. A recorder can have more
+    /// rings to hand over at once than a socket holds.
+    pub(crate) fn flush(&mut self) {
+        if let Some(Err(error)) = self.connection.as_mut().map(Connection::flush) {
             self.lost(&error);
         }
     }
@@ -144,25 +178,41 @@ impl WakerLink {
     }
 
     fn connect(&self) -> Result<Connection> {
-        let connection = Connection {
+        let hello = Unsent {
+            lines: format!("HELLO {PROTOCOL_VERSION} {}\n", self.name),
+            sent: 0,
+            socket: None,
+        };
+        Ok(Connection {
             stream: connect_now(&self.path).context("failed to connect")?,
             partial: Vec::new(),
             heard_at: Instant::now(),
-        };
-        connection.send(&format!("HELLO {PROTOCOL_VERSION} {}\n", self.name), None)?;
-        Ok(connection)
+            unsent: VecDeque::from([hello]),
+        })
     }
 }
 
 impl Connection {
-    /// Send `lines` whole. A waker so far behind that they don't fit is no use.
-    fn send(&self, lines: &str, socket: Option<&UnixStream>) -> Result<()> {
-        let sent = match socket {
-            Some(socket) => pass_fd::send(&self.stream, lines.as_bytes(), socket.as_fd()),
-            None => (&self.stream).write(lines.as_bytes()),
+    fn flush(&mut self) -> Result<()> {
+        while let Some(next) = self.unsent.front_mut() {
+            let bytes = &next.lines.as_bytes()[next.sent..];
+            let sent = match &next.socket {
+                Some(socket) => pass_fd::send(&self.stream, bytes, socket.as_fd()),
+                None => (&self.stream).write(bytes),
+            };
+            match sent {
+                Ok(count) => {
+                    next.socket = None;
+                    next.sent += count;
+                    if next.sent == next.lines.len() {
+                        self.unsent.pop_front();
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error).context("failed to send"),
+            }
         }
-        .context("failed to send")?;
-        ensure!(sent == lines.len(), "it does not read what it is sent");
         Ok(())
     }
 

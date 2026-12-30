@@ -976,6 +976,118 @@ fn a_waker_that_hangs_is_given_up_on() {
     std::fs::remove_file(&waker_path).unwrap();
 }
 
+/// The same while the waker covers only some of the readers, as when one has
+/// just subscribed: those it did cover are woken for what it slept through.
+#[test]
+fn a_waker_that_hangs_while_a_reader_joins_is_given_up_on() {
+    let path = socket_path("hung_joining");
+    let waker_path = path.with_extension("waker");
+    let _ = std::fs::remove_file(&waker_path);
+    let listener = UnixListener::bind(&waker_path).unwrap();
+    let publisher = publisher_with_waker(&path, &waker_path);
+    let (mut hung, _) = listener.accept().unwrap();
+    let mut covered_client = connect(&path, &[BTC]).unwrap();
+    let mut lines = BufReader::new(hung.try_clone().unwrap()).lines();
+    lines.find(|line| line.as_ref().unwrap().starts_with("WATCH 1 "));
+    hung.write_all(b"WATCHING 1 1\n").unwrap();
+    wait_until("covered", || covered(&publisher));
+    let _joining = connect(&path, &[ETH]).unwrap();
+    wait_until("one not covered", || !covered(&publisher));
+    covered_client.clear_wakes().unwrap();
+    send(&publisher, "BTCUSDT", 0, 0);
+    // `next` would find the message without a wake, once its time is up.
+    let fds: Vec<_> = covered_client.fds().collect();
+    assert!(crate::live_consume::wait_readable(&fds, TIMEOUT).unwrap());
+    assert_eq!(next(&mut covered_client).1, 0);
+    std::fs::remove_file(&waker_path).unwrap();
+}
+
+/// Readers see that their recorder was killed even if the waker hangs, which
+/// keeps their connections open.
+#[cfg(target_os = "linux")]
+#[test]
+fn readers_see_a_killed_recorder_while_the_waker_hangs() {
+    const RECORDER: &str = "TEST_KILLED_RECORDER";
+    if let Some(path) = std::env::var_os(RECORDER) {
+        // The recorder, in a process of its own.
+        let path = PathBuf::from(path);
+        let _publisher = publisher_with_waker(&path, &path.with_extension("waker"));
+        thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let path = socket_path("killed");
+    let waker_path = path.with_extension("waker");
+    let _ = std::fs::remove_file(&waker_path);
+    let listener = UnixListener::bind(&waker_path).unwrap();
+    let name = thread::current().name().unwrap().to_owned();
+    let mut recorder = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name])
+        .env(RECORDER, &path)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let (hung, _) = listener.accept().unwrap();
+    let mut client = None;
+    wait_until("the recorder", || {
+        client = connect(&path, &[BTC]).ok();
+        client.is_some()
+    });
+    let mut client = client.unwrap();
+    // Read up to the reader's socket, and hold on to it.
+    let mut held = None;
+    let mut received = Vec::new();
+    while !String::from_utf8_lossy(&received).contains("WATCH 1 ") {
+        let mut bytes = [0; 4096];
+        let (count, socket) = crate::live_waker::pass_fd::receive(&hung, &mut bytes).unwrap();
+        assert!(count > 0);
+        received.extend_from_slice(&bytes[..count]);
+        held = held.or(socket);
+    }
+    assert!(held.is_some());
+    assert_eq!(client.next_timeout(Duration::from_millis(50)).unwrap(), None);
+    recorder.kill().unwrap();
+    recorder.wait().unwrap();
+    let error = client.next_timeout(TIMEOUT).unwrap_err();
+    assert!(error.to_string().contains("process ended"), "{error:#}");
+    for file in rings(&path).into_iter().chain([path, waker_path]) {
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+/// More rings than a socket holds lines for are handed over all the same, and
+/// what is sent after them arrives in order.
+#[test]
+fn a_waker_is_handed_more_than_its_socket_holds() {
+    const RINGS: usize = 6000;
+    let waker = TestWaker::start();
+    let file = socket_path("many").with_extension("ring");
+    let _ = std::fs::remove_file(&file);
+    let ring = RingWriter::create(&file, 1024).unwrap();
+    let (_first, first) = UnixStream::pair().unwrap();
+    let (mut second, theirs) = UnixStream::pair().unwrap();
+    let mut link = WakerLink::new(waker.path(), "many".to_owned());
+    assert_eq!(link.tend(), []);
+    link.watch(1, Some(&first), std::iter::repeat_n(ring.path(), RINGS));
+    link.watch(2, Some(&theirs), std::iter::once(ring.path()));
+    link.end(1);
+    link.flush();
+    assert!(link.has_unsent());
+    let mut last = Vec::new();
+    wait_until("answers", || {
+        link.flush();
+        for answer in link.tend() {
+            last.push(answer);
+        }
+        assert!(link.is_connected());
+        last.contains(&Answer::Watching { id: 2, rings: 1 })
+    });
+    assert!(last.contains(&Answer::Watching { id: 1, rings: RINGS }));
+    wait_until("the first let go of", || waker.readers() == 1);
+    ring.write(1, b"x");
+    second.set_read_timeout(Some(TIMEOUT)).unwrap();
+    assert_eq!(second.read(&mut [0; 1]).unwrap(), 1);
+}
+
 /// The waker's copy of a reader's connection does not keep it open: not when
 /// the recorder stops, and not when it is killed.
 #[test]
@@ -997,6 +1109,7 @@ fn readers_see_a_recorder_with_a_waker_go() {
     let mut link = WakerLink::new(waker.path(), "killed".to_owned());
     link.tend();
     link.watch(1, Some(&handed_over), std::iter::empty());
+    link.flush();
     drop((link, handed_over));
     assert_eq!(reader.read(&mut [0; 8]).unwrap(), 0);
 }
@@ -1030,6 +1143,7 @@ fn a_ring_the_waker_cannot_open_is_left_to_the_recorder() {
     assert_eq!(link.tend(), []);
     let rings = [ring.path(), Path::new("/nonexistent"), ring.path()];
     link.watch(7, Some(&socket), rings.into_iter());
+    link.flush();
     let mut answers = Vec::new();
     wait_until("answers", || {
         answers.extend(link.tend());
