@@ -752,6 +752,7 @@ fn run_worker(
                 continue;
             }
         };
+        let worker_receive_ts = now_timestamp_ns();
         let Some((intent, client_order_id)) = &request.kuru2_intent else {
             let _ = fatal_tx.send(KuruClientError::new(
                 "KURU2 Relay sender got a call it cannot sign as an intent",
@@ -775,6 +776,7 @@ fn run_worker(
             }
         }
         let action_timing = ActionLifecycleTimestamps {
+            worker_receive_ts: Some(worker_receive_ts),
             send_start_ts: Some(send_start_ts),
             send_done_ts: Some(now_timestamp_ns()),
             ..ActionLifecycleTimestamps::default()

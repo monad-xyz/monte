@@ -20,8 +20,8 @@
 use super::gas_spent::GasSpent;
 use super::transport::SendWaker;
 use crate::worker::{
-    COMMAND_CAPACITY, CommandQueue, QueueError, SweepResult, VenueEvent, WorkerCommand,
-    WorkerOutput, WorkerVenue, now_timestamp_ns,
+    COMMAND_CAPACITY, CommandQueue, QueueError, SweepResult, UntimedRequests, VenueEvent,
+    WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
 use monte_core::InternalOrderId;
 use monte_execution::{ExecutionError, ExecutionVenue, TimedActionLifecycle};
@@ -124,6 +124,7 @@ where
             venue,
             settings,
             output,
+            untimed: UntimedRequests::default(),
             poll_failures: 0,
             fatal_sweep: None,
         };
@@ -165,6 +166,7 @@ struct Worker<V> {
     venue: V,
     settings: LiveSettings,
     output: WorkerOutput,
+    untimed: UntimedRequests,
     poll_failures: u32,
     fatal_sweep: Option<SweepResult>,
 }
@@ -215,23 +217,30 @@ impl<V: PolledVenue> Worker<V> {
 
     fn report_timings(&mut self) {
         for timed in self.venue.take_action_timings() {
-            self.output.time(timed.internal_order_id, timed.timing);
+            self.untimed.timed(&self.output, timed);
         }
     }
 
     /// Time a request answered without a send, so the strategy writes its
     /// action record.
-    fn answered_locally(&self, command: &WorkerCommand) {
-        self.output.answered_locally(command);
+    fn answered_locally(&mut self, command: &WorkerCommand) {
+        for internal_order_id in command.internal_order_ids() {
+            self.untimed.not_sent(&self.output, internal_order_id);
+        }
     }
 
     fn handle(&mut self, command: WorkerCommand) {
+        let received = now_timestamp_ns();
         if let WorkerCommand::CancelAll(cancels) = command {
             if !self.venue.supports_native_cancel_all() {
                 for cancel in cancels {
                     self.handle(WorkerCommand::Cancel(cancel));
                 }
                 return;
+            }
+            for cancel in &cancels {
+                self.untimed
+                    .take_id(cancel.internal_order_id.clone(), received);
             }
             if self.output.is_stopped() {
                 for cancel in &cancels {
@@ -255,6 +264,9 @@ impl<V: PolledVenue> Worker<V> {
                 }
             }
             return;
+        }
+        for internal_order_id in command.internal_order_ids() {
+            self.untimed.take_id(internal_order_id.clone(), received);
         }
         if self.output.is_stopped() {
             self.answered_locally(&command);
