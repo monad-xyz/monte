@@ -2,7 +2,7 @@
 //! Hold each send until its first status poll, even if the stream has
 //! already answered the place or its deferred cancel.
 
-use crate::worker::{WorkerCommand, WorkerOutput};
+use crate::worker::{WorkerCommand, WorkerOutput, now_timestamp_ns};
 use monte_core::{ActionLifecycleTimestamps, InternalOrderId, Timestamp};
 use std::collections::HashSet;
 
@@ -11,6 +11,8 @@ pub(super) struct ActionTimings(Vec<Request>);
 
 struct Request {
     id: InternalOrderId,
+    /// When the worker took it from the strategy.
+    received: Timestamp,
     state: State,
 }
 
@@ -22,9 +24,11 @@ enum State {
 
 impl ActionTimings {
     pub(super) fn take(&mut self, command: &WorkerCommand) {
+        let received = now_timestamp_ns();
         self.0
             .extend(command.internal_order_ids().into_iter().map(|id| Request {
                 id: id.clone(),
+                received,
                 state: State::Queued,
             }));
     }
@@ -36,17 +40,18 @@ impl ActionTimings {
         done: Option<Timestamp>,
         signature: Option<&str>,
     ) {
-        let timing = ActionLifecycleTimestamps {
-            send_start_ts: Some(started),
-            send_done_ts: done,
-            ..Default::default()
-        };
         for id in ids {
             if let Some(request) = self
                 .0
                 .iter_mut()
                 .find(|r| r.id == *id && matches!(r.state, State::Queued))
             {
+                let timing = ActionLifecycleTimestamps {
+                    worker_receive_ts: Some(request.received),
+                    send_start_ts: Some(started),
+                    send_done_ts: done,
+                    ..Default::default()
+                };
                 request.state = match signature {
                     Some(signature) => State::Poll(signature.to_owned(), timing),
                     None => State::Ready(timing),

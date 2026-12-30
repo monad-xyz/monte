@@ -768,8 +768,8 @@ pub(crate) fn wait_for_events(
 }
 
 /// Wait for `count` action timings from `venue`, and say for each whose it
-/// is and whether it was sent: with a start and a later answer, or with
-/// neither. Half a send fails the test.
+/// is and whether it was sent: with when the worker took it, a later start
+/// and a later answer, or with none of them. Part of a send fails the test.
 #[cfg(test)]
 pub(crate) fn wait_for_timings(
     venue: &mut impl ExecutionVenue,
@@ -789,13 +789,17 @@ pub(crate) fn wait_for_timings(
         .iter()
         .map(|timed| {
             let timing = &timed.timing;
-            let sent = match (timing.send_start_ts, timing.send_done_ts) {
-                (Some(start), Some(done)) => {
-                    assert!(start <= done, "{timing:?}");
+            let sent = match (
+                timing.worker_receive_ts,
+                timing.send_start_ts,
+                timing.send_done_ts,
+            ) {
+                (Some(received), Some(start), Some(done)) => {
+                    assert!(received <= start && start <= done, "{timing:?}");
                     true
                 }
-                (None, None) => false,
-                _ => panic!("half a send: {timing:?}"),
+                (None, None, None) => false,
+                _ => panic!("part of a send: {timing:?}"),
             };
             (timed.internal_order_id.as_str().to_owned(), sent)
         })
