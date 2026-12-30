@@ -2,7 +2,7 @@
 //! Hold each send until its first status poll, even if the stream has
 //! already answered the place or its deferred cancel.
 
-use crate::worker::{WorkerCommand, WorkerOutput, now_timestamp_ns};
+use crate::worker::{WorkerCommand, WorkerOutput};
 use monte_core::{ActionLifecycleTimestamps, InternalOrderId, Timestamp};
 use std::collections::HashSet;
 
@@ -23,8 +23,8 @@ enum State {
 }
 
 impl ActionTimings {
-    pub(super) fn take(&mut self, command: &WorkerCommand) {
-        let received = now_timestamp_ns();
+    /// Account for `command`'s requests, taken from the strategy at `received`.
+    pub(super) fn take(&mut self, command: &WorkerCommand, received: Timestamp) {
         self.0
             .extend(command.internal_order_ids().into_iter().map(|id| Request {
                 id: id.clone(),

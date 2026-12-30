@@ -253,7 +253,7 @@ Columns 4 to 9 are in `actions.csv`. Where #1 to #3 come from is in
 
 | Venue | Send (#7, #8) | Answer (#9, #10, #11) |
 | --- | --- | --- |
-| KURU2 through Relay | Relay call start and its answer, which carries the transaction hash | Every order is polled: all three, #11 the receipt's block time |
+| KURU2 through Relay | Relay call start, once the intent is first signed (a resend keeps it), and its answer, which carries the transaction hash; older files start before signing | Every order is polled: all three, #11 the receipt's block time |
 | KURU2 direct | `eth_sendRawTransactionSync` start and its receipt | #10 equals #8, and #11 is the block time on the receipt's logs; a send that returns no receipt falls back to polling, which sets all three |
 | HelloTrade | The message's write to the websocket, once signed; a cancel waiting for its order's placement reply starts once that comes | #10: when the venue worker had the answer (an API reply or execution report). #11: an execution report's `eventTimestamp`; none for an error reply, or for what recovery settles over REST |
 | Crystal, UNIV3, UNIV4 | `eth_sendRawTransactionSync` start and its receipt | #10: when the venue worker had the answer (the send's return, or the log poll that found a fill). #11: the block time of what a receipt shows; none for a refusal before the chain |
