@@ -23,6 +23,13 @@ with Rust instead. `--build` always compiles.
 - **Left:** [LiveViewer](live-viewer/README.md) shows each market's recent prices
   and its order book: the prices at which others offer to buy (blue) and sell
   (red). Your simulated orders appear in the **Orders** column.
+- **Below it:** what happened to your orders, newest first. **Updates** lists every
+  order placed, canceled, rejected or filled, with the reason for a rejection.
+  **Fills** lists only the trades, with each one's fee and the position it left.
+  Each keeps the latest 500, across restarts, until you reset.
+  `post only would cross resting liquidity` is a normal rejection: the starter only
+  places orders that wait in the book, and the price moved so that this one would
+  have traded at once.
 - **Top:** the strategy's **PnL** (profit and loss), its **position** (MON held,
   negative when short), its number of **fills** (simulated trades), and its
   **fair value**, the price it thinks MON is worth.
@@ -53,7 +60,7 @@ the other settings are described under [Actors](../concepts/actors/README.md).
 
 - **Stop** cancels the simulated orders and keeps the position for the next start.
   PnL does not count price changes while the strategy is stopped.
-- **Reset PnL and position** starts over from zero.
+- **Reset PnL and position** starts over from zero and clears the order list.
 - **Restore starter** brings back the starter's JSON.
 
 ## What the results mean

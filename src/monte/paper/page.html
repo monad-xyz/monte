@@ -15,7 +15,7 @@
   --bad: #f87171; --mono: "Roboto Mono", ui-monospace, monospace;
 }
 * { box-sizing: border-box; }
-body { margin: 0; height: 100vh; display: grid; grid-template: auto 1fr / minmax(0, 1fr) 460px;
+body { margin: 0; height: 100vh; display: grid; grid-template: auto minmax(0, 1fr) 260px / minmax(0, 1fr) 460px;
   background: var(--bg); color: var(--text); font: 14px/1.45 Inter, system-ui, sans-serif; }
 header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center;
   padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
@@ -33,8 +33,20 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button:disabled { opacity: .45; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 iframe { width: 100%; height: 100%; border: 0; }
-aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; padding: 14px 16px; overflow: auto;
+aside { grid-area: 2 / 2 / 4 / 3; display: flex; flex-direction: column; gap: 14px; min-height: 0; padding: 14px 16px; overflow: auto;
   background: var(--panel); border-left: 1px solid var(--line); }
+.orders { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-top: 1px solid var(--line); }
+[role=tablist] { display: flex; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--line); }
+[role=tab] { padding: 7px 10px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); }
+[role=tab][aria-selected=true] { border-color: var(--accent); color: var(--text); }
+[role=tab]:focus-visible { outline-offset: -2px; }
+[role=tabpanel] { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; }
+table { width: 100%; border-collapse: collapse; font: 12px/1.6 var(--mono); font-variant-numeric: tabular-nums; }
+th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 400; }
+th, td { padding: 2px 16px; text-align: left; white-space: nowrap; }
+.number { text-align: right; }
+.fill { background: #ffffff0d; }
+.empty { padding: 12px 16px; }
 p { margin: 0 0 8px; color: var(--muted); }
 .weight { display: grid; grid-template-columns: 1fr 110px; gap: 8px; align-items: center; margin-bottom: 6px; }
 .weight label { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
@@ -46,8 +58,8 @@ textarea { flex: 1; resize: none; white-space: pre; tab-size: 2; }
 #message.bad { color: var(--bad); }
 .good { color: var(--good); } .bad { color: var(--bad); }
 @media (max-width: 900px) {
-  body { height: auto; grid-template: auto 60vh auto / 1fr; }
-  aside { border-left: 0; border-top: 1px solid var(--line); }
+  body { height: auto; grid-template: auto 60vh 260px auto / minmax(0, 1fr); }
+  aside { grid-area: auto; border-left: 0; border-top: 1px solid var(--line); }
 }
 </style>
 </head>
@@ -68,6 +80,24 @@ textarea { flex: 1; resize: none; white-space: pre; tab-size: 2; }
   </div>
 </header>
 <iframe id="viewer" title="Live order books"></iframe>
+<section class="orders" aria-label="Orders and fills">
+  <div role="tablist" aria-label="Orders and fills">
+    <button role="tab" id="updates-tab" aria-controls="updates-panel" aria-selected="true"
+      title="Every order placed, canceled, rejected or filled">Updates</button>
+    <button role="tab" id="fills-tab" aria-controls="fills-panel" aria-selected="false" tabindex="-1"
+      title="Only the trades">Fills</button>
+  </div>
+  <div role="tabpanel" id="updates-panel" aria-labelledby="updates-tab" tabindex="0">
+    <table><thead><tr><th>Time</th><th>Update</th><th>Side</th><th class="number">Price</th>
+      <th class="number">MON</th><th>Reason</th></tr></thead><tbody></tbody></table>
+    <p class="empty">No orders yet. Press Start.</p>
+  </div>
+  <div role="tabpanel" id="fills-panel" aria-labelledby="fills-tab" tabindex="0" hidden>
+    <table><thead><tr><th>Time</th><th>Side</th><th class="number">Price</th><th class="number">MON</th>
+      <th class="number">Fee</th><th class="number" title="MON held after this fill">Position after</th></tr></thead><tbody></tbody></table>
+    <p class="empty">No fills yet. An order fills when the market reaches its price.</p>
+  </div>
+</section>
 <aside>
   <section>
     <h2>Fair value weights</h2>
@@ -197,14 +227,104 @@ function drawStatus() {
   drawButtons();
 }
 
-async function poll() {
+const UPDATE_NAMES = { accepted: "Placed", cancel_accepted: "Canceled", rejected: "Rejected",
+  cancel_rejected: "Cancel rejected", expired: "Expired" };
+const MAX_ROWS = 500;
+let lastOrder = 0;
+
+function updateName(event) {
+  if (event.type === "fill") return event.remaining > 0 ? "Partly filled" : "Filled";
+  return UPDATE_NAMES[event.type] ?? event.type.replaceAll("_", " ");
+}
+
+function orderRow(event, cells) {
+  const row = document.createElement("tr");
+  row.dataset.id = event.id;
+  row.append(...cells.map(([text, style = ""]) => {
+    const cell = document.createElement("td");
+    cell.textContent = text;
+    cell.className = style;
+    return cell;
+  }));
+  return row;
+}
+
+function updateRow(event) {
+  const style = event.type.endsWith("rejected") ? "bad" : "";
+  const row = orderRow(event, [timeCell(event), [updateName(event), style], sideCell(event), [event.price, "number"],
+    [amount(event.quantity), "number"], [event.detail.replaceAll("_", " ")]]);
+  if (event.type === "fill") row.className = "fill";
+  return row;
+}
+
+const fillRow = (event) => orderRow(event, [timeCell(event), sideCell(event), [event.price, "number"],
+  [amount(event.quantity), "number"], [event.fee === null ? "" : `$${event.fee.toFixed(4)}`, "number"],
+  [amount(event.position), "number"]]);
+
+const amount = (value) => value === null ? "" : value.toLocaleString();
+const sideCell = (event) => [event.side === "buy" ? "Buy" : event.side === "sell" ? "Sell" : "",
+  event.side === "buy" ? "good" : "bad"];
+function timeCell(event) {
+  const time = new Date(event.time_ms);
+  const pad = (value, length = 2) => String(value).padStart(length, "0");
+  return [`${pad(time.getHours())}:${pad(time.getMinutes())}:${pad(time.getSeconds())}.${pad(time.getMilliseconds(), 3)}`];
+}
+
+// Newest first. Rows being read stay where they are as new ones arrive above.
+function addRows(panel, events, toRow, cleared) {
+  const body = panel.querySelector("tbody");
+  for (const row of [...body.rows]) if (Number(row.dataset.id) <= cleared) row.remove();
+  const first = body.rows[0], before = first?.offsetTop;
+  body.prepend(...events.map(toRow).reverse());
+  if (first && panel.scrollTop > 0) panel.scrollTop += first.offsetTop - before;
+  while (body.rows.length > MAX_ROWS) body.lastElementChild.remove();
+  panel.querySelector("table").hidden = body.rows.length === 0;
+  panel.querySelector(".empty").hidden = body.rows.length > 0;
+}
+
+async function pollOrders() {
+  const orders = await api(`/api/orders?after=${lastOrder}`);
+  // From zero, the reply is everything there is to show.
+  const cleared = lastOrder === 0 ? Infinity : orders.cleared;
+  addRows($("updates-panel"), orders.updates, updateRow, cleared);
+  addRows($("fills-panel"), orders.fills, fillRow, cleared);
+  lastOrder = orders.last;
+}
+
+const tabs = [...document.querySelectorAll("[role=tab]")];
+function selectTab(tab) {
+  for (const other of tabs) {
+    other.setAttribute("aria-selected", other === tab);
+    other.tabIndex = other === tab ? 0 : -1;
+    $(other.getAttribute("aria-controls")).hidden = other !== tab;
+  }
+}
+for (const [index, tab] of tabs.entries()) {
+  tab.addEventListener("click", () => selectTab(tab));
+  tab.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const next = tabs[(index + 1) % tabs.length]; // There are two.
+    selectTab(next);
+    next.focus();
+  });
+}
+
+let polling = null;
+// One at a time, so no reply is added twice.
+function poll() {
+  return polling ??= pollOnce().finally(() => { polling = null; });
+}
+
+async function pollOnce() {
   const before = status.state;
   try {
     status = await api("/api/status");
+    await pollOrders();
     if (status.state === "failed" && before !== "failed") say(status.error || "The strategy stopped unexpectedly.", true);
     else if (status.stopped_streams.length) say(`Restarting ${status.stopped_streams.join(", ")}…`, true);
   } catch {
     status = {};
+    lastOrder = 0; // A restarted server numbers them afresh.
     say("monte paper is not running. Start it again in the terminal.", true);
   }
   drawStatus();
@@ -219,6 +339,7 @@ async function act(path, body, before, after) {
   try {
     await api(path, body);
     if (path === "/api/start") applied = body;
+    await polling; // It may have asked before the action.
     await poll();
     say(after);
   } catch (error) {

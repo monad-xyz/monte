@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from monte.paper.session import STARTER_PATH, PaperSession, StrategyError
 
@@ -34,7 +34,8 @@ class PaperHandler(BaseHTTPRequestHandler):
         if not self._is_local():
             return
         session = self.server.session
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         if path == "/":
             self._send(HTTPStatus.OK, PAGE_PATH.read_bytes(), "text/html; charset=utf-8")
         elif path == "/api/setup":
@@ -46,6 +47,9 @@ class PaperHandler(BaseHTTPRequestHandler):
             })
         elif path == "/api/status":
             self._json(session.status())
+        elif path == "/api/orders":
+            after = parse_qs(url.query).get("after", ["0"])[0]
+            self._json(session.orders(int(after) if after.isdecimal() else 0))
         else:
             self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
