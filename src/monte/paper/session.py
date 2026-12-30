@@ -15,26 +15,31 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
 import urllib.request
 
+from monte.paper.nats import nats_request
+
 TRADED_INSTRUMENT = "HYPERLIQUID.MONUSDCP"
-# Instrument -> its recorder, and that recorder's name for it.
+# Instrument -> its venue, as `recorder` names it, and the venue's name for it.
 STREAMS = {
-    "HYPERLIQUID.MONUSDCP": ("hyperliquid_recorder", {"coin": "MON"}),
-    "COINBASE.MONUSD": ("coinbase_recorder", {"product_id": "MON-USD"}),
+    "HYPERLIQUID.MONUSDCP": ("hyperliquid", {"coin": "MON"}),
+    "COINBASE.MONUSD": ("coinbase", {"product_id": "MON-USD"}),
 }
-BINARIES = ("monte_bot", "live_viewer", *sorted({recorder for recorder, _ in STREAMS.values()}))
+BINARIES = ("monte_bot", "live_viewer", "recorder")
 STRATEGY_ID = "Strategy:paper"
 # `--live-sim` appends `_sim` so a paper run cannot pass for a live one.
 STATUS_STRATEGY_ID = f"{STRATEGY_ID}_sim"
+CONTROL_SUBJECT = "strategy.strategy_paper_sim.control"
 # Slower than the 225 ms measured from a Tokyo server: a laptop is farther away.
 LATENCY_MS = 400
 STARTER_PATH = Path(__file__).with_name("starter_strategy.json")
 RESTART_SECONDS = 5.0
 STOP_SECONDS = 10.0
+CANCEL_SECONDS = 3.0
 
 
 class StrategyError(ValueError):
@@ -155,6 +160,7 @@ class PaperSession:
         nats_binary: Path,
         *,
         fetch_state: Callable[[str], dict[str, Any]] | None = None,
+        request: Callable[[int, str, dict[str, Any]], dict[str, Any]] = nats_request,
     ) -> None:
         self.data_dir = data_dir
         self.binaries = binaries
@@ -162,6 +168,7 @@ class PaperSession:
         self.viewer_port = free_port()
         self.strategy_path = data_dir / "strategy.json"
         self._fetch_state = fetch_state or _fetch_json
+        self._request = request
         self._lock = threading.RLock()
         self._bot: Process | None = None
         self._bot_dir = data_dir
@@ -196,17 +203,17 @@ class PaperSession:
             Process("live_viewer", [str(self.binaries["live_viewer"])], env, logs / "live_viewer.log"),
         ]
         recorded: dict[str, list[dict[str, str]]] = {}
-        for recorder, entry in STREAMS.values():
-            recorded.setdefault(recorder, []).append(entry)
-        for recorder, entries in recorded.items():
-            instruments = self.data_dir / f"{recorder}.json"
+        for venue, entry in STREAMS.values():
+            recorded.setdefault(venue, []).append(entry)
+        for venue, entries in recorded.items():
+            instruments = self.data_dir / f"{venue}_instruments.json"
             instruments.write_text(json.dumps({"instruments": entries}, indent=2) + "\n", encoding="utf-8")
             processes.append(
                 Process(
-                    recorder,
-                    [str(self.binaries[recorder])],
+                    f"{venue} recorder",
+                    [str(self.binaries["recorder"]), venue],
                     env | {"MARKET_DATA_RECORDED_INSTRUMENTS": str(instruments)},
-                    logs / f"{recorder}.log",
+                    logs / f"{venue}_recorder.log",
                 )
             )
         return processes
@@ -249,10 +256,10 @@ class PaperSession:
     def validate(self, text: str) -> None:
         """Raise `StrategyError` unless the bot accepts the strategy."""
         parse_strategy(text)
-        self._write_run_files(self.data_dir / "check", text, 0.0)
-        result = subprocess.run(
-            [*self._bot_command(self.data_dir / "check"), "--dry-run"], capture_output=True, text=True
-        )
+        # Its own directory: the page checks edits while Apply checks its own.
+        with tempfile.TemporaryDirectory(prefix="monte-paper-") as tmp:
+            self._write_run_files(Path(tmp), text, 0.0)
+            result = subprocess.run([*self._bot_command(Path(tmp)), "--dry-run"], capture_output=True, text=True)
         if result.returncode != 0:
             raise StrategyError((result.stderr or result.stdout).strip() or "The bot rejected the strategy.")
 
@@ -260,6 +267,8 @@ class PaperSession:
         """Run the strategy, replacing any running one and keeping its position."""
         self.validate(text)
         with self._lock:
+            if self._closing.is_set():
+                raise StrategyError("monte paper is shutting down.")
             self.stop()
             self.strategy_path.write_text(text, encoding="utf-8")
             run_dir = self.data_dir / "runs" / time.strftime("%Y%m%d-%H%M%S")
@@ -283,19 +292,43 @@ class PaperSession:
         with self._lock:
             if self._bot is None:
                 return
-            self._bot.stop()
             self._refresh_status()
+            self._cancel_orders()
+            self._bot.stop()
             status = self._last_status
             fills = _read_fills(self._bot_dir / "output")
-            # The last status can miss fills made while the bot shut down, so
-            # value those against the midpoint they traded at.
+            # None, unless the bot crashed or did not answer.
             unreported = fills[int(status.get("fills") or 0):]
-            self._totals["pnl"] += float(status.get("pnl") or 0.0) + sum(map(_fill_pnl, unreported))
+            self._totals["pnl"] += float(status.get("pnl") or 0.0) + _fills_pnl(unreported)
             self._totals["fills"] += len(fills)
             if fills:
                 self._position = float(fills[-1]["position_instr_after_fill"])
             self._bot = None
             self._last_status = {}
+
+    def _cancel_orders(self) -> None:
+        """Have the bot cancel its orders, and keep the status it ends with.
+
+        Once no order is left, nothing can fill, so that status is final. The
+        one LiveViewer holds can predate the last fills.
+        """
+        deadline = time.monotonic() + CANCEL_SECONDS
+        while self._bot is not None and self._bot.running and time.monotonic() < deadline:
+            try:
+                reply = self._request(
+                    self.nats_port,
+                    CONTROL_SUBJECT,
+                    {"strategy_id": STATUS_STRATEGY_ID, "command": "set_mode", "mode": "Stopped"},
+                )
+            except (OSError, ValueError):
+                return  # Not listening yet, so it has no orders.
+            status = reply.get("status")
+            if not status:
+                return
+            self._last_status = status
+            if not status.get("active_orders"):
+                return
+            time.sleep(0.1)
 
     def reset(self) -> None:
         """Stop the strategy and forget its position and totals."""
@@ -364,14 +397,19 @@ def _read_fills(output_dir: Path) -> list[dict[str, str]]:
     return []
 
 
-def _fill_pnl(fill: Mapping[str, str]) -> float:
-    price = float(fill["price"])
+def _fills_pnl(fills: list[dict[str, str]]) -> float:
+    """PnL of `fills`, marking what they traded at the last one's midpoint."""
+    if not fills:
+        return 0.0
     try:
-        midpoint = (float(fill["best_bid_price"]) + float(fill["best_ask_price"])) / 2
+        mark = (float(fills[-1]["best_bid_price"]) + float(fills[-1]["best_ask_price"])) / 2
     except ValueError:  # Blank when the book was not valid.
-        midpoint = price
-    direction = 1 if fill["side"] == "buy" else -1
-    return direction * (midpoint - price) * float(fill["quantity"]) - float(fill["fee_quote"])
+        mark = float(fills[-1]["price"])
+    pnl = 0.0
+    for fill in fills:
+        direction = 1 if fill["side"] == "buy" else -1
+        pnl += direction * (mark - float(fill["price"])) * float(fill["quantity"]) - float(fill["fee_quote"])
+    return pnl
 
 
 def _position(status: Mapping[str, Any], default: float) -> float:

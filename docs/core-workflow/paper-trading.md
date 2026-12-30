@@ -14,7 +14,7 @@ in the terminal to stop everything.
 
 It needs Python 3.10 or newer. The first run downloads monte's
 [release binaries](../quickstart.md#release-binaries-or-your-own-build) (about
-200 MB) and a [NATS](../operations/nats-server.md) server, which passes prices
+90 MB) and a [NATS](../operations/nats-server.md) server, which passes prices
 between the local processes. If no release suits your machine, it compiles them
 with Rust instead. `--build` always compiles.
 

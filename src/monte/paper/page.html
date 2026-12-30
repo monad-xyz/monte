@@ -113,7 +113,7 @@ function fairValue(strategy) {
   const id = strategy?.actors?.[0]?.valuation;
   const signal = Array.isArray(strategy?.signals) ? strategy.signals.find((item) => item?.id === id) : null;
   return signal?.type === "LinearCombination" && Array.isArray(signal.weights) && Array.isArray(signal.signals)
-    ? signal : null;
+    && signal.signals.every((name) => typeof name === "string") ? signal : null;
 }
 
 // Like JSON.stringify, but keeps short arrays of plain values on one line.
