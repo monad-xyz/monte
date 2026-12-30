@@ -345,11 +345,7 @@ fn parse_order_response(
                     "Travix {context} HTTP {status} returned empty order_id: {body}"
                 ));
             }
-            return Ok(Ok(OrderAck {
-                order_id,
-                client_order_id: parsed.client_order_id.unwrap_or_default(),
-                status: parsed.status.unwrap_or_default(),
-            }));
+            return Ok(Ok(OrderAck { order_id }));
         }
     }
     if status.is_client_error() {
@@ -434,10 +430,6 @@ pub(crate) struct PlaceOrderBody {
 #[derive(Clone, Debug)]
 pub(crate) struct OrderAck {
     pub(crate) order_id: String,
-    #[allow(dead_code)]
-    pub(crate) client_order_id: String,
-    #[allow(dead_code)]
-    pub(crate) status: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -464,10 +456,6 @@ struct OrderAckResponse {
     error: Option<ApiError>,
     #[serde(default, alias = "orderId")]
     order_id: Option<serde_json::Value>,
-    #[serde(default, alias = "clientOrderId")]
-    client_order_id: Option<String>,
-    #[serde(default)]
-    status: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -791,6 +779,18 @@ pub(crate) fn format_wallet_balances(
             kind: "position".into(),
         },
     ])
+}
+
+/// Only `order_id` matters, so the other fields may have any type.
+#[test]
+fn order_ack_reads_only_the_order_id() {
+    for body in [
+        r#"{"error":{"code":1,"message":"","details":{}},"order_id":"7","client_order_id":"","status":"CANCELED"}"#,
+        r#"{"order_id":"7","client_order_id":null,"status":0}"#,
+    ] {
+        let ack = parse_order_response("POST /api/v1/order", reqwest::StatusCode::OK, body);
+        assert_eq!(ack.unwrap().unwrap().order_id, "7");
+    }
 }
 
 #[test]

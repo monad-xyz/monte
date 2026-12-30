@@ -435,13 +435,14 @@ impl TravixOrders {
 
     /// Process fills from `GET /api/v1/order/trades`. Any fill for an order
     /// this strategy did not place is fatal, as is a trade with no usable ID.
+    /// On an error, `events` still holds the fills already counted.
     pub(crate) fn apply_trades(
         &mut self,
         trades: &[UserTradeRecord],
         now: Timestamp,
-    ) -> Result<Vec<VenueEvent>, ExecutionError> {
+        events: &mut Vec<VenueEvent>,
+    ) -> Result<(), ExecutionError> {
         let sorted = self.sorted_trades(trades);
-        let mut events = Vec::new();
         for trade in sorted {
             let key = trade.dedupe_key().map_err(ExecutionError::new)?;
             if self.seen_trades.contains(&key) {
@@ -490,7 +491,7 @@ impl TravixOrders {
                 self.remove_order(&internal_id);
             }
         }
-        Ok(events)
+        Ok(())
     }
 
     fn publish_trade(
