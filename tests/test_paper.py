@@ -69,9 +69,17 @@ class PaperSessionTests(unittest.TestCase):
         bot.chmod(0o755)
         self.state = {"strategies": []}
         self.session = paper.PaperSession(
-            root / "data", dict.fromkeys(paper.BINARIES, bot), bot, fetch_state=lambda url: self.state
+            root / "data", dict.fromkeys(paper.BINARIES, bot), bot,
+            fetch_state=lambda url: self.state, request=self.request,
         )
+        self.replies: list[dict] = []
         self.addCleanup(self.session.close)
+
+    def request(self, port: int, subject: str, payload: dict) -> dict:
+        self.assertEqual((payload["command"], payload["mode"]), ("set_mode", "Stopped"))
+        if not self.replies:
+            raise ConnectionError("no reply")
+        return {"status": self.replies.pop(0)}
 
     def start(self) -> None:
         self.session.start(STARTER)
@@ -85,7 +93,8 @@ class PaperSessionTests(unittest.TestCase):
         self.state = status(fills=1, pnl=0.0, positions=[])
         self.assertEqual(self.session.status()["state"], "running")
         self.session.stop()
-        # The status covered only the buy. The sell made 5 * (1.02 - 1.01) - 0.1.
+        # The bot did not answer, and its last status covered only the buy. The
+        # sell made 5 * (1.02 - 1.01) - 0.1.
         stopped = self.session.status()
         self.assertEqual((stopped["state"], stopped["position"], stopped["fills"]), ("stopped", 5.0, 2))
         self.assertAlmostEqual(stopped["pnl"], -0.05)
@@ -96,6 +105,27 @@ class PaperSessionTests(unittest.TestCase):
         self.session.reset()
         reset = self.session.status()
         self.assertEqual((reset["position"], reset["pnl"], reset["fills"]), (0.0, 0.0, 0))
+
+    def test_stop_waits_for_the_final_accounting(self) -> None:
+        self.start()
+        self.replies = [{"fills": 1, "pnl": 1.0, "active_orders": [{}]}, {"fills": 2, "pnl": 3.0, "active_orders": []}]
+        self.session.stop()
+        self.assertEqual(self.replies, [])
+        self.assertEqual((self.session.status()["pnl"], self.session.status()["fills"]), (3.0, 2))
+
+    def test_does_not_start_once_closed(self) -> None:
+        self.session.close()
+        with self.assertRaisesRegex(paper.StrategyError, "shutting down"):
+            self.session.start(STARTER)
+        self.assertIsNone(self.session._bot)
+
+    def test_checks_do_not_share_files(self) -> None:
+        directories = []
+        with mock.patch.object(self.session, "_write_run_files", side_effect=lambda path, *_: directories.append(path)):
+            for _ in range(2):
+                with self.assertRaises(paper.StrategyError):  # Nothing was written to check.
+                    self.session.validate(STARTER)
+        self.assertNotEqual(*directories)
 
     def test_ignores_the_previous_runs_status(self) -> None:
         self.start()
@@ -115,6 +145,14 @@ class PaperSessionTests(unittest.TestCase):
         self.session._bot.popen.kill()
         self.session._bot.popen.wait()
         self.assertEqual(self.session.status()["state"], "failed")
+
+
+class FillsPnlTests(unittest.TestCase):
+    def test_marks_every_fill_at_one_price(self) -> None:
+        book = {"quantity": "10", "fee_quote": "0"}
+        buy = book | {"side": "buy", "price": "1.00", "best_bid_price": "0.99", "best_ask_price": "1.01"}
+        sell = book | {"side": "sell", "price": "2.00", "best_bid_price": "1.99", "best_ask_price": "2.01"}
+        self.assertAlmostEqual(paper._fills_pnl([buy, sell]), 10.0)
 
 
 class PaperCommandTests(unittest.TestCase):
