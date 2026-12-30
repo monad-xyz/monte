@@ -2341,6 +2341,8 @@ class DirectSocketTests(unittest.TestCase):
             ({"BINANCE.BTCUSDTP": 3}, "BINANCE.BTCUSDTP must be a whole number from 4 to 256"),
             ({"BINANCE.BTCUSDTP": None}, "needs a size"),
             ({"KURU.MONUSDC": 8, "KURU1.MONUSDC": 8}, "twice"),
+            ({"BINANCE.BTCUSDTP": 16, "BINANCE.btcusdtp": 8}, "twice"),
+            ({"BINANCE.BTC-USDTP": 16, "BINANCE.BTC_USDTP": 8}, "twice"),
         ):
             with self.subTest(sizes=sizes):
                 with self.assertRaisesRegex(ValueError, fragment):

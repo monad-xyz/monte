@@ -61,6 +61,7 @@ def parse_ring_mib_overrides(name: str, value: Any) -> dict[str, int]:
     if not isinstance(value, dict):
         raise ValueError(f"recorder {name}: {key} must map instrument IDs to MiB")
     sizes: dict[str, int] = {}
+    markets: set[tuple[str, ...]] = set()
     for instrument, mib in value.items():
         if not _INSTRUMENT_ID.fullmatch(instrument):
             raise ValueError(
@@ -71,8 +72,15 @@ def parse_ring_mib_overrides(name: str, value: Any) -> dict[str, int]:
         if size is None:
             raise ValueError(f"recorder {name}: {key}.{instrument} needs a size")
         instrument = canonical_instrument_id(instrument)
-        if instrument in sizes:
+        # The recorder matches on the live subject, which ignores case and
+        # punctuation, and serves nothing if two entries name one market.
+        market = tuple(
+            re.sub(r"[^a-z0-9]+", "_", part.lower()).strip("_")
+            for part in instrument.split(".", 1)
+        )
+        if market in markets:
             raise ValueError(f"recorder {name}: {key} lists {instrument} twice")
+        markets.add(market)
         sizes[instrument] = size
     return sizes
 
