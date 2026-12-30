@@ -193,11 +193,8 @@ pub(super) enum DirectEvent {
         instruments: Vec<InstrumentId>,
         error: String,
     },
-    /// The loop fell so far behind that `instruments` lost messages.
-    Lapped {
-        subject: String,
-        instruments: Vec<InstrumentId>,
-    },
+    /// The loop fell so far behind on `subject` that messages were lost.
+    Lapped { subject: String },
     /// Connected, but `subject` has never sent anything.
     Quiet { path: PathBuf, subject: String },
 }
@@ -423,19 +420,7 @@ impl Reader {
                 self.heard[index] = true;
                 LiveRead::DirectMessage(message)
             }
-            DirectRead::Lapped { subject } => {
-                let instruments = self
-                    .source
-                    .subjects
-                    .iter()
-                    .find(|(known, _)| *known == subject)
-                    .map(|(_, instruments)| instruments.clone())
-                    .unwrap_or_default();
-                LiveRead::Direct(DirectEvent::Lapped {
-                    subject,
-                    instruments,
-                })
-            }
+            DirectRead::Lapped { subject } => LiveRead::Direct(DirectEvent::Lapped { subject }),
         }
     }
 

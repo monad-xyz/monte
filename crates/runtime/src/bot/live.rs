@@ -931,6 +931,16 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 now_ns,
             );
         }
+        for instrument in self.feed_sequences.overdue_restarts(now_ns) {
+            self.report_direct_problem(
+                format!(
+                    "feed {instrument} has been receiving for two minutes since its recorder \
+                     was lost, without its whole book or a new value; holding until then. If \
+                     its market is empty, restart the strategy"
+                ),
+                now_ns,
+            );
+        }
         !released.is_empty()
     }
 
@@ -1116,6 +1126,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
             );
         }
         if let Some(packet) = packet {
+            let instrument = packet.instrument().clone();
+            let recovered =
+                (self.feed_sequences).recover_from(&mut self.runner.engine.market_data, &packet);
             // Health checks may retain a recorder image after a gap, a
             // restart or an age change. Never apply the preview to the book.
             let packet = if let Some(payload) = deferred {
@@ -1141,6 +1154,19 @@ impl<V: LiveVenue> LiveRuntime<V> {
             cycles.extend(handler.cycles);
             self.record_order_event_cycles(&order_event_cycles);
             self.packet_order_event_cycles.extend(order_event_cycles);
+            let recovered = recovered.or_else(|| {
+                (self.feed_sequences)
+                    .recover_seeded(&mut self.runner.engine.market_data, &instrument)
+            });
+            if let Some(hold) = recovered {
+                report_feed_hold(
+                    &hold,
+                    "live",
+                    &mut self.strategy_log,
+                    &mut self.status_dirty,
+                    now,
+                );
+            }
         } else if fresh_again {
             // The recorder snapshot that made its feed fresh again is not
             // applied, so no cycle priced against the feed: owe one, as a

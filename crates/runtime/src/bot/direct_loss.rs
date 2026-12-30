@@ -1,20 +1,27 @@
 //! What the live runtime does when a recorder it reads directly goes away, or
 //! when it falls too far behind one.
 //!
-//! Either way messages are missing, and how many is unknown. The feed starts
-//! over as if the strategy had just subscribed: orders are canceled, the book
-//! and scalars are discarded, and the venue's ordinary seeding rule decides
-//! when there is a book to quote against again. Keeping the old book would be
-//! wrong for a venue that sends a whole book only when its recorder subscribes:
-//! a level that vanished meanwhile would stay in it.
+//! Either way messages are missing, and how many is unknown. Falling behind is
+//! the strategy's own failure and could repeat, so it shuts down, as one that
+//! NATS disconnects for it does. A recorder that goes away is usually back in
+//! seconds, and many strategies may read it, so they wait instead.
+//!
+//! Orders are canceled, and the book and scalars discarded: keeping the old
+//! book would be wrong for a venue that sends a whole book only when its
+//! recorder subscribes, as a level that vanished meanwhile would stay in it.
+//! The feed is then held until its book is known again, also for a strategy
+//! that can quote without one. That is for a market known to be empty, and here
+//! only the strategy's copy is.
 
 use super::*;
 use crate::bot::direct_feed::DirectEvent;
+use crate::bot::feed_silence::RestartNeeds;
 use monte_engine::{BookSnapshot, MarketDataUpdate};
 use monte_feed::{FeedBookLevel, ScalarUpdate};
 
 impl<V: LiveVenue> LiveRuntime<V> {
-    /// Act on `event`, returning the cycles it ran.
+    /// Act on `event`, returning the cycles it ran. An error is one to shut
+    /// down for.
     pub(in crate::bot) fn on_direct_event(
         &mut self,
         event: DirectEvent,
@@ -58,18 +65,16 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 instruments,
                 format!("lost its recorder at {} ({error})", path.display()),
             ),
-            DirectEvent::Lapped {
-                subject,
-                instruments,
-            } => (
-                instruments,
-                format!("fell too far behind its recorder on {subject}"),
-            ),
+            DirectEvent::Lapped { subject } => {
+                return Err(CliError::Live(format!(
+                    "fell so far behind the recorder on {subject} that messages were lost"
+                )));
+            }
         };
         self.restart_feeds(&instruments, &reason, now)
     }
 
-    fn report_direct_problem(&mut self, message: String, now: u64) {
+    pub(super) fn report_direct_problem(&mut self, message: String, now: u64) {
         eprintln!("live {message}");
         self.strategy_log.error(now, message);
     }
@@ -108,11 +113,18 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 .map_err(|error| CliError::Live(format!("{error:?}")))?,
         ];
         for instrument in instruments {
-            self.feed_sequences.restart(instrument);
             self.feed_silence.reset_packet_ts(instrument);
             let Some(feed) = self.runner.engine.market_data.feeds.get(instrument) else {
                 continue;
             };
+            let needs = if feed.seed_on_scalar() {
+                RestartNeeds::Scalar
+            } else if feed.has_received_book_data() {
+                RestartNeeds::Book
+            } else {
+                RestartNeeds::Message
+            };
+            self.feed_sequences.restart(instrument, needs);
             // Any of its scalars may have changed unseen, and the next message
             // need not carry them all. Signals keep their own copy of a value,
             // so each is invalidated as its publisher would.
@@ -130,8 +142,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 })
                 .collect();
             // A scalar-only feed has no book, and an empty one would keep its
-            // scalars from seeding it.
-            if !feed.seed_on_scalar() {
+            // scalars from seeding it. Nor may one that has shown no book yet
+            // seem to have shown an empty one.
+            if needs == RestartNeeds::Book {
                 // Even a feed that a level update makes valid again needs the
                 // next whole book, for the levels that do not change.
                 self.feed_sequences.mark_reseeding(instrument.clone());

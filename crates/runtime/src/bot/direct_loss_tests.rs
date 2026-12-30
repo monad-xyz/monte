@@ -4,10 +4,12 @@ use crate::bot::direct_feed::tests::{
     BINANCE, OKX, Recorder, expect_connected, next_read, socket_path, source,
 };
 use monte_engine::{BookSnapshot, MarketDataUpdate};
-use monte_market_data::live_consume::{MarketDataParser, market_data_subject_for_instrument};
+use monte_market_data::live_consume::MarketDataParser;
 use monte_market_data::live_publish::LiveMarketDataUpdate;
 
 const KURU2: &str = "KURU2.XAUT0USDC";
+/// A feed only some configs have, and that never has a book.
+const BOOKLESS: &str = "OKX.BTCUSDTP";
 
 struct Bot {
     runtime: LiveRuntime<ThreadedVenue>,
@@ -32,7 +34,7 @@ impl Bot {
         let mut stats = ShadowLiveStats::default();
         acknowledge_submits(&venue, &mut runtime, &comms, &mut stats);
         let mut feed =
-            DirectFeed::start(None, vec![source(path, &[OKX, BINANCE])], "test").unwrap();
+            DirectFeed::start(None, vec![source(path, &[OKX, BINANCE, BOOKLESS])], "test").unwrap();
         expect_connected(&mut feed);
         Self {
             runtime,
@@ -61,14 +63,14 @@ impl Bot {
         between_messages(&mut self.runtime, &self.comms, &mut self.stats).unwrap();
     }
 
-    /// Handle falling a buffer behind on `instrument` as the loop does.
-    fn lap(&mut self, instrument: &str) {
-        let instrument = InstrumentId::from(instrument);
+    /// Handle losing the recorder of `instrument` alone as the loop does.
+    fn lose(&mut self, instrument: &str) {
         self.runtime
             .on_direct_event(
-                DirectEvent::Lapped {
-                    subject: market_data_subject_for_instrument(&instrument, "default"),
-                    instruments: vec![instrument],
+                DirectEvent::Lost {
+                    path: PathBuf::from("/run/md.sock"),
+                    instruments: vec![InstrumentId::from(instrument)],
+                    error: "gone".to_owned(),
                 },
                 now_timestamp_ns(),
             )
@@ -132,10 +134,10 @@ fn a_recorder_restart_cancels_then_waits_for_new_books() {
     assert!(bot.venue.state().submitted.len() > quotes, "it quotes again");
 }
 
-/// Falling behind is handled the same way, without the 10 s hold a skipped
-/// sequence starts: the new book already answers for what was missed.
+/// A lost feed comes back without the 10 s hold a skipped sequence starts: the
+/// new book already answers for what was missed.
 #[test]
-fn a_lapped_feed_restarts_from_the_next_book() {
+fn a_lost_feed_restarts_from_the_next_book() {
     let path = socket_path();
     let recorder = Recorder::start(&path, "only");
     let mut bot = Bot::quoting(&path);
@@ -146,7 +148,7 @@ fn a_lapped_feed_restarts_from_the_next_book() {
         panic!("the message this strategy never sees");
     };
 
-    bot.lap(BINANCE);
+    bot.lose(BINANCE);
     assert_eq!(bot.runtime.open_order_count(), 0);
     assert!(!bot.feed_is_valid(BINANCE) && bot.feed_is_valid(OKX));
 
@@ -178,7 +180,7 @@ fn an_immediately_seeded_feed_is_repaired_by_the_next_minute_image() {
     recorder.publish_book(BINANCE, 2400.0, 2401.0);
     bot.step();
 
-    bot.lap(BINANCE);
+    bot.lose(BINANCE);
     recorder.publish_level(BINANCE, 2390.0, 1.0);
     bot.step();
     assert!(bot.feed_is_valid(BINANCE));
@@ -238,7 +240,16 @@ fn scalars_from_before_a_loss_are_forgotten() {
         bot.step();
         assert_eq!(read(&bot, "slow"), (Some(2.0), true));
 
-        bot.lap(OKX);
+        bot.lose(OKX);
+        recorder.publish(
+            OKX,
+            vec![LiveMarketDataUpdate::Scalar {
+                key: "fast".to_owned(),
+                value: None,
+            }],
+        );
+        bot.step();
+        assert!(!bot.feed_is_valid(OKX), "no value yet: scalar_only={scalar_only}");
         publish("fast", 3.0);
         bot.step();
         assert_eq!(read(&bot, "fast"), (Some(3.0), true));
@@ -247,6 +258,23 @@ fn scalars_from_before_a_loss_are_forgotten() {
         publish("slow", 4.0);
         bot.step();
         assert_eq!(read(&bot, "slow"), (Some(4.0), true));
+    }
+}
+
+/// Settings for a loop that ends after the 400 messages a test publishes.
+fn loop_settings() -> ShadowLiveSettings {
+    ShadowLiveSettings {
+        nats_label: "test".to_owned(),
+        nats_addr: "127.0.0.1:4222".to_owned(),
+        subjects: Vec::new(),
+        status_every_messages: 0,
+        max_messages: Some(400),
+        strategy_status_subject: None,
+        strategy_control_subject: None,
+        initial_strategy_mode: None,
+        busy_poll: false,
+        pin_cpu: None,
+        disable_kuru2_reconcile: false,
     }
 }
 
@@ -276,19 +304,7 @@ fn the_loop_treats_direct_and_nats_messages_alike() {
             recorder.publish_book(OKX, bid, bid + 1.0);
             recorder.publish_level(BINANCE, 2390.0 + f64::from(step % 5), f64::from(step % 3));
         }
-        let settings = ShadowLiveSettings {
-            nats_label: "test".to_owned(),
-            nats_addr: "127.0.0.1:4222".to_owned(),
-            subjects: Vec::new(),
-            status_every_messages: 0,
-            max_messages: Some(400),
-            strategy_status_subject: None,
-            strategy_control_subject: None,
-            initial_strategy_mode: None,
-            busy_poll: false,
-            pin_cpu: None,
-            disable_kuru2_reconcile: false,
-        };
+        let settings = loop_settings();
         let summary = if direct {
             live_loop(&mut bot.runtime, &mut bot.feed, &bot.comms, &mut bot.stats, &settings)
         } else {
@@ -322,4 +338,184 @@ fn the_loop_treats_direct_and_nats_messages_alike() {
             && nats_summary.contains(" direct_delivery_timed=0 "),
         "{nats_summary}"
     );
+}
+
+/// `runtime_config_json` with an extra feed, and with `requires_book: false`
+/// on every feed the strategy does not trade.
+fn books_not_required() -> String {
+    let mut config: Value = serde_json::from_str(runtime_config_json()).unwrap();
+    let strategy = &mut config["strategy"];
+    let feeds = strategy["feeds"].as_array_mut().unwrap();
+    feeds.push(serde_json::json!({"instrument": BOOKLESS}));
+    strategy["feed_settings"] = serde_json::json!({
+        OKX: {"requires_book": false},
+        BINANCE: {"requires_book": false},
+        BOOKLESS: {"requires_book": false},
+    });
+    config.to_string()
+}
+
+/// An image a recorder made of its own book.
+fn image(instrument: &str, bids: Vec<monte_feed::FeedBookLevel>) -> LiveMarketDataUpdate {
+    LiveMarketDataUpdate::Update(Box::new(MarketDataUpdate::recorder_book_snapshot(
+        BookSnapshot::new(now_timestamp_ns(), instrument, bids, Vec::<monte_feed::FeedBookLevel>::new()),
+    )))
+}
+
+/// A strategy that can quote without a book still waits to learn what is in
+/// it: the book it has after a loss is empty because it was discarded. Only its
+/// recorder can say that the market is empty.
+#[test]
+fn a_book_not_required_is_still_awaited_after_a_loss() {
+    let empty_marker = || LiveMarketDataUpdate::BookSnapshot {
+        bids: Vec::new(),
+        asks: Vec::new(),
+    };
+    let level = |step: usize| LiveMarketDataUpdate::BookDelta {
+        side: monte_market_data::live_publish::LiveSide::Buy,
+        price: 2390.0 + step as f64,
+        qty_before: None,
+        qty_after: 1.0,
+        level: None,
+    };
+    let enough = monte_feed::LEVEL_UPDATES_TO_SEED as usize;
+    let cases: [(&str, Vec<LiveMarketDataUpdate>); 3] = [
+        ("an empty image", vec![image(OKX, Vec::new())]),
+        (
+            "a venue's book",
+            vec![LiveMarketDataUpdate::BookSnapshot {
+                bids: vec![monte_market_data::live_publish::LiveBookLevel::new(2400.0, 1.0)],
+                asks: Vec::new(),
+            }],
+        ),
+        ("enough changes", (1..enough).map(level).collect()),
+    ];
+    for (name, recovery) in cases {
+        let path = socket_path();
+        let recorder = Recorder::start(&path, "only");
+        let mut bot = Bot::quoting_with(&path, &books_not_required());
+        let quotes = bot.venue.state().submitted.len();
+        bot.lose(OKX);
+        assert_eq!(bot.runtime.open_order_count(), 0);
+
+        let scalar = LiveMarketDataUpdate::Scalar {
+            key: "other".to_owned(),
+            value: Some(1.0),
+        };
+        for update in [scalar, empty_marker(), level(0)] {
+            recorder.publish(OKX, vec![update]);
+            bot.step();
+            assert_eq!(bot.venue.state().submitted.len(), quotes, "{name}: too early");
+        }
+        for update in recovery {
+            assert_eq!(bot.venue.state().submitted.len(), quotes, "{name}: too early");
+            recorder.publish(OKX, vec![update]);
+            bot.step();
+        }
+        // A hold released by the last change is owed a cycle, run once idle.
+        let now = now_timestamp_ns();
+        bot.runtime.on_timed_event(now).unwrap();
+        between_messages(&mut bot.runtime, &bot.comms, &mut bot.stats).unwrap();
+        assert!(bot.venue.state().submitted.len() > quotes, "{name}: quotes again");
+    }
+}
+
+/// A strategy that falls a whole buffer behind cancels its orders and stops.
+#[test]
+fn falling_a_buffer_behind_shuts_down() {
+    let path = socket_path();
+    let recorder = Recorder::start(&path, "only");
+    let mut bot = Bot::quoting(&path);
+    let quotes = bot.venue.state().submitted.len();
+    assert_eq!(bot.runtime.open_order_count(), quotes);
+    let level = monte_market_data::live_publish::LiveBookLevel::new(2400.0, 1.0);
+    for _ in 0..200 {
+        recorder.publish(
+            OKX,
+            vec![LiveMarketDataUpdate::BookSnapshot {
+                bids: vec![level.clone(); 5_000],
+                asks: Vec::new(),
+            }],
+        );
+    }
+    let error = live_loop(
+        &mut bot.runtime,
+        &mut bot.feed,
+        &bot.comms,
+        &mut bot.stats,
+        &loop_settings(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("fell so far behind") && error.contains("graceful shutdown"),
+        "{error}"
+    );
+    assert_eq!(bot.venue.state().canceled.len(), quotes);
+}
+
+/// A feed that has shown no book, such as one with only trades, has none to
+/// wait for. It does not hold the strategy once it receives again.
+#[test]
+fn a_feed_without_a_book_waits_only_for_a_message() {
+    let path = socket_path();
+    let recorder = Recorder::start(&path, "only");
+    let mut bot = Bot::quoting_with(&path, &books_not_required());
+    let quotes = bot.venue.state().submitted.len();
+    let bookless = InstrumentId::from(BOOKLESS);
+    bot.lose(BOOKLESS);
+    assert_eq!(bot.runtime.open_order_count(), 0);
+    recorder.publish(
+        BOOKLESS,
+        vec![LiveMarketDataUpdate::Scalar {
+            key: "other".to_owned(),
+            value: None,
+        }],
+    );
+    bot.step();
+    bot.runtime.on_timed_event(now_timestamp_ns()).unwrap();
+    between_messages(&mut bot.runtime, &bot.comms, &mut bot.stats).unwrap();
+    assert!(bot.venue.state().submitted.len() > quotes);
+    let feed = &bot.runtime.runner.engine.market_data.feeds[&bookless];
+    assert!(!feed.has_received_book_data(), "nor does it seem to have one");
+}
+
+/// A sequence gap while a feed waits does not end the wait when its own hold
+/// runs out. A wait of two minutes is reported once.
+#[test]
+fn a_gap_does_not_end_the_wait_and_a_long_one_is_reported() {
+    const SECOND: u64 = 1_000_000_000;
+    let path = socket_path();
+    let recorder = Recorder::start(&path, "only");
+    let mut bot = Bot::quoting_with(&path, &books_not_required());
+    let okx = InstrumentId::from(OKX);
+    let gapped = |bot: &Bot| bot.runtime.runner.engine.market_data.feed_is_gapped(&okx);
+    bot.lose(OKX);
+    let now = now_timestamp_ns();
+    assert!(bot.runtime.feed_sequences.overdue_restarts(now + 200 * SECOND).is_empty());
+
+    recorder.publish_level(OKX, 2390.0, 1.0);
+    bot.step();
+    recorder.publish_level(OKX, 2391.0, 1.0);
+    let LiveRead::DirectMessage(_) = next_read(&mut bot.feed) else {
+        panic!("the message this strategy never sees");
+    };
+    for price in [2392.0, 2393.0] {
+        recorder.publish_level(OKX, price, 1.0);
+        bot.step();
+    }
+    let now = now_timestamp_ns();
+    bot.runtime.release_expired_feed_holds(now + 60 * SECOND);
+    assert_eq!(bot.runtime.feed_sequences.next_hold_expiry_ns(), None);
+    assert!(gapped(&bot));
+
+    let overdue = |bot: &mut Bot| {
+        (bot.runtime.feed_sequences).overdue_restarts(now + 121 * SECOND)
+    };
+    assert_eq!(overdue(&mut bot), [InstrumentId::from(OKX)]);
+    assert!(overdue(&mut bot).is_empty(), "once");
+
+    recorder.publish(OKX, vec![image(OKX, Vec::new())]);
+    bot.step();
+    assert!(!gapped(&bot));
 }

@@ -744,6 +744,10 @@ What to expect:
   reconnects, and quotes again once the feed has a new book, which can take up
   to a minute. Through NATS, the same restart leaves orders resting. See
   [Feeds read straight from a recorder](../architecture/feed-validity.md#feeds-read-straight-from-a-recorder).
+  This also applies to a feed with `requires_book: false`.
+- **Falling too far behind shuts the strategy down.** Once it has a whole buffer
+  of unread messages (16 MiB by default), it cancels its orders and exits, and
+  stays down until someone restarts it.
 - **It never falls back to NATS.** While the socket can't be reached, the feed
   stays invalid, the strategy doesn't quote, and it logs `cannot read market
   data directly from <path>` with the reason, then again every minute. It can

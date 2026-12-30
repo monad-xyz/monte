@@ -337,7 +337,7 @@ fn a_message_ends_the_wait() {
     }
 }
 
-/// A loop that falls a whole buffer behind is told which feeds lost messages,
+/// A loop that falls a whole buffer behind is told which subject lost messages,
 /// also when it asked first whether anything was waiting, as it does before a
 /// timed event.
 #[test]
@@ -355,10 +355,10 @@ fn falling_a_buffer_behind_is_reported() {
     }
     assert!(feed.has_pending_data().unwrap());
     let read = next_read(&mut feed);
-    let LiveRead::Direct(DirectEvent::Lapped { instruments, .. }) = read else {
+    let LiveRead::Direct(DirectEvent::Lapped { subject }) = read else {
         panic!("not told: {read:?}");
     };
-    assert_eq!(instruments, [InstrumentId::from(OKX)]);
+    assert_eq!(subject, "md.okx.xauusdtp.default");
     recorder.publish_level(OKX, 99.0, 1.0);
     let sequence = loop {
         let (_, sequence) = direct_message(next_read(&mut feed));
