@@ -79,6 +79,9 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 /// Bounds waiting for a WebSocket `jsonapi/sendtx` / `jsonapi/sendtxbatch`
 /// reply before recovering the connection.
 const SEND_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounds a nonce read started before an order needs it, which normally takes
+/// 10-20 ms. An order queued meanwhile then starts its own read.
+const EARLY_NONCE_TIMEOUT: Duration = Duration::from_secs(1);
 /// An auth token's life, in seconds; the venue takes up to 8 hours.
 const AUTH_LIFETIME_S: i64 = 7 * 60 * 60;
 /// How often the connection is replaced, to renew its subscriptions' auth.
@@ -265,6 +268,7 @@ fn start(
         VENUE,
     )
     .map_err(|error| error.message().to_owned())?;
+    orders.presume_sweeps_resolved();
     let socket = runtime.block_on(async {
         // Nothing rests yet, so nothing can move the position before the
         // session opens.
@@ -515,7 +519,15 @@ impl Session {
                 if !refreshing[key] && (needed || early) {
                     refreshing[key] = true;
                     let rest = rest.clone();
-                    refreshes.push(async move { (key, early, rest.next_nonce().await) });
+                    refreshes.push(async move {
+                        let read = rest.next_nonce();
+                        let result = if early {
+                            within(EARLY_NONCE_TIMEOUT, "an early nonce read", read).await
+                        } else {
+                            read.await
+                        };
+                        (key, early, result)
+                    });
                 }
             }
             let orders = &self.orders;
@@ -553,12 +565,8 @@ impl Session {
                     early_failed[key] = early && result.is_err();
                     match result {
                         Ok(nonce) => self.orders.reset_nonce(key, nonce),
-                        // Only harmless while no order waits for the nonce.
-                        // One queued meanwhile triggers recovery, as for any
-                        // read it needs.
-                        Err(error) if early && !self.orders.refresh_needed(key) => {
-                            eprintln!("Lighter early nonce read failed: {error}")
-                        }
+                        // An order queued meanwhile starts its own read.
+                        Err(error) if early => eprintln!("Lighter early nonce read failed: {error}"),
                         Err(error) => return disconnected(format!("Lighter nonce read failed: {error}")),
                     }
                 }
