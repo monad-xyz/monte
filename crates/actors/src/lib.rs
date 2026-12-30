@@ -352,9 +352,6 @@ pub trait Actor {
     fn id(&self) -> &ActorId;
     fn on_signal_update(&self, ctx: &ActorContext) -> Vec<OrderIntent>;
     fn on_signal_valid_update(&self, ctx: &ActorContext) -> Vec<OrderIntent>;
-    fn on_end_of_packet_signal_changed(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
-        Vec::new()
-    }
     fn on_order_event(&self, _ctx: &ActorContext, _event: &ActorOrderEvent) -> Vec<OrderIntent> {
         Vec::new()
     }

@@ -113,9 +113,8 @@ An impulse Signal carries a value only within the packet that produced it.
 - **They reset in after-packet cleanup,** after the pre-reset end-of-packet
   phase.
 - **Packet-final consumers read them before the reset.** `Accumulator`,
-  signal sampling's `EOPSignalSampler` rows, and Actors'
-  `on_end_of_packet_signal_changed` decisions all observe the pre-reset
-  end-of-packet phase.
+  signal sampling's `EOPSignalSampler` rows, and Actors' end-of-packet
+  decisions all observe the pre-reset end-of-packet phase.
 
 The phases are in
 [Packet-Tail Callbacks](signal-callbacks.md#packet-tail-callbacks).

@@ -2845,7 +2845,7 @@ fn valuation_round_trips_skip_actor_callbacks_but_keep_signal_notifications() {
 }
 
 #[test]
-fn actor_end_of_packet_signal_changes_use_dedicated_callback() {
+fn a_valuation_change_at_end_of_packet_updates_its_actor() {
     let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1500.0)));
     runtime.add_actor(ActorSlot::new(
         Box::new(ProbeActor::new("Actor:probe")),
@@ -2868,9 +2868,10 @@ fn actor_end_of_packet_signal_changes_use_dedicated_callback() {
             &books(),
             &notifications,
         ),
-        vec![OrderIntent::CancelAllForActor {
+        vec![OrderIntent::Cancel {
             actor_id: ActorId::from("Actor:probe"),
             instrument: InstrumentId::from("KURU1.MONUSDC"),
+            side: Side::Buy,
         }]
     );
 }
@@ -3299,6 +3300,144 @@ fn an_edge_signal_change_at_end_of_packet_reprices_and_pulls_quotes() {
                 .all(|r| matches!(r, OrderRequest::Cancel(_))),
         "{requests:?}"
     );
+}
+
+/// One Actor on KURU2 at 90/110. `Expression:flow` is the OKX midpoint, 100,
+/// plus a tenth of the Coinbase volume so far, which an `Accumulator` adds at
+/// the end of each packet. The Actor's first quotes, if any, rest.
+fn tail_fair_engine(actor: Value) -> StrategyEngine {
+    let mut config = serde_json::json!({
+        "actors": [{"id":"Actor:a","instrument":"KURU2.MONUSDC","quantity":10,
+            "baseline_edge_bps":100,"prop_skew_entry":0,"prop_skew_exit":0,"iterations_max":4}],
+        "signals": [
+            {"type":"Midpoint","id":"Midpoint:ref","instrument":"OKX.MONUSDT"},
+            {"type":"TradePacketAccumulatorImpulse","id":"TradePacketAccumulatorImpulse:flow",
+                "instrument":"COINBASE.MONUSD","attr":"quantity"},
+            {"type":"Accumulator","id":"Accumulator:flow",
+                "input_signal":"TradePacketAccumulatorImpulse:flow",
+                "snap_signal":"TradePacketAccumulatorImpulse:flow"},
+            {"type":"Expression","id":"Expression:flow","expression":"s0 + 0.1 * s1",
+                "signals":["Midpoint:ref","Accumulator:flow"]},
+            {"type":"Expression","id":"Expression:edge","expression":"100 + 5 * s0",
+                "signals":["Accumulator:flow"]},
+            {"type":"Accumulator","id":"Accumulator:ref","input_signal":"Midpoint:ref",
+                "snap_signal":"Midpoint:ref","invalid_as_zero":false}
+        ],
+        "feeds": [{"instrument":"KURU2.MONUSDC"},{"instrument":"COINBASE.MONUSD"},
+            {"instrument":"OKX.MONUSDT"}],
+        "pnl_monitor_params": {"drawdown_reduce":500,"drawdown_shutdown":1500,
+            "pnl_mark_resume_delay_seconds":0}
+    });
+    let fields = config["actors"][0].as_object_mut().unwrap();
+    if actor["type"] == "Quoter" {
+        let quoter = serde_json::json!({"iterations_widen":1,"prop_maintain":0.1,
+            "post_only":true,"price_change_mode":"cancel_and_submit"});
+        fields.extend(quoter.as_object().unwrap().clone());
+    }
+    fields.extend(actor.as_object().unwrap().clone());
+    let mut engine = StrategyEngine::from_config(
+        &StrategyConfig::from_json(&config.to_string()).unwrap(),
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    for (timestamp, instrument, bid, ask) in [
+        (1, "KURU2.MONUSDC", 90., 110.),
+        (2, "COINBASE.MONUSD", 99., 101.),
+        (3, "OKX.MONUSDT", 98., 102.),
+    ] {
+        let packet = MarketDataPacket::book_snapshot(BookSnapshot::new(
+            timestamp,
+            instrument,
+            [FeedBookLevel::aggregate(bid, 10.)],
+            [FeedBookLevel::aggregate(ask, 10.)],
+        ));
+        let cycle = engine.on_market_data_packet(packet).unwrap();
+        for request in &cycle.order_requests {
+            let id = request.internal_order_id();
+            engine
+                .on_order_event(OrderEvent::Accepted {
+                    timestamp,
+                    internal_order_id: id.clone(),
+                    venue_order_id: VenueOrderId::from(id.to_string()),
+                    transaction_hash: None,
+                })
+                .unwrap();
+        }
+    }
+    engine
+}
+
+/// The requests answering a Coinbase trade, which moves only signals that
+/// change at the end of a packet.
+fn tail_trade(engine: &mut StrategyEngine, ts: u64, quantity: f64) -> Vec<OrderRequest> {
+    let trade = TradeUpdate::new(ts, Side::Buy, 101., quantity);
+    let packet = MarketDataPacket::trade_update("COINBASE.MONUSD", trade);
+    let cycle = engine.on_market_data_packet(packet).unwrap();
+    cycle.order_requests.into_vec()
+}
+
+#[test]
+fn a_fair_value_change_at_end_of_packet_reprices_quotes_once() {
+    let quoter = serde_json::json!({"type":"Quoter","valuation":"Expression:flow"});
+    let mut engine = tail_fair_engine(quoter);
+    // Fair value moves from 100 to 102, two edges.
+    let requests = tail_trade(&mut engine, 5, 20.);
+    assert_eq!(submit_prices(&requests), [100.98, 103.02], "{requests:?}");
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(tail_trade(&mut engine, 6, 0.).is_empty());
+}
+
+#[test]
+fn a_fair_value_and_edge_changing_together_at_end_of_packet_reprice_quotes_once() {
+    let mut engine = tail_fair_engine(serde_json::json!({"type":"Quoter",
+        "valuation":"Expression:flow","baseline_edge_bps":"Expression:edge"}));
+    // Fair value moves from 100 to 102 and the edge from 100 to 200 bps.
+    let requests = tail_trade(&mut engine, 5, 20.);
+    assert_eq!(submit_prices(&requests), [99.96, 104.04], "{requests:?}");
+    assert_eq!(requests.len(), 4, "{requests:?}");
+}
+
+#[test]
+fn a_side_valuation_change_at_end_of_packet_reprices_its_side() {
+    for (side, price) in [("bid_valuation", 100.98), ("ask_valuation", 103.02)] {
+        let mut engine = tail_fair_engine(serde_json::json!({"type":"Quoter",
+            "valuation":"Midpoint:ref",(side):"Expression:flow"}));
+        let requests = tail_trade(&mut engine, 5, 20.);
+        assert_eq!(submit_prices(&requests), [price], "{side}: {requests:?}");
+        assert_eq!(requests.len(), 2, "{side}: {requests:?}");
+    }
+}
+
+#[test]
+fn a_fair_value_turning_invalid_at_end_of_packet_pulls_quotes() {
+    let quoter = serde_json::json!({"type":"Quoter","valuation":"Accumulator:ref"});
+    let mut engine = tail_fair_engine(quoter);
+    let cycle = engine.on_market_data_packet(reference_packet(5, None));
+    let requests = cycle.unwrap().order_requests;
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests.iter().all(|r| matches!(r, OrderRequest::Cancel(_))));
+}
+
+#[test]
+fn a_fair_value_change_at_end_of_packet_only_cancels_in_a_stopped_strategy() {
+    let quoter = serde_json::json!({"type":"Quoter","valuation":"Expression:flow"});
+    let mut engine = tail_fair_engine(quoter);
+    engine.strategy.state.mode = StrategyMode::Stopped;
+    let requests = tail_trade(&mut engine, 5, 20.);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests.iter().all(|r| matches!(r, OrderRequest::Cancel(_))));
+}
+
+#[test]
+fn a_fair_value_change_at_end_of_packet_fires_an_aggressor_once() {
+    let mut engine = tail_fair_engine(serde_json::json!({"type":"Aggressor",
+        "valuation":"Expression:flow"}));
+    // Fair value 110 does not cover the edge on the 110 ask; 112 does.
+    assert!(tail_trade(&mut engine, 5, 100.).is_empty());
+    let requests = tail_trade(&mut engine, 6, 20.);
+    assert_eq!(submit_prices(&requests), [110.88], "{requests:?}");
+    assert!(tail_trade(&mut engine, 7, 1.).is_empty());
 }
 
 #[test]
@@ -8483,13 +8622,6 @@ impl Actor for ProbeActor {
         }]
     }
 
-    fn on_end_of_packet_signal_changed(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
-        vec![OrderIntent::CancelAllForActor {
-            actor_id: self.id.clone(),
-            instrument: InstrumentId::from("KURU1.MONUSDC"),
-        }]
-    }
-
     fn on_order_event(&self, _ctx: &ActorContext, event: &ActorOrderEvent) -> Vec<OrderIntent> {
         if matches!(event.event, ActorOrderEventKind::Filled { .. }) {
             vec![OrderIntent::SubmitIoc {
@@ -8588,8 +8720,16 @@ impl Actor for EopFairValueProbeActor {
     }
 
     fn on_signal_update(&self, ctx: &ActorContext) -> Vec<OrderIntent> {
-        if ctx.fair_value_number().unwrap_or_default() <= 0.0 {
+        let fair_value = ctx.fair_value_number().unwrap_or_default();
+        if fair_value <= 0.0 {
             return Vec::new();
+        }
+        if fair_value > 5.0 {
+            return vec![OrderIntent::Cancel {
+                actor_id: self.id.clone(),
+                instrument: InstrumentId::from("KURU1.MONUSDC"),
+                side: Side::Buy,
+            }];
         }
         vec![OrderIntent::SubmitLimit {
             actor_id: self.id.clone(),
@@ -8603,19 +8743,6 @@ impl Actor for EopFairValueProbeActor {
 
     fn on_signal_valid_update(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
         Vec::new()
-    }
-
-    fn on_end_of_packet_signal_changed(&self, ctx: &ActorContext) -> Vec<OrderIntent> {
-        let side = if ctx.fair_value_number().unwrap_or_default() > 5.0 {
-            Side::Buy
-        } else {
-            Side::Sell
-        };
-        vec![OrderIntent::Cancel {
-            actor_id: self.id.clone(),
-            instrument: InstrumentId::from("KURU1.MONUSDC"),
-            side,
-        }]
     }
 }
 
