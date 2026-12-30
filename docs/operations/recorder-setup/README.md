@@ -30,6 +30,8 @@ Related docs:
 - [Recording Contract](#recording-contract)
 - [Busy Polling And CPU Pinning](#busy-polling-and-cpu-pinning)
 - [Direct Socket](#direct-socket)
+  - [Direct Ring Size](#direct-ring-size)
+  - [Direct Waker](#direct-waker)
 - [Supervision Checklist](#supervision-checklist)
 - [Replay Readiness](#replay-readiness)
 
@@ -371,6 +373,47 @@ size:
   unit, and `MARKET_DATA_DIRECT_RING_MIB_OVERRIDES` to a list such as
   `BINANCE.BTCUSDTP=16,BINANCE.ETHUSDTP=16`. An invalid value turns its direct socket off, with the reason logged;
   recording and NATS continue.
+
+### Direct Waker
+
+A strategy sleeps until there is something to read, and waking it takes most of
+the time a direct message spends on its way. By default the recorder's feed
+thread wakes a second thread, which wakes the strategy: two wakeups in a row,
+and a system call on the feed thread for every message.
+
+The direct waker is one process per host, `monte-direct-waker`, that does the
+waking for every recorder with a `direct_socket`. It never sleeps: it keeps
+checking whether anything new is in shared memory, and wakes the strategies that
+subscribed to it. That leaves one wakeup, and none of the work on the recorder,
+however many strategies read it. It takes a whole CPU core, one for the host
+rather than one per strategy.
+
+Give it an [isolated core](../host-tuning.md#cpu-isolation) at the top level of
+`production-services.json` (other keys omitted):
+
+```json
+{
+  "cpu_isolation": {"cpu_count": 8, "isolated_cpus": [7]},
+  "direct_waker": {"cpu": 7}
+}
+```
+
+- **Strategies need no change**, and don't know whether there is a waker.
+  Deploying this restarts the recorders, as any deploy does.
+- **If it stops or hangs**, each recorder wakes its own readers again, within
+  about a quarter of a second, and tries the waker again every second. Nothing
+  is lost, and strategies stay connected.
+- **Many strategies on one feed** are woken one after another, a few
+  microseconds each, so the last waits for those before it.
+- **With `--busy-poll`**, a strategy never sleeps, so the waker doesn't make
+  its messages arrive sooner. It still saves the recorder's work.
+- **Verification:** each recorder logs `direct readers' waker found at
+  /run/monte-direct-waker/waker.sock`, or `no waker at <path>` with the reason.
+  Compare `direct_delivery_p50_us` in a strategy's status line before and after.
+- **To turn it off,** remove `direct_waker` and deploy, which stops the process.
+- **By hand:** run `direct_waker` with `MARKET_DATA_DIRECT_WAKER` set to a socket
+  path, and set the same variable on each recorder. `DIRECT_WAKER_CPU` picks its
+  core.
 
 ## Supervision Checklist
 
