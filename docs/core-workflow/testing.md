@@ -58,9 +58,10 @@ scripts/test_python.sh
   `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-ci.txt`.
   The script finds `.venv` itself. Without `pytest-xdist` it runs one test at a
   time.
-- In a new Amazon Linux cloud sandbox, `scripts/setup-sandbox.sh` installs the
-  compilers, Rust, Python 3.12, and `.venv`. Have your agent harness run it when
-  it sets up a new workspace.
+- To set up a new cloud sandbox, have your agent harness run
+  `scripts/setup-sandbox.sh`. It installs the compilers, Rust, Python 3.12, and
+  `.venv`. It supports Amazon Linux 2023 only; on other systems, install these
+  yourself.
 - To run only some tests, pass their files:
   `scripts/test_python.sh tests/test_strategy_simulation.py`.
 - CI (`.github/workflows/tests.yml`) runs both suites on every PR and on
