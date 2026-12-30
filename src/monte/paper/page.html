@@ -134,6 +134,8 @@ function say(text, bad = false) {
   $("message").classList.toggle("bad", bad);
 }
 
+const sayFailed = () => say(status.error || "The strategy stopped unexpectedly.", true);
+
 function parsed() {
   try { return JSON.parse(editor.value); } catch { return null; }
 }
@@ -320,7 +322,7 @@ async function pollOnce() {
   try {
     status = await api("/api/status");
     await pollOrders();
-    if (status.state === "failed" && before !== "failed") say(status.error || "The strategy stopped unexpectedly.", true);
+    if (status.state === "failed" && before !== "failed") sayFailed();
     else if (status.stopped_streams.length) say(`Restarting ${status.stopped_streams.join(", ")}…`, true);
   } catch {
     status = {};
@@ -341,7 +343,8 @@ async function act(path, body, before, after) {
     if (path === "/api/start") applied = body;
     await polling; // It may have asked before the action.
     await poll();
-    say(after);
+    if (status.state === "failed") sayFailed();
+    else if (status.state) say(after);
   } catch (error) {
     say(error.message, true);
   }
