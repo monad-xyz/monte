@@ -417,6 +417,9 @@ impl Session {
                     self.orders.unexpected_oids().collect::<Vec<_>>()
                 ));
             }
+            if let Some(reason) = self.orders.take_unclear_reply() {
+                return disconnected(reason);
+            }
             if let Err(end) = self.flush().await {
                 return end;
             }

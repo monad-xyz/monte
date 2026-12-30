@@ -143,13 +143,22 @@ impl HyperliquidOrders {
             return Vec::new();
         }
         keys.iter()
-            .map(|key| OrderEvent::Rejected {
-                timestamp: now,
-                internal_order_id: self.remove(*key).core.id,
-                reason: RejectReason::Reconnecting(
-                    "Hyperliquid invalidated the request's nonce during recovery".to_owned(),
-                ),
-                transaction_hash: None,
+            .map(|key| {
+                let order = self.remove(*key);
+                OrderEvent::Rejected {
+                    timestamp: now,
+                    internal_order_id: order.core.id,
+                    // The venue did answer, and answering so again and again
+                    // must stop the strategy as any other refusal does.
+                    reason: match order.unclear_reply {
+                        Some(reply) => RejectReason::VenueError(format!("Hyperliquid: {reply}")),
+                        None => RejectReason::Reconnecting(
+                            "Hyperliquid invalidated the request's nonce during recovery"
+                                .to_owned(),
+                        ),
+                    },
+                    transaction_hash: None,
+                }
             })
             .collect()
     }

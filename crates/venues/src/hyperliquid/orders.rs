@@ -151,6 +151,8 @@ struct Order {
     placing: bool,
     /// The placement, or the modify carrying it, has been posted.
     placement_sent: bool,
+    /// The placement's reply, if it did not say what became of it.
+    unclear_reply: Option<String>,
     /// When the post's reply accepted the order, while the accept's venue
     /// time waits for the venue's `open` update; see [`ACCEPT_WAIT_NS`].
     venue_time_due: Option<Timestamp>,
@@ -242,6 +244,9 @@ pub(crate) struct HyperliquidOrders {
     /// Post IDs increase in send order. A missing reply must trigger
     /// recovery even while pongs and unrelated replies keep arriving.
     in_flight: BTreeMap<u64, InFlight>,
+    /// A reply that does not say what became of its post, which is still in
+    /// `in_flight`; see `take_unclear_reply`.
+    unclear_reply: Option<String>,
     pending_invalidations: Vec<(u64, Vec<Cloid>)>,
     /// Successful noops awaiting a complete fill read, including across retries.
     confirmed_invalidations: Vec<Vec<Cloid>>,
@@ -284,6 +289,7 @@ impl HyperliquidOrders {
             queued_cancels: Vec::new(),
             queued_modifies: Vec::new(),
             in_flight: BTreeMap::new(),
+            unclear_reply: None,
             pending_invalidations: Vec::new(),
             confirmed_invalidations: Vec::new(),
             next_post_id: 1,
@@ -395,6 +401,7 @@ impl HyperliquidOrders {
                 oid: None,
                 placing: true,
                 placement_sent: false,
+                unclear_reply: None,
                 venue_time_due: None,
                 cancel: CancelState::None,
                 cancel_early: false,
@@ -693,6 +700,12 @@ impl HyperliquidOrders {
 
     pub(super) fn oldest_post_sent(&self) -> Option<Timestamp> {
         self.in_flight.first_key_value().map(|(_, post)| post.sent)
+    }
+
+    /// Why the session must reconnect and settle its orders now: a reply did
+    /// not say whether the venue ran the action.
+    pub(super) fn take_unclear_reply(&mut self) -> Option<String> {
+        self.unclear_reply.take()
     }
 
     /// The body of a POST to `/exchange` carrying `action`, signed now.
@@ -1562,14 +1575,6 @@ fn parse_cloid(text: &str) -> Option<Cloid> {
 }
 
 /// A venue message's text: the string itself, or the JSON of anything else.
-#[cfg(test)]
-fn text(value: &Value) -> String {
-    value
-        .as_str()
-        .map_or_else(|| value.to_string(), str::to_owned)
-}
-
-/// Zero-copy equivalent of [`text`] for a raw JSON slice.
 pub(super) fn raw_text(raw: &RawValue) -> Cow<'_, str> {
     let text = raw.get();
     if text.as_bytes().first() == Some(&b'"')
