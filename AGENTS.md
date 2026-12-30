@@ -1,4 +1,11 @@
 # Repository Instructions
+## Reviewing fork pull requests
+
+Review, build and run fork changes only in a disposable environment such as
+a fresh Codespace without secrets, write credentials, SSH agent forwarding,
+a control repo or venue keys. Inspect agent settings, hooks, instructions
+and devcontainer files from a trusted checkout before loading the branch.
+Never open a fork branch in a trusted agent session on a control host.
 
 ## Git Commit Messages
 

@@ -5,7 +5,7 @@
 set -euo pipefail
 
 input="$(cat)"
-command_str="$(python3 -c '
+command_str="$(python3 -I -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
