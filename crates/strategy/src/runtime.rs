@@ -268,6 +268,7 @@ pub struct StrategyRuntime {
     /// Venues whose submits the rate-limit backoff mutes, which the engine
     /// sets before each cycle's Actors run.
     pub(crate) submit_muted_venues: BTreeSet<String>,
+    pub(crate) pending_fill_instruments: BTreeSet<InstrumentId>,
     /// Sides (`[buy, sell]`) of each Actor and instrument the submit-reject
     /// policy blocks, which the engine sets before each cycle's Actors run.
     pub(crate) submit_muted_sides: BTreeMap<(ActorId, InstrumentId), [bool; 2]>,
@@ -433,6 +434,7 @@ impl StrategyRuntime {
             feeds_show_own_orders: false,
             own_venue_book_orders: None,
             submit_muted_venues: BTreeSet::new(),
+            pending_fill_instruments: BTreeSet::new(),
             submit_muted_sides: BTreeMap::new(),
         }
     }
@@ -1115,9 +1117,10 @@ impl StrategyRuntime {
                 can_cancel_pending_submit: slot.can_cancel_pending_submit,
                 resting_orders: Cow::Borrowed(&slot.resting_orders),
                 in_flight_ioc: slot.in_flight_ioc,
-                submits_muted: self
-                    .submit_muted_venues
-                    .contains(crate::rate_limit_backoff::venue_of(&slot.instrument)),
+                submits_muted: self.pending_fill_instruments.contains(&slot.instrument)
+                    || self
+                        .submit_muted_venues
+                        .contains(crate::rate_limit_backoff::venue_of(&slot.instrument)),
                 side_submits_muted: if self.submit_muted_sides.is_empty() {
                     [false, false]
                 } else {
@@ -1188,6 +1191,13 @@ impl StrategyRuntime {
         book: Option<&BookEvent>,
         reference: Option<f64>,
     ) -> Option<OrderIntent> {
+        if let OrderIntent::SubmitLimit { instrument, .. }
+        | OrderIntent::SubmitIoc { instrument, .. }
+        | OrderIntent::ModifyLimit { instrument, .. } = &intent
+            && self.pending_fill_instruments.contains(instrument)
+        {
+            return self.cancel_blocked_replacement(intent);
+        }
         let intent = match self.effective_mode() {
             StrategyMode::Normal => intent,
             StrategyMode::NormalPaused

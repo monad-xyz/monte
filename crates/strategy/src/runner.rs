@@ -616,6 +616,12 @@ where
             .into_result()
     }
 
+    /// A venue can defer a fill on a market data packet or when a submit
+    /// acknowledgement identifies the order during a poll.
+    pub fn sync_pending_fills(&mut self) {
+        self.engine.strategy.pending_fill_instruments = self.venue.pending_fill_instruments();
+    }
+
     fn poll_venue_inner(
         &mut self,
         context: Option<(
@@ -639,6 +645,9 @@ where
         // With no events there is nothing to write records ahead of and nothing
         // sent, so the read above covers this poll.
         if !timed_events.is_empty() {
+            // Live events from one poll are accounted for as a group before
+            // Actors run, including any fills the venue just confirmed.
+            self.sync_pending_fills();
             // A timing that arrived since that read can be for one of these
             // events, and its action record goes before the event's response.
             poll.record(self.write_ready_deferred_action_records());

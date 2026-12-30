@@ -86,6 +86,11 @@ pub trait ExecutionVenue {
             .map(TimedOrderEvent::untimed)
             .collect()
     }
+    /// Instruments whose position may be stale until the venue confirms a fill.
+    /// Keep cancels available while withholding new orders and replacements.
+    fn pending_fill_instruments(&self) -> std::collections::BTreeSet<InstrumentId> {
+        Default::default()
+    }
     fn defers_action_records_until_timing(&self) -> bool {
         false
     }

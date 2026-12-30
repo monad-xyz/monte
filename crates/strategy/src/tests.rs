@@ -1573,6 +1573,41 @@ fn marks_at(price: f64) -> BTreeMap<InstrumentId, f64> {
 }
 
 #[test]
+fn pending_fill_blocks_only_its_instrument_while_reducing() {
+    let mut runtime = reduce_position_runtime();
+    let pending = InstrumentId::from("KURU2.MONUSDC");
+    let other = InstrumentId::from("KURU1.MONUSDC");
+    runtime.set_position_for_instrument(&pending, -1.);
+    runtime.set_position_for_instrument(&other, -1.);
+    let buy = |instrument| OrderIntent::SubmitIoc {
+        actor_id: ActorId::from("Aggressor:test"),
+        instrument,
+        side: Side::Buy,
+        limit_price: 100.,
+        quantity: 1.,
+    };
+    assert!(runtime.gate_intent(buy(pending.clone()), None).is_some());
+    runtime.pending_fill_instruments.insert(pending.clone());
+    assert!(runtime.gate_intent(buy(pending.clone()), None).is_none());
+    assert!(runtime.gate_intent(buy(other), None).is_some());
+
+    let replace = OrderIntent::ModifyLimit {
+        actor_id: ActorId::from("Quoter:test"),
+        instrument: pending,
+        side: Side::Buy,
+        price: 100.,
+        quantity: 1.,
+    };
+    assert!(matches!(
+        runtime.gate_intent(replace, None),
+        Some(OrderIntent::Cancel {
+            side: Side::Buy,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn reduce_position_stops_once_flat() {
     let mut runtime = reduce_position_runtime();
     runtime.set_position_for_instrument(&"KURU1.MONUSDC".into(), 0.0);

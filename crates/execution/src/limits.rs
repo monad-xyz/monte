@@ -159,6 +159,10 @@ impl<V: ExecutionVenue> ExecutionVenue for GuardedExecutionVenue<V> {
         self.inner.poll_with_timing()
     }
 
+    fn pending_fill_instruments(&self) -> std::collections::BTreeSet<monte_core::InstrumentId> {
+        self.inner.pending_fill_instruments()
+    }
+
     fn defers_action_records_until_timing(&self) -> bool {
         self.inner.defers_action_records_until_timing()
     }

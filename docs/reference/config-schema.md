@@ -161,7 +161,7 @@ A minimal file for one venue:
 | `strategy_id` | yes | A name for this Strategy, in the form `StrategyName:identifier`. |
 | `venue` | one of `venue`, `venues` | The one venue to trade. See [Venue fields](#venue-fields). |
 | `venues` | one of `venue`, `venues` | A list of venues, one per instrument the Actors trade. Errors name each as `venues[i]`. See [Several Venues](../operations/live-strategies.md#several-venues). |
-| `onchain_blocks` | no | Which blocks on-chain feeds follow: `"finalized"` (the default), which can't be undone, or `"proposed"`, about 0.55 s sooner but occasionally replaced. See [Proposed Channel](market-data-spec/onchain-engine.md#proposed-channel). |
+| `onchain_blocks` | no | Which blocks on-chain feeds follow: `"finalized"` (the default), which can't be undone, or `"proposed"`, about 0.55 s sooner but occasionally replaced. Live KURU2 trading requires `"finalized"`. See [Proposed Channel](market-data-spec/onchain-engine.md#proposed-channel). |
 | `feed_overrides` | no | Map of instrument to live-only feed settings. See [Feed overrides](#feed-overrides). |
 | `max_feed_silence_seconds` | no | Deprecated. Map of instrument to seconds that replaces the strategy config's limit in this live run. Set it in the Strategy's [`feed_settings`](#feed-settings), or in `feed_overrides` for a live-only change. An instrument can't be both here and in `feed_overrides`. See [Silent Feeds](../architecture/feed-validity.md#silent-feeds). |
 | `post_trade` | no | `async_queue_capacity`, the size of the queue for order and fill records waiting to be written. Output paths aren't set here: `monte_bot` writes to `--output-dir` ([Output Files](../operations/live-strategies.md#output-files)). |
@@ -187,6 +187,10 @@ Each key is an instrument, which must be one of the Strategy's feeds:
 | `stale_age_seconds` | `30` | How old arriving data may be before the feed is marked stale. |
 | `max_feed_silence_seconds` | The strategy config's value, else see below | How long the feed may send nothing before it is marked stale. Takes precedence over [`feed_settings`](#feed-settings). |
 | `seeding_mode`, `trades_lead_the_book`, `caps_book_depth` | The strategy config's value | As in [`feed_settings`](#feed-settings), and takes precedence over it. `"seeding_mode": "default"` goes back to the venue's rule. |
+
+For a live KURU2 venue, `channel`, `subject`, and `--subject` must not select
+the instrument's proposed channel. Passive fills are attributed from finalized
+market data; the runtime refuses a matching proposed-channel override.
 
 The two time limits catch different failures: `stale_age_seconds` catches data
 that arrives late, and `max_feed_silence_seconds` catches data that stops. Both

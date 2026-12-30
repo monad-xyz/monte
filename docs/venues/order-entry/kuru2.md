@@ -44,7 +44,11 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 ## Fills and Fees
 
 - **Taker fills:** from the transaction receipt, with the fill's share of the taker fee.
-- **Maker fills:** from the `KURU2` live market-data stream, with the maker fee (also frees filled slots — why `feeds` must include the strategy's own instrument).
+- **Maker fills:** the finalized `KURU2` live stream reports the fill and maker fee.
+  For a full fill, the strategy waits for its own RPC node to confirm that the
+  order has left its slot before updating the position. While it waits, it can
+  cancel orders on that instrument but cannot submit or replace them. This
+  prevents a second order from trading against an outdated position.
 - **Fill IDs:** `kuru2:<tradeId>` from either source.
 - **Default simulation fees:** `1` bps maker / `2` bps taker (`default_fee_bps` in `crates/venues/src/fees.rs`).
 

@@ -234,7 +234,8 @@ Waiting for a block to be finalized costs time. In follow mode, a recorder also
 publishes each block as soon as it is proposed, on a second live channel,
 `md.<exchange>.<symbol>.proposed`. A Strategy chooses it with
 `"onchain_blocks": "proposed"` in `runtime.json`. The files and the `default`
-channel are unaffected.
+channel are unaffected. Live KURU2 trading requires `"finalized"`, since its
+passive fills are attributed from the `default` channel.
 
 | | `default` | `proposed` |
 | --- | --- | --- |
