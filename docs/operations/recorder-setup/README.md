@@ -342,8 +342,10 @@ for one recorder, add `direct_ring_mib`:
 - **The cost of a smaller one:** a strategy that stalls loses messages sooner,
   and then cancels its orders and waits for a new book. A message over half the
   buffer never reaches direct readers. The recorder logs it as `too long for
-  direct readers`. Whole-book messages are the largest, about 1 MB for a deep
-  book, so check that log after lowering it.
+  direct readers`, so check that log after lowering it. Whole-book messages are
+  the largest: up to about 1 MB on most venues, but about 2 MB for Coinbase's
+  BTC book, which barely fits at 4 MiB. Use at least 8 MiB for a recorder that
+  serves that book.
 - **By hand:** set `MARKET_DATA_DIRECT_RING_MIB` for a recorder run without a
   unit. An invalid value turns its direct socket off, with the reason logged;
   recording and NATS continue.

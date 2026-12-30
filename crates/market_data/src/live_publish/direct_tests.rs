@@ -791,8 +791,8 @@ fn ring_size_comes_from_the_setting_within_limits() {
     }
 }
 
-/// A reader learns the size from the ring, and an envelope twice the largest
-/// expected fits the smallest one allowed.
+/// A reader learns the size from the ring, and an envelope as large as the
+/// deepest books' fits the smallest one allowed.
 #[test]
 fn the_smallest_ring_carries_a_large_envelope() {
     let path = socket_path("smallest_ring");

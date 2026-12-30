@@ -44,13 +44,13 @@ use std::{
 /// The protocol's version, which a reader's `HELLO` names.
 pub(crate) const PROTOCOL_VERSION: u32 = 1;
 /// How much of a subject a reader may fall behind before it loses envelopes,
-/// in MiB, unless [`RING_MIB_ENV`] says otherwise. The largest envelope, a
-/// minute image of a deep book, is about a megabyte.
+/// in MiB, unless [`RING_MIB_ENV`] says otherwise. The largest envelopes are
+/// whole books: about 2 MB for the deepest, some 41,000 levels.
 const DEFAULT_RING_MIB: u64 = 16;
 /// Overrides [`DEFAULT_RING_MIB`] for every subject this recorder serves.
 pub(super) const RING_MIB_ENV: &str = "MARKET_DATA_DIRECT_RING_MIB";
 /// The sizes allowed, in MiB. An envelope over half a ring is dropped, so the
-/// least still takes one twice the largest expected.
+/// least barely takes the deepest books, but leaves room for most.
 const RING_MIB_RANGE: std::ops::RangeInclusive<u64> = 4..=256;
 /// The longest line a reader may send.
 const MAX_LINE_BYTES: usize = 4 << 10;
