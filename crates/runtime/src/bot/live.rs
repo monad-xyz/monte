@@ -1118,16 +1118,17 @@ impl<V: LiveVenue> LiveRuntime<V> {
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
         }
-        if let Some(hold) =
-            restarted_feed_hold(&self.runner.engine.market_data, &instrument, gapped_before)
-            && let Some(trigger) = report_feed_hold(
-                &hold,
-                "live",
-                &mut self.strategy_log,
-                &mut self.status_dirty,
-                now,
-            )
-            && cycles.is_empty()
+        if let Some(hold) = self.feed_sequences.restarted_feed_change(
+            &self.runner.engine.market_data,
+            &instrument,
+            gapped_before,
+        ) && let Some(trigger) = report_feed_hold(
+            &hold,
+            "live",
+            &mut self.strategy_log,
+            &mut self.status_dirty,
+            now,
+        ) && cycles.is_empty()
         {
             cycles.push(
                 self.runner
