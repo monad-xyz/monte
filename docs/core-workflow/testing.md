@@ -58,6 +58,10 @@ scripts/test_python.sh
   `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-ci.txt`.
   The script finds `.venv` itself. Without `pytest-xdist` it runs one test at a
   time.
+- In a new Amazon Linux cloud sandbox, `scripts/setup-sandbox.sh` installs the
+  compilers, Rust, Python 3.12, and `.venv`. To have Conductor run it for every
+  new workspace, set the repository's setup script to
+  `bash scripts/setup-sandbox.sh`.
 - To run only some tests, pass their files:
   `scripts/test_python.sh tests/test_strategy_simulation.py`.
 - CI (`.github/workflows/tests.yml`) runs both suites on every PR and on
