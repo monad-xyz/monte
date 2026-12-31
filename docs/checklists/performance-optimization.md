@@ -45,8 +45,9 @@
     `send_done_ts`, use `send_start_ts` -> `answer_observed_ts`.
   - `answer_observed_ts` -> `response_apply_ts`: handing the answer to the
     strategy.
-  - Don't mix files from before and after v0.17.0: `send_done_ts` was the
-    response time on REST and RPC venues before it.
+  - Don't mix older and newer files: `send_done_ts` used to be the response
+    time on REST and RPC venues, and on KURU2 through Relay. See
+    [Older Files](../core-workflow/post-trade-analysis.md#older-files).
 - Cross-check with the live status line's per-window `envelope_*`,
   `delivery_*`, and `busy_*` percentiles
   (`docs/architecture/prod-strategy-architecture.md#envelope-timing`) to spot

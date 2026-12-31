@@ -440,7 +440,7 @@ telemetry, and accepting control commands, but not trading.
 - **Send times**: when the venue client starts sending a request, after
   signing (`send_start_ts`), and when it finishes writing the request
   (`send_done_ts`). The second is empty where nothing measures it, as over REST
-  and RPC; before v0.17.0 it held the reply's time there. **Answer observed**:
+  and RPC; in older files it holds the reply's time there. **Answer observed**:
   when the venue client has the venue's answer (`answer_observed_ts`). See
   [Latency Timestamps](core-workflow/post-trade-analysis.md#latency-timestamps).
   - Replaces: `rpc_submit_start_ts`, `rpc_submit_done_ts`, and

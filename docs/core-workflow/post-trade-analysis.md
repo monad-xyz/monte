@@ -229,7 +229,7 @@ epoch, and live and shadow-live runs fill them; simulation leaves them empty.
 | 5 | Strategy decides, and then puts the orders on the venue worker's queue; shared by every action of one cycle | `decision_ts` | Strategy |
 | 6 | The venue client's worker takes the order off that queue, before signing or batching it; empty for a request nothing was sent for. Older files have `action_enqueue_ts` here instead, taken right after #5 | `worker_receive_ts` | Venue worker |
 | 7 | The send to the venue starts, after signing. Set whenever something was sent | `send_start_ts` | Venue sender |
-| 8 | We finish writing the request. Empty where nothing measures that, as on every REST and RPC send. [Files from before v0.17.0 differ](#older-files) | `send_done_ts` | Venue sender |
+| 8 | We finish writing the request. Empty where nothing measures that, as on every REST and RPC send. [Older files differ](#older-files) | `send_done_ts` | Venue sender |
 | 9 | Receipt polling starts | `receipt_poll_start_ts` | Venue receipt poller |
 | 10 | The venue's answer is observed | `answer_observed_ts` in `responses.csv` and `fills.csv` | Venue client or worker |
 | 11 | The venue's own time for the answer: the time in its message off chain, the block's on chain (whole seconds); empty where it gave none | `venue_ts` in `responses.csv` and `fills.csv` | Venue or chain |
@@ -329,12 +329,17 @@ to read; see
 
 ### Older Files
 
-`send_done_ts` changed meaning in v0.17.0. Files written by v0.16.0 and earlier
-keep the old one: on REST and RPC venues, and on KURU2 through Relay, it is
-when the response or receipt arrived, so `send_done_ts - send_start_ts` is the
-whole round trip. Don't compare `send_done_ts` across that version on those
-venues; `answer_observed_ts - send_start_ts` means the same in both. It never
-changed for orders sent over a websocket on other venues.
+On REST and RPC venues, `send_done_ts` used to be when the response or receipt
+arrived, so `send_done_ts - send_start_ts` was the whole round trip. A file from
+one of these venues with any `send_done_ts` filled in is an older one: newer files
+always leave it empty. A single empty value does not show that a file is new,
+since a failed send could leave one before too.
 
-The version is the one the strategy ran, not the one you analyse with: reading
-or syncing an old file does not convert it.
+KURU2 through Relay fills it in both. In older files it is when Relay's response
+arrived, and in newer ones when the write finished. The columns don't say which,
+so don't compare it across old and new files.
+
+`answer_observed_ts - send_start_ts` means the same in old and new files.
+`send_done_ts` never changed for orders sent over a websocket on other venues.
+
+Reading or syncing an old file does not convert it.
