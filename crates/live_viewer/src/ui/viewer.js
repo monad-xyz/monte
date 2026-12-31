@@ -122,7 +122,7 @@ const els = {
   logViewer: document.getElementById("log-viewer"),
   logTitle: document.getElementById("log-title"),
   logBody: document.getElementById("log-body"),
-  logErrorsOnly: document.getElementById("log-errors-only"),
+  logTabs: document.getElementById("log-tabs"),
   logFollow: document.getElementById("log-follow"),
   chartViewer: document.getElementById("chart-viewer"),
   chartTitle: document.getElementById("chart-title"),
@@ -240,7 +240,11 @@ window.addEventListener("resize", () => {
   } else updateStrategyDivider();
 });
 
-els.logErrorsOnly.addEventListener("change", () => renderLog());
+let logFilter = "updates";
+els.logTabs.addEventListener("change", event => {
+  logFilter = event.target.value;
+  renderLog();
+});
 els.logFollow.addEventListener("change", () => {
   if (els.logFollow.checked) scrollLogToEnd();
 });
@@ -1463,12 +1467,14 @@ function renderLog() {
   const shown = logLines.filter(logLineVisible);
   els.logBody.innerHTML = shown.length > 0
     ? shown.map(renderLogLine).join("")
-    : `<div class="log-empty">No ${els.logErrorsOnly.checked ? "errors" : "log lines"} yet for ${escapeHtml(logStrategyId)}</div>`;
+    : `<div class="log-empty">No ${logFilter} yet for ${escapeHtml(logStrategyId)}</div>`;
   if (els.logFollow.checked) scrollLogToEnd();
 }
 
 function logLineVisible(line) {
-  return !els.logErrorsOnly.checked || line.level === "error" || line.level === "warn";
+  if (logFilter === "fills") return line.kind === "fill";
+  if (logFilter === "problems") return line.level === "error" || line.level === "warn";
+  return true;
 }
 
 // Order actions take the book's own side colours, so a bid reads the same in

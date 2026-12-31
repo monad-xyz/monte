@@ -346,7 +346,7 @@ mod tests {
             format_entry(&info),
             "INFO feed KURU2.WETHUSDC fresh again: data arrived 1.4s old"
         );
-        // A feed repairing its book is a warning, which "Errors only" keeps.
+        // A feed repairing its book is a warning, which "Problems" keeps.
         let warn = StrategyLogEntry {
             message: Some(
                 "feed KURU1.MONUSDC removed 1 stale bid (20 at 0.0215) crossed by a trade at 0.0213"

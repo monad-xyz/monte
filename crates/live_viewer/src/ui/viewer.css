@@ -590,9 +590,12 @@ button.active {
   border-radius: 0;
   box-shadow: none;
   display: grid;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto auto 1fr;
   overflow: hidden;
 }
+.log-viewer .log-tabs { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.log-tabs label { flex: 1; text-align: center; }
+.log-tabs label span { padding: 6px 4px; }
 .log-header {
   align-items: center;
   background: var(--nav-bg);

@@ -106,8 +106,12 @@
       <section class="log-viewer" id="log-viewer" aria-labelledby="log-title" hidden>
         <div class="log-header">
           <span class="log-title" id="log-title">Log</span>
-          <label class="log-option"><input type="checkbox" id="log-errors-only"> Errors only</label>
           <label class="log-option"><input type="checkbox" id="log-follow" checked> Follow</label>
+        </div>
+        <div class="strategy-view-switch log-tabs" id="log-tabs" role="radiogroup" aria-label="Strategy log filter">
+          <label><input type="radio" name="log-filter" value="updates" checked><span>Updates</span></label>
+          <label><input type="radio" name="log-filter" value="fills"><span>Fills</span></label>
+          <label><input type="radio" name="log-filter" value="problems"><span>Problems</span></label>
         </div>
         <div class="log-body" id="log-body"></div>
       </section>

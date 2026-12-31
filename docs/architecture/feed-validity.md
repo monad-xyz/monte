@@ -484,7 +484,7 @@ that feed:
   is marked rather than shown as a thin book.
 - **Strategy log** (the viewer's log pane and the strategy log file): going
   stale or crossing a required book is an `ERROR` line, recovering an `INFO`
-  line, and a feed removing stale orders a `WARN` line. "Errors only" hides the
+  line, and a feed removing stale orders a `WARN` line. "Problems" hides the
   `INFO` lines.
 - **Live loop** (stdout, so journald): the status line names each feed
   holding the strategy in `waiting_for_feeds`. The log records when feed

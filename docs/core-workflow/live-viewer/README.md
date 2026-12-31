@@ -105,7 +105,7 @@ day-to-day operations:
   (only trades to unwind inventory back to zero). Open **Risk** to inspect or
   adjust the drawdown circuit breaker.
 - **Why did an order fail?** Click **Log** on that strategy's row and filter to
-  **Errors only** to see venue rejects and decoded on-chain revert reasons.
+  **Problems** to see venue rejects and decoded on-chain revert reasons.
 
 ## Strategy Table
 
@@ -290,6 +290,9 @@ account balances on each venue (with a block explorer link for on-chain wallets)
 - Each row's **Log** button switches the log viewer to that strategy;
   pressing it again on the strategy already showing collapses it. The
   selected log is kept in the `log` URL parameter.
+- **Updates** shows all log lines, including order actions, fills, warnings, and
+  errors. Select **Fills** to see only executions or **Problems** to see warnings
+  and errors. The filter applies to both stored lines and new events.
 - The strategy process publishes `strategy_log` batches on `strategy.<id>.log`,
   rendered as:
 
@@ -315,7 +318,7 @@ account balances on each venue (with a block explorer link for on-chain wallets)
   quoting strategy, sending a cancel at the same moment the venue matches the
   order is a routine race condition ("racing its own fills"), not a fault. Every
   other reject counts, and these benign rejects still appear at error level in
-  the log and under **Errors only**.
+  the log and under **Problems**.
 - Kuru rejects carry the decoded revert: the venue traces reverted
   transactions with `debug_traceTransaction` and names the
   OrderBook/MarginAccount custom error, `Error(string)` message, panic code,

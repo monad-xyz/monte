@@ -93,3 +93,38 @@ test("lines that stream in during the history request follow it once", async () 
   await connected;
   assert.deepEqual(tab.texts(), ["new 1", "new 2"]);
 });
+
+test("log tabs filter history and incoming lines without losing updates", () => {
+  let change;
+  const logBody = {
+    innerHTML: "",
+    querySelector: () => null,
+    insertAdjacentHTML(_, html) { this.innerHTML += html; },
+  };
+  const context = vm.createContext({
+    logStrategyId: "s", logLines: [], LOG_LINE_LIMIT: 2000,
+    els: {
+      logTabs: { addEventListener(_, listener) { change = listener; } },
+      logTitle: {}, logBody, logFollow: { checked: false },
+    },
+    updatePanelVisibility() {}, renderLogLine: row => row.text, escapeHtml: String,
+  });
+  vm.runInContext(source.slice(source.indexOf("let logFilter ="), source.indexOf("els.logFollow.addEventListener")), context);
+  vm.runInContext(source.slice(source.indexOf("function applyStrategyLog("), source.indexOf("const LOG_SIDE_CLASS")), context);
+  const select = value => change({ target: { value } });
+  const stream = (...lines) => context.applyStrategyLog({ strategy_id: "s", lines });
+  stream({ ...line(1, "order"), kind: "ack" }, { ...line(2, "fill"), kind: "fill" });
+  assert.equal(logBody.innerHTML, "orderfill");
+  select("problems");
+  assert.match(logBody.innerHTML, /No problems yet/);
+  stream({ ...line(3, "warning"), level: "warn" }, { ...line(4, "error"), level: "error" });
+  assert.ok(logBody.innerHTML.endsWith("warningerror"));
+  select("fills");
+  assert.equal(logBody.innerHTML, "fill");
+  stream({ ...line(5, "cancel"), kind: "cancel_ack" }, { ...line(6, "trade"), kind: "fill" });
+  assert.equal(logBody.innerHTML, "filltrade");
+  select("problems");
+  assert.equal(logBody.innerHTML, "warningerror");
+  select("updates");
+  assert.equal(logBody.innerHTML, "orderfillwarningerrorcanceltrade");
+});
