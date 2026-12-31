@@ -19,6 +19,13 @@ test('an old product link names no venue and keeps AUSD as the quote', () => {
   for (const product of ['MONAUSD', 'MONAUSDP', 'MONUSDC']) assert.equal(context.instrumentFamily(product), 'MON');
 });
 
+test('families drop USDG, KRW, and DRAKE AUSD quotes', () => {
+  for (const [exchange, market, family] of [
+    ['ARCUS', 'AAPLUSDGP', 'AAPL'], ['ARCUS', 'BTCUSDGP', 'BTC'], ['UPBIT', 'BTCKRW', 'BTC'],
+    ['DRAKE', 'BTCAUSDP', 'BTC'], ['QFEX', 'NVDAUSDP', 'NVDA'],
+  ]) assert.equal(context.instrumentFamily(market, exchange), family);
+});
+
 test('pool families drop the fee or tick spacing suffix', () => {
   for (const [instrument, family] of [['UNIV4.143.MONUSDC_500', 'MON'], ['UNIV3.143.WETHUSDC_500', 'ETH'], ['SLIPSTREAM.8453.ETHUSDC_100', 'ETH']]) {
     assert.equal(parts(instrument).family, family);

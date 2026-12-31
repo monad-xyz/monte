@@ -948,6 +948,14 @@ function sendJson(res, status, payload, headers = {}) {
 }
 
 module.exports = {
+  DAY_NS,
+  LOADED_STATUSES,
+  badRequest,
+  createNeonQuery,
+  dailyCoverage,
+  mergePeriods,
+  sendError,
+  sendJson,
   requireColo,
   defaultColo,
   MAX_RANGE_DAYS,

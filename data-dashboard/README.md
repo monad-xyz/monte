@@ -1,23 +1,70 @@
 # Data Dashboard
 
-Vercel app for segment availability (from the segment index) and hourly
-market stats. The availability page is served from `/` and `/coverage`;
-the hourly stats page is served from `/stats`.
+Vercel app that shows what market data has been recorded, from the segment
+index, and hourly market stats.
 
-Both dashboard APIs always use Postgres/Neon through one required variable:
-`DATABASE_URL`. Availability reads `market_data_segments`; Stats
-reads `hourly_market_stats`. There is no object-storage or alternate-URL fallback.
+| Page | Shows |
+| --- | --- |
+| `/` | Every instrument ever recorded, and whether it has data from the last 24 hours |
+| `/instrument?id=KURU1.MONUSDC` | One instrument's whole history: days, streams, and gaps |
+| `/coverage` | Availability of many instruments over chosen dates |
+| `/stats` | Hourly market stats |
+
+All dashboard APIs use Postgres/Neon (version 14 or newer) through one required
+variable: `DATABASE_URL`. Instruments and Availability read
+`market_data_segments`; Stats reads `hourly_market_stats`. There is no object-storage or alternate-URL fallback.
 The connection URL stays on the server and is never sent to the browser.
+
+## Instruments
+
+The table at `/` has one row per instrument, across all recording locations
+(colos). **Last 24h** describes the colo with the most data:
+
+- **Yes**: it has data from the last 24 hours, and at least 95% of them.
+  The newest segments reach the index 15 to 30 minutes late, so an unbroken
+  recording shows about 98%.
+- **Partial**: it has some data, but less than 95%.
+- **No**: it has none. This is normal for a market that was closed, such as
+  equities on a weekend, or one that is no longer recorded.
+
+The exchange, asset, and 24-hour status menus each accept several values, and
+their counts reflect the other filters. Filters and sorting are kept in the URL.
+
+The table works from the keyboard: Ctrl-K or ⌘K selects the search box, the up
+and down arrows choose a row, and Enter opens it.
+
+With several colos, each also gets a column. Here and on the instrument page,
+colos are in alphabetical order, except that one without data from the last week
+counts as stopped and goes at the end. Only the book and trade streams
+count: a market whose `funding` or `snapshot` stream still records while its
+book does not shows **No**. The instrument page lists every stream.
+
+The instrument page also lists **times with no recorded file**. A recorder
+writes one file per 15-minute window, and none for a window in which nothing
+arrived. The list therefore separates **whole windows**, which can be a quiet or
+closed market, from a recorder that **stopped or started mid-window**. It cannot
+show a feed that dropped out and returned within one window.
+
+`/api/instruments` finds each stream's newest segment by seeking through the
+segment index, so its time grows with the number of instruments, not with the
+length of the history. The percentages must read a day of segments, so the page
+loads them separately (`/api/instruments?coverage=1`) and shows the table first;
+until they arrive, a partial instrument shows **Yes**.
+`/api/instruments?id=…` returns one instrument's history. Responses are cached
+as [below](#availability-request-cache).
+
+## Availability
 
 The Availability page shows one recording location (colo) at a time. Use
 the **Colo** selector to switch locations while keeping the date range and
 market filters. It lists all locations in the segment index, including those
-without data for the selected dates. A link such as `/?colo=tok` overrides
+without data for the selected dates. A link such as `/coverage?colo=tok` overrides
 the deployment default. Both valid links and the default work even when
-the list is unavailable or a new location has yet to appear in it.
+the list is unavailable or a new location has yet to appear in it. Links from
+when this page was at `/` redirect to it.
 
-Both pages have a light/dark toggle (the moon in the top right). The choice
-is saved in the browser's `localStorage` and shared by both pages.
+All pages have a light/dark toggle (the moon in the top right). The choice
+is saved in the browser's `localStorage` and shared by all pages.
 
 The hourly stats table is keyed by `(instrument, date, hour)` and includes trade
 counts, base/notional volume, aggressor-side buy/sell notional,
@@ -78,7 +125,7 @@ with 300 seconds of stale-while-revalidate. Refresh sends `refresh=1` and return
 
 ## API limits
 
-Both APIs are public. Each serves at most 92 days per request (the page's
+The APIs are public. Availability and hourly stats serve at most 92 days per request (the page's
 date grid shows 60); beyond that it returns 400 with `Select at most 92
 days.`, and both pages keep a picked range within it.
 
