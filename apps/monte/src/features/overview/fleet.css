@@ -5,10 +5,10 @@
 .fleet__label { color: var(--color-text-muted); font-size: var(--text-md); }
 .fleet__pnl {
   display: flex; align-items: baseline; gap: 0.2em;
-  font-size: 44px; font-weight: var(--weight-medium); line-height: 1.1; letter-spacing: -0.025em;
+  font-size: var(--text-hero); font-weight: var(--weight-medium); line-height: 1.1; letter-spacing: var(--tracking-hero);
   font-variant-numeric: tabular-nums; white-space: nowrap;
 }
-.fleet__unit { color: var(--color-text-muted); font-size: var(--text-lg); font-weight: var(--weight-regular); letter-spacing: 0; }
+.fleet__unit { color: var(--color-text-subtle); font-size: var(--text-base); font-weight: var(--weight-regular); letter-spacing: 0; }
 .fleet__change { color: var(--color-text-muted); font-size: var(--text-md); font-variant-numeric: tabular-nums; }
 .fleet__change b { font-weight: var(--weight-medium); }
 

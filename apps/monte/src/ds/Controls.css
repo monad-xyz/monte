@@ -84,7 +84,7 @@
   border: 0;
   background: transparent;
   color: var(--color-text-muted);
-  font-size: var(--text-base);
+  font-size: var(--text-md);
   font-weight: var(--weight-medium);
   white-space: nowrap;
   transition: color var(--duration-fast) var(--ease-out);

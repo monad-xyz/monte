@@ -15,8 +15,8 @@
   border-radius: var(--radius-pill);
   background: var(--button-bg);
   color: var(--button-fg);
-  font-size: var(--text-base);
-  font-weight: var(--weight-semibold);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
   white-space: nowrap;
   transition: transform var(--duration-press) var(--ease-press), opacity var(--duration-fast);
   -webkit-tap-highlight-color: transparent;

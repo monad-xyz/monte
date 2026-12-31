@@ -85,19 +85,22 @@
   /* Small labels: section names, table and ladder headers, counts. */
   --font-label: var(--font-sans);
 
-  --text-xs: 12px;
-  --text-sm: 13px;
-  --text-md: 14px;
-  --text-base: 15px;
-  --text-lg: 17px;
+  /* Reading sizes sit a pixel apart and tell nothing by size alone: weight and
+     ink do that. Then a real step to figures, and another to the one that leads. */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-base: 14px;
+  --text-lg: 15px;
   /* Figures that lead a card. */
-  --text-stat-sm: 24px;
-  --text-stat: 30px;
-  --text-hero: 36px;
-  --text-xl: 22px;
-  --text-2xl: 26px;
-  --text-3xl: 34px;
+  --text-stat-sm: 22px;
+  --text-stat: 28px;
+  --text-hero: 40px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --text-3xl: 32px;
 
+  /* Regular is the voice; medium names a thing or marks what is active; semibold titles. */
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
@@ -105,6 +108,10 @@
   --leading-tight: 1.2;
   --leading-normal: 1.45;
   --tracking-caps: 0;
+  /* Tighter as text grows. */
+  --tracking-text: -0.006em;
+  --tracking-figure: -0.018em;
+  --tracking-hero: -0.028em;
 
   /*
    * Motion. Fast and restrained: a strong ease-out for nearly everything,

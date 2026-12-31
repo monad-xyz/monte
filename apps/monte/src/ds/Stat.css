@@ -34,7 +34,7 @@
   font-size: var(--text-xl);
   /* Medium, not semibold: large figures already carry weight by size. */
   font-weight: var(--weight-medium);
-  letter-spacing: -0.02em;
+  letter-spacing: var(--tracking-figure);
   line-height: var(--leading-tight);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

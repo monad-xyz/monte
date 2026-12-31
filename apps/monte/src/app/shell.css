@@ -147,12 +147,12 @@
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  min-height: 46px;
+  min-height: 40px;
   /* 13px: an 18px icon centred in the folded card's 44px, so it never moves as the navigation folds. */
   padding: 0 var(--space-3) 0 13px;
   border-radius: var(--radius-md);
   color: var(--color-text-muted);
-  font-size: var(--text-base);
+  font-size: var(--text-md);
   font-weight: var(--weight-medium);
   white-space: nowrap;
   text-decoration: none;
@@ -176,11 +176,12 @@
   padding: 0 var(--space-3) 0 13px;
   white-space: nowrap;
 }
-.sidenav__heading { font-size: var(--text-xs); font-weight: var(--weight-medium); color: var(--color-text-subtle); }
+.sidenav__heading { font-size: var(--text-xs); font-weight: var(--weight-regular); color: var(--color-text-subtle); }
 .sidenav__strategies { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: var(--space-0-5); margin: 0 calc(-1 * var(--space-3)); padding: 0 var(--space-3); scrollbar-width: none; }
 /* The list item only carries the role; the link inside lays out as if it were the child. */
 .sidenav__item { display: contents; }
-.sidenav__strategy { min-height: 36px; font-size: var(--text-sm); }
+.sidenav__strategy { min-height: 32px; font-size: var(--text-sm); font-weight: var(--weight-regular); }
+.sidenav__strategy.sidenav__link--active { font-weight: var(--weight-medium); }
 /* The dot sits in the icons' column, so the names line up with the pages'. */
 .sidenav__dot { flex: none; display: inline-flex; justify-content: center; width: 18px; }
 

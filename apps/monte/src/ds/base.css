@@ -11,6 +11,7 @@ body {
   font-family: var(--font-sans);
   font-size: var(--text-base);
   line-height: var(--leading-normal);
+  letter-spacing: var(--tracking-text);
   font-optical-sizing: auto;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -54,7 +55,7 @@ svg { display: block; }
 .ds-section-label, .ds-table th, .ladder__head, .ds-menu__label, .ds-command__group, .stats-strip dt, .ds-tag--caps {
   font-family: var(--font-label);
   font-size: var(--text-xs);
-  font-weight: var(--weight-medium);
+  font-weight: var(--weight-regular);
   letter-spacing: var(--tracking-caps);
 }
 
