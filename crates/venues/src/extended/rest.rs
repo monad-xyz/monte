@@ -3,15 +3,22 @@
 use super::budget::RequestBudget;
 use super::orders::{WsOrder, WsTrade, map_rest_error};
 use monte_execution::RejectReason;
+use super::requests::MAX_IN_FLIGHT;
 use super::signing::{MAINNET_DOMAIN, StarknetDomain, TESTNET_DOMAIN};
 use super::{DEFAULT_REST_URL, DEFAULT_WS_URL, MarketInfo, MarketsResponse, TESTNET_REST_URL, TESTNET_WS_URL, USER_AGENT};
+use crate::order_sender::{OrderRequest, OrderSender, OrderSenderConfig};
 use crate::wallet_balances::WalletBalance;
+use crate::worker::now_timestamp_ns;
+use monte_core::Timestamp;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Extended closes a connection idle for 60 seconds, used or not (measured
+/// 2026-12-31).
+const ORDER_IDLE_LIMIT: Duration = Duration::from_secs(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtendedNetwork {
@@ -44,14 +51,27 @@ impl ExtendedNetwork {
 
 #[derive(Clone)]
 pub(super) struct RestClient {
+    /// Everything but orders and cancels, which go through `orders`.
     http: reqwest::Client,
+    orders: OrderSender,
     base_url: String,
     api_key: String,
     pub(super) budget: RequestBudget,
 }
 
+/// What came of an order or cancel request.
+pub(super) struct OrderReply {
+    pub(super) send_start_ts: Timestamp,
+    /// Empty if the write did not finish.
+    pub(super) send_done_ts: Option<Timestamp>,
+    /// Status and body, or why there is no complete reply.
+    pub(super) result: Result<(u16, String), String>,
+}
+
 impl RestClient {
-    pub(super) fn new(
+    /// Opens the connections orders will use, so call it on the runtime that
+    /// sends them.
+    pub(super) async fn connect(
         base_url: &str,
         api_key: &str,
         budget: RequestBudget,
@@ -61,9 +81,25 @@ impl RestClient {
             .timeout(HTTP_TIMEOUT)
             .build()
             .map_err(|err| format!("build Extended HTTP client: {err}"))?;
+        let base_url = base_url.trim_end_matches('/').to_owned();
+        let orders = OrderSender::connect(OrderSenderConfig {
+            venue: "Extended",
+            base_url: base_url.clone(),
+            headers: vec![
+                ("user-agent", USER_AGENT.to_owned()),
+                ("x-api-key", api_key.to_owned()),
+            ],
+            timeout: HTTP_TIMEOUT,
+            // One for every request that can be in flight, so none waits.
+            connections: MAX_IN_FLIGHT,
+            idle_limit: ORDER_IDLE_LIMIT,
+            warm_up_path: None,
+        })
+        .await?;
         Ok(Self {
             http,
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            orders,
+            base_url,
             api_key: api_key.to_owned(),
             budget,
         })
@@ -99,24 +135,57 @@ impl RestClient {
         serde_json::from_str(&body).map_err(|err| format!("parse {url}: {err} (body: {body})"))
     }
 
-    /// Counted when called, not when first polled, so requests started
-    /// together all count against the limit. The future owns what it needs.
-    pub(super) fn post_raw(
+    pub(super) fn post_order(
         &self,
         path: &str,
         body: &Value,
-    ) -> impl Future<Output = Result<(u16, String), String>> + Send + use<> {
-        let url = self.url(path);
-        send_raw(self.request(Method::POST, &url).json(body), format!("POST {url}"))
+    ) -> impl Future<Output = OrderReply> + Send + use<> {
+        self.send_order(Method::POST, path, &[("content-type", &["application/json"])], body.to_string())
     }
 
-    /// Counted when called, like [`Self::post_raw`].
-    pub(super) fn delete_raw(
+    pub(super) fn delete_order(&self, path: &str) -> impl Future<Output = OrderReply> + Send + use<> {
+        self.send_order(Method::DELETE, path, &[], String::new())
+    }
+
+    /// Counted when called, not when first polled, so requests started
+    /// together all count against the limit. The future owns what it needs.
+    fn send_order(
         &self,
+        method: Method,
         path: &str,
-    ) -> impl Future<Output = Result<(u16, String), String>> + Send + use<> {
-        let url = self.url(path);
-        send_raw(self.request(Method::DELETE, &url), format!("DELETE {url}"))
+        headers: &'static [(&'static str, &'static [&'static str])],
+        body: String,
+    ) -> impl Future<Output = OrderReply> + Send + use<> {
+        self.budget.record();
+        let orders = self.orders.clone();
+        let path = path.to_owned();
+        async move {
+            let request = OrderRequest {
+                method,
+                path: &path,
+                headers,
+                body: body.as_bytes(),
+            };
+            let send_start_ts = now_timestamp_ns();
+            let (send_done_ts, result) = match orders.send(&request).await {
+                Ok(reply) => (
+                    reply.timing.send_done_ts,
+                    Ok((reply.status, String::from_utf8_lossy(&reply.body).into_owned())),
+                ),
+                Err(failure) => (
+                    failure.timing.send_done_ts,
+                    Err(format!(
+                        "{} {path} ({}): {}",
+                        request.method, failure.sent, failure.message
+                    )),
+                ),
+            };
+            OrderReply {
+                send_start_ts,
+                send_done_ts,
+                result,
+            }
+        }
     }
 
     pub(super) async fn patch_json(&self, path: &str, body: &Value) -> Result<(), String> {
@@ -220,8 +289,9 @@ impl RestClient {
 
     pub(super) async fn mass_cancel_market(&self, market: &str) -> Result<(), String> {
         let (status, text) = self
-            .post_raw("/api/v1/user/order/massCancel", &json!({ "markets": [market] }))
-            .await?;
+            .post_order("/api/v1/user/order/massCancel", &json!({ "markets": [market] }))
+            .await
+            .result?;
         if !(200..300).contains(&status) {
             return Err(format!("massCancel HTTP {status}: {text}"));
         }
@@ -244,19 +314,6 @@ impl RestClient {
         }
         Ok(())
     }
-}
-
-async fn send_raw(
-    request: reqwest::RequestBuilder,
-    what: String,
-) -> Result<(u16, String), String> {
-    let resp = request.send().await.map_err(|err| format!("{what}: {err}"))?;
-    let status = resp.status().as_u16();
-    let text = resp
-        .text()
-        .await
-        .map_err(|err| format!("read {what}: {err}"))?;
-    Ok((status, text))
 }
 
 fn none<T>() -> Option<T> {

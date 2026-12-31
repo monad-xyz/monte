@@ -102,6 +102,8 @@ struct FakeState {
     )>,
     /// Submits to process at once but answer only when released, oldest first.
     hold_submit_replies: VecDeque<tokio::sync::oneshot::Receiver<()>>,
+    /// Place this many orders, but close the connection instead of replying.
+    lost_submit_replies: usize,
     /// Never answer a switch refresh.
     hang_dms: bool,
     /// Refuse this many switch refreshes with a 429.
@@ -147,77 +149,89 @@ impl FakeServer {
                     while let Ok((mut sock, _)) = http_listener.accept().await {
                         let st = Arc::clone(&http_state);
                         tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65536];
-                            let n = match sock.read(&mut buf).await {
-                                Ok(n) if n > 0 => n,
-                                _ => return,
-                            };
-                            let req = String::from_utf8_lossy(&buf[..n]);
-                            let first_line = req.lines().next().unwrap_or("");
-                            let mut parts = first_line.split_whitespace();
-                            let method = parts.next().unwrap_or("");
-                            let path = parts.next().unwrap_or("");
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
-
-                            if method == "POST" || path.starts_with("/api/v1/user/orders/history") {
-                                let hold = if method == "GET" {
-                                    st.lock().unwrap().hold_next_history.take()
-                                } else if path == "/api/v1/user/order" {
-                                    st.lock().unwrap().hold_next_submit.take()
-                                } else if path.starts_with("/api/v1/user/deadmanswitch") {
-                                    st.lock().unwrap().hold_next_dms.take()
-                                } else {
-                                    None
+                            // Answer requests until the client closes the connection.
+                            loop {
+                                let mut buf = vec![0u8; 65536];
+                                let n = match sock.read(&mut buf).await {
+                                    Ok(n) if n > 0 => n,
+                                    _ => return,
                                 };
-                                if path.starts_with("/api/v1/user/deadmanswitch")
-                                    && st.lock().unwrap().hang_dms
-                                {
-                                    std::future::pending::<()>().await;
-                                }
-                                if let Some((arrived_tx, release_rx)) = hold {
-                                    let _ = arrived_tx.send(());
-                                    let _ = release_rx.await;
-                                }
-                            }
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let first_line = req.lines().next().unwrap_or("");
+                                let mut parts = first_line.split_whitespace();
+                                let method = parts.next().unwrap_or("");
+                                let path = parts.next().unwrap_or("");
+                                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
 
-                            if method == "DELETE"
-                                && let Some(id) = path.strip_prefix("/api/v1/user/order?externalId=")
-                            {
-                                let mut state = st.lock().unwrap();
-                                if let Some(account) = &mut state.account
-                                    && account.cancel(id, true)
-                                {
-                                    // A lost reply can precede or follow commitment.
-                                    // Only an applied cancel has terminal history.
-                                    if !account.open {
-                                        let venue = account.placements.last().unwrap().0.parse::<u64>().unwrap();
-                                        state.order_history.push(json!({
-                                            "id": venue, "externalId": id, "market": "BTC-USD",
-                                            "status": "CANCELLED", "filledQty": "0"
-                                        }));
+                                if method == "POST" || path.starts_with("/api/v1/user/orders/history") {
+                                    let hold = if method == "GET" {
+                                        st.lock().unwrap().hold_next_history.take()
+                                    } else if path == "/api/v1/user/order" {
+                                        st.lock().unwrap().hold_next_submit.take()
+                                    } else if path.starts_with("/api/v1/user/deadmanswitch") {
+                                        st.lock().unwrap().hold_next_dms.take()
+                                    } else {
+                                        None
+                                    };
+                                    if path.starts_with("/api/v1/user/deadmanswitch")
+                                        && st.lock().unwrap().hang_dms
+                                    {
+                                        std::future::pending::<()>().await;
                                     }
+                                    if let Some((arrived_tx, release_rx)) = hold {
+                                        let _ = arrived_tx.send(());
+                                        let _ = release_rx.await;
+                                    }
+                                }
+
+                                if method == "DELETE"
+                                    && let Some(id) = path.strip_prefix("/api/v1/user/order?externalId=")
+                                {
+                                    let mut state = st.lock().unwrap();
+                                    if let Some(account) = &mut state.account
+                                        && account.cancel(id, true)
+                                    {
+                                        // A lost reply can precede or follow commitment.
+                                        // Only an applied cancel has terminal history.
+                                        if !account.open {
+                                            let venue = account.placements.last().unwrap().0.parse::<u64>().unwrap();
+                                            state.order_history.push(json!({
+                                                "id": venue, "externalId": id, "market": "BTC-USD",
+                                                "status": "CANCELLED", "filledQty": "0"
+                                            }));
+                                        }
+                                        return;
+                                    }
+                                }
+                                if path == "/api/v1/user/order/massCancel" {
+                                    let delay = st.lock().unwrap().mass_cancel_delay;
+                                    if !delay.is_zero() {
+                                        tokio::time::sleep(delay).await;
+                                    }
+                                }
+                                let (code, resp_body) = handle_http(method, path, body_str, &st);
+                                if method == "POST" && path == "/api/v1/user/order" {
+                                    {
+                                        let mut state = st.lock().unwrap();
+                                        if state.lost_submit_replies > 0 {
+                                            state.lost_submit_replies -= 1;
+                                            return;
+                                        }
+                                    }
+                                    let hold = st.lock().unwrap().hold_submit_replies.pop_front();
+                                    if let Some(release) = hold {
+                                        let _ = release.await;
+                                    }
+                                }
+                                let response = format!(
+                                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    resp_body.len(),
+                                    resp_body
+                                );
+                                if sock.write_all(response.as_bytes()).await.is_err() {
                                     return;
                                 }
                             }
-                            if path == "/api/v1/user/order/massCancel" {
-                                let delay = st.lock().unwrap().mass_cancel_delay;
-                                if !delay.is_zero() {
-                                    tokio::time::sleep(delay).await;
-                                }
-                            }
-                            let (code, resp_body) = handle_http(method, path, body_str, &st);
-                            if method == "POST" && path == "/api/v1/user/order" {
-                                let hold = st.lock().unwrap().hold_submit_replies.pop_front();
-                                if let Some(release) = hold {
-                                    let _ = release.await;
-                                }
-                            }
-                            let response = format!(
-                                "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                resp_body.len(),
-                                resp_body
-                            );
-                            let _ = sock.write_all(response.as_bytes()).await;
                         });
                     }
                 });
@@ -1707,11 +1721,10 @@ fn wallet_balances_return_spot_base_first_and_perp_deposited_collateral() {
     assert_eq!(spot[1].kind, "deposited");
 }
 
-/// The HTTP client returns only with the response, so `send_done_ts` stays
-/// empty. The account stream answers an accepted order, and the response a
-/// refused one.
+/// The account stream answers an accepted order, and the response a refused
+/// one.
 #[test]
-fn a_rest_send_leaves_send_done_ts_empty() {
+fn accepted_and_refused_orders_are_timed() {
     use crate::worker::{WriteTime, assert_sent_and_answered};
 
     let server = FakeServer::start(FakeState::default());
@@ -1728,7 +1741,7 @@ fn a_rest_send_leaves_send_done_ts_empty() {
         std::thread::sleep(Duration::from_millis(2));
     };
     crate::recovery_conformance::Fixture::order_update(&server, "1", &client_id, false);
-    assert_sent_and_answered(&mut venue, "accepted", WriteTime::Unmeasured);
+    assert_sent_and_answered(&mut venue, "accepted", WriteTime::Measured);
 
     server.state.lock().unwrap().reject_next_place = Some((
         400,
@@ -1737,7 +1750,67 @@ fn a_rest_send_leaves_send_done_ts_empty() {
     venue
         .submit(submit_req("refused", Side::Buy, 49_990.0, 0.01, true))
         .unwrap();
-    assert_sent_and_answered(&mut venue, "refused", WriteTime::Unmeasured);
+    assert_sent_and_answered(&mut venue, "refused", WriteTime::Measured);
+}
+
+/// `send_done_ts` is when the request was written. A refusal is still timed when
+/// the reply arrives.
+#[test]
+fn a_slow_reply_delays_the_answer_and_not_send_done_ts() {
+    use crate::worker::{WriteTime, assert_sent_and_answered};
+
+    let server = FakeServer::start(FakeState::default());
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    let delay = Duration::from_millis(400);
+    let release = {
+        let mut st = server.state.lock().unwrap();
+        st.reject_next_place = Some((
+            400,
+            json!({"status": "ERROR", "error": {"code": 1140, "message": "refused"}}).to_string(),
+        ));
+        let (release, hold) = tokio::sync::oneshot::channel();
+        st.hold_submit_replies.push_back(hold);
+        release
+    };
+    venue
+        .submit(submit_req("slow", Side::Buy, 49_990.0, 0.01, true))
+        .unwrap();
+    wait_for(&server, "the submit", |st| position(st, PLACE).is_some());
+    std::thread::sleep(delay);
+    release.send(()).unwrap();
+    let (sent, answered) = assert_sent_and_answered(&mut venue, "slow", WriteTime::Measured);
+    let start = sent.send_start_ts.unwrap();
+    let done = sent.send_done_ts.unwrap();
+    assert!(Duration::from_nanos(done - start) < delay / 2);
+    assert!(Duration::from_nanos(answered - start) >= delay);
+}
+
+/// Extended took the order, but its reply was lost. Recovery finds the order,
+/// which is never sent again.
+#[test]
+fn a_lost_submit_reply_recovers_without_sending_the_order_twice() {
+    let server = FakeServer::start(FakeState {
+        lost_submit_replies: 1,
+        // Lists the order as open.
+        fail_after_placement: true,
+        ..Default::default()
+    });
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    venue
+        .submit(submit_req("lost", Side::Buy, 49_990.0, 0.01, true))
+        .unwrap();
+    let events = poll_events(&mut venue, 1);
+    assert!(
+        matches!(events.as_slice(), [OrderEvent::Accepted { internal_order_id, .. }]
+            if internal_order_id.as_str() == "lost"),
+        "{events:?}"
+    );
+    assert_eq!(
+        crate::worker::wait_for_send_timings(&mut venue, 1, crate::worker::WriteTime::Measured),
+        [("lost".to_owned(), true)]
+    );
+    venue.check_health().unwrap();
+    assert_eq!(server.state.lock().unwrap().placed_bodies.len(), 1);
 }
 
 #[test]
@@ -1773,7 +1846,7 @@ fn submits_queued_during_reconnect_dms_rearm_are_refused() {
         "expected Reconnecting(recovering) for stale-bid, got {events:?}"
     );
     assert_eq!(
-        crate::worker::wait_for_send_timings(&mut venue, 1, crate::worker::WriteTime::Unmeasured),
+        crate::worker::wait_for_send_timings(&mut venue, 1, crate::worker::WriteTime::Measured),
         [("stale-bid".to_owned(), false)]
     );
     assert!(
@@ -1786,7 +1859,7 @@ fn submits_queued_during_reconnect_dms_rearm_are_refused() {
         .submit(submit_req("fresh-bid", Side::Buy, 49_990.0, 0.01, true))
         .unwrap();
     assert_eq!(
-        crate::worker::wait_for_send_timings(&mut venue, 1, crate::worker::WriteTime::Unmeasured),
+        crate::worker::wait_for_send_timings(&mut venue, 1, crate::worker::WriteTime::Measured),
         [("fresh-bid".to_owned(), true)]
     );
     assert_eq!(server.state.lock().unwrap().placed_bodies.len(), 1);
@@ -2364,9 +2437,9 @@ fn a_held_reply_does_not_delay_other_requests_or_fills() {
     assert!(matches!(events.as_slice(), [OrderEvent::Filled { .. }]), "{events:?}");
 
     // Each request is timed once, the held one last.
-    let mut timed = crate::worker::wait_for_send_timings(&mut venue, 4, crate::worker::WriteTime::Unmeasured);
+    let mut timed = crate::worker::wait_for_send_timings(&mut venue, 4, crate::worker::WriteTime::Measured);
     release.send(()).unwrap();
-    timed.extend(crate::worker::wait_for_send_timings(&mut venue, 1, crate::worker::WriteTime::Unmeasured));
+    timed.extend(crate::worker::wait_for_send_timings(&mut venue, 1, crate::worker::WriteTime::Measured));
     assert_eq!(timed.last().unwrap(), &("held".to_owned(), true));
     std::thread::sleep(Duration::from_millis(50));
     assert!(venue.poll_action_lifecycle_timestamps().is_empty());
@@ -2483,7 +2556,7 @@ fn events_before_the_reply_give_one_outcome() {
         reason: RejectReason::PostOnlyWouldCross(_), ..
     }]), "{events:?}");
     release.send(()).unwrap();
-    assert_eq!(crate::worker::wait_for_send_timings(&mut venue, 3, crate::worker::WriteTime::Unmeasured).len(), 3);
+    assert_eq!(crate::worker::wait_for_send_timings(&mut venue, 3, crate::worker::WriteTime::Measured).len(), 3);
 
     // An acceptance, then a reply that does not say what happened: nothing is
     // left to recover.
@@ -2495,7 +2568,7 @@ fn events_before_the_reply_give_one_outcome() {
     let events = poll_events(&mut venue, 1);
     assert!(matches!(events.as_slice(), [OrderEvent::Accepted { .. }]), "{events:?}");
     release.send(()).unwrap();
-    assert_eq!(crate::worker::wait_for_send_timings(&mut venue, 1, crate::worker::WriteTime::Unmeasured).len(), 1);
+    assert_eq!(crate::worker::wait_for_send_timings(&mut venue, 1, crate::worker::WriteTime::Measured).len(), 1);
     std::thread::sleep(Duration::from_millis(100));
     assert!(venue.poll().is_empty());
     assert_eq!(server.state.lock().unwrap().history_reads, 0);
@@ -2631,7 +2704,7 @@ fn a_lost_connection_recovers_every_submit_in_flight_once() {
         .collect();
     accepted.sort();
     assert_eq!(accepted, ids);
-    let mut timed = crate::worker::wait_for_send_timings(&mut venue, 5, crate::worker::WriteTime::Unmeasured);
+    let mut timed = crate::worker::wait_for_send_timings(&mut venue, 5, crate::worker::WriteTime::Measured);
     timed.sort();
     let timed: Vec<_> = timed.iter().map(|(id, sent)| (id.as_str(), *sent)).collect();
     assert_eq!(timed, [("a", false), ("a", true), ("b", true), ("c", true), ("late", false)]);
@@ -2670,7 +2743,7 @@ fn a_fatal_error_cancels_again_once_submits_in_flight_have_landed() {
         assert_eq!(st.requests.last().unwrap(), MASS_CANCEL);
         assert!(!st.dms_countdowns.contains(&0), "the switch must stay armed");
     }
-    let mut timed = crate::worker::wait_for_send_timings(&mut venue, 2, crate::worker::WriteTime::Unmeasured);
+    let mut timed = crate::worker::wait_for_send_timings(&mut venue, 2, crate::worker::WriteTime::Measured);
     timed.sort();
     assert_eq!(timed, [("late".to_owned(), false), ("late".to_owned(), true)]);
 }
@@ -2713,7 +2786,7 @@ fn a_cancel_refused_while_its_submit_is_in_flight_is_timed_after_it() {
         let events = poll_events(&mut venue, 1);
         assert!(matches!(events.as_slice(), [OrderEvent::CancelRejected { .. }]), "{events:?}");
         release.send(()).unwrap();
-        let timed = crate::worker::wait_for_send_timings(&mut venue, 2, crate::worker::WriteTime::Unmeasured);
+        let timed = crate::worker::wait_for_send_timings(&mut venue, 2, crate::worker::WriteTime::Measured);
         assert_eq!(timed, [("a".to_owned(), true), ("a".to_owned(), false)], "fatal: {fatal}");
     }
 }
@@ -2801,7 +2874,7 @@ fn past_the_request_budget_only_cancels_and_refreshes_go_out() {
     for i in 0..100 {
         venue.submit(submit_req(&format!("s{i}"), Side::Buy, 46600.0, 0.001, true)).unwrap();
     }
-    assert_eq!(crate::worker::wait_for_send_timings(&mut venue, 101, crate::worker::WriteTime::Unmeasured).len(), 101);
+    assert_eq!(crate::worker::wait_for_send_timings(&mut venue, 101, crate::worker::WriteTime::Measured).len(), 101);
     let refused = poll_events(&mut venue, 20);
     assert!(refused.iter().all(|event| matches!(event, OrderEvent::Rejected {
         reason: RejectReason::RateLimited(_), ..

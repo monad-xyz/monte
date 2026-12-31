@@ -30,7 +30,7 @@ on a private stream, Extended's account WebSocket.
 - **Quotes expire after 1 hour if nothing touches them.** Extended requires an expiry time on limit orders, at most 90 days ahead on mainnet and 28 days on the Sepolia testnet. Monte sends `Gtc` orders with a 1-hour expiry (`GTT`, Good-Til-Time).
 - **Orders without post-only take about 100 ms longer:** in a live test, Extended took about 100 ms longer to book them than post-only orders, even when they could not fill. See [Request Order and Timing](#request-order-and-timing).
 - **The request limit is per IP address:** all processes on a host share it. If you run several, set [`max_requests_per_minute`](#config-fields) on each so that they add up to no more than your limit.
-- **Only part of live order entry has been tested live:** reconnects, the switch firing, post-only rejections, passive fills, and concurrent requests have not. See [Checked live](#implementation-notes).
+- **Only part of live order entry has been tested live:** reconnects, the switch firing, post-only rejections, and passive fills have not. See [Checked live](#implementation-notes).
 :::
 
 New to these terms? [Reading a venue page](README.md#reading-a-venue-page) · Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
@@ -47,6 +47,7 @@ New to these terms? [Reading a venue page](README.md#reading-a-venue-page) · Ve
 | **Price grid** | Startup checks that `tick_size` is a positive integer multiple of `minPriceChange` (`price_tick`). An off-tick order is refused locally and never sent |
 | **Size & notional limits** | Whole steps of `minOrderSizeChange` (`size_step`), at least `minOrderSize`, and worth at most `maxLimitOrderValue` when set. Checked before signing (`order_rules.rs` uses `units_per_step`, matching simulation) |
 | **In-flight limit** | Up to 8 new orders and modifies, and 12 requests in total, can await a reply at once. Some requests wait for earlier ones. See [Request Order and Timing](#request-order-and-timing) |
+| **Connections** | Orders and cancels use their own HTTP/1.1 connections, opened before they are needed. See [below](#connections) |
 | **Rate limits** | The worker refuses new orders and modifies before they reach Extended's limit ([Rate Limit](#rate-limit)). HTTP `429` (even with an empty body) and rate-limit error codes are also reported as `RateLimited`, so the strategy [waits before sending more](../../architecture/prod-strategy-architecture.md#rate-limits) |
 
 #### Modifies
@@ -89,6 +90,25 @@ An account update can arrive before the reply to the request that caused it. Whi
 | Extended's own time on any other order | 106.5 ms |
 
 Extended held every order without post-only for about 100 ms, including orders that could not fill. The test covered 100 orders over 22 seconds on one market, so other markets or times may differ. Extended's docs did not mention the delay. The reply comes back before the hold ends, so it does not show that such an order is on the book yet. We have not tested whether the old order keeps resting while a modify without post-only is held. If it does, a request that waited for the reply can still cross it.
+
+#### Connections
+
+Opening a connection takes several network round trips, so Monte keeps 12 open for
+orders, modifies, cancels and cancel-alls: one for each request that can be in flight.
+Account and recovery reads, and dead-man switch refreshes, use separate connections.
+
+- Extended closes a connection after 60 seconds idle (measured on 2026-12-31), so Monte
+  replaces one that has been idle for 50 seconds. This sends no requests, so it does not
+  count toward the [rate limit](#rate-limit).
+- An order that finds no connection ready opens its own. The log then has a line such
+  as `Extended: an order request waited 30.1ms for a connection (1 of 900 so far)`.
+  That wait falls between `send_start_ts` and `send_done_ts`.
+- If a connection fails before any of the request is written, nothing was sent. If it
+  fails later, the order may have been sent. The log says which. Monte recovers
+  the same way in both cases, and never sends the request again
+  ([Failures and Recovery](#failures-and-recovery)).
+- The worker does not start if none of these connections opens. They ignore
+  proxy settings in the environment, such as `HTTPS_PROXY`.
 
 #### Rate Limit
 
@@ -228,7 +248,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | `send_start_ts` just before the signed REST request. `send_done_ts` stays empty: the HTTP client returns only with the response |
+| `send_start_ts` / `send_done_ts` | `send_start_ts` just before the signed REST request. `send_done_ts` once the whole request is written, or empty if the write failed. In files from v0.17.0 and earlier, it is when the response arrived: see [Older Files](../../core-workflow/post-trade-analysis.md#older-files) |
 | `answer_observed_ts` | When the worker had the REST reply or account WebSocket `ORDER` / `TRADE` |
 | `venue_ts` | An `ORDER` update's `updatedTime` or a `TRADE`'s `createdTime`. None for a REST refusal or local check |
 
@@ -292,12 +312,14 @@ columns themselves.
 
 **Order entry (2026-12-30):** a supervised test on the BTC perpetual at minimum size, sending one order at a time. These worked: signing, post-only submit, modify, cancel, IOC (immediate-or-cancel) fills, fees, and shutdown.
 
+**Order connections (2026-12-31):** 15 post-only orders at minimum size on the BTC perpetual, from Tokyo, priced too low to fill. Submits, modifies, cancels, a cancel-all, 4 submits at once and 2 cancels at once all worked over the [connections](#connections) kept open for them. So did an order after 65 s without one. No request waited for a connection, and each was written within 40 µs of `send_start_ts`.
+
 **Not yet tested live:**
 - Reconnecting and recovering orders
 - The dead-man switch firing
 - A post-only order rejected because it would cross
 - Passive fills
-- Sending requests at the same time, and the ordering rules, request budget, and switch retries that came with it
+- The rules for which requests wait for others, the request budget, and switch retries
 
 These are covered by tests against a fake server (`crates/venues/src/extended/order_entry_tests.rs`). Signatures are also checked against `x10xchange/python_sdk` test vectors.
 :::

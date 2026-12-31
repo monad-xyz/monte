@@ -255,7 +255,7 @@ The rest mean the same everywhere:
 | Column | Websocket, such as Binance | REST API, such as Kalshi | On-chain transactions, such as Crystal |
 | --- | --- | --- | --- |
 | `send_start_ts` | Just before writing the message | Just before the request | Just before sending the transaction |
-| `send_done_ts` | The write returned. This is not the venue's answer | Empty: the HTTP client returns only with the response. Coinbase [differs](#send-and-answer-differences) | Empty: the call returns only with the transaction's result |
+| `send_done_ts` | The write returned. This is not the venue's answer | Empty: the HTTP client returns only with the response. Coinbase and Extended [differ](#send-and-answer-differences) | Empty: the call returns only with the transaction's result |
 | `answer_observed_ts` | The worker has the reply or order update | The worker has the response, or a later order update | The worker has read the transaction's block and logs, after the call returned |
 | `venue_ts` | The time in that message | The time in that update. The response itself often has none | The block's time |
 
@@ -289,6 +289,7 @@ on every other venue:
 | Venue | Difference |
 | --- | --- |
 | [Coinbase](../venues/order-entry/coinbase.md#timestamps) | Orders go over REST, but Monte writes the request itself, so `send_done_ts` is set as on a websocket |
+| [Extended](../venues/order-entry/extended.md#timestamps) | As on Coinbase |
 | [KURU2](../venues/order-entry/kuru2.md#timestamps) | By default, orders go through [Kuru Relay](../glossary.md#venues-and-instruments), a service that sends the transaction for us. They are written to a websocket, so `send_done_ts` is set, and every receipt is polled for. Direct sends are polled only when they return no receipt |
 | [Phoenix](../venues/order-entry/phoenix.md#timestamps) | The node replies before the transaction lands. The transaction's status is then polled for |
 
@@ -334,14 +335,14 @@ to read; see
 
 On REST and RPC venues, `send_done_ts` used to be when the response or receipt
 arrived, so `send_done_ts - send_start_ts` was the whole round trip. A file from
-one of these venues, except Coinbase, with any `send_done_ts` filled in is an older
+one of these venues, except Coinbase and Extended, with any `send_done_ts` filled in is an older
 one: newer files always leave it empty. A single empty value does not show that a file is new,
 since a failed send could leave one before too.
 
-Coinbase and KURU2 through Relay fill it in both. In older files it is when the
+Coinbase, Extended, and KURU2 through Relay fill it in both. In older files it is when the
 response arrived, and in newer ones when the write finished. The columns don't say
-which, so don't compare it across old and new files. On both, files from v0.17.0 and
-earlier are older ones. Coinbase leaves it empty in files from a build of `main`
+which, so don't compare it across old and new files. On all three, files from v0.17.0 and
+earlier are older ones. Coinbase and Extended leave it empty in files from a build of `main`
 between [#1443](https://github.com/monad-xyz/monte/pull/1443) and the change that
 started measuring the write.
 

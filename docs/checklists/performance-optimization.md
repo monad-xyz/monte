@@ -39,7 +39,7 @@
     serialization, and signing.
   - `send_start_ts` -> `send_done_ts`: writing the request, our own cost of
     sending. `send_done_ts` is empty on RPC sends and most REST ones, which
-    can't measure it. Coinbase can.
+    can't measure it. Coinbase and Extended can.
   - `send_done_ts` -> `answer_observed_ts`: the network and the venue, with
     `receipt_poll_start_ts` in between where receipts are polled. Without
     `send_done_ts`, use `send_start_ts` -> `answer_observed_ts`.
