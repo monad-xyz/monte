@@ -645,7 +645,8 @@ function countLines(id: string, fresh: LogLine[], modes = fresh) {
       break;
     }
     const change = modeChangeOf(modes[i]);
-    if (change) {
+    // Paused and resumed, or out of its hours and back: still in the mode that was set before.
+    if (change && !sameMode(change.from, change.to)) {
       state.modeChanges.set(id, change);
       modeChanged = true;
       break;

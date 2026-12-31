@@ -38,6 +38,17 @@ test("log backfill fills gaps and retains overlapping streamed lines exactly onc
   assert.equal(state.logs.get("example")?.[3].text, "live");
 });
 
+test("a pause is not a change of mode: who set it stands", () => {
+  const id = "paused";
+  const change = (n: number, from: string, to: string, reason: string) =>
+    ({ id: n, kind: "mode_change", level: "info", text: "", message: reason, mode_change: { from, to, reason } });
+  applyLog({ strategy_id: id, lines: [change(1, "Normal", "ReducePosition", "control_command")] });
+  applyLog({ strategy_id: id, lines: [change(2, "ReducePosition", "ReducePositionPaused", "pnl_marks_invalid"), change(3, "ReducePositionPaused", "ReducePosition", "pnl_marks_valid")] });
+  assert.equal(state.modeChanges.get(id)?.manual, true);
+  applyLog({ strategy_id: id, lines: [change(4, "ReducePosition", "Stopped", "drawdown_shutdown")] });
+  assert.equal(state.modeChanges.get(id)?.manual, false);
+});
+
 test("a backend that restarted starts the log again", () => {
   const at = (id: number, s: number) => ({ id, timestamp_ns: s * 1e9 });
   applyLog({ strategy_id: "restarted", lines: [at(900, 10), at(901, 11)] });
