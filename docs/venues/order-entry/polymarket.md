@@ -55,8 +55,10 @@ New to these terms? [Reading a venue page](README.md#reading-a-venue-page) · Ve
 #### Post-only while the engine restarts
 
 Around a restart of NEX, Polymarket's matching engine, an order can be refused with HTTP
-`503` and `post_only_mode`. This is a definite refusal, also reported as
-`PostOnlyWouldCross`.
+`503` and `post_only_mode`. This is a definite refusal, reported as `PostOnlyMode`
+rather than `PostOnlyWouldCross`: the venue is refusing every order that would trade
+at once, including IOC orders, so a strategy cannot hedge or flatten there until it
+ends. Both are [expected rejects](../../concepts/order-management.md#rejects).
 
 #### IOC orders
 
@@ -190,7 +192,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Just before the REST request, after EIP-712 signing, and when its response arrives |
+| `send_start_ts` / `send_done_ts` | `send_start_ts` just before the REST request, after EIP-712 signing. `send_done_ts` stays empty: the HTTP client returns only with the response |
 | `answer_observed_ts` | When the worker had the REST reply or User WebSocket `order` / `trade` |
 | `venue_ts` | `match_time_micro` on a trade (or `matchtime` / `timestamp`), and `timestamp` on an order. None for a REST reply or local check |
 
