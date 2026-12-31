@@ -291,7 +291,7 @@ class DirectoryTests(unittest.TestCase):
         data["feeds"].append({"instrument": "KRAKEN.BTCUSD"})
         bot = mock.Mock()
         with mock.patch.object(self.paper, "_bot", bot), mock.patch.object(session.Process, "start"), \
-                mock.patch.object(self.paper, "validate", side_effect=lambda text: text), \
+                mock.patch.object(self.paper, "_prepare", return_value=(json.dumps(data), session.TRADED_INSTRUMENT, session.STARTER_RULES)), \
                 mock.patch.object(self.paper, "_check_prices", side_effect=session.StrategyError("Unavailable")):
             with self.assertRaisesRegex(session.StrategyError, "Unavailable"):
                 self.paper.start(json.dumps(data))

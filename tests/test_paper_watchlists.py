@@ -61,7 +61,7 @@ class WatchlistTests(unittest.TestCase):
         self.update("BTC", self.btc)
         self.paper._opened = True
         text = session.STARTER_PATH.read_text()
-        with mock.patch.object(self.paper, "validate", return_value=text), \
+        with mock.patch.object(self.paper, "_prepare", return_value=(text, session.TRADED_INSTRUMENT, session.STARTER_RULES)), \
                 mock.patch.object(self.paper, "_check_prices") as check, \
                 mock.patch.object(self.paper, "_replace"):
             self.paper.start(text)

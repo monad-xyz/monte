@@ -257,7 +257,11 @@ class MarketDirectory:
     def streams(self, *, available_only: bool = False) -> Streams:
         with self.lock:
             streams = {name: (venue, entry) for venue, rows in self.listings.items()
-                       for name, entry in rows.items()} | self.initial | self.custom
+                       for name, entry in rows.items()}
+            for name, stream in self.initial.items():
+                if streams.get(name) != stream:
+                    streams[name] = stream
+            streams.update(self.custom)
             if available_only:
                 return {k: v for k, v in streams.items() if v[0] not in self.hidden}
             return streams

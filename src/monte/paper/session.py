@@ -23,6 +23,7 @@ import urllib.parse
 import urllib.request
 
 from monte.paper import watchlists
+from monte.paper.trading import Rules
 from monte.paper.sources import DataSources, FIELDS
 from monte.paper.markets import MarketDirectory, Streams
 from monte.paper.nats import nats_request
@@ -79,14 +80,14 @@ def parse_strategy(text: str, markets: Streams = STREAMS) -> dict[str, Any]:
     traded = _instruments(strategy.get("actors"))
     if not traded:
         raise StrategyError("The strategy has no actor with an instrument to trade.")
-    if traded != {TRADED_INSTRUMENT}:
-        raise StrategyError(f"monte paper trades only {TRADED_INSTRUMENT}, not {_names(traded - {TRADED_INSTRUMENT})}.")
+    if len(traded) != 1:
+        raise StrategyError("All actors must trade the same instrument.")
     feeds = strategy.get("feeds", [])
     if not isinstance(feeds, list) or any(
         not isinstance(feed, dict) or not isinstance(feed.get("instrument"), str) for feed in feeds
     ):
         raise StrategyError("Expected an array of feeds with an instrument for each feed.")
-    missing = (_instruments(strategy.get("signals")) | _instruments(feeds)) - set(markets)
+    missing = (traded | _instruments(strategy.get("signals")) | _instruments(feeds)) - set(markets)
     if missing:
         raise StrategyError(f"No live prices for {_names(missing)}. Check the instrument name or refresh the feed list.")
     return strategy
@@ -108,7 +109,7 @@ def _instruments(value: Any) -> set[str]:
 def complete_feeds(text: str, markets: Streams = STREAMS) -> str:
     """Preserve explicit settings and the original text unless a feed is missing."""
     strategy = parse_strategy(text, markets)
-    needed = _instruments(strategy.get("signals")) | {TRADED_INSTRUMENT}
+    needed = _instruments(strategy.get("signals")) | _instruments(strategy["actors"])
     feeds = strategy.setdefault("feeds", [])
     missing = needed - {item["instrument"] for item in feeds}
     if not missing:
@@ -121,32 +122,45 @@ def _names(instruments: set[str]) -> str:
     return ", ".join(sorted(instruments))
 
 
-def runtime_config() -> dict[str, Any]:
+STARTER_RULES = Rules(
+    dict(type="Lighter", market_index=LIGHTER_MARKET_INDEX, tick_size=0.00001, account_index=1, api_key_index=4),
+    step=0.1, minimum=0.1, notional=10.0,
+)
+
+
+def trading_rules(markets: Streams) -> dict[str, Rules]:
+    rules = {name: entry.rules for name, (_, entry) in markets.items() if getattr(entry, "rules", None)}
+    if TRADED_INSTRUMENT in markets:
+        rules.setdefault(TRADED_INSTRUMENT, STARTER_RULES)
+    return rules
+
+
+def runtime_config(instrument=TRADED_INSTRUMENT, rules=STARTER_RULES) -> dict[str, Any]:
     return {
         "strategy_id": STRATEGY_ID,
         "venue": {
-            "type": "Lighter",
-            "instrument": TRADED_INSTRUMENT,
-            "market_index": LIGHTER_MARKET_INDEX,
-            "tick_size": 0.00001,
-            # Required by the venue config. Live simulation never uses an account or key.
-            "account_index": 1,
-            "api_key_index": 4,
+            **rules.venue,
+            "instrument": instrument,
             "max_order_quantity": 1_000_000,
             "max_order_quote_notional": 10_000,
         },
     }
 
 
-def sim_config(position: float) -> dict[str, Any]:
-    return {
+def sim_config(position: float, instrument=TRADED_INSTRUMENT, rules=STARTER_RULES) -> dict[str, Any]:
+    config = {
         "default_alo_submit_latency_ms": LATENCY_MS,
         "default_non_alo_submit_latency_ms": LATENCY_MS,
         "default_cancel_latency_ms": LATENCY_MS,
-        "min_order_notionals": {TRADED_INSTRUMENT: 10.0},
-        "size_steps": {TRADED_INSTRUMENT: 0.1},
-        "starting_positions": {TRADED_INSTRUMENT: position},
+        "min_order_notionals": {} if rules.notional is None else {instrument: rules.notional},
+        "size_steps": {instrument: rules.step},
+        "starting_positions": {instrument: position},
     }
+    if rules.protection_ms is not None:
+        config["simulators"] = [{"instrument": instrument, "kraken_futures": {
+            "tick_size": rules.venue["tick_size"], "maker_protection_millis": rules.protection_ms,
+        }}]
+    return config
 
 
 def free_port() -> int:
@@ -222,7 +236,7 @@ class PaperSession:
         self.binaries = binaries
         self.nats_port = free_port()
         self.viewer_port = free_port()
-        self.strategy_path = data_dir / f"strategy-{TRADED_INSTRUMENT}.json"
+        self.strategy_path = data_dir / "last-strategy.json"
         self.library_path = data_dir / "strategies.json"
         self._fetch_state = fetch_state or _fetch_json
         self._request = request
@@ -231,8 +245,9 @@ class PaperSession:
         self._bot_dir = data_dir
         self._last_status: dict[str, Any] = {}
         # What earlier runs of the bot left behind; each run counts from zero.
-        self._position = 0.0
-        self._totals = {"pnl": 0.0, "fills": 0}
+        self._instrument = TRADED_INSTRUMENT
+        self._accounts = {}
+        self._totals = self._accounts.setdefault(self._instrument, dict(position=0.0, pnl=0.0, fills=0))
         self._closing = threading.Event()
         for name in ("market_data", "logs", "runs"):
             (data_dir / name).mkdir(parents=True, exist_ok=True)
@@ -485,7 +500,10 @@ class PaperSession:
     # The strategy
 
     def strategy_text(self) -> str:
-        path = self.strategy_path if self.strategy_path.is_file() else STARTER_PATH
+        path = self.strategy_path
+        if not path.is_file():
+            legacy = self.data_dir / f"strategy-{TRADED_INSTRUMENT}.json"
+            path = legacy if legacy.is_file() else STARTER_PATH
         return path.read_text(encoding="utf-8")
 
     def strategies(self) -> dict[str, str]:
@@ -513,19 +531,27 @@ class PaperSession:
 
     def validate(self, text: str) -> str:
         """Raise `StrategyError` unless the bot accepts the strategy."""
-        text = complete_feeds(text, self.directory.streams())
+        return self._prepare(text)[0]
+
+    def _prepare(self, text: str) -> tuple[str, str, Rules]:
+        markets = self.directory.streams()
+        text = complete_feeds(text, markets)
+        instrument = next(iter(_instruments(json.loads(text)["actors"])))
+        rules = trading_rules(markets).get(instrument)
+        if rules is None:
+            raise StrategyError(f"No Paper trading rules for {instrument}. Refresh markets or use it as a feed.")
         # Its own directory: the page checks edits while Apply checks its own.
         with tempfile.TemporaryDirectory(prefix="monte-paper-") as tmp:
-            self._write_run_files(Path(tmp), text, 0.0)
+            self._write_run_files(Path(tmp), text, 0.0, instrument, rules)
             result = subprocess.run([*self._bot_command(Path(tmp)), "--dry-run"], capture_output=True, text=True,
                                     env=self.sources.environment(""))
         if result.returncode != 0:
             raise StrategyError((result.stderr or result.stdout).strip() or "The bot rejected the strategy.")
-        return text
+        return text, instrument, rules
 
     def start(self, text: str) -> str:
         """Run the strategy, replacing any running one and keeping its position."""
-        text = self.validate(text)
+        text, instrument, rules = self._prepare(text)
         required = _instruments(json.loads(text)["feeds"])
         if len(required) > 256:
             raise StrategyError("LiveViewer can check at most 256 instruments at once.")
@@ -550,19 +576,21 @@ class PaperSession:
                 finally:
                     self._pending = set()
             with self._lock:
-                self._replace(text)
+                self._replace(text, instrument, rules)
                 self._required = required
                 if self._opened:
                     self._configure(target)
         return text
 
-    def _replace(self, text: str) -> None:
+    def _replace(self, text: str, instrument: str, rules: Rules) -> None:
         self._stop_bot()
+        self._instrument = instrument
+        self._totals = self._accounts.setdefault(instrument, dict(position=0.0, pnl=0.0, fills=0))
         self.strategy_path.write_text(text, encoding="utf-8")
         run_dir = self.data_dir / "runs" / time.strftime("%Y%m%d-%H%M%S")
         while run_dir.exists():
             run_dir = run_dir.with_name(run_dir.name + "a")
-        self._write_run_files(run_dir, text, self._position)
+        self._write_run_files(run_dir, text, self._totals["position"], instrument, rules)
         command = [
             *self._bot_command(run_dir),
             "--live-sim", "--sim-config", str(run_dir / "sim.json"),
@@ -597,7 +625,7 @@ class PaperSession:
             self._totals["pnl"] += float(status.get("pnl") or 0.0) + _fills_pnl(unreported)
             self._totals["fills"] += len(fills)
             if fills:
-                self._position = float(fills[-1]["position_instr_after_fill"])
+                self._totals["position"] = float(fills[-1]["position_instr_after_fill"])
             self._bot = None
             self._last_status = {}
 
@@ -629,8 +657,7 @@ class PaperSession:
         """Stop the strategy and forget its position and totals."""
         with self._transition, self._lock:
             self.stop()
-            self._position = 0.0
-            self._totals = {"pnl": 0.0, "fills": 0}
+            self._totals.update(position=0.0, pnl=0.0, fills=0)
 
     def _feed_status(self, name: str, venue: str) -> str:
         recorder = self._recorders[venue]
@@ -663,7 +690,8 @@ class PaperSession:
                 "state": state,
                 "error": error,
                 "mode": status.get("mode"),
-                "position": _position(status, self._position),
+                "instrument": self._instrument,
+                "position": _position(status, self._totals["position"], self._instrument),
                 "pnl": self._totals["pnl"] + float(status.get("pnl") or 0.0),
                 "fills": self._totals["fills"] + int(status.get("fills") or 0),
                 "fair_value": actors[0].get("fair_value") if actors[0].get("fair_value_is_valid") else None,
@@ -706,11 +734,11 @@ class PaperSession:
             "--strategy", str(run_dir / "strategy.json"),
         ]
 
-    def _write_run_files(self, run_dir: Path, text: str, position: float) -> None:
+    def _write_run_files(self, run_dir: Path, text: str, position: float, instrument: str, rules: Rules) -> None:
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "strategy.json").write_text(text, encoding="utf-8")
-        (run_dir / "runtime.json").write_text(json.dumps(runtime_config(), indent=2), encoding="utf-8")
-        (run_dir / "sim.json").write_text(json.dumps(sim_config(position), indent=2), encoding="utf-8")
+        (run_dir / "runtime.json").write_text(json.dumps(runtime_config(instrument, rules), indent=2), encoding="utf-8")
+        (run_dir / "sim.json").write_text(json.dumps(sim_config(position, instrument, rules), indent=2), encoding="utf-8")
 
 
 def _read_fills(output_dir: Path) -> list[dict[str, str]]:
@@ -735,9 +763,9 @@ def _fills_pnl(fills: list[dict[str, str]]) -> float:
     return pnl
 
 
-def _position(status: Mapping[str, Any], default: float) -> float:
+def _position(status: Mapping[str, Any], default: float, instrument: str) -> float:
     for entry in status.get("positions") or []:
-        if entry.get("instrument") == TRADED_INSTRUMENT:
+        if entry.get("instrument") == instrument:
             return float(entry["position"])
     return default
 

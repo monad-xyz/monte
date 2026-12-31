@@ -15,6 +15,7 @@ from unittest import mock
 
 from monte.paper import session as paper
 from monte.paper.catalog import editor_catalog
+from monte.paper.trading import Market
 from monte.paper.server import PAGE_PATH, PaperServer
 
 STARTER = paper.STARTER_PATH.read_text(encoding="utf-8")
@@ -27,7 +28,7 @@ def arg(name): return pathlib.Path(sys.argv[sys.argv.index(name) + 1])
 if "bad" in arg("--strategy").read_text(): sys.exit("bad strategy")
 if "--dry-run" in sys.argv: sys.exit(0)
 assert "--live-sim" in sys.argv and "--live" not in sys.argv
-start = json.loads(arg("--sim-config").read_text())["starting_positions"]["{paper.TRADED_INSTRUMENT}"]
+start = json.loads(arg("--sim-config").read_text())["starting_positions"][json.loads(arg("--config").read_text())["venue"]["instrument"]]
 out = arg("--output-dir"); out.mkdir()
 def stop(*_):
     (out / "run1-fills.csv").write_text(
@@ -78,7 +79,7 @@ class ParseStrategyTests(unittest.TestCase):
             "[]": "JSON object",
             "{}": "no actor",
             STARTER.replace("COINBASE.MONUSD", "OKX.MONUSDT"): "No live prices for OKX.MONUSDT",
-            STARTER.replace(paper.TRADED_INSTRUMENT, "KURU2.MONUSDC"): "trades only LIGHTER.MONUSDCP",
+            STARTER.replace(paper.TRADED_INSTRUMENT, "KURU2.MONUSDC"): "No live prices for KURU2.MONUSDC",
         }
         for text, message in cases.items():
             with self.subTest(message), self.assertRaisesRegex(paper.StrategyError, message):
@@ -157,12 +158,38 @@ class PaperSessionTests(unittest.TestCase):
             raise ConnectionError("no reply")
         return {"status": self.replies.pop(0)}
 
-    def start(self) -> None:
-        self.session.start(STARTER)
+    def start(self, text=STARTER) -> None:
+        self.session.start(text)
         deadline = time.monotonic() + 10
         while not list((self.session._bot_dir / "output").glob("run1*")):
             self.assertLess(time.monotonic(), deadline, "the fake bot did not start")
             time.sleep(0.01)
+
+    def test_switching_instruments_keeps_separate_positions(self):
+        btc = "EXTENDED.BTCUSDCP"
+        self.session.directory.listings["extended"] = {btc: Market({"market": "BTC-USD"}, "extended", {
+            "tradingConfig": dict(minPriceChange="0.1", minOrderSizeChange="0.00001", minOrderSize="0.0001"),
+        })}
+        self.start()
+        strategy = json.loads(STARTER)
+        strategy["actors"][0]["instrument"] = btc
+        self.start(json.dumps(strategy))
+        run = self.session._bot_dir
+        self.assertIn({"instrument": btc}, json.loads((run / "strategy.json").read_text())["feeds"])
+        self.assertEqual(json.loads((run / "runtime.json").read_text())["venue"]["market_name"], "BTC-USD")
+        sim = json.loads((run / "sim.json").read_text())
+        self.assertEqual(sim["size_steps"], {btc: 0.00001})
+        self.assertEqual(sim["starting_positions"], {btc: 0})
+        self.assertEqual(self.session.status()["instrument"], btc)
+        self.assertEqual(self.session.status()["fills"], 0)
+        strategy["actors"].append(dict(instrument=paper.TRADED_INSTRUMENT))
+        with self.assertRaisesRegex(paper.StrategyError, "same instrument"):
+            self.session.start(json.dumps(strategy))
+        self.assertTrue(self.session._bot.running)
+        self.session.reset()
+        self.start()
+        self.assertEqual(self.session.status()["position"], 5)
+        self.assertEqual(self.session.status()["fills"], 2)
 
     def test_position_and_totals_carry_over(self) -> None:
         self.start()
