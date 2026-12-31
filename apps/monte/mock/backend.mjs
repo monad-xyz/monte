@@ -659,6 +659,16 @@ class Strategy {
     this.activeOrders = this.activeOrders.filter(order => order.actor_id !== MANUAL_ACTOR || order.remaining_quantity > 0);
   }
 
+  // A limit set at or under the drawdown acts at once. Later drift does not
+  // trip one here, so the demo stays as it was left.
+  applyLimits() {
+    const { drawdownReduce: reduce, drawdownShutdown: shutdown } = this.spec;
+    const drawdown = this.hwm - this.pnl;
+    if (this.mode === "Stopped") return;
+    if (shutdown > 0 && drawdown >= shutdown) changeMode(this, "Stopped", `drawdown ${drawdown.toFixed(4)} reached drawdown_shutdown ${shutdown}`);
+    else if (reduce > 0 && drawdown >= reduce && this.mode !== "ReducePosition") changeMode(this, "ReducePosition", `drawdown ${drawdown.toFixed(4)} reached drawdown_reduce ${reduce}`);
+  }
+
   // A control, answered as the strategy answers on its control subject.
   control(body) {
     const id = typeof body.request_id === "string" ? body.request_id : null;
@@ -668,6 +678,20 @@ class Strategy {
       case "set_mode":
         if (!["Normal", "ReducePosition", "Stopped"].includes(body.mode)) refusal = `unknown mode ${body.mode}`;
         else this.mode = body.mode;
+        break;
+      case "set_drawdown_params": {
+        const { drawdown_reduce: reduce, drawdown_shutdown: shutdown } = body;
+        if (![reduce, shutdown].every(value => Number.isFinite(value) && value >= 0)) refusal = "drawdown limits must be 0 or more";
+        else if (reduce > 0 && shutdown > 0 && reduce > shutdown) refusal = "drawdown_reduce must be less than or equal to drawdown_shutdown";
+        else {
+          this.spec.drawdownReduce = reduce;
+          this.spec.drawdownShutdown = shutdown;
+          this.applyLimits();
+        }
+        break;
+      }
+      case "reset_high_water_mark":
+        this.hwm = this.pnl;
         break;
       case "place_order":
         refusal = this.placeManual(body);
