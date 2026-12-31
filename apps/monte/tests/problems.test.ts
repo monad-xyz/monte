@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readLine } from "../src/lib/logLine.ts";
 import { groupProblems } from "../src/lib/problems.ts";
 import type { LogLine } from "../src/lib/types.ts";
 
 let id = 0;
 const line = (second: number, level: string, text: string, extra: Partial<LogLine> = {}): LogLine =>
-  ({ id: ++id, timestamp_ns: second * 1e9, level, text, ...extra }) as LogLine;
+  readLine({ id: ++id, timestamp_ns: second * 1e9, level, text, ...extra });
 
 const log = [
   line(1, "info", "ACK SUB Ask 70 LIT @ 2.4767 USDC", { kind: "ack" }),

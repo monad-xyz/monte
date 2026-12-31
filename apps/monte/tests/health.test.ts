@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   telemetry, strategyLists, strategyAlerts, worstSeverity, netMarkouts, countsAsError, AlertClock, drawdownLevel,
-  walletState, gasBalance, gasRunwayMs, emaStep, ackId, parseModeChange, BALANCE_STALE_MS, GAS_WARN_MS, GAS_CRITICAL_MS,
+  walletState, gasBalance, gasRunwayMs, emaStep, ackId, modeChangeOf, BALANCE_STALE_MS, GAS_WARN_MS, GAS_CRITICAL_MS,
   RESTART_ALERT_MS,
 } from "../src/lib/health.ts";
 import type { Alert } from "../src/lib/types.ts";
@@ -172,26 +172,32 @@ test("a late status labels Stale at 3 s but only alerts after 5 s", () => {
 });
 
 test("mode changes are read from the strategy log, with their cause", () => {
-  assert.deepEqual(parseModeChange("ERROR strategy mode ReducePosition -> Stopped: drawdown 1600.0000 reached drawdown_shutdown 1500"), {
-    from: "ReducePosition", to: "Stopped", reason: "drawdown 1600.0000 reached drawdown_shutdown 1500", manual: false,
+  assert.deepEqual(modeChangeOf({ text: "ERROR strategy mode ReducePosition -> Stopped: drawdown 1600.0000 reached drawdown_shutdown 1500" }), {
+    from: "ReducePosition", to: "Stopped", reason: "drawdown 1600.0000 reached drawdown_shutdown 1500", manual: false, atStart: false,
   });
-  assert.equal(parseModeChange("INFO strategy mode Stopped -> Normal: set by control command")?.manual, true);
-  assert.equal(parseModeChange("ACK SUB Bid 10 MON @ 1 USDC"), null);
+  assert.equal(modeChangeOf({ text: "INFO strategy mode Stopped -> Normal: set by control command" })?.manual, true);
+  assert.equal(modeChangeOf({ text: "ACK SUB Bid 10 MON @ 1 USDC" }), null);
+  // Told by its code, whatever the words.
+  const sent = (reason: string, message: string) => modeChangeOf({ kind: "mode_change", message, mode_change: { from: "Normal", to: "Stopped", reason } });
+  assert.deepEqual(sent("control_command", "stopped by hand"), { from: "Normal", to: "Stopped", reason: "stopped by hand", manual: true, atStart: false });
+  assert.equal(sent("rate_limited", "")?.reason, "rate_limited");
 });
 
 test("a strategy that stopped itself is critical and says why; one stopped by a control is not", () => {
   const stopped = strategy({ mode: "Stopped" });
-  const auto = strategyAlerts(stopped, NOW, { modeChange: parseModeChange("strategy mode Normal -> Stopped: submit reject policy: 5 rejects") });
+  const auto = strategyAlerts(stopped, NOW, { modeChange: modeChangeOf({ text: "strategy mode Normal -> Stopped: submit reject policy: 5 rejects" }) });
   assert.equal(auto[0].severity, "critical");
   assert.equal(auto[0].title, "Switched to Stopped by itself");
   assert.match(auto[0].detail, /reject policy/);
   assert.equal(auto[0].notify, true);
-  const manual = strategyAlerts(stopped, NOW, { modeChange: parseModeChange("strategy mode Normal -> Stopped: set by control command") });
+  const manual = strategyAlerts(stopped, NOW, { modeChange: modeChangeOf({ text: "strategy mode Normal -> Stopped: set by control command" }) });
   assert.equal(manual[0].severity, "warning");
+  const atStart = strategyAlerts(stopped, NOW, { modeChange: modeChangeOf({ text: "ERROR strategy mode Normal -> Stopped: initial mode at startup" }) });
+  assert.deepEqual([atStart[0].title, atStart[0].severity], ["Started in Stopped", "critical"]);
   // A change that no longer matches the mode is old news.
-  const old = strategyAlerts(stopped, NOW, { modeChange: parseModeChange("strategy mode Normal -> ReducePosition: drawdown") });
+  const old = strategyAlerts(stopped, NOW, { modeChange: modeChangeOf({ text: "strategy mode Normal -> ReducePosition: drawdown" }) });
   assert.equal(old[0].title, "Stopped");
-  const reducing = strategyAlerts(strategy({ mode: "ReducePosition" }), NOW, { modeChange: parseModeChange("strategy mode Normal -> ReducePosition: drawdown 600 reached drawdown_reduce 500") });
+  const reducing = strategyAlerts(strategy({ mode: "ReducePosition" }), NOW, { modeChange: modeChangeOf({ text: "strategy mode Normal -> ReducePosition: drawdown 600 reached drawdown_reduce 500" }) });
   assert.equal(reducing[0].title, "Reducing position by itself");
 });
 

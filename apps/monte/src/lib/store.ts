@@ -7,11 +7,12 @@
 import { activePanels, editPanels, selectView, type Panel } from "./instrumentViews.ts";
 import { validSort } from "./strategyColumns.ts";
 import { changesOf, type Access, type Change } from "./controlPolicy.ts";
+import { readLine } from "./logLine.ts";
 import { resolveMode, type ThemeMode } from "./appearance.ts";
 import { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, PREFS_KEY, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS, loadPrefs, validPrefs, type MarketView, type Prefs, type StrategyTab, type StrategyView, type TableView } from "./prefs.ts";
 import { BACKEND_KEY, recordHealth } from "./healthHistory.ts";
 import { useSyncExternalStore } from "react";
-import { AlertClock, ackId, countsAsError, emaStep, gasBalance, gasRunwayMs, parseModeChange, strategyAlerts, telemetry, worstSeverity, type ModeChange, SEVERITY_RANK, ERROR_WINDOW_MS, MID_OFFSET_HALF_LIFE_MS, netMarkouts, sameMode } from "./health.ts";
+import { AlertClock, ackId, countsAsError, emaStep, gasBalance, gasRunwayMs, modeChangeOf, strategyAlerts, telemetry, worstSeverity, type ModeChange, SEVERITY_RANK, ERROR_WINDOW_MS, MID_OFFSET_HALF_LIFE_MS, netMarkouts, sameMode } from "./health.ts";
 import * as f from "./format.ts";
 import type { Alert, Book, ControlPayload, ControlRefusal, Feed, History, HistoryPoint, LogLine, Order, Severity, Snapshot, Strategy } from "./types.ts";
 import { MarketHistory } from "./marketHistory.ts";
@@ -474,8 +475,8 @@ function recordMarkets() {
 
 /**
  * Once a strategy's stored log is here, its charts reach back to what the
- * orders did before the console was watching. A log line does not say which
- * market it is about, so only a strategy on one market is read back.
+ * orders did before the console was watching. A line that does not name its
+ * market belongs to the only one the strategy trades, if there is just one.
  */
 function readOrdersBack(id: string) {
   const strategy = state.strategies.get(id);
@@ -625,7 +626,7 @@ export function setReadingLog(strategyId: string | null) {
 
 export function applyLog(update: { strategy_id: string; lines?: LogLine[] }) {
   const id = update.strategy_id;
-  const lines = update.lines ?? [];
+  const lines = (update.lines ?? []).map(readLine);
   if (!id || lines.length === 0) return;
   const existing = state.logs.get(id) ?? [];
   const lastId = existing.length ? existing[existing.length - 1].id ?? -Infinity : -Infinity;
@@ -638,12 +639,11 @@ export function applyLog(update: { strategy_id: string; lines?: LogLine[] }) {
 function countLines(id: string, fresh: LogLine[], modes = fresh) {
   let modeChanged = false;
   for (let i = modes.length - 1; i >= 0; i--) {
-    const text = modes[i].text;
-    if (/new session/.test(text ?? "")) {
+    if (modes[i].new_session) {
       modeChanged = state.modeChanges.delete(id);
       break;
     }
-    const change = parseModeChange(text);
+    const change = modeChangeOf(modes[i]);
     if (change) {
       state.modeChanges.set(id, change);
       modeChanged = true;
@@ -671,7 +671,8 @@ function countLines(id: string, fresh: LogLine[], modes = fresh) {
  * gap instead of being dropped; their mode changes and errors count as if
  * they had been streamed.
  */
-export function replaceLog(strategyId: string, lines: LogLine[]) {
+export function replaceLog(strategyId: string, sent: LogLine[]) {
+  const lines = sent.map(readLine);
   const streamed = state.logs.get(strategyId) ?? [];
   const firstStreamed = streamed.find(line => line.id != null)?.id ?? Infinity;
   const known = new Set(streamed.map(line => line.id));
@@ -686,7 +687,7 @@ export function replaceLog(strategyId: string, lines: LogLine[]) {
   state.logs.set(strategyId, merged);
 
   // Earlier history explains the mode, but only gaps in this session can add unread errors.
-  const start = merged.findLastIndex(line => /new session/.test(line.text ?? ""));
+  const start = merged.findLastIndex(line => line.new_session);
   const missed = merged.filter((line, i) => i > start && line.id != null && line.id > firstStreamed && !known.has(line.id));
   countLines(strategyId, missed, merged);
 }

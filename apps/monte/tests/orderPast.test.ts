@@ -1,13 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readLine } from "../src/lib/logLine.ts";
 import { orderPast } from "../src/lib/orderPast.ts";
 import { MarketHistory, firstKnown } from "../src/lib/marketHistory.ts";
 import type { Book, LogLine, Order, Strategy } from "../src/lib/types.ts";
 
 const M = "KURU2.MONUSDC";
 let next = 0;
-const line = (s: number, kind: string, id: string | null, text: string): LogLine =>
-  ({ id: ++next, timestamp_ns: s * 1e9, level: "info", kind, text, internal_order_id: id });
+const line = (s: number, kind: string, id: string | null, text: string, replaces?: string): LogLine =>
+  readLine({ id: ++next, timestamp_ns: s * 1e9, level: "info", kind, text, internal_order_id: id, replaces_order_id: replaces });
 const read = (lines: LogLine[], market: string | null = M) => orderPast("s1", lines, market, ns => Number(ns) / 1e6);
 
 test("an order is followed from its confirmation to its end", () => {
@@ -33,7 +34,7 @@ test("an order is followed from its confirmation to its end", () => {
 test("another run's orders, and lines whose market is unknown, are left out", () => {
   const lines = [
     line(1, "fill", "a", "FILL Bid 4 MON @ 0.021 USDC"),
-    line(2, "info", null, "new session x"),
+    line(2, "note", null, "new session x"),
     line(3, "fill", "a", "FILL Bid 5 MON @ 0.022 USDC"),
   ];
   assert.deepEqual(read(lines).fills.map(f => f.quantity), [5]);
@@ -100,6 +101,20 @@ test("a replaced order ends only when it is known which one it was", () => {
     line(3, "ack", id("q1", "buy", 3), "ACK SUB Bid 10 MON @ 0.02 USDC"),
     line(4, "modify_ack", id("q1", "buy", 4), "ACK MOD Bid 10 MON @ 0.021 USDC"),
   ]), { "Quoter:q1|buy|1": "active", "Quoter:q1|buy|3": "moved", "Quoter:q1|buy|4": "active" }, "a refused change does not confuse the next");
+});
+
+test("a line that says which order it replaced is followed however many there are", () => {
+  const { spans } = read([
+    line(1, "ack", "a", "ACK SUB Bid 10 MON @ 0.02 USDC"),
+    line(1, "ack", "b", "ACK SUB Bid 10 MON @ 0.019 USDC"),
+    line(2, "modify_ack", "c", "ACK MOD Bid 10 MON @ 0.021 USDC", "a"),
+    line(3, "modify_reject", "d", "REJ MOD Bid 10 MON @ 0.022 USDC: no", "c"),
+    line(4, "modify_ack", "e", "ACK MOD Bid 10 MON @ 0.018 USDC", "b"),
+    line(5, "expired", "c", "EXP Bid 10 MON @ 0.021 USDC"),
+  ]);
+  assert.deepEqual(spans.map(s => [s.id, s.end, s.outcome]), [
+    ["a", 2000, "moved"], ["b", 4000, "moved"], ["c", 5000, "canceled"], ["e", null, "active"],
+  ]);
 });
 
 test("a log that starts too late to have every fill leaves the recorded one", () => {

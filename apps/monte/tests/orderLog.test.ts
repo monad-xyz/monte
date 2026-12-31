@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { latest, orderEvent } from "../src/lib/orderLog.ts";
-import type { LogLine } from "../src/lib/types.ts";
+import { readLine } from "../src/lib/logLine.ts";
 
 const line = (id: number, kind: string, text: string, instrument = "V.LITUSDCP") =>
-  ({ id, timestamp_ns: id * 1e9, level: "info", kind, text, instrument }) as LogLine;
+  readLine({ id, timestamp_ns: id * 1e9, level: "info", kind, text, instrument });
 
 test("a confirmed order reads back into its parts", () => {
   assert.deepEqual(orderEvent(line(3, "ack", "ACK SUB Ask 70 LIT @ 2.4767 USDC")), {

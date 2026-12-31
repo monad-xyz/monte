@@ -16,14 +16,14 @@ export interface Problem {
   lastMs: number;
 }
 
-const ACTION: Record<string, string> = { SUB: "Submit", CXL: "Cancel", MOD: "Modify" };
+const ACTION: Record<string, string> = { reject: "Submit", cancel_reject: "Cancel", modify_reject: "Modify" };
 
-/** "REJ MOD Bid 6000 MON @ 0.0091 USDC: post-only order would have crossed" → Modify, "post-only order would have crossed". */
 function read(line: LogLine): { title: string; action: string } {
-  const text = String(line.text ?? "").trim();
-  const reject = /^REJ (SUB|CXL|MOD) [^:]*(?:: (.+))?$/s.exec(text);
-  if (reject) return { action: ACTION[reject[1]], title: reject[2] || line.reject_reason || "no reason given" };
-  return { action: "", title: text.replace(/^(ERROR|WARN(ING)?):?\s+/, "") };
+  const action = ACTION[line.kind ?? ""] ?? "";
+  // A change of mode reads as one: its message is only the reason.
+  if (line.mode_change) return { action, title: (line.text ?? "").replace(/^[A-Z]+ /, "") };
+  const message = line.message?.trim();
+  return { action, title: message || (action ? line.reject_reason || "no reason given" : line.text ?? "") };
 }
 
 /** The same problem with other numbers in it is the same problem. */

@@ -24,7 +24,7 @@ const FILTERS: { value: LogFilter; label: string; title?: string }[] = [
 function visible(line: LogLine, filter: LogFilter, query: string) {
   if (filter === "errors" && line.level !== "error" && line.level !== "warn") return false;
   if (filter === "fills" && !/fill/.test(line.kind ?? "")) return false;
-  if (filter === "orders" && !/submit|cancel|modify|ack|reject/.test(line.kind ?? "")) return false;
+  if (filter === "orders" && !/submit|cancel|modify|ack|reject|expired/.test(line.kind ?? "")) return false;
   if (query && !String(line.text ?? "").toLowerCase().includes(query.toLowerCase())) return false;
   return true;
 }
@@ -66,7 +66,7 @@ const LogRow = memo(function LogRow({ line, fresh, pointed, onCopy }: { line: Lo
   // Order actions take the book's side colours; fills keep their own.
   const kind = line.kind ?? "";
   const tint = level !== "info" || !line.side ? null
-    : kind === "fill" ? "fill" : /^(submit|cancel|modify|ack|cancel_ack|modify_ack)$/.test(kind) ? (line.side === "buy" ? "bid" : "ask") : null;
+    : kind === "fill" ? "fill" : /^(submit|cancel|modify|ack|cancel_ack|modify_ack|expired)$/.test(kind) ? (line.side === "buy" ? "bid" : "ask") : null;
   const explorer = txLink(line.instrument, line.transaction_hash);
   return (
     <div
