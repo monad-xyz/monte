@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { MarketHistory, inferTick } from "../src/lib/marketHistory.ts";
+import { MIN_CHART_MS, MarketHistory, chartStart, inferTick } from "../src/lib/marketHistory.ts";
 import type { Book, Order, Strategy } from "../src/lib/types.ts";
 
 const M = "KURU2.MONUSDC";
@@ -123,4 +123,13 @@ test("the window keeps the sample in force at its start", () => {
   const samples = history.get(M)!.samples;
   // The first is 40 minutes old, past the window, but it is still the price at the window's start.
   assert.deepEqual(samples.map(s => s.ask), [0.0252, 0.0253]);
+});
+
+test("a chart reaches back as far as its history, up to its window", () => {
+  const now = 10 * 3_600_000;
+  const window = 30 * 60_000;
+  assert.equal(chartStart(undefined, now, window), now - MIN_CHART_MS, "nothing yet: the least span");
+  assert.equal(chartStart(now - 5_000, now, window), now - MIN_CHART_MS, "a few seconds are not stretched");
+  assert.equal(chartStart(now - 4 * 60_000, now, window), now - 4 * 60_000, "what there is fills the chart");
+  assert.equal(chartStart(now - 3 * window, now, window), now - window, "never more than was asked");
 });

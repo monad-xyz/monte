@@ -10,6 +10,19 @@ import { lowerBound } from "./search.ts";
 
 export const MARKET_HISTORY_MS = 30 * 60_000;
 
+/** The least time a chart spans, so its first seconds are not stretched across it. */
+export const MIN_CHART_MS = 60_000;
+
+/**
+ * Where a chart of the last `windowMs` begins: as far back as the window asks
+ * or the history goes, whichever is later. Two minutes of prices fill the
+ * chart instead of the last corner of an empty half hour.
+ */
+export function chartStart(firstMs: number | undefined, nowMs: number, windowMs: number): number {
+  const span = firstMs == null ? 0 : nowMs - firstMs;
+  return nowMs - Math.min(windowMs, Math.max(MIN_CHART_MS, span));
+}
+
 /**
  * What a market showed from `t` until the next sample: a value holds from the
  * moment it was seen until it is replaced, so a sample is only added when
