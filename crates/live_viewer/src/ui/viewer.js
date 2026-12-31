@@ -1468,7 +1468,24 @@ function renderLog() {
 }
 
 function logLineVisible(line) {
+  if (line.feed_status && !feedStatusShown(line)) return false;
   return !els.logErrorsOnly.checked || line.level === "error" || line.level === "warn";
+}
+
+/// Most feed problems have a line of their own that says more, so their
+/// statuses are left out. A missing book often has none: show when a feed
+/// loses its book, and when it is next valid.
+function feedStatusShown(line) {
+  if (!line.feed_status.valid) return line.feed_status.problems.includes("unseeded");
+  for (let index = logLines.lastIndexOf(line) - 1; index >= 0; index -= 1) {
+    const before = logLines[index];
+    // Every feed starts a session without a book.
+    if (before.kind === "new_session") return true;
+    if (!before.feed_status || before.instrument !== line.instrument) continue;
+    if (before.feed_status.valid) return false;
+    if (before.feed_status.problems.includes("unseeded")) return true;
+  }
+  return true;
 }
 
 // Order actions take the book's own side colours, so a bid reads the same in

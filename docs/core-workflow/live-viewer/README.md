@@ -308,6 +308,10 @@ account balances on each venue (with a block explorer link for on-chain wallets)
 - Submit, cancel, and modify acks and expiries take the ladder's side colours (bid blue,
   ask red); anything at error level is orange. The text names the action
   either way, so colour is only a scanning aid.
+- A feed that becomes unusable or usable again also has a `feed_status` line.
+  The log shows it only when the feed lost its book (`unseeded`) or got one:
+  other feed problems already have a line that says more. Clients receive
+  every one.
 - **Errors badge and expected race conditions:** the strategy table's **Errors**
   column counts error-level lines that arrived while another log was showing,
   until that strategy's log is opened. It excludes a cancel or modify refused
