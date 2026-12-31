@@ -1,0 +1,24 @@
+#settings, #sources-close { padding: 6px; background: transparent; color: var(--muted); border-color: transparent; display: grid; place-items: center; }
+#settings:hover, #sources-close:hover { color: var(--text); background: var(--line); }
+#sources { width: min(530px, 94vw); max-height: 90dvh; padding: 20px 24px; }
+.source-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+#sources-title { font-size: 19px; margin: 0; }
+#sources-close { font: 24px/20px system-ui; width: 32px; }
+#source-options { margin: 18px 0 4px; }
+#sources details { border-top: 1px solid var(--line); }
+#sources summary { display: flex; align-items: center; gap: 10px; padding: 15px 2px; cursor: pointer; }
+#sources summary::-webkit-details-marker { display: none; }
+#sources summary::after { content: ""; width: 7px; height: 7px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); margin: 0 4px 3px 3px; }
+#sources details[open] summary::after { transform: rotate(225deg); margin-top: 6px; }
+#sources summary small { margin-left: auto; color: var(--muted); }
+#sources summary small.good { color: var(--good); }
+#sources fieldset { margin: 0; border: 0; padding: 0 1px 16px; min-width: 0; }
+#sources label { display: block; margin: 10px 0; }
+#sources input { display: block; margin-top: 5px; }
+#sources input[type=checkbox] { width: auto; display: inline; margin: 0 7px 0 0; accent-color: var(--accent); }
+#sources .source-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 15px; }
+#sources .source-actions button { font-size: 13px; padding: 6px 10px; }
+#sources .primary { margin-left: auto; }
+#sources fieldset p { font-size: 12px; }
+#sources p:empty { display: none; }
+#sources .response { margin: 12px 0 0; font-size: 13px; }

@@ -1,6 +1,9 @@
 # .env files with secrets
 .env
 *.env
+# Optional Monte Paper credentials when --data-dir is inside the checkout.
+data-sources.json
+.data-sources-*.tmp
 # Real deployment configs belong in your control repo, not here. Configs
 # kept in deploy/ before the control repo stay ignored so they are never
 # committed to this repo.
