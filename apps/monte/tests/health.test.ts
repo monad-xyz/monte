@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  telemetry, strategyLists, strategyAlerts, worstSeverity, netMarkouts, countsAsError, AlertClock, drawdownLevel,
+  unjudgedAlerts, telemetry, strategyLists, strategyAlerts, worstSeverity, netMarkouts, countsAsError, AlertClock, drawdownLevel,
   walletState, gasBalance, gasRunwayMs, emaStep, ackId, modeChangeOf, BALANCE_STALE_MS, GAS_WARN_MS, GAS_CRITICAL_MS,
   RESTART_ALERT_MS,
 } from "../src/lib/health.ts";
@@ -112,6 +112,10 @@ test("alert clock keeps the first time an alert fired until it clears", () => {
   stamp([], 300);
   assert.deepEqual(stamp(alert(), 400), [[400, false]]);
   assert.deepEqual(stamp([{ ...alert()[0], since: 50 }], 500), [[50, false]], "one that knows when it began");
+  clock.stamp([], 600, ["a"], ["a|x"]);
+  assert.deepEqual(stamp(alert(), 700), [[700, true]], "its rule had nothing to go on just before");
+  clock.stamp([], 800, []);
+  assert.deepEqual(stamp(alert(), 900), [[900, true]], "nothing was heard just before");
 });
 
 test("an alert says since when it holds, where the strategy tells", () => {
@@ -240,4 +244,13 @@ test("a feed waiting for its first snapshot is a warning, not a critical", () =>
 test("a limit of 0 is off and never counts as near", () => {
   assert.equal(drawdownLevel(strategy({ drawdown: 1000, drawdown_reduce: 0, drawdown_shutdown: 0 })), "ok");
   assert.equal(drawdownLevel(strategy({ drawdown: 95, drawdown_reduce: 100, drawdown_shutdown: 0 })), "warning");
+});
+
+test("a rule without its figures says nothing, not that all is well", () => {
+  const unjudged = (overrides = {}, evidence = {}) =>
+    unjudgedAlerts(strategy(overrides), { gasBalance: 5, gasRate: 0, errorsHeard: true, ...evidence });
+  assert.deepEqual(unjudged(), []);
+  assert.deepEqual(unjudged({}, { gasRate: null }), ["Strategy:a|gas"]);
+  assert.deepEqual(unjudged({}, { gasBalance: 0, gasRate: null }), [], "out of gas needs no rate");
+  assert.deepEqual(unjudged({ drawdown: null }, { gasBalance: null, errorsHeard: false }), ["Strategy:a|gas", "Strategy:a|drawdown", "Strategy:a|errors"]);
 });

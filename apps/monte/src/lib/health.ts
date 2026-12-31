@@ -353,33 +353,54 @@ export function worstSeverity(alerts: Alert[]): Severity {
   return "ok";
 }
 
+/** What the rules of `strategyAlerts` were given, to tell which of them had nothing to go on. */
+export interface Evidence {
+  gasBalance: number | null;
+  /** Null until enough of its spending has been seen; zero when it spends none. */
+  gasRate: number | null;
+  /** A whole window of its log has been heard. */
+  errorsHeard: boolean;
+}
+
+/** The alerts of a strategy whose absence says nothing yet, by key. */
+export function unjudgedAlerts(strategy: Strategy, { gasBalance, gasRate, errorsHeard }: Evidence): string[] {
+  const rules: string[] = [];
+  if (gasBalance == null || (gasBalance > 0 && gasRate == null)) rules.push("gas");
+  if (finite(strategy.drawdown) == null) rules.push("drawdown");
+  if (!errorsHeard) rules.push("errors");
+  return rules.map(rule => `${strategy.strategy_id}|${rule}`);
+}
+
 /**
  * Remembers when each alert first fired, for those that do not say since when
- * they hold. One that was there the first time its strategy was seen began at
- * some point before: its age is only the least it can be.
+ * they hold. That is when it began only if the same rule found nothing wrong
+ * just before; otherwise its age is the least it can be.
  */
 export class AlertClock {
   private since = new Map<string, number>();
-  private before = new Set<string>();
-  private seen = new Set<string>();
+  private earlier = new Set<string>();
+  private judged = new Set<string>();
+  private unjudged = new Set<string>();
 
-  stamp(alerts: Alert[], nowMs: number, strategies: Iterable<string>): Alert[] {
+  /** `judged` are the strategies whose rules were run on live data, except for the alerts in `unjudged`. */
+  stamp(alerts: Alert[], nowMs: number, judged: Iterable<string>, unjudged: Iterable<string> = []): Alert[] {
     const active = new Set<string>();
     for (const alert of alerts) {
       active.add(alert.key);
       if (!this.since.has(alert.key)) {
         this.since.set(alert.key, nowMs);
-        if (!this.seen.has(alert.strategyId)) this.before.add(alert.key);
+        if (!this.judged.has(alert.strategyId) || this.unjudged.has(alert.key)) this.earlier.add(alert.key);
       }
       if (alert.since != null) continue;
       alert.since = this.since.get(alert.key);
-      if (this.before.has(alert.key)) alert.atLeast = true;
+      if (this.earlier.has(alert.key)) alert.atLeast = true;
     }
-    for (const id of strategies) this.seen.add(id);
+    this.judged = new Set(judged);
+    this.unjudged = new Set(unjudged);
     for (const key of this.since.keys()) {
       if (active.has(key)) continue;
       this.since.delete(key);
-      this.before.delete(key);
+      this.earlier.delete(key);
     }
     return alerts;
   }

@@ -12,7 +12,7 @@ import { resolveMode, type ThemeMode } from "./appearance.ts";
 import { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, PREFS_KEY, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS, loadPrefs, validPrefs, type MarketView, type Prefs, type StrategyTab, type StrategyView, type TableView } from "./prefs.ts";
 import { BACKEND_KEY, recordHealth } from "./healthHistory.ts";
 import { useSyncExternalStore } from "react";
-import { AlertClock, ackId, countsAsError, emaStep, gasBalance, gasRunwayMs, modeChangeOf, strategyAlerts, telemetry, worstSeverity, type ModeChange, SEVERITY_RANK, ERROR_WINDOW_MS, MID_OFFSET_HALF_LIFE_MS, netMarkouts, sameMode } from "./health.ts";
+import { AlertClock, ackId, unjudgedAlerts, countsAsError, emaStep, gasBalance, gasRunwayMs, modeChangeOf, strategyAlerts, telemetry, worstSeverity, type ModeChange, SEVERITY_RANK, ERROR_WINDOW_MS, MID_OFFSET_HALF_LIFE_MS, netMarkouts, sameMode } from "./health.ts";
 import * as f from "./format.ts";
 import type { Alert, Book, ControlPayload, ControlRefusal, Feed, History, HistoryPoint, LogLine, Order, Severity, Snapshot, Strategy } from "./types.ts";
 import { MarketHistory } from "./marketHistory.ts";
@@ -845,17 +845,21 @@ export function alertIdentity(alert: Alert) {
 function recomputeAlerts() {
   const t = dataNow();
   const all: Alert[] = [];
+  const unjudged: string[] = [];
+  const errorsHeard = Date.now() - state.connection.sinceMs >= ERROR_WINDOW_MS;
   state.alertsByStrategy = new Map();
   for (const strategy of state.strategies.values()) {
     const id = strategy.strategy_id;
     const times = (state.errorTimes.get(id) ?? []).filter(time => t - time <= ERROR_WINDOW_MS);
     state.errorTimes.set(id, times);
     const gas = gasBalance(strategy, t);
+    const rate = gasRate(id);
     const change = state.modeChanges.get(id);
+    unjudged.push(...unjudgedAlerts(strategy, { gasBalance: gas, gasRate: rate, errorsHeard }));
     const alerts = strategyAlerts(strategy, t, {
       recentErrors: times.length,
       gasBalance: gas,
-      gasRunwayMs: gasRunwayMs(gas, gasRate(id)),
+      gasRunwayMs: gasRunwayMs(gas, rate),
       modeChange: change ? { ...change, at: change.at == null ? null : botTimeMs(strategy, change.at * 1e6) } : null,
       restartedAt: state.restarts.get(id) ?? null,
     });
@@ -863,7 +867,8 @@ function recomputeAlerts() {
     state.alertsByStrategy.set(id, alerts);
     all.push(...alerts);
   }
-  alertClock.stamp(all, now(), state.strategies.keys());
+  // What begins while the console is not hearing is only noticed afterwards.
+  alertClock.stamp(all, now(), dataLive() ? state.strategies.keys() : [], unjudged);
   // Retire a known occurrence as soon as it resolves. Only acknowledgements
   // restored before rules have enough local history need the warm-up grace.
   if (dataLive() && state.acks.size && state.strategies.size) {
