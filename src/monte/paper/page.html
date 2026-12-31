@@ -49,6 +49,21 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button:disabled { opacity: .45; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 iframe { width: 100%; flex: 1; min-height: 0; border: 0; }
+details.history[open] { height: min(240px, 32vh); }
+.history summary { cursor: pointer; padding: 5px 12px; }
+.history .orders { height: calc(100% - 30px); }
+.history .orders { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-top: 1px solid var(--line); }
+.history [role=tablist] { display: flex; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--line); }
+.history [role=tab] { padding: 7px 10px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); }
+.history [role=tab][aria-selected=true] { border-color: var(--accent); color: var(--text); }
+.history [role=tab]:focus-visible { outline-offset: -2px; }
+.history [role=tabpanel] { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; }
+.history table { width: 100%; border-collapse: collapse; font: 12px/1.6 var(--mono); font-variant-numeric: tabular-nums; }
+.history th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 400; }
+.history th, .history td { padding: 2px 16px; text-align: left; white-space: nowrap; }
+.history .number { text-align: right; }
+.history .fill { background: #ffffff0d; }
+.history .empty { padding: 12px 16px; }
 p { margin: 0 0 8px; color: var(--muted); }
 input, textarea { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--bg); color: var(--text); font: 13px/1.5 var(--mono); }
@@ -158,6 +173,26 @@ textarea { flex: 1; resize: none; white-space: pre; tab-size: 2; }
     <p id="message" role="status"></p>
   </section>
   <iframe id="viewer" title="Live order books"></iframe>
+  <details id="history" class="history"><summary>Order history</summary>
+<section class="orders" aria-label="Orders and fills">
+  <div role="tablist" aria-label="Orders and fills">
+    <button role="tab" id="updates-tab" aria-controls="updates-panel" aria-selected="true"
+      title="Every order placed, canceled, rejected or filled">Updates</button>
+    <button role="tab" id="fills-tab" aria-controls="fills-panel" aria-selected="false" tabindex="-1"
+      title="Only the trades">Fills</button>
+  </div>
+  <div role="tabpanel" id="updates-panel" aria-labelledby="updates-tab" tabindex="0">
+    <table><thead><tr><th>Time</th><th>Update</th><th>Side</th><th class="number">Price</th>
+      <th class="number">Quantity</th><th>Reason</th></tr></thead><tbody></tbody></table>
+    <p class="empty">No orders yet. Press Start.</p>
+  </div>
+  <div role="tabpanel" id="fills-panel" aria-labelledby="fills-tab" tabindex="0" hidden>
+    <table><thead><tr><th>Time</th><th>Side</th><th class="number">Price</th><th class="number">Quantity</th>
+      <th class="number">Fee</th><th class="number" title="Quantity held after this fill">Position after</th></tr></thead><tbody></tbody></table>
+    <p class="empty">No fills yet. An order fills when the market reaches its price.</p>
+  </div>
+</section>
+  </details>
 </main>
 <dialog id="pane" aria-labelledby="editor-title">
   <div class="editor-bar">
@@ -288,6 +323,8 @@ function say(text, bad = false) {
   target.classList.toggle("bad", bad);
 }
 
+const sayFailed = () => say(status.error || "The strategy stopped unexpectedly.", true);
+
 function parsed() {
   try { return JSON.parse(editor.value); } catch { return null; }
 }
@@ -417,6 +454,87 @@ function drawStatus() {
   drawButtons();
 }
 
+const UPDATE_NAMES = { accepted: "Placed", cancel_accepted: "Canceled", rejected: "Rejected",
+  cancel_rejected: "Cancel rejected", expired: "Expired" };
+const MAX_ROWS = 500;
+let lastOrder = 0;
+
+function updateName(event) {
+  if (event.type === "fill") return event.remaining > 0 ? "Partly filled" : "Filled";
+  return UPDATE_NAMES[event.type] ?? event.type.replaceAll("_", " ");
+}
+
+function orderRow(event, cells) {
+  const row = document.createElement("tr");
+  row.dataset.id = event.id;
+  row.append(...cells.map(([text, style = ""]) => {
+    const cell = document.createElement("td");
+    cell.textContent = text;
+    cell.className = style;
+    return cell;
+  }));
+  return row;
+}
+
+function updateRow(event) {
+  const style = event.type.endsWith("rejected") ? "bad" : "";
+  const row = orderRow(event, [timeCell(event), [updateName(event), style], sideCell(event), [event.price, "number"],
+    [amount(event.quantity), "number"], [event.detail.replaceAll("_", " ")]]);
+  if (event.type === "fill") row.className = "fill";
+  return row;
+}
+
+const fillRow = (event) => orderRow(event, [timeCell(event), sideCell(event), [event.price, "number"],
+  [amount(event.quantity), "number"], [event.fee === null ? "" : `$${event.fee.toFixed(4)}`, "number"],
+  [amount(event.position), "number"]]);
+
+const amount = (value) => value === null ? "" : value.toLocaleString();
+const sideCell = (event) => [event.side === "buy" ? "Buy" : event.side === "sell" ? "Sell" : "",
+  event.side === "buy" ? "good" : "bad"];
+function timeCell(event) {
+  const time = new Date(event.time_ms);
+  const pad = (value, length = 2) => String(value).padStart(length, "0");
+  return [`${pad(time.getHours())}:${pad(time.getMinutes())}:${pad(time.getSeconds())}.${pad(time.getMilliseconds(), 3)}`];
+}
+
+// Newest first. Rows being read stay where they are as new ones arrive above.
+function addRows(panel, events, toRow, cleared) {
+  const body = panel.querySelector("tbody");
+  for (const row of [...body.rows]) if (Number(row.dataset.id) <= cleared) row.remove();
+  const first = body.rows[0], before = first?.offsetTop;
+  body.prepend(...events.map(toRow).reverse());
+  if (first && panel.scrollTop > 0) panel.scrollTop += first.offsetTop - before;
+  while (body.rows.length > MAX_ROWS) body.lastElementChild.remove();
+  panel.querySelector("table").hidden = body.rows.length === 0;
+  panel.querySelector(".empty").hidden = body.rows.length > 0;
+}
+
+function showOrders(orders) {
+  // From zero, the reply is everything there is to show.
+  const cleared = lastOrder === 0 ? Infinity : orders.cleared;
+  addRows($("updates-panel"), orders.updates, updateRow, cleared);
+  addRows($("fills-panel"), orders.fills, fillRow, cleared);
+  lastOrder = orders.last;
+}
+
+const tabs = [...document.querySelectorAll(".orders [role=tab]")];
+function selectTab(tab) {
+  for (const other of tabs) {
+    other.setAttribute("aria-selected", other === tab);
+    other.tabIndex = other === tab ? 0 : -1;
+    $(other.getAttribute("aria-controls")).hidden = other !== tab;
+  }
+}
+for (const [index, tab] of tabs.entries()) {
+  tab.addEventListener("click", () => selectTab(tab));
+  tab.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const next = tabs[(index + 1) % tabs.length]; // There are two.
+    selectTab(next);
+    next.focus();
+  });
+}
+
 let watch, marketRevision, viewerUrl, viewerMarkets, nativeSchemas;
 function nativeFields() {
   const venue = $("feed-venue").value;
@@ -522,6 +640,11 @@ async function poll() {
     const run = graph?.telemetry?.run ?? "";
     const next = await api("/api/status?run=" + encodeURIComponent(run));
     if (sequence !== pollSequence) return;
+    if ($("history").open) {
+      const orders = await api(`/api/orders?after=${lastOrder}`);
+      if (sequence !== pollSequence) return;
+      showOrders(orders);
+    }
     status = next;
     if (graph && status.signals?.strategy) {
       applied = status.signals.strategy;
@@ -540,6 +663,7 @@ async function poll() {
   } catch {
     if (sequence !== pollSequence) return;
     status = {};
+    lastOrder = 0; // A restarted server numbers them afresh.
     say("monte paper is not running. Start it again in the terminal.", true);
   }
   if (graph) {
@@ -566,7 +690,8 @@ async function act(path, body, before, after) {
       drawRows();
     }
     await poll();
-    say(after);
+    if (status.state === "failed") sayFailed();
+    else if (status.state) say(after);
   } catch (error) {
     say(error.message, true);
   }

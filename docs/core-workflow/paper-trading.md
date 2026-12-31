@@ -55,6 +55,7 @@ permits. Gaps indicate periods without samples.
 - **Strategy log:** LiveViewer opens the log beside the order books. **Updates**
   shows all events. Select **Fills** for individual trades or **Problems** for
   warnings and errors.
+- **Order history** below the viewer shows the last 500 updates and fills across runs until you reset. Select **Fills** to see fees and positions.
 - **Top:** the strategy's **PnL** (profit and loss), its **position** (quantity held,
   negative when short), its number of **fills** (simulated trades), and its
   **fair value**, the estimated price of the traded instrument.
@@ -251,7 +252,7 @@ the other settings are described under [Actors](../concepts/actors/README.md).
 
 - **Stop** cancels the simulated orders and keeps the position for the next start.
   PnL does not count price changes while the strategy is stopped.
-- **Reset PnL and position** starts over from zero.
+- **Reset PnL and position** starts over from zero and clears the order list.
 - **Restore starter** brings back the starter's JSON.
 
 ## What the results mean

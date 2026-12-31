@@ -36,7 +36,8 @@ class PaperHandler(BaseHTTPRequestHandler):
         if not self._is_local():
             return
         session = self.server.session
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         if path == "/":
             self._send(HTTPStatus.OK, PAGE_PATH.read_bytes(), "text/html; charset=utf-8")
         elif path in ("/blocks.js", "/block_controls.js", "/blocks.css", "/watch.js", "/watch.css", "/sources.js", "/sources.css"):
@@ -65,7 +66,10 @@ class PaperHandler(BaseHTTPRequestHandler):
             }
             self._json(listing)
         elif path == "/api/status":
-            self._json(session.status(parse_qs(urlsplit(self.path).query).get("run", [""])[0]))
+            self._json(session.status(parse_qs(url.query).get("run", [""])[0]))
+        elif path == "/api/orders":
+            after = parse_qs(url.query).get("after", ["0"])[0]
+            self._json(session.orders(int(after) if after.isdecimal() else 0))
         else:
             self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 

@@ -34,7 +34,7 @@ NATS_SHA256 = {
 def monte_binaries(repo_root: Path, names: Iterable[str], *, build: bool = False) -> dict[str, Path]:
     """The named binaries, from a release if it suits the checkout, else from Cargo."""
     names = tuple(names)
-    reason = "--build was passed" if build else source_build_reason(repo_root)
+    reason = "--build was passed" if build else source_build_reason(repo_root, names=names)
     if reason is None:
         try:
             return install_release_binaries(release_version(repo_root), names)

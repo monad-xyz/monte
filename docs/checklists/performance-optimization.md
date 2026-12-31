@@ -13,7 +13,8 @@
   instruction counts, wall time, and profile breakdown.
 - Make the optimization, then rerun both callgrind instruction counts and
   wall-clock/profile timing on the same target fixtures with the same command,
-  data, and build mode.
+  data, and build mode. The `perf` Cargo profile rebuilds faster while you
+  compare ideas, but take the numbers you report from `release`.
 - If the change improves performance, run all signal sampling and simulation
   tests and ensure none broke before committing:
   `PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*signal_sampling*.py'`
@@ -32,9 +33,9 @@
   - `packet_publish_ts` -> `packet_receive_ts`: NATS delivery and socket read.
   - `packet_receive_ts` -> `decision_ts`: envelope decode, feed/signal update,
     and Actor decision.
-  - `decision_ts` -> `action_enqueue_ts`: order manager and handoff to the
-    venue worker.
-  - `action_enqueue_ts` -> `send_start_ts`: venue worker queueing,
+  - `decision_ts` -> `worker_receive_ts`: handoff to the venue worker, and its
+    wakeup or whatever it was busy with.
+  - `worker_receive_ts` -> `send_start_ts`: venue worker queueing,
     serialization, and signing.
   - `send_start_ts` -> `send_done_ts`: network write or synchronous RPC/REST
     send.

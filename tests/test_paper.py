@@ -13,29 +13,34 @@ import time
 import unittest
 from unittest import mock
 
-from monte.paper import session as paper
+from monte.paper import binaries, session as paper
+from monte.paper.orders import KEEP, OrderHistory
 from monte.paper.catalog import editor_catalog
 from monte.paper.trading import Market
 from monte.paper.server import PAGE_PATH, PaperServer
 
 STARTER = paper.STARTER_PATH.read_text(encoding="utf-8")
-FILL_HEADER = "side,price,quantity,fee_quote,position_instr_after_fill,best_bid_price,best_ask_price"
+FILL_HEADER = (
+    "timestamp,response_type,response_detail,side,price,quantity,remaining_quantity,fee_quote,"
+    "position_instr_after_fill,best_bid_price,best_ask_price"
+)
 # Stands in for `monte_bot`: rejects a strategy naming "bad", and otherwise runs
 # until interrupted, then records a fill its last status did not mention.
 FAKE_BOT = f"""#!{sys.executable}
 import json, pathlib, signal, sys, time
 def arg(name): return pathlib.Path(sys.argv[sys.argv.index(name) + 1])
 if "bad" in arg("--strategy").read_text(): sys.exit("bad strategy")
-if "--dry-run" in sys.argv: sys.exit(0)
 assert "--live-sim" in sys.argv and "--live" not in sys.argv
 start = json.loads(arg("--sim-config").read_text())["starting_positions"][json.loads(arg("--config").read_text())["venue"]["instrument"]]
+if "--max-messages" in sys.argv: sys.exit(0)
 out = arg("--output-dir"); out.mkdir()
 def stop(*_):
     (out / "run1-fills.csv").write_text(
-        "{FILL_HEADER}\\nbuy,1.00,10,0.1,%s,1.00,1.02\\nsell,1.02,5,0.1,%s,1.00,1.02\\n" % (start + 10, start + 5))
+        "{FILL_HEADER}\\n1000000,fill,,buy,1.00,10,0,0.1,%s,1.00,1.02\\n"
+        "3000000,fill,,sell,1.02,5,0,0.1,%s,1.00,1.02\\n" % (start + 10, start + 5))
     sys.exit(0)
 signal.signal(signal.SIGINT, stop)
-(out / "run1-actions.csv").touch()
+(out / "run1-responses.csv").write_text("{FILL_HEADER}\\n2000000,accepted,,sell,1.02,5,5,,,1.00,1.02\\n")
 time.sleep(30)
 """
 
@@ -267,6 +272,18 @@ class PaperSessionTests(unittest.TestCase):
         self.assertEqual(self.replies, [])
         self.assertEqual((self.session.status()["pnl"], self.session.status()["fills"]), (3.0, 2))
 
+    def test_orders_span_runs_until_reset(self) -> None:
+        self.start()
+        self.assertEqual([event["type"] for event in self.session.orders(0)["updates"]], ["accepted"])
+        self.session.stop()  # The bot writes its fills only now.
+        self.start()
+        self.session.stop()
+        orders = self.session.orders(0)
+        self.assertEqual([event["position"] for event in orders["fills"]], [10.0, 5.0, 15.0, 10.0])
+        self.assertEqual(len(orders["updates"]), 6)
+        self.session.reset()
+        self.assertEqual(self.session.orders(orders["last"]), {"updates": [], "fills": [], "last": 6, "cleared": 6})
+
     def test_does_not_start_once_closed(self) -> None:
         self.session.close()
         with self.assertRaisesRegex(paper.StrategyError, "shutting down"):
@@ -301,12 +318,70 @@ class PaperSessionTests(unittest.TestCase):
         self.assertEqual(self.session.status()["state"], "failed")
 
 
+class OrderHistoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.output = Path(tmp.name)
+        self.history = OrderHistory()
+        self.history.follow(self.output)
+
+    def write(self, name: str, text: str) -> None:
+        with (self.output / f"run1-{name}.csv").open("a", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def test_reads_only_what_is_new_and_complete(self) -> None:
+        self.history.read()  # Before the bot has created its files.
+        self.write("responses", f"{FILL_HEADER}\n1000000,rejected,too_small,buy,0.0089,2000,")
+        self.write("fills", f"{FILL_HEADER}\n")
+        self.history.read()
+        self.assertEqual(self.history.since(0)["updates"], [])
+
+        self.write("responses", "0,,,1,2\n5000000,accepted,,buy,0.0088,2000,2000,,,1,2\n")
+        self.write("fills", "3000000,fill,,sell,0.0090,500,1500,0.002,-500,1,2\n")
+        self.history.read()
+        rejected, fill, accepted = self.history.since(0)["updates"]
+        self.assertEqual((rejected["type"], rejected["detail"], rejected["position"]), ("rejected", "too_small", None))
+        self.assertEqual(self.history.since(0)["fills"], [fill])
+        self.assertEqual(
+            {key: fill[key] for key in ("time_ms", "price", "quantity", "remaining", "fee", "position")},
+            {"time_ms": 3, "price": "0.0090", "quantity": 500, "remaining": 1500, "fee": 0.002, "position": -500},
+        )
+        self.assertEqual(self.history.since(fill["id"])["updates"], [accepted])
+
+    def test_order_updates_do_not_push_out_fills(self) -> None:
+        self.write("fills", f"{FILL_HEADER}\n1,fill,,buy,1,10,0,0.1,10,1,2\n")
+        self.write("responses", f"{FILL_HEADER}\n" + "2,accepted,,buy,1,10,10,,,1,2\n" * KEEP)
+        self.history.read()
+        orders = self.history.since(0)
+        self.assertEqual((len(orders["updates"]), len(orders["fills"])), (KEEP, 1))
+
+
 class FillsPnlTests(unittest.TestCase):
     def test_marks_every_fill_at_one_price(self) -> None:
         book = {"quantity": "10", "fee_quote": "0"}
         buy = book | {"side": "buy", "price": "1.00", "best_bid_price": "0.99", "best_ask_price": "1.01"}
         sell = book | {"side": "sell", "price": "2.00", "best_bid_price": "1.99", "best_ask_price": "2.01"}
         self.assertAlmostEqual(paper._fills_pnl([buy, sell]), 10.0)
+
+
+class MonteBinariesTests(unittest.TestCase):
+    def test_uses_the_checkouts_own_build(self) -> None:
+        with TemporaryDirectory() as tmp, mock.patch.dict(os.environ, clear=True):
+            debug = Path(tmp) / "target" / "debug"
+            debug.mkdir(parents=True)
+            for name in paper.BINARIES:
+                (debug / name).touch()
+            with (
+                mock.patch.object(binaries, "install_release_binaries") as install,
+                mock.patch.object(binaries.shutil, "which", return_value="cargo"),
+                mock.patch.object(binaries.subprocess, "run", return_value=mock.Mock(returncode=0)) as run,
+                mock.patch("builtins.print"),
+            ):
+                found = binaries.monte_binaries(Path(tmp), paper.BINARIES)
+        install.assert_not_called()
+        self.assertEqual(run.call_args.args[0][:2], ["cargo", "build"])
+        self.assertEqual(found["monte_bot"], debug / "monte_bot")
 
 
 class PaperCommandTests(unittest.TestCase):
@@ -479,6 +554,12 @@ class PaperServerTests(unittest.TestCase):
         self.session.start.assert_called_once_with("{}")
         self.session.start.side_effect = paper.StrategyError("nope")
         self.assertEqual(self.request("POST", "/api/start", "{}", X_Monte_Paper="1"), (400, {"error": "nope"}))
+
+    def test_sends_new_orders(self) -> None:
+        self.session.orders.return_value = {"updates": []}
+        for query, after in (("", 0), ("?after=12", 12), ("?after=x", 0)):
+            self.assertEqual(self.request("GET", f"/api/orders{query}"), (200, {"updates": []}))
+            self.session.orders.assert_called_with(after)
 
     def test_refuses_other_sites(self) -> None:
         self.assertEqual(self.request("GET", "/api/status", Host="evil.example")[0], 403)

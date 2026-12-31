@@ -133,7 +133,8 @@ def source_build_reason(
     """Why this checkout should build from source, or None if it need not."""
     source = _wrapper_env(repo_root) if env is None else env
     names = tuple(names)
-    for name in (*(BINARY_ENV_VARS[name] for name in names), CARGO_MANIFEST_PATH_ENV, CARGO_PROFILE_ENV):
+    overrides = [BINARY_ENV_VARS[name] for name in names if name in BINARY_ENV_VARS]
+    for name in (*overrides, CARGO_MANIFEST_PATH_ENV, CARGO_PROFILE_ENV):
         if source.get(name, "").strip():
             return f"{name} is set"
     target_dir = Path(source.get("CARGO_TARGET_DIR", "").strip() or "target")

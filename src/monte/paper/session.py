@@ -27,6 +27,7 @@ from monte.paper.trading import Rules
 from monte.paper.sources import DataSources, FIELDS
 from monte.paper.markets import MarketDirectory, Streams
 from monte.paper.nats import nats_request
+from monte.paper.orders import OrderHistory
 
 TRADED_INSTRUMENT = "LIGHTER.MONUSDCP"
 LIGHTER_MARKET_INDEX = 91
@@ -252,6 +253,7 @@ class PaperSession:
         self._instrument = TRADED_INSTRUMENT
         self._accounts = {}
         self._totals = self._accounts.setdefault(self._instrument, dict(position=0.0, pnl=0.0, fills=0))
+        self._orders = OrderHistory()
         self._closing = threading.Event()
         for name in ("market_data", "logs", "runs"):
             (data_dir / name).mkdir(parents=True, exist_ok=True)
@@ -580,8 +582,10 @@ class PaperSession:
         # Its own directory: the page checks edits while Apply checks its own.
         with tempfile.TemporaryDirectory(prefix="monte-paper-") as tmp:
             self._write_run_files(Path(tmp), text, 0.0, instrument, rules)
-            result = subprocess.run([*self._bot_command(Path(tmp)), "--dry-run"], capture_output=True, text=True,
-                                    env=self.sources.environment(""))
+            # Assembles the bot and exits before connecting. Unlike `--dry-run`,
+            # this also checks the strategy against the simulator's size rules.
+            command = [*self._simulation_command(Path(tmp)), "--max-messages", "0"]
+            result = subprocess.run(command, capture_output=True, text=True, env=self.sources.environment(""))
         if result.returncode != 0:
             raise StrategyError((result.stderr or result.stdout).strip() or "The bot rejected the strategy.")
         return text, instrument, rules
@@ -628,15 +632,10 @@ class PaperSession:
         while run_dir.exists():
             run_dir = run_dir.with_name(run_dir.name + "a")
         self._write_run_files(run_dir, text, self._totals["position"], instrument, rules)
-        command = [
-            *self._bot_command(run_dir),
-            "--live-sim", "--sim-config", str(run_dir / "sim.json"),
-            "--nats-url", self.nats_url,
-            "--initial-strategy-mode", "normal",
-            "--output-dir", str(run_dir / "output"),
-        ]
+        command = [*self._simulation_command(run_dir), "--initial-strategy-mode", "normal"]
         self._last_status = {}
         self._bot_dir = run_dir
+        self._orders.follow(run_dir / "output")
         env = self.sources.environment("") | {"MONTE_PAPER_SIGNAL_VALUES": "1"}
         self._bot = Process("monte_bot", command, env, run_dir / "bot.log")
         self._bot.start()
@@ -656,6 +655,7 @@ class PaperSession:
             self._refresh_status()
             self._cancel_orders()
             self._bot.stop()
+            self._orders.read()
             status = self._last_status
             fills = _read_fills(self._bot_dir / "output")
             # None, unless the bot crashed or did not answer.
@@ -696,6 +696,13 @@ class PaperSession:
         with self._transition, self._lock:
             self.stop()
             self._totals.update(position=0.0, pnl=0.0, fills=0)
+            self._orders.clear()
+
+    def orders(self, after: int) -> dict[str, Any]:
+        """Order updates and fills newer than `after`; see `OrderHistory.since`."""
+        with self._lock:
+            self._orders.read()
+            return self._orders.since(after)
 
     def _feed_status(self, name: str, venue: str) -> str:
         recorder = self._recorders[venue]
@@ -776,11 +783,14 @@ class PaperSession:
         session = str(status.get("session_id") or "")
         return bool(session) and any((self._bot_dir / "output").glob(f"{session}*"))
 
-    def _bot_command(self, run_dir: Path) -> list[str]:
+    def _simulation_command(self, run_dir: Path) -> list[str]:
         return [
             str(self.binaries["monte_bot"]),
             "--config", str(run_dir / "runtime.json"),
             "--strategy", str(run_dir / "strategy.json"),
+            "--live-sim", "--sim-config", str(run_dir / "sim.json"),
+            "--nats-url", self.nats_url,
+            "--output-dir", str(run_dir / "output"),
         ]
 
     def _write_run_files(self, run_dir: Path, text: str, position: float, instrument: str, rules: Rules) -> None:
