@@ -5,12 +5,24 @@ find the same facts in the same place on every venue. For the rest of the work o
 adding a venue, see [New Trading Venues](new-trading-venue.md). The page is the
 only place for details specific to the venue; see
 [Where venue details go](new-market-data-source.md#where-venue-details-go).
-Link terms a newcomer may not know to the [Trading Primer](../trading-primer.md)
-or the [Glossary](../glossary.md).
+
+Write for an engineer new to trading:
+
+- Open with a short paragraph: what the venue is, how orders reach it, and where
+  its answers come from.
+- Say what happens in plain words first, then the API field, error code or setting
+  in parentheses.
+- Start each **Watch out** bullet with what can go wrong or what to do, not with
+  the mechanism.
+- Keep a table cell to two short sentences. Move anything longer to a bullet list
+  below the table.
+- [Reading a venue page](../venues/order-entry/README.md#reading-a-venue-page)
+  defines the terms every page shares. Link any others to the
+  [Trading Primer](../trading-primer.md) or the [Glossary](../glossary.md), or
+  explain them where they first appear.
 
 Use [Binance Order Entry](../venues/order-entry/binance.md) as the model.
-Start with `# <Venue> Order Entry` and one sentence identifying the products
-and order entry transport.
+Start with `# <Venue> Order Entry` and the opening paragraph described above.
 
 Follow with a two-column **At a Glance** table with these rows, in order.
 Distinguish products where their behavior differs, and mark unsupported
@@ -35,8 +47,9 @@ capabilities.
 
 Immediately below the table, put a `::: warning Watch out` callout with
 account prerequisites and order or balance behavior that could surprise an
-operator. Link to [Running Live Strategies](../operations/live-strategies.md)
-and the [venue comparison](../venues/order-entry/README.md#comparison).
+operator. Link to
+[Reading a venue page](../venues/order-entry/README.md#reading-a-venue-page),
+[Running Live Strategies](../operations/live-strategies.md) and the [venue comparison](../venues/order-entry/README.md#comparison).
 
 Use these level-two headings in order.
 

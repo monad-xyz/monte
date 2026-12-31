@@ -34,6 +34,37 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Uniswap v3 (UNIV3)](univ3.md) | many | Spot (CLMM) | On-chain (`MonteClmmExecutor`) | Atomic `v3ReplaceLimit` | Yes (`v3CancelAll`) | None | [Yes](../market-data/univ3.md) |
 | [Uniswap v4 (UNIV4)](univ4.md) | many | Spot (CLMM) | On-chain (`MonteClmmExecutor`) | Atomic `v4ReplaceLimit` | Yes (`v4CancelAll`) | None | [Yes](../market-data/univ4.md) |
 
+## Reading a venue page
+
+Start with **At a Glance** and **Watch out**. They hold what you need before
+running a strategy; the rest is for looking things up. Every page uses these terms:
+
+| Term | Meaning |
+| --- | --- |
+| **Worker** (`<venue>-oe`) | The thread that sends our orders to this venue and reads its answers |
+| **Private stream** | A websocket the venue sends only our own account's order updates and fills on. Market data comes separately |
+| **[Ack](../../glossary.md#orders)** | The venue's reply that it accepted an order. A **pre-ack cancel** is one sent before that reply arrives |
+| **Client order ID** | An ID we choose and attach to an order. With one, we can cancel the order before the venue tells us its own ID |
+| **Post-only** | The order must rest on the book. If it would **cross** (trade immediately), the venue refuses it |
+| **GTC**, **IOC** | GTC rests until filled or canceled. IOC trades what it can immediately, and the rest expires |
+| **Modify**, **parent**, **child** | A modify replaces a resting order (the parent) with a new one (the child) in one request. See [Modifies](../../concepts/order-management.md#modifies) |
+| **Local check** | A rule Monte checks before sending, such as minimum size. An order that fails is never sent |
+| **Tick**, **lot** | The smallest steps allowed in price and in quantity |
+| **Resting orders at startup** | Orders an earlier run left on the book. Startup cancels them before trading |
+| **Wallet lock** | Stops a second strategy on the same host from using the same key or account |
+| **Sweep** | Canceling everything we have resting in the market, including orders Monte may have lost track of |
+| **Grace** | How long shutdown waits for cancels to finish |
+| **Dead-man switch** | A timer on the venue's side that cancels our orders if we stop refreshing it, for example after a crash |
+| **Recovery** | After a lost connection, asking the venue what happened to each open order, and checking fills and position, before trading again |
+
+In **Failures and Recovery**, **Severity** says what happens to the strategy:
+
+| Severity | Meaning |
+| --- | --- |
+| **Recoverable** | The worker fixes it, and trading resumes by itself |
+| **Backoff** | Sending pauses for a while, then resumes |
+| **Fatal** | The strategy cancels its orders and stops. Someone must look before restarting it |
+
 ## Comparison
 
 ### Reading the comparison
