@@ -513,9 +513,7 @@ class PaperSession:
 
     def save_strategy(self, name: str, text: str, *, create: bool) -> str:
         """Save a named copy without changing the running bot or its last start."""
-        if not name.strip() or len(name) > 80 or not name.isprintable():
-            raise StrategyError("Use a strategy name with 1 to 80 printable characters.")
-        name = name.strip()
+        name = self._strategy_name(name)
         text = self.validate(text)
         with self._lock:
             library = self.strategies()
@@ -524,10 +522,29 @@ class PaperSession:
             if not create and name not in library:
                 raise StrategyError("Strategy not found. Reload the page.")
             library[name] = text
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.data_dir, delete=False) as tmp:
-                json.dump(library, tmp, ensure_ascii=False, indent=2)
-            Path(tmp.name).replace(self.library_path)
+            self._write_library(library)
         return text
+
+    @staticmethod
+    def _strategy_name(name: str) -> str:
+        if not name.strip() or len(name) > 80 or not name.isprintable():
+            raise StrategyError("Use a strategy name with 1 to 80 printable characters.")
+        return name.strip()
+
+    def rename_strategy(self, old: str, name: str) -> None:
+        name = self._strategy_name(name)
+        with self._lock:
+            library = self.strategies()
+            if old not in library:
+                raise StrategyError("Strategy not found. Reload the page.")
+            if any(key != old and key.casefold() == name.casefold() for key in library):
+                raise StrategyError("That name is already in use. Choose another name.")
+            self._write_library({name if key == old else key: value for key, value in library.items()})
+
+    def _write_library(self, library: dict[str, str]) -> None:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.data_dir, delete=False) as tmp:
+            json.dump(library, tmp, ensure_ascii=False, indent=2)
+        Path(tmp.name).replace(self.library_path)
 
     def validate(self, text: str) -> str:
         """Raise `StrategyError` unless the bot accepts the strategy."""

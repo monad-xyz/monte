@@ -104,6 +104,7 @@ class PaperHandler(BaseHTTPRequestHandler):
             "/api/register-market": lambda: session.directory.register(text),
             "/api/refresh-markets": lambda: session.directory.refresh(),
             "/api/validate": lambda: session.validate(text),
+            "/api/rename": lambda: session.rename_strategy(name, text),
             "/api/create": lambda: session.save_strategy(name, text, create=True),
             "/api/save": lambda: session.save_strategy(name, text, create=False),
             "/api/start": lambda: session.start(text),

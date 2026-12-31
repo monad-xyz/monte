@@ -131,6 +131,18 @@ class PaperSessionTests(unittest.TestCase):
         self.assertIs(self.session._bot, bot)
         self.assertTrue(bot.running)
 
+    def test_rename_preserves_order_and_saved_content(self):
+        self.session.save_strategy("First", STARTER, create=True)
+        self.session.save_strategy("Other", STARTER, create=True)
+        for name in ("other", " ", "x" * 81):
+            with self.assertRaises(paper.StrategyError):
+                self.session.rename_strategy("First", name)
+        self.session.rename_strategy("First", "FIRST")
+        self.session.rename_strategy("FIRST", "New name")
+        self.assertEqual(list(self.session.strategies().items()), [("New name", STARTER), ("Other", STARTER)])
+        with self.assertRaises(paper.StrategyError):
+            self.session.rename_strategy("First", "Missing")
+
     def test_recorder_inputs_and_saved_strategy(self) -> None:
         root = self.session.data_dir
         (root / "strategy.json").write_text("old strategy")

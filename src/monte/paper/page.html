@@ -621,11 +621,37 @@ function askName(title, name, text, rules = null) {
       (rules.notional ? " · Minimum order value " + rules.notional + " in quote currency" : "");
   }
   pendingText = text;
+  $("create").textContent = text === null ? "Rename" : "Create";
   $("create-title").textContent = title;
   $("create-error").textContent = "";
   $("name").value = name.slice(0, 80);
   $("create-dialog").showModal();
   $("name").select();
+}
+
+async function renameStrategy(name) {
+  busy = true;
+  drawButtons();
+  try {
+    await api("/api/rename?name=" + encodeURIComponent(editing), name);
+    const rows = [...library];
+    library.clear();
+    for (const [key, text] of rows) library.set(key === editing ? name : key, text);
+    if (drafts.has(editing)) {
+      drafts.set(name, drafts.get(editing));
+      drafts.delete(editing);
+    }
+    selected = editing = name;
+    $("create-dialog").close();
+    drawRows();
+    viewBlocks(true);
+    say("Strategy renamed.");
+  } catch (error) {
+    $("create-error").textContent = error.message;
+  } finally {
+    busy = false;
+    drawButtons();
+  }
 }
 
 async function saveStrategy(name, text, create) {
@@ -705,6 +731,7 @@ $("file").addEventListener("change", async event => {
 });
 $("create-form").addEventListener("submit", event => {
   event.preventDefault();
+  if (pendingText === null) return renameStrategy($("name").value.trim());
   const text = $("order-fields").hidden ? pendingText :
     JSON.stringify(singleMarketStrategy(starter, pendingText, $("order-quantity").valueAsNumber), null, 2);
   saveStrategy($("name").value.trim(), text, true);
@@ -768,6 +795,9 @@ editor.addEventListener("input", event => {
   setupSources(setup.data_dir);
   if (graph) {
     graph.catalog = setup.catalog;
+    graph.renameStrategy = () => editing
+      ? askName("Rename strategy", editing, null)
+      : askName("Save strategy as", "", editor.value);
     graph.markets = setup.markets ?? [];
     graph.trading = new Map();
   }
