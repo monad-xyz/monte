@@ -44,7 +44,8 @@ use tokio_rustls::client::TlsStream;
 /// Longest to spend on one of the venue's addresses, then on all of them.
 const ADDRESS_LIMIT: Duration = Duration::from_secs(3);
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
-/// How long to wait after failing to open a connection in the background.
+/// How long to wait to open another connection in the background after failing
+/// to, or after the venue closes a new one this soon without an order on it.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// `reqwest`'s defaults, which notice a connection that died silently.
 const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -314,6 +315,7 @@ impl OrderSender {
 
         // From here on the venue may have the request.
         progress.write_started = true;
+        connection.used = true;
         let done = write_request(&mut connection.io, &connection.request).await;
         progress.timing.send_done_ts = Some(done.map_err(|e| format!("writing the request: {e}"))?);
 
@@ -445,6 +447,8 @@ pub(crate) struct Connection {
     request: Vec<u8>,
     reply: Vec<u8>,
     idle_since: Instant,
+    /// Whether it has carried an order.
+    used: bool,
 }
 
 impl Connection {
@@ -454,6 +458,7 @@ impl Connection {
             request: Vec::with_capacity(4 * 1024),
             reply: Vec::with_capacity(16 * 1024),
             idle_since: Instant::now(),
+            used: false,
         }
     }
 
@@ -506,16 +511,19 @@ impl Dialer {
 
     /// Connect to the first address that works, through TLS and not just TCP.
     pub(crate) async fn open_any(&self, addresses: Vec<SocketAddr>) -> Result<Connection, String> {
-        let mut failure = "the host has no address".to_owned();
+        let mut failures = Vec::new();
         for address in addresses {
             let connecting = async { self.set_up(TcpStream::connect(address).await?).await };
             match timeout(ADDRESS_LIMIT, connecting).await {
                 Ok(Ok(connection)) => return Ok(connection),
-                Ok(Err(e)) => failure = format!("{address}: {e}"),
-                Err(_) => failure = format!("{address} did not answer in {ADDRESS_LIMIT:?}"),
+                Ok(Err(e)) => failures.push(format!("{address}: {e}")),
+                Err(_) => failures.push(format!("{address} did not answer in {ADDRESS_LIMIT:?}")),
             }
         }
-        Err(failure)
+        if failures.is_empty() {
+            return Err("the host has no address".to_owned());
+        }
+        Err(failures.join("; "))
     }
 
     async fn set_up(&self, socket: TcpStream) -> std::io::Result<Connection> {
@@ -617,14 +625,14 @@ impl Pool {
     }
 
     /// Remove idle connections as they become unusable. Returns how long each
-    /// had been idle.
-    async fn closed(&self) -> Vec<Duration> {
+    /// had been idle, and whether it had carried an order.
+    async fn closed(&self) -> Vec<(Duration, bool)> {
         poll_fn(|cx| {
             let mut closed = Vec::new();
             self.state().idle.retain_mut(|connection| {
                 let open = connection.poll_unusable(cx).is_pending();
                 if !open {
-                    closed.push(connection.idle_since.elapsed());
+                    closed.push((connection.idle_since.elapsed(), connection.used));
                 }
                 open
             });
@@ -691,6 +699,7 @@ async fn maintain(
 ) {
     let mut opening: JoinSet<Result<Connection, String>> = JoinSet::new();
     let mut retry_at: Option<Instant> = None;
+    let mut failing = false;
     loop {
         let (missing, next_expiry) = pool.tidy(target, idle_limit, opening.len());
         let retry_later = retry_at.filter(|at| missing > 0 && *at > Instant::now());
@@ -703,7 +712,12 @@ async fn maintain(
         let wake_at = [next_expiry, retry_later].into_iter().flatten().min();
         tokio::select! {
             closed = pool.closed() => {
-                for idle in closed {
+                for (idle, used) in closed {
+                    // A venue that is overloaded or down may accept connections
+                    // only to close them.
+                    if !used && idle < RETRY_DELAY {
+                        retry_at = Some(Instant::now() + RETRY_DELAY);
+                    }
                     eprintln!("{venue}: the venue closed an order connection idle for {idle:.1?}");
                 }
             }
@@ -711,13 +725,14 @@ async fn maintain(
             Some(opened) = opening.join_next() => {
                 match opened.unwrap_or_else(|e| Err(e.to_string())) {
                     Ok(connection) => {
-                        retry_at = None;
+                        failing = false;
                         pool.add(connection);
                     }
                     Err(error) => {
-                        if retry_at.is_none() {
+                        if !failing {
                             eprintln!("{venue}: cannot open an order connection, retrying: {error}");
                         }
+                        failing = true;
                         retry_at = Some(Instant::now() + RETRY_DELAY);
                     }
                 }
