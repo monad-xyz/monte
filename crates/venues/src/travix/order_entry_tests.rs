@@ -68,6 +68,7 @@ struct FakeState {
     /// Trade reads to answer without the newest trade.
     lagging_reads: usize,
     trade_reads: usize,
+    hang_trade_reads: bool,
 }
 
 enum WsControl {
@@ -252,6 +253,9 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
         if sent {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+    if path == "/api/v1/order/trades" && state.lock().unwrap().hang_trade_reads {
+        std::future::pending::<()>().await;
     }
     let (status, resp_body) = match (method, path) {
         ("POST", "/api/v1/auth/nonce") => (
@@ -2513,17 +2517,47 @@ fn a_trade_missing_for_too_long_starts_recovery() {
     assert_live_fill(&events[0].event, "1001", 0.003, true);
 }
 
+#[test]
+fn fills_on_other_orders_do_not_postpone_recovery() {
+    let (server, mut venue) = connect_with_old_trade();
+    let missing = accept_order(&mut venue, "missing", 0.003);
+    let others: Vec<_> = (0..12)
+        .map(|i| accept_order(&mut venue, &format!("o-{i}"), 0.003))
+        .collect();
+    push_live_order(&server, &missing, 2, "0.003");
+    for (i, order) in others.iter().enumerate() {
+        let trade = live_trade(&format!("20{i:02}"), order, "0.003", 1_798_672_313_948);
+        server.state.lock().unwrap().trades.push(trade);
+        push_live_order(&server, order, 2, "0.003");
+        std::thread::sleep(Duration::from_millis(300));
+        if server.state.lock().unwrap().connects == 2 {
+            return;
+        }
+    }
+    panic!("no recovery while other orders kept filling");
+}
+
+#[test]
+fn a_hung_trade_read_starts_recovery() {
+    let (server, mut venue) = connect_with_old_trade();
+    let order = accept_order(&mut venue, "maker", 0.003);
+    server.state.lock().unwrap().hang_trade_reads = true;
+    push_live_order(&server, &order, 2, "0.003");
+    wait_until(&server, "a reconnect", |st| st.connects == 2);
+}
+
 /// The trade names only an order ID that the held reply would have supplied.
 #[test]
 fn a_fill_read_before_its_submit_is_answered_waits_for_the_answer() {
     let (server, mut venue) = connect_with_old_trade();
     let first = accept_order(&mut venue, "first", 0.003);
+    let other = accept_order(&mut venue, "other", 0.003);
     server.state.lock().unwrap().hold_submits = true;
     venue.submit(submit_req("second", Side::Buy, 50000.0, 0.002, true)).unwrap();
     wait_until(&server, "the submit", |st| st.held_submits == 1);
     {
         let mut st = server.state.lock().unwrap();
-        let second = st.open_orders.keys().find(|id| **id != first).unwrap().clone();
+        let second = st.open_orders.keys().find(|id| **id != first && **id != other).unwrap().clone();
         st.trades.push(live_trade("1001", &second, "0.002", 1_798_672_313_900));
         st.trades.push(live_trade("1002", &first, "0.003", 1_798_672_313_948));
     }
@@ -2531,6 +2565,11 @@ fn a_fill_read_before_its_submit_is_answered_waits_for_the_answer() {
     let events = wait_events(&mut venue, 1);
     assert_eq!(events.len(), 1);
     assert_live_fill(&events[0].event, "1002", 0.003, true);
+
+    // However long the answer takes, cancels still go out.
+    std::thread::sleep(Duration::from_millis(2500));
+    venue.cancel(cancel_req("other", &other)).unwrap();
+    wait_until(&server, "the cancel", |st| st.canceled_ids.contains(&other));
     server.state.lock().unwrap().hold_submits = false;
     let events = wait_events(&mut venue, 2);
     assert!(matches!(events[0].event, OrderEvent::Accepted { .. }), "{events:?}");
@@ -2545,7 +2584,7 @@ fn only_a_submit_unanswered_when_a_trade_was_read_can_explain_it() {
     orders.prepare_submit(&first).unwrap();
     let page = live_trades([live_trade("1001", "foreign", "0.002", 1_798_672_313_948)]);
     assert!(apply_trades(&mut orders, &page, 1).unwrap().is_empty());
-    assert!(orders.awaits_trades());
+    assert!(orders.holds_trades());
 
     // The first submit turns out to be another order. A later submit cannot
     // have caused the trade, so nothing explains it.

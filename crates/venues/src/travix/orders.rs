@@ -537,9 +537,9 @@ impl TravixOrders {
         self.unowned_trades.clear();
     }
 
-    /// Whether a trade is known to exist but not yet published.
-    pub(crate) fn awaits_trades(&self) -> bool {
-        self.has_missing_fills() || !self.unowned_trades.is_empty()
+    /// Whether a trade is waiting for its submit to be answered.
+    pub(crate) fn holds_trades(&self) -> bool {
+        !self.unowned_trades.is_empty()
     }
 
     fn publish_trade(

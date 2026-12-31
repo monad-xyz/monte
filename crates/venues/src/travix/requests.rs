@@ -16,7 +16,8 @@ use tokio::time::Instant;
 /// The default for `max_requests_in_flight`: the most submits, and separately
 /// the most cancels, awaiting a reply at once.
 pub(super) const DEFAULT_MAX_IN_FLIGHT: usize = 16;
-/// How long REST may lag behind a reported fill before the worker recovers.
+/// How long REST may lag behind a reported fill, or take to answer one trade
+/// read, before the worker recovers.
 const TRADE_LAG_LIMIT: Duration = Duration::from_secs(2);
 const FIRST_TRADE_RETRY: Duration = Duration::from_millis(50);
 const MAX_TRADE_RETRY: Duration = Duration::from_millis(400);
@@ -174,7 +175,11 @@ impl TradeReads {
         self.retry_at = None;
         let (rest, token, pair) = (rest.clone(), token.to_owned(), pair.to_owned());
         self.read
-            .spawn(async move { rest.recent_trades(&token, &pair, 100).await });
+            .spawn(async move {
+                tokio::time::timeout(TRADE_LAG_LIMIT, rest.recent_trades(&token, &pair, 100))
+                    .await
+                    .unwrap_or_else(|_| Err("Travix trade read timed out".to_owned()))
+            });
     }
 
     /// The next page, or `None` when no read is running. Cancel-safe.
@@ -186,23 +191,22 @@ impl TradeReads {
         self.retry_at
     }
 
-    /// After a page: `missing` if a trade is still awaited, and `progress` if
-    /// the page held a new one. Returns `false` once REST has lagged too long.
-    pub(super) fn settle(&mut self, missing: bool, progress: bool) -> bool {
+    /// After a page: read again soon if a reported fill is `missing` from it,
+    /// or a trade is `held` until its submit is answered. Returns `false` once
+    /// fills have been missing too long. A held trade is not REST lagging.
+    pub(super) fn settle(&mut self, missing: bool, held: bool) -> bool {
+        let now = Instant::now();
         if !missing {
             self.missing_since = None;
-            return true;
-        }
-        let now = Instant::now();
-        if progress || self.missing_since.is_none() {
-            self.missing_since = Some(now);
-            self.retry_delay = FIRST_TRADE_RETRY;
-        }
-        if self.missing_since.is_some_and(|since| now - since >= TRADE_LAG_LIMIT) {
+        } else if now - *self.missing_since.get_or_insert(now) >= TRADE_LAG_LIMIT {
             return false;
         }
-        self.retry_at = Some(now + self.retry_delay);
-        self.retry_delay = (self.retry_delay * 2).min(MAX_TRADE_RETRY);
+        if missing || held {
+            self.retry_delay = (self.retry_delay * 2).clamp(FIRST_TRADE_RETRY, MAX_TRADE_RETRY);
+            self.retry_at = Some(now + self.retry_delay);
+        } else {
+            self.retry_delay = Duration::ZERO;
+        }
         true
     }
 }

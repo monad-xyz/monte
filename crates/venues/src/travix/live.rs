@@ -647,12 +647,12 @@ impl Session {
         let result = self
             .orders
             .apply_trades(&trades, now_timestamp_ns(), &mut events);
-        let progress = !events.is_empty();
         self.output.emit_all(events);
         if let Err(error) = result {
             return Some(fatal(error));
         }
-        (!self.trades.settle(self.orders.awaits_trades(), progress))
+        let (missing, held) = (self.orders.has_missing_fills(), self.orders.holds_trades());
+        (!self.trades.settle(missing, held))
             .then(|| disconnected("Travix trades behind reported fills".to_owned()))
     }
 
