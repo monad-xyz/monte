@@ -14,7 +14,8 @@
 //! - **The action nonce** (milliseconds) is Hyperliquid's replay guard. The
 //!   exchange keeps each signer's 100 highest and refuses one it has seen or
 //!   one at or below the smallest of them. [`NonceClock`] issues them strictly
-//!   increasing from one counter per signer. A recovery noop deliberately
+//!   increasing from one counter per signing key, which every live session
+//!   of the process on that key shares. A recovery noop deliberately
 //!   competes for a placement's action nonce without advancing that counter.
 //!   The wallet lock keeps two processes off one counter.
 //! - **The ECDSA nonce `k`** is per signature. Two signatures over different
@@ -35,6 +36,8 @@ use crate::evm::hex::{address_hex, parse_address, push_hex_prefixed};
 use crate::evm::signer::EvmLocalSigner;
 use sha3::{Digest, Keccak256};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 const AGENT_TYPE: &str = "Agent(string source,bytes32 connectionId)";
 /// How many recent signatures [`SignatureGuard`] remembers: more than a day
@@ -169,6 +172,11 @@ impl HyperliquidSigner {
         })
     }
 
+    /// Take action nonces from the process-wide counter of this key. Every live session does.
+    pub(crate) fn share_nonce_clock(&mut self) {
+        self.nonces = NonceClock::shared(self.address_hex());
+    }
+
     /// The signer's address, lowercase.
     pub(crate) fn address_hex(&self) -> String {
         address_hex(&self.key.address())
@@ -287,13 +295,30 @@ fn action_hash_into(
 /// counting up from the last nonce, so none repeats.
 #[derive(Debug, Default)]
 pub(crate) struct NonceClock {
-    last: u64,
+    last: Arc<AtomicU64>,
 }
 
+/// One counter per signing key, shared by every session of this process that signs with it.
+static SHARED_CLOCKS: LazyLock<Mutex<HashMap<String, Arc<AtomicU64>>>> =
+    LazyLock::new(Mutex::default);
+
 impl NonceClock {
+    /// The counter of `address`: a venue session per instrument on one key would otherwise
+    /// each issue the same millisecond, and the exchange refuses the second action.
+    fn shared(address: String) -> Self {
+        let mut clocks = SHARED_CLOCKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self {
+            last: Arc::clone(clocks.entry(address).or_default()),
+        }
+    }
+
     pub(crate) fn next(&mut self, now_ms: u64) -> u64 {
-        self.last = now_ms.max(self.last + 1);
-        self.last
+        let after = |last: u64| now_ms.max(last + 1);
+        let last = self
+            .last
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(after(last)))
+            .unwrap_or_else(|last| last);
+        after(last)
     }
 }
 
@@ -687,6 +712,17 @@ mod tests {
         assert_eq!(noop.expires_after, None);
         assert_ne!(order.signature.r, noop.signature.r);
         assert_eq!(wallet.sign(cancel_action(), NONCE).unwrap().nonce, NONCE + 1);
+    }
+
+    #[test]
+    fn sessions_on_one_key_never_take_the_same_nonce() {
+        let (mut yes, mut no) = (signer(true), signer(true));
+        yes.share_nonce_clock();
+        no.share_nonce_clock();
+        let first = yes.sign(leverage_action(), NONCE).unwrap().nonce;
+        let second = no.sign(cancel_action(), NONCE).unwrap().nonce;
+        let third = yes.sign(leverage_action(), NONCE).unwrap().nonce;
+        assert_eq!([first, second, third], [NONCE, NONCE + 1, NONCE + 2]);
     }
 
     #[test]

@@ -159,8 +159,9 @@ pub struct HyperliquidLiveConfig {
 pub fn connect_hyperliquid_live_venue(
     config: HyperliquidLiveConfig,
 ) -> Result<(WorkerVenue, u32), ExecutionError> {
-    let signer = HyperliquidSigner::new(&config.private_key_hex, config.mainnet)
+    let mut signer = HyperliquidSigner::new(&config.private_key_hex, config.mainnet)
         .map_err(ExecutionError::new)?;
+    signer.share_nonce_clock();
     spawn_live_venue_with_sz_decimals(
         config,
         signer,
