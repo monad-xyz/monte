@@ -1,6 +1,7 @@
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import { cx } from "./cx.ts";
+import { ScrollArea } from "./ScrollArea.tsx";
 import { Icon } from "./Icon.tsx";
 import { Button } from "./Button.tsx";
 import { Kbd } from "./Status.tsx";
@@ -58,7 +59,7 @@ export function Popover({ trigger, open, onClose, align = "end", children, label
   return (
     <div className="ds-popover-anchor" ref={ref}>
       {trigger}
-      {open ? <div className={cx("ds-popover", `ds-popover--${align}`)} role="dialog" aria-label={label}>{children}</div> : null}
+      {open ? <div className={cx("ds-popover", `ds-popover--${align}`)} role="dialog" aria-label={label}><ScrollArea className="ds-popover__scroll">{children}</ScrollArea></div> : null}
     </div>
   );
 }

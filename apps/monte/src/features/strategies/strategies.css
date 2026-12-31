@@ -13,6 +13,8 @@
 .strategy-title__note--critical { color: var(--color-critical); }
 .strategy-title__note--warning { color: var(--color-warning); }
 
+/* Its own block, so the line sits on the cell's right edge like the figures. */
+.trend-cell { display: inline-flex; vertical-align: middle; }
 .meter-cell { display: inline-flex; align-items: center; gap: var(--space-3); min-width: 140px; width: 100%; }
 .meter-cell .ds-meter { flex: 1; }
 .meter-cell__text { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }

@@ -294,25 +294,26 @@
   --color-primary-text: var(--gray-0);
   --color-primary-hover: var(--gray-800);
 
-  /* Status colours are also text: these clear 4.5:1 on every light surface. */
-  --color-pos: #147a4a;
-  --color-neg: var(--red-600);
-  --color-critical: var(--red-600);
+  /* Status colours are also text: these clear 4.5:1 on every light surface,
+     a selected row and their own soft tint included. */
+  --color-pos: #0f7343;
+  --color-neg: #b92a2a;
+  --color-critical: #b92a2a;
   --color-critical-fill: var(--red-600);
   --color-critical-fill-hover: #a51f1f;
   --color-on-critical: #fff;
   --color-critical-soft: rgba(207, 56, 56, 0.1);
-  --color-warning: #8f600e;
+  --color-warning: #85590c;
   --color-warning-soft: rgba(194, 132, 27, 0.12);
-  --color-ok: #147a4a;
+  --color-ok: #0f7343;
   --color-ok-soft: rgba(31, 154, 95, 0.1);
   --color-info-soft: rgba(95, 101, 213, 0.1);
 
-  /* A clear blue and a clear red-orange of equal weight (both 5.2:1 on
+  /* A clear blue and a clear red-orange of equal weight (both 6:1 on
      white), so ask tints read as orange rather than brown. */
-  --color-bid: #2563eb;
+  --color-bid: #1d57d8;
   --color-bid-soft: rgba(37, 99, 235, 0.09);
-  --color-ask: #c2410c;
+  --color-ask: #b83b0a;
   --color-ask-soft: rgba(194, 65, 12, 0.09);
 
   --chart-1: var(--brand-600);

@@ -4,15 +4,14 @@
   top: calc(100% + 8px);
   z-index: var(--z-popover);
   min-width: 220px;
-  max-height: min(70vh, 520px);
-  overflow: auto;
-  padding: var(--space-2);
   border-radius: var(--radius-md);
   background: var(--color-surface-raised);
   box-shadow: var(--shadow-popover);
   transform-origin: top right;
   animation: ds-pop-in var(--duration-fast) var(--ease-out);
 }
+/* The panel keeps its surface and shadow; only what it holds scrolls and fades. */
+.ds-popover__scroll { max-height: min(70vh, 520px); padding: var(--space-2); border-radius: inherit; }
 .ds-popover--start { transform-origin: top left; }
 .ds-popover--start { left: 0; }
 .ds-popover--end { right: 0; }

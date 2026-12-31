@@ -78,7 +78,8 @@ function columns(run: SimulationRun, chosen: string[], toast: ToastFn): Column<R
     {
       key: "pick",
       header: <span className="sr-only">Compare</span>,
-      width: 44,
+      // Room for the swatch, so picking a case moves nothing.
+      width: 80,
       render: ({ sim }) => {
         const on = chosen.includes(sim.id);
         return (
@@ -100,6 +101,7 @@ function columns(run: SimulationRun, chosen: string[], toast: ToastFn): Column<R
     {
       key: "case",
       header: "Case",
+      width: 142,
       render: ({ sim }) => (
         <span className="sims__case">
           {/* The way in, as a link: the row itself picks the case for comparing. */}
@@ -112,6 +114,7 @@ function columns(run: SimulationRun, chosen: string[], toast: ToastFn): Column<R
     {
       key: "market",
       header: "Instrument",
+      width: 172,
       render: ({ sim }) => sim.instruments.length === 1
         ? <MarketName instrument={sim.instruments[0]} size="sm" />
         : <span className="muted">{sim.instruments.length} instruments</span>,
@@ -119,6 +122,7 @@ function columns(run: SimulationRun, chosen: string[], toast: ToastFn): Column<R
     {
       key: "trend",
       header: "Over the run",
+      width: 138,
       render: ({ sim, fig }) => <Sparkline values={sim.pnl_trend ?? []} width={112} height={24} baseline={0} tone={f.tone(fig.pnl)} />,
     },
     { key: "pnl", header: inUnit("PnL"), align: "right", title: local ? "PnL at the end of the simulation" : "Net of fees, marked to the fair value at the end", render: ({ fig }) => <span className={f.tone(fig.pnl)}>{amount(fig.pnl, fig)}</span> },

@@ -144,15 +144,16 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   rests, a bar where it was canceled or moved), and our fills as arrows,
   hollow when only part of the order filled. Time ticks fall on round UTC
   times. The history is kept in the browser for 30 minutes from the
-  stream, so time before the page opened is hatched; nothing more is asked
-  of the backend.
+  stream. Prices start when the page opens; the orders and fills of a
+  strategy on one market reach further back, read from its log, and a line
+  marks where the prices begin.
 - **Navigation** down the left: the pages, every strategy by worst alert
   with its dot, and Settings. `⌘B` folds it to icons and dots.
 - **Top bar** with back and forward, search centred, fleet health counts that stay in view on every
   page, connection and control state.
 - **Health**, from the connection pill at the top bar's right: the last hour
-  of the backend connection and of each strategy, one bar a minute coloured
-  by the worst it was (grey when healthy, hatched when nobody was looking),
+  of the backend connection and of each strategy, a row each, one bar a
+  minute coloured by the worst it was (grey when healthy, hatched when nobody was looking),
   and every market data feed the strategies read with its last tick and any
   problem. The console records the hour itself, as the backend keeps no
   such history, and keeps it between launches.

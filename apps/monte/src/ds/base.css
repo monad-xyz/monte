@@ -67,6 +67,9 @@ svg { display: block; }
 /* Reduced motion: nothing moves. Overlays keep the short fade they define
    for this case (tooltips, menus), which shows what
    appeared without any travel. */
+/* Shared: whatever only needs to appear. */
+@keyframes ds-fade-in { from { opacity: 0; } }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
   :not(.ds-tooltip, .ds-popover),

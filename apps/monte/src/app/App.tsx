@@ -113,6 +113,9 @@ function useBackend(route: Route) {
     return () => window.clearInterval(timer);
   }, [live]);
 
+  // As soon as there is something to chart, not at the next tick.
+  useEffect(() => { if (live) loadFleetHistory(() => fleetRef.current); }, [live, route.page]);
+
   useEffect(() => {
     stream.sync();
     connectionActions.retryNow = stream.retryNow;
@@ -145,7 +148,7 @@ function useBackend(route: Route) {
       const id = focusedRef.current;
       if (id && !state.logStatus.has(id)) void loadLog(id);
       if (id && (!state.history.has(id) || state.historyErrors.has(id))) void loadHistory(id);
-      if (fleetRef.current) loadFleetHistory();
+      loadFleetHistory(() => fleetRef.current);
     }, 1000);
     return () => clearInterval(timer);
   }, []);
@@ -157,32 +160,39 @@ const staleHistory = new Set<string>();
 /** A long run's history is close to a megabyte: a few at a time, so live updates keep their turn. */
 const FLEET_LOADS = 3;
 
-/** Reads the history of the strategies reporting now, once each; the stream keeps them current. */
-function loadFleetHistory() {
-  if (!dataLive()) return;
+/**
+ * Reads the history of the strategies reporting now, once each; the stream
+ * keeps them current. Each one read makes room for the next, for as long as
+ * the page that shows them all is `open`.
+ */
+function loadFleetHistory(open: () => boolean) {
+  if (!open() || !dataLive()) return;
   for (const strategy of strategiesIn("online")) {
     if (historyLoading.size >= FLEET_LOADS) return;
     const id = strategy.strategy_id;
-    if (!state.history.has(id) || staleHistory.has(id)) void loadHistory(id);
+    if (!state.history.has(id) || staleHistory.has(id)) void loadHistory(id).then(read => { if (read) loadFleetHistory(open); });
   }
 }
 
-async function loadHistory(id: string) {
-  if (historyLoading.has(id)) return;
+/** True once the history is in; false when it was not read, for the next tick to try again. */
+async function loadHistory(id: string): Promise<boolean> {
+  if (historyLoading.has(id)) return false;
   historyLoading.add(id);
   staleHistory.delete(id);
   const session = state.sessions.get(id);
   let failed = false;
   try {
     const history = await api.fetchHistory(id);
-    if (session !== state.sessions.get(id)) return;
+    if (session !== state.sessions.get(id)) return false;
     if (history.session_id && session && history.session_id !== session) throw new Error("History belongs to another run");
     store.setHistory(id, history);
+    return true;
   } catch {
-    if (session !== state.sessions.get(id)) return;
+    if (session !== state.sessions.get(id)) return false;
     failed = true;
     state.historyErrors.add(id);
     store.invalidate("history");
+    return false;
   } finally {
     if (failed) window.setTimeout(() => historyLoading.delete(id), 10_000);
     else historyLoading.delete(id);
@@ -190,7 +200,7 @@ async function loadHistory(id: string) {
 }
 
 function load(id: string) {
-  loadHistory(id);
+  void loadHistory(id);
   void loadLog(id);
 }
 

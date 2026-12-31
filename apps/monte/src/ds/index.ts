@@ -21,6 +21,7 @@ export {
   type Command, type ConfirmOptions, type ToastFn, type ToastKind,
 } from "./Overlay.tsx";
 export { HoldButton } from "./HoldButton.tsx";
+export { ScrollArea } from "./ScrollArea.tsx";
 export { ScrollRow } from "./ScrollRow.tsx";
 export { Grip } from "./Grip.tsx";
 export { TooltipLayer } from "./Tooltip.tsx";
@@ -32,4 +33,4 @@ export { RadioCards, moveRadioFocus, type RadioCard } from "./RadioCards.tsx";
 export { useHoverGlide } from "./hoverGlide.ts";
 export { animateLayout, animateCards, useAutoHeight, useIndicator, reducedMotion, prefersReducedMotion, holdHeight } from "./motion.ts";
 export { RollingNumber, RollingText } from "./Rolling.tsx";
-export { UptimeBar, type UptimeSegment, type UptimeTone } from "./UptimeBar.tsx";
+export { UptimeAxis, UptimeBar, type UptimeSegment, type UptimeTone } from "./UptimeBar.tsx";

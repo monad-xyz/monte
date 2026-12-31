@@ -1,46 +1,41 @@
 import type { ReactNode } from "react";
-import { cx } from "./cx.ts";
 import "./UptimeBar.css";
 
 export type UptimeTone = "ok" | "warning" | "critical" | "none";
 export interface UptimeSegment { tone: UptimeTone; tip: string }
 
 /**
- * A run of equal bars, oldest on the left, each coloured by how it went.
- * Healthy bars stay grey so a problem is the only colour; unknown ones are
- * hatched. Under them: where the run starts, a summary, and where it ends.
+ * One row: a name, a run of equal bars with the oldest on the left, each
+ * coloured by how it went, and how it is now. Healthy bars stay grey so a
+ * problem is the only colour; unknown ones are hatched. Rows share their
+ * columns, so a list of them reads down as well as across, over one
+ * `UptimeAxis`.
  */
-export function UptimeBar({ title, status, segments, start, summary, end, label, compact }: {
-  title?: ReactNode;
+export function UptimeBar({ title, status, segments, label }: {
+  title: ReactNode;
   status?: ReactNode;
   segments: UptimeSegment[];
-  start: string;
-  summary: string;
-  end: string;
   /** What the bars say, for a screen reader. */
   label: string;
-  compact?: boolean;
 }) {
   return (
-    <div className={cx("ds-uptime", compact && "ds-uptime--compact")}>
-      {title != null || status != null ? (
-        <div className="ds-uptime__head">
-          <span className="ds-uptime__title">{title}</span>
-          {status != null ? <span className="ds-uptime__status">{status}</span> : null}
-        </div>
-      ) : null}
+    <div className="ds-uptime">
+      <span className="ds-uptime__title">{title}</span>
       <div className="ds-uptime__bars" role="img" aria-label={label}>
         {segments.map((segment, i) => (
           <span key={i} className={`ds-uptime__bar ds-uptime__bar--${segment.tone}`} data-tip={segment.tip} />
         ))}
       </div>
-      <div className="ds-uptime__foot" aria-hidden>
-        <span>{start}</span>
-        <span className="ds-uptime__rule" />
-        <span>{summary}</span>
-        <span className="ds-uptime__rule" />
-        <span>{end}</span>
-      </div>
+      <span className="ds-uptime__status">{status}</span>
+    </div>
+  );
+}
+
+/** Where the bars above it start and end. */
+export function UptimeAxis({ start, end }: { start: string; end: string }) {
+  return (
+    <div className="ds-uptime ds-uptime--axis" aria-hidden>
+      <span className="ds-uptime__ends"><span>{start}</span><span>{end}</span></span>
     </div>
   );
 }

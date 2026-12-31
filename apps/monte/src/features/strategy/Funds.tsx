@@ -5,8 +5,8 @@
 
 import { DataTable, EmptyState, Tag } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
-import { gasBalance, gasLevel, gasRunwayMs, walletState, wallets, type WalletState } from "../../lib/health.ts";
-import { dataNow, gasRate } from "../../lib/store.ts";
+import { walletState, wallets, type WalletState } from "../../lib/health.ts";
+import { dataNow } from "../../lib/store.ts";
 import type { Strategy, Wallet } from "../../lib/types.ts";
 import { MarketName } from "../assets/MarketIdentity.tsx";
 import "./funds.css";
@@ -23,23 +23,6 @@ function stateNote(wallet: Wallet, ws: WalletState): string {
 
 function Amount({ ws, children }: { ws: WalletState; children: string }) {
   return ws.available ? <>{children}</> : <span className="funds__na" data-tip={`Last value ${children}`}>unavailable</span>;
-}
-
-/** Gas left and how long it lasts at the current rate, toned by how soon it runs out. */
-export function GasLine({ strategy }: { strategy: Strategy }) {
-  const balance = gasBalance(strategy, dataNow());
-  if (balance == null) return null;
-  const runway = gasRunwayMs(balance, gasRate(strategy.strategy_id));
-  const level = gasLevel(runway);
-  const tone = level === "critical" || level === "warning" ? `${level}-text` : "";
-  return (
-    <span className="funds__gas">
-      <b className={tone}>{f.fixed(balance, 2)} MON</b>
-      <span className="muted">
-        {runway == null ? "not spending now" : runway <= 0 ? "empty" : `≈ ${f.duration(runway)} at the current rate`}
-      </span>
-    </span>
-  );
 }
 
 /** Every wallet in full: for the Orders section. */

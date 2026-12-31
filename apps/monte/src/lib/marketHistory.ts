@@ -7,6 +7,7 @@
 
 import type { Book, Order, Strategy } from "./types.ts";
 import { lowerBound } from "./search.ts";
+import type { OrderPast } from "./orderPast.ts";
 
 export const MARKET_HISTORY_MS = 30 * 60_000;
 
@@ -21,6 +22,15 @@ export const MIN_CHART_MS = 30_000;
 export function chartStart(firstMs: number | undefined, nowMs: number, windowMs: number): number {
   const span = firstMs == null ? 0 : nowMs - firstMs;
   return nowMs - Math.min(windowMs, Math.max(MIN_CHART_MS, span));
+}
+
+/** When the oldest thing a chart of these strategies can show happened; null for every strategy. */
+export function firstKnown(entry: InstrumentHistory | undefined, strategies: string[] | null): number | undefined {
+  if (!entry) return undefined;
+  let first = entry.samples[0]?.t ?? Infinity;
+  for (const span of entry.spans) if (span.start < first && (!strategies || strategies.includes(span.strategy))) first = span.start;
+  for (const fill of entry.fills) if (fill.t < first && (!strategies || strategies.includes(fill.strategy))) first = fill.t;
+  return Number.isFinite(first) ? first : undefined;
 }
 
 /**
@@ -132,9 +142,15 @@ interface Tracking {
 /** An order no longer listed is forgotten after this, so one that reappears is not counted twice meanwhile. */
 const FORGET_MS = 60_000;
 
+const total = (fills: { quantity: number }[]) => fills.reduce((sum, fill) => sum + fill.quantity, 0);
+
 export class MarketHistory {
   readonly byInstrument = new Map<string, InstrumentHistory>();
   private tracking = new Map<string, Tracking>();
+  /** When each strategy's orders were first seen here. */
+  private since = new Map<string, number>();
+  /** Strategies whose log has been read back; once is enough, what follows is recorded live. */
+  private readBack = new Set<string>();
 
   get(instrument: string): InstrumentHistory | undefined {
     return this.byInstrument.get(instrument);
@@ -160,6 +176,62 @@ export class MarketHistory {
       this.byInstrument.set(instrument, entry);
     }
     return entry;
+  }
+
+  needsPast(strategy: string): boolean {
+    return this.since.has(strategy) && !this.readBack.has(strategy);
+  }
+
+  /**
+   * Adds what a strategy's orders did before they were first seen here, as
+   * its log tells it. Everything from then on was recorded as it happened and
+   * stays as it is.
+   */
+  addPast(strategy: string, past: OrderPast) {
+    const since = this.since.get(strategy);
+    if (since == null || this.readBack.has(strategy)) return;
+    this.readBack.add(strategy);
+
+    const recorded = new Map<string, OrderSpan>();
+    for (const entry of this.byInstrument.values()) {
+      for (const span of entry.spans) if (span.strategy === strategy && !recorded.has(span.id)) recorded.set(span.id, span);
+    }
+    // The stretch an order was in when first seen is already here, but it was
+    // taken to start when the order was made: it starts where the log confirms it.
+    const last = new Map(past.spans.filter(span => span.start < since && recorded.has(span.id)).map(span => [span.id, span]));
+    for (const [id, span] of last) {
+      const seen = recorded.get(id)!;
+      seen.start = Math.max(seen.start, span.start);
+    }
+
+    const touched = new Set<InstrumentHistory>();
+    for (const { instrument, ...span } of past.spans) {
+      // One left open has an end the log does not tell.
+      if (span.start >= since || span.end == null || last.get(span.id)?.start === span.start) continue;
+      const entry = this.ensure(instrument);
+      entry.spans.push(span);
+      touched.add(entry);
+    }
+    // What an order had filled when first seen was recorded as one fill. The
+    // log has each of them, so they take its place, unless the log starts too
+    // late to have them all.
+    const earlier = past.fills.filter(fill => fill.t <= since);
+    for (const id of new Set(earlier.map(fill => fill.orderId))) {
+      const fills = earlier.filter(fill => fill.orderId === id);
+      const entry = this.ensure(fills[0].instrument);
+      const merged = entry.fills.filter(fill => fill.strategy === strategy && fill.orderId === id && fill.t <= since);
+      if (total(fills) < total(merged) * (1 - 1e-6)) continue;
+      entry.fills = entry.fills.filter(fill => !merged.includes(fill));
+      for (const { instrument: _, ...fill } of fills) entry.fills.push(fill);
+      touched.add(entry);
+    }
+    for (const entry of touched) this.expire(entry, since - MARKET_HISTORY_MS);
+  }
+
+  /** Drops the orders and fills older than `cutoff`, and keeps the rest in order. */
+  private expire(entry: InstrumentHistory, cutoff: number) {
+    entry.spans = entry.spans.filter(span => span.end == null || span.end >= cutoff);
+    entry.fills = entry.fills.filter(fill => fill.t >= cutoff).sort((a, b) => a.t - b.t);
   }
 
   /**
@@ -203,6 +275,7 @@ export class MarketHistory {
       this.tracking.set(id, tracking);
       // A silent strategy's lists are its last word, not the present: leave its spans open until it speaks again.
       if (!online) continue;
+      if (!this.since.has(id)) this.since.set(id, t);
       const active = new Map<string, Order>();
       // Every market it trades, shown or not, so a book opened later does not take old orders for new ones.
       for (const order of strategy.active_orders ?? []) active.set(orderId(order), order);
@@ -272,10 +345,6 @@ export class MarketHistory {
       }
     }
 
-    for (const entry of this.byInstrument.values()) {
-      entry.spans = entry.spans.filter(span => span.end == null || span.end >= cutoff);
-      while (entry.fills.length && entry.fills[0].t < cutoff) entry.fills.shift();
-      entry.fills.sort((a, b) => a.t - b.t);
-    }
+    for (const entry of this.byInstrument.values()) this.expire(entry, cutoff);
   }
 }

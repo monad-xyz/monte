@@ -33,7 +33,6 @@
 @media (prefers-reduced-motion: reduce) {
   .ds-tooltip:not([data-instant]) { animation-name: ds-fade-in; }
 }
-@keyframes ds-fade-in { from { opacity: 0; } }
 /* The shortcut sits after the words, on the same line. */
 .ds-tooltip__keys { margin-left: var(--space-2); vertical-align: 1px; }
 .ds-tooltip .ds-kbd { height: 18px; min-width: 18px; font-size: var(--text-xs); background: var(--color-surface-active); }

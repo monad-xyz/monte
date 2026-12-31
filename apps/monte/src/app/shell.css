@@ -25,6 +25,7 @@
   opacity: 1;
   -webkit-mask-image: radial-gradient(ellipse 50% 90% at 50% 0, #000, rgb(0 0 0 / 0.5) 40%, transparent 80%);
   mask-image: radial-gradient(ellipse 50% 90% at 50% 0, #000, rgb(0 0 0 / 0.5) 40%, transparent 80%);
+  animation: ds-fade-in var(--duration-slow) var(--ease-out);
 }
 .shell__glow canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .shell--nav-folded { --nav-width: 84px; }

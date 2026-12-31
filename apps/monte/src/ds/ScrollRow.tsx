@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, type HTMLAttributes, type ReactNode } from "react";
 import { cx } from "./cx.ts";
+import { markFade } from "./scrollFade.ts";
 import "./ScrollRow.css";
 
 /**
@@ -21,12 +22,12 @@ export function ScrollRow({ as: Tag = "div", className, children, ...rest }: HTM
   const ref = useRef<HTMLElement | null>(null);
 
   // Content changes with every render, so the fades are measured after each.
-  useLayoutEffect(() => measure(ref.current));
+  useLayoutEffect(() => markFade(ref.current, "x"));
 
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const update = () => measure(el);
+    const update = () => markFade(el, "x");
     const onWheel = (event: WheelEvent) => {
       if (event.ctrlKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
       const max = el.scrollWidth - el.clientWidth;
@@ -52,15 +53,4 @@ export function ScrollRow({ as: Tag = "div", className, children, ...rest }: HTM
       {children}
     </Tag>
   );
-}
-
-/** Marks which sides have more to see: none, start, end or both. */
-function measure(el: HTMLElement | null) {
-  if (!el) return;
-  const max = el.scrollWidth - el.clientWidth;
-  const start = max > 1 && el.scrollLeft > 1;
-  const end = max > 1 && el.scrollLeft < max - 1;
-  const fade = start && end ? "both" : start ? "start" : end ? "end" : null;
-  if (fade) el.dataset.fade = fade;
-  else delete el.dataset.fade;
 }

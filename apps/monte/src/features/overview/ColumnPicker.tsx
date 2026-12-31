@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import { Button, Grip, Icon, IconButton, Modal, Select, useReorder, type SelectOption } from "../../ds/index.ts";
+import { Button, Grip, Icon, IconButton, Modal, ScrollArea, Select, useReorder, type SelectOption } from "../../ds/index.ts";
 import { isDesktop } from "../../lib/desktop.ts";
 import { moved } from "../../lib/layout.ts";
 import { setPref, state, type TableView } from "../../lib/store.ts";
@@ -66,7 +66,7 @@ function ColumnEditor({ onClose }: { onClose: () => void }) {
       <div className="column-editor__lists" ref={editor}>
         <section>
           <h3>Shown <span>{columns.length}</span></h3>
-          <div className="column-editor__list" ref={reorder.container}>
+          <div className="column-editor__box"><ScrollArea className="column-editor__list" outerRef={reorder.container}>
             {columns.map((key, index) => (
               <div key={key} className="ds-slot" data-reorder-item data-metric={key}>
                 <div className="column-editor__row">
@@ -78,11 +78,11 @@ function ColumnEditor({ onClose }: { onClose: () => void }) {
               </div>
             ))}
             {!columns.length && <p>Only the three fixed columns are shown.</p>}
-          </div>
+          </ScrollArea></div>
         </section>
         <section>
           <h3>Available <span>{available.length}</span></h3>
-          <div className="column-editor__list">
+          <div className="column-editor__box"><ScrollArea className="column-editor__list">
             {available.map(key => (
               <div key={key} data-metric={key}>
                 <button type="button" className="column-editor__row" aria-label={`Show ${COLUMNS[key].label}`}
@@ -92,7 +92,7 @@ function ColumnEditor({ onClose }: { onClose: () => void }) {
               </div>
             ))}
             {!available.length && <p>All metrics are shown.</p>}
-          </div>
+          </ScrollArea></div>
         </section>
       </div>
       <p className="column-editor__hint">Drag to reorder, or press Space on a grip and use the arrow keys. Hide a pair to add its metrics separately.</p>
