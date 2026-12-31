@@ -51,6 +51,11 @@ const withControlToken: ProxyOptions["configure"] = server => {
   // asks again on its own (every 15 s while refused), by then with this one.
   server.on("proxyRes", res => { if (!controlToken && res.statusCode === 403) void readPageToken(); });
 };
+// A backend that stops cuts its event stream, but the proxy would leave the
+// console's side of it open: nothing more would arrive, and nothing would say so.
+const withStreamEnd: ProxyOptions["configure"] = server => {
+  server.on("proxyRes", (proxyRes, _req, res) => { proxyRes.on("close", () => { if (!res.writableEnded) res.destroy(); }); });
+};
 // The Host header is passed through unchanged: the backend accepts a request
 // whose Origin matches its Host, so a control sent from this page (Origin
 // 127.0.0.1:8790) is let through, and one from any other site is still refused.
@@ -58,6 +63,7 @@ const proxy: Record<string, ProxyOptions> = Object.fromEntries(API_PATHS.map(pat
   target: backend,
   changeOrigin: false,
   ...(path === "/strategy-control" ? { configure: withControlToken } : {}),
+  ...(path === "/events" ? { configure: withStreamEnd } : {}),
 }]));
 
 export default defineConfig({

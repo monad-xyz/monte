@@ -38,6 +38,17 @@ test("log backfill fills gaps and retains overlapping streamed lines exactly onc
   assert.equal(state.logs.get("example")?.[3].text, "live");
 });
 
+test("a backend that restarted starts the log again", () => {
+  const at = (id: number, s: number) => ({ id, timestamp_ns: s * 1e9 });
+  applyLog({ strategy_id: "restarted", lines: [at(900, 10), at(901, 11)] });
+  // Its first lines are numbered as if they were long past.
+  applyLog({ strategy_id: "restarted", lines: [at(1, 30), at(2, 31)] });
+  assert.deepEqual(state.logs.get("restarted")?.map(line => line.id), [1, 2]);
+  applyLog({ strategy_id: "refetched", lines: [at(900, 10)] });
+  replaceLog("refetched", [at(1, 30), at(2, 31)]);
+  assert.deepEqual(state.logs.get("refetched")?.map(line => line.id), [1, 2]);
+});
+
 test("log recovery counts each missed error once and preserves the newest mode", () => {
   const id = "recovered";
   applyLog({ strategy_id: id, lines: [{ id: 2 }, { id: 6, text: "strategy mode Normal -> Stopped: latest" }] });

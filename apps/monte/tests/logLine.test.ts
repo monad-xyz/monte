@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readLine } from "../src/lib/logLine.ts";
+import { backendRestarted, readLine } from "../src/lib/logLine.ts";
 import { orderEvent } from "../src/lib/orderLog.ts";
 import { groupProblems } from "../src/lib/problems.ts";
 import { countsAsError, modeChangeOf } from "../src/lib/health.ts";
@@ -56,4 +56,13 @@ test("the start of a session is marked, and only that", () => {
   assert.equal(readLine({ id: 1, kind: "new_session", text: "new session abc" }).new_session, true);
   assert.equal(readLine({ id: 1, kind: "error", text: "ERROR no new session: refused" }).new_session, false);
   assert.equal(readLine(PAIRS[0][0]).new_session, false);
+});
+
+test("lines numbered from 1 again come from a backend that restarted", () => {
+  const at = (id: number, s: number) => ({ id, timestamp_ns: s * 1e9 }) as LogLine;
+  assert.equal(backendRestarted(at(900, 10), at(3, 20)), true);
+  assert.equal(backendRestarted(at(900, 10), at(901, 20)), false);
+  assert.equal(backendRestarted(at(900, 10), at(700, 8)), false, "lines already here, sent again");
+  assert.equal(backendRestarted(at(900, 10), at(899, 10.001)), false, "a moment apart");
+  assert.equal(backendRestarted(undefined, at(1, 1)), false);
 });

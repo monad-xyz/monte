@@ -65,3 +65,13 @@ export function readLine(sent: LogLine): LogLine {
   line.new_session = line.kind === "new_session" || ((line.kind ?? "note") === "note" && /^new session\b/.test(line.text));
   return line;
 }
+
+/**
+ * Whether `next` was numbered by another run of the backend than `last`: it
+ * counts its lines from 1 each time it starts, so a later line has a lower
+ * number. By more than a moment, as lines a moment apart can swap places.
+ */
+export function backendRestarted(last: LogLine | undefined, next: LogLine | undefined): boolean {
+  return last?.id != null && next?.id != null && next.id < last.id
+    && Number(next.timestamp_ns) - Number(last.timestamp_ns) > 1e9;
+}
