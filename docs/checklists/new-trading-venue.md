@@ -171,10 +171,20 @@ for an on-chain one.
 - If the venue offers several ways to send orders (websocket or REST, batch or
   single, direct or relayed), benchmark them and document the results and choice
   on its page.
-- Do not allow only one request in flight (sent, with no reply yet). If each
-  request waits for the last one's reply, a cancel can sit behind a slow submit
-  while the market moves and the resting order fills at a stale price. With a
-  100 ms reply time, the fifth request in a burst leaves 400 ms late.
+- Do not allow only one request in flight (sent, with no reply yet). It makes
+  every request wait for the replies to all those ahead of it. With a 100 ms
+  reply time, the worker sends at most 10 requests a second, and the fifth in a
+  burst leaves 400 ms late. That hurts in several ways:
+  - **Late cancels and modifies:** a resting order can fill at a stale price while
+    its cancel waits.
+  - **Late submits:** an Aggressor misses the price it saw, a hedge leaves the
+    position exposed for longer, and a new quote joins the queue behind others.
+  - **Incomplete quotes:** bids, asks and price levels go out one by one, so the
+    strategy quotes one side or too few levels in the meantime.
+  - **Stalls:** one slow or lost reply holds up every other order until it arrives
+    or times out.
+
+  To avoid it:
   - Send requests for different orders concurrently, up to a documented limit
     (Hyperliquid allows 64). Batching helps, but one batch at a time still makes
     the next request wait.
