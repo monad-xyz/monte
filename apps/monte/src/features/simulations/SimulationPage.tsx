@@ -58,11 +58,12 @@ function Figures({ sim }: { sim: SimulationCase & { fills?: SimulationFill[] } }
         <Stat
           label="PnL"
           info={local ? "PnL at the end of the simulation" : "Net of fees, marked to the fair value at the end of the run"}
-          value={caseAmount(fig.pnl, fig.quote, local)}
+          value={local ? caseAmount(fig.pnl, fig.quote, true) : f.signed(fig.pnl, 2)}
+          unit={local || fig.pnl == null ? undefined : fig.quote}
           tone={f.tone(fig.pnl)}
           sub={fig.gas != null ? `${caseAmount(fig.net, fig.quote, local)} after ${local ? baseQuantity(fig.gas) : f.fixed(fig.gas, 2)} gas` : undefined}
         />
-        {!local && <Stat label="Max drawdown" info="The deepest fall from the high water mark" value={fig.maxDrawdown == null ? "—" : `${f.fixed(fig.maxDrawdown, 2)}${fig.quote ? ` ${fig.quote}` : ""}`} sub={fig.pnl != null && fig.maxDrawdown ? `${f.fixed(fig.pnl / fig.maxDrawdown, 2)} PnL per drawdown` : undefined} />}
+        {!local && <Stat label="Max drawdown" info="The deepest fall from the high water mark" value={f.fixed(fig.maxDrawdown, 2)} unit={fig.maxDrawdown == null ? undefined : fig.quote} sub={fig.pnl != null && fig.maxDrawdown ? `${f.fixed(fig.pnl / fig.maxDrawdown, 2)} PnL per drawdown` : undefined} />}
         <Stat label="Fills" value={fig.fills.toLocaleString("en-US")} sub={local ? undefined : `${f.money(fig.volume, fig.quote)} filled`} />
         <Stat label="Passive" info="Share of the volume that rested on the book rather than crossed the spread" value={f.percent(fig.passiveShare, 0)} sub={meanMarkout != null ? `Markout 16s ${f.signed(meanMarkout, 3)} a fill` : undefined} />
         <Stat label="Rejects" info="Share of submits the venue refused" value={f.percent(fig.rejectRate, 1)} tone={fig.rejectRate != null && fig.rejectRate > 0.01 ? "warning" : ""} sub={`${rejects.toLocaleString("en-US")} of ${submits.toLocaleString("en-US")} submits`} />
@@ -190,6 +191,7 @@ function PerformanceTab({ sim }: { sim: SimulationDetail }) {
               label="PnL against its high water mark"
               height={260}
               format={money}
+              formatTag={v => f.signed(v, 2)}
               baseline={0}
               hideTime
               hoverT={hoverT}
