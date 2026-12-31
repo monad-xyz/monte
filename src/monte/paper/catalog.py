@@ -4,11 +4,42 @@ from functools import cache
 import inspect
 from pathlib import Path
 import re
+from zoneinfo import available_timezones
 
 from monte import signals
+from monte._config import FEED_SEEDING_MODES
+from monte.signals import component, rates, trade
 from monte.strategy import Actor, Strategy
+from monte.strategy.strategies import _WEEKDAYS
 
 SIGNALS = Path(__file__).resolve().parents[3] / "crates/signals/src/signals"
+
+
+# Scope choices to the constructor. The same parameter name (e.g. metric)
+# can take different values on different Signals.
+_PRICE_METRICS = ("mean", "bid", "ask")
+_BOOK_UNITS = ("base", "notional", "normalized")
+_SIGNAL_CHOICES = {
+    "Aggregate": {"mode": component.AGGREGATE_MODES},
+    "AggressorTradeImpulse": {"attr": trade.AGGRESSOR_TRADE_ATTRS},
+    "BlockchainAttr": {"attr": ("BlockNumber", "TransactionIndex", "LogIndex", "TransactionHash")},
+    "BollingerBand": {"output": component._BOLLINGER_BAND_OUTPUTS},
+    "BookActivityImpulse": {"metric": sorted(signals.BookActivityImpulse._METRICS), "unit": _BOOK_UNITS},
+    "BookField": {"side": ("bid", "ask"), "field": ("price", "quantity", "near_price", "far_price")},
+    "CandleField": {"field": ("open", "high", "low", "close", "volume")},
+    "EWCovariance": {"output": sorted(signals.EWCovariance.VALID_OUTPUTS)},
+    "MarketDataCounter": {"mode": ("packets", "updates")},
+    "PassiveOFIImpulse": {"unit": _BOOK_UNITS, "component": sorted(signals.PassiveOFIImpulse._VALID_COMPONENTS)},
+    "PriceForNotional": {"metric": _PRICE_METRICS},
+    "PriceForRestingQuantity": {"metric": _PRICE_METRICS},
+    "PriceForSize": {"metric": _PRICE_METRICS},
+    "RollingRank": {"output": ("rank", "q25", "median", "q75", "iqr", "scaled")},
+    "TimeToExpiry": {"unit": sorted(rates._VALID_EXPIRY_UNITS)},
+    "TradeAttrImpulse": {"attr": ("side", "price", "quantity", "signed_quantity")},
+    "TradeImpactImpulse": {"metric": ("signed_power_notional", "impact_bps")},
+    "TradePacketAccumulatorImpulse": {"attr": trade.TRADE_PACKET_ACCUMULATOR_ATTRS},
+    "TreeEnsemble": {"link": sorted(component._VALID_TREE_ENSEMBLE_LINKS)},
+}
 
 
 def _parameters(doc: str, source: str) -> dict:
@@ -55,9 +86,16 @@ def editor_catalog() -> dict:
             if not info:
                 info = {"text": f"{key} ({kind}). {summary}", "source": source}
             params[key] = {**info, "kind": kind}
+            if choices := _SIGNAL_CHOICES.get(name, {}).get(key):
+                params[key]["choices"] = list(choices)
             if default is not inspect.Parameter.empty:
                 params[key]["default"] = default
         catalog[name] = {"summary": summary, "params": params}
+    actor = _parameters(inspect.getdoc(Actor) or "", "monte.strategy.actors.Actor")
+    # Canonical serialized names from monte_config::PriceChangeMode.
+    actor["price_change_mode"]["choices"] = [
+        "cancel_then_submit", "cancel_and_submit", "submit_then_cancel", "modify",
+    ]
     return {
         "docs": {
             "Strategy": "/concepts/strategies/config",
@@ -66,6 +104,8 @@ def editor_catalog() -> dict:
             **{name: _signal_docs(name) for name in catalog},
         },
         "signals": catalog,
-        "actor": _parameters(inspect.getdoc(Actor) or "", "monte.strategy.actors.Actor"),
+        "actor": actor,
+        "feed_settings": {"seeding_mode": FEED_SEEDING_MODES, "archive_source": ("native", "external")},
+        "trading_hours": {"days": _WEEKDAYS, "time_zone": sorted(available_timezones())},
         "strategy": _parameters(inspect.getdoc(Strategy) or "", "monte.strategy.strategies.Strategy"),
     }

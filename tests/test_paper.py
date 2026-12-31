@@ -351,6 +351,21 @@ class PaperServerTests(unittest.TestCase):
         self.assertEqual(depth["metric"]["default"], "mean")
         self.assertEqual(depth["exclude_own_orders"]["source"], "microprice.rs")
 
+    def test_editor_choices_match_parameter_types(self):
+        catalog = editor_catalog()
+        self.assertEqual(catalog["actor"]["price_change_mode"]["choices"], [
+            "cancel_then_submit", "cancel_and_submit", "submit_then_cancel", "modify",
+        ])
+        for name, signal in catalog["signals"].items():
+            for key, param in signal["params"].items():
+                with self.subTest(signal=name, key=key):
+                    fixed = param["kind"] == "str" and key not in ("instrument", "expression", "key")
+                    self.assertEqual(bool(param.get("choices")), fixed)
+                    if fixed and "default" in param:
+                        self.assertIn(param["default"], param["choices"])
+        self.assertEqual(catalog["signals"]["PriceForSize"]["params"]["metric"]["choices"], ["mean", "bid", "ask"])
+        self.assertIn("gross_add", catalog["signals"]["BookActivityImpulse"]["params"]["metric"]["choices"])
+
     def test_block_docs_cover_every_signal_and_actor(self) -> None:
         catalog = editor_catalog()
         docs = catalog["docs"]
