@@ -47,8 +47,6 @@
 .strategies-table .ds-table :is(th, td):not(:first-child) { padding-left: var(--space-2); }
 .strategies-table .ds-table :is(th, td):not(:last-child) { padding-right: var(--space-2); }
 .strategies-table .ds-spark { margin-left: auto; }
-/* The last row's tint follows the card's corners. */
-.strategies-table { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
 .strategies-table :is(.metric-pair, .position-list, .mid-offsets, .mode-cell, .mode-state) { max-width: 100%; }
 .strategies-table .position-list { white-space: normal; }
 .strategies-table :is(.mid-offsets, .mode-cell, .mode-state) { flex-wrap: wrap; row-gap: var(--space-0-5); }

@@ -36,6 +36,10 @@
   white-space: nowrap;
 }
 .ds-table tbody tr:last-child td { border-bottom: 0; }
+/* Icons, tags and boxes sit on the row's centre line, not on its text's baseline. */
+.ds-table td > * { vertical-align: middle; }
+/* Closing a card, the last row's tint follows its corners. */
+.ds-card--flush > .ds-table-scroll:last-child { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
 .ds-table--dense td { --row-height: var(--table-row-dense); }
 .ds-table--interactive tbody tr { cursor: pointer; transition: background var(--duration-fast); }
 /* Inset: an outset ring would be clipped by the scroll box around the table. */
