@@ -40,7 +40,7 @@
 .ds-table td > :is(.ds-tag, .ds-spark, .ds-check, .market-name, .mode-cell, .sims__pick, .sims__open, svg) { vertical-align: middle; }
 .ds-table td > .severity-mark { display: flex; }
 /* Closing a card, the last row's tint follows its corners. */
-.ds-card--flush > .ds-table-scroll:last-child { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
+.ds-card--flush > .ds-table-scroll:last-child, .ds-card--flush > :last-child > .ds-table-scroll:last-child { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
 .ds-table--dense td { --row-height: var(--table-row-dense); }
 .ds-table--interactive tbody tr { cursor: pointer; transition: background var(--duration-fast); }
 /* Inset: an outset ring would be clipped by the scroll box around the table. */
