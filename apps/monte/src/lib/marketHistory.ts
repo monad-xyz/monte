@@ -11,7 +11,7 @@ import { lowerBound } from "./search.ts";
 export const MARKET_HISTORY_MS = 30 * 60_000;
 
 /** The least time a chart spans, so its first seconds are not stretched across it. */
-export const MIN_CHART_MS = 60_000;
+export const MIN_CHART_MS = 30_000;
 
 /**
  * Where a chart of the last `windowMs` begins: as far back as the window asks
