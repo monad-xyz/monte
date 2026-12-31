@@ -172,7 +172,9 @@ function signalReadings(nodes, draft, running, telemetry) {
   const feeds = new Map((telemetry?.feeds ?? []).map(feed => [feed.instrument, feed]));
   const values = telemetry?.values;
   const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-  const sameFeeds = same(draft.feed_settings, running?.feed_settings) && same(draft.feeds, running?.feeds);
+  const feedConfig = strategy => new Map((strategy?.feeds ?? []).map(feed =>
+    [feed.instrument, [feed, strategy.feed_settings?.[feed.instrument]]]));
+  const draftFeeds = feedConfig(draft), liveFeeds = feedConfig(running);
   function read(id) {
     if (readings.has(id)) return readings.get(id);
     const { signal, inputs } = nodes.get(id);
@@ -183,7 +185,8 @@ function signalReadings(nodes, draft, running, telemetry) {
     };
     if (!telemetry?.run) return result("idle", "Not running");
     const dependencies = [...inputs].map(input => [input, read(input)]);
-    if (!sameFeeds || !same(signal, definitions.get(id)) ||
+    if (!same(draftFeeds.get(signal.instrument), liveFeeds.get(signal.instrument)) ||
+        !same(signal, definitions.get(id)) ||
         dependencies.some(([, reading]) => reading.state === "draft")) {
       return result("draft", "Draft", "This signal or one of its inputs differs from the running strategy.");
     }
@@ -202,6 +205,18 @@ function signalReadings(nodes, draft, running, telemetry) {
     }
     const invalid = dependencies.filter(([, reading]) => reading.state === "invalid").map(([input]) => input);
     if (invalid.length) return result("invalid", "Check " + shortId(invalid[0]), "Invalid inputs: " + invalid.join(", "));
+    if (["PriceForSize", "PriceForNotional"].includes(signal.type)) {
+      return result("invalid", "Check book depth", "Check the displayed size on the required sides within the depth limit.");
+    }
+    if (signal.type === "EMA") {
+      return result("invalid", "Check clock", "The average needs a valid input and length on a nonzero clock tick.");
+    }
+    if (signal.type === "TimeLag") {
+      return result("invalid", "Check history", "The input must have a valid sample at least " + signal.lag_seconds + " seconds ago.");
+    }
+    if (signal.type === "RollingRank") {
+      return result("invalid", "Check sample count", "The first output needs " + (signal.min_periods ?? signal.window) + " clocked samples.");
+    }
     return result("invalid", "No valid output", "The engine has no valid value yet. Check the parameters and input data.");
   }
   for (const id of nodes.keys()) read(id);

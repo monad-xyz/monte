@@ -359,3 +359,17 @@ test("draft edits hide live values for downstream signals until applied or undon
   clock.interval_seconds = 0.5;
   assert.equal(snapshot().get(draft.actors[0].valuation).state, "live");
 });
+
+test("only signals that use the edited feed lose their live readings", () => {
+  const strategy = JSON.parse(read("starter_strategy.json"));
+  const draft = structuredClone(strategy);
+  const { nodes } = graph(draft);
+  const values = Object.fromEntries([...nodes.keys()].map(id => [id, 1]));
+  values["PriceForSize:lighter_deep_price"] = null;
+  draft.feed_settings = { "COINBASE.MONUSD": { seeding_mode: "immediate" } };
+  const result = readings(nodes, draft, strategy, { run: "C", values });
+  assert.equal(result.get("Microprice:lighter_price").state, "live");
+  assert.equal(result.get("PriceForSize:lighter_deep_price").text, "Check book depth");
+  assert.equal(result.get("Midpoint:coinbase_price").state, "draft");
+  assert.equal(result.get(draft.actors[0].valuation).state, "draft");
+});
