@@ -440,6 +440,36 @@ class StrategyGraph {
     return select;
   }
 
+  parameterChoices(object, key, info) {
+    if (info?.choices) return info.choices;
+    const hours = this.strategy.trading_hours;
+    if (hours && object === hours.days) return this.catalog.trading_hours?.days;
+    if (object === hours && key === "time_zone") return this.catalog.trading_hours?.time_zone;
+    if (Object.hasOwn(this.catalog.feed_settings ?? {}, key) &&
+        Object.values(this.strategy.feed_settings ?? {}).includes(object)) {
+      return this.catalog.feed_settings[key];
+    }
+  }
+
+  parameterPicker(object, key, title, choices) {
+    const select = element("button", "picker-trigger", object[key] ?? "Default");
+    select.setAttribute("aria-label", title);
+    select.setAttribute("aria-haspopup", "listbox");
+    select.title = select.textContent;
+    select.onclick = () => {
+      const before = object[key];
+      const options = parameterOptions(object, key, choices);
+      openPicker(select, options, ({ label }) => {
+        if (before === label) return;
+        object[key] = label;
+        select.textContent = select.title = label;
+        const block = select.closest(".block").querySelector(".block-head strong").textContent;
+        this.update(this.strategy, { label: block + " · " + title, before, after: label });
+      }, this.viewport);
+    };
+    return select;
+  }
+
   fields(object, owner, skip = [], parentHelp = null) {
     const help = owner ? this.catalog.signals[this.nodes.get(owner).signal.type]?.params
       : object.type === "Quoter" || object.type === "Aggressor" ? this.catalog.actor : this.catalog.strategy;
@@ -463,10 +493,14 @@ class StrategyGraph {
         slots.append(group);
       } else {
         const row = element("div", "slot");
+        const choices = this.parameterChoices(object, key, info);
         row.append(label);
         if (key === "instrument" && (owner || this.strategy.actors.includes(object))) {
           row.classList.add("wide");
           row.append(this.instrumentPicker(object, owner));
+        } else if (choices?.length) {
+          row.classList.add("wide");
+          row.append(this.parameterPicker(object, key, title, choices));
         } else if (this.nodes.has(value)) {
           row.classList.add("wide");
           row.append(this.reference(row, object, key, owner, title));

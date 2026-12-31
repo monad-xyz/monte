@@ -295,3 +295,33 @@ test("renaming a block updates full IDs in nested inputs, actors and the PnL mar
   assert.equal(actor.id, "Quoter:maker");
   assert.ok(graph(strategy).dependsOn(actor.valuation, price.id));
 });
+
+test("fixed choices follow the current level count and book field settings", () => {
+  const options = vm.runInNewContext(read("block_controls.js") + "\nparameterOptions");
+  const actor = JSON.parse(read("starter_strategy.json")).actors[0];
+  const modes = ["cancel_then_submit", "cancel_and_submit", "submit_then_cancel", "modify"];
+  const choices = options(actor, "price_change_mode", modes);
+  assert.deepEqual(choices.map(item => item.label), modes);
+  assert.deepEqual(choices.filter(item => item.selected).map(item => item.label), [actor.price_change_mode]);
+  actor.num_levels = 2;
+  assert.equal(options(actor, "price_change_mode", modes).some(item => item.label === "modify"), false);
+  const field = { type: "BookField", field: "far_price", exclude_own_orders: true };
+  const fields = ["price", "quantity", "near_price", "far_price"];
+  assert.deepEqual(options(field, "field", fields).map(item => item.label), ["price", "quantity"]);
+  assert.equal(field.field, "far_price");
+});
+
+test("only the matching parameter receives its dropdown choices", () => {
+  const hours = { days: ["Mon"], time_zone: "UTC" };
+  const feed = { seeding_mode: "default" };
+  const view = Object.create(StrategyGraph.prototype);
+  view.catalog = { trading_hours: { days: ["Mon", "Tue"], time_zone: ["UTC"] },
+    feed_settings: { seeding_mode: ["default", "immediate"] } };
+  view.strategy = { trading_hours: hours, feed_settings: { "EXAMPLE.TEST": feed } };
+  assert.deepEqual(view.parameterChoices(hours.days, "0"), ["Mon", "Tue"]);
+  assert.deepEqual(view.parameterChoices(hours, "time_zone"), ["UTC"]);
+  assert.deepEqual(view.parameterChoices(feed, "seeding_mode"), ["default", "immediate"]);
+  assert.equal(view.parameterChoices({}, "seeding_mode"), undefined);
+  assert.equal(view.parameterChoices({}, "expression", { kind: "str" }), undefined);
+  assert.deepEqual(view.parameterChoices({}, "side", { choices: ["bid", "ask"] }), ["bid", "ask"]);
+});

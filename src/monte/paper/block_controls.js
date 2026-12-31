@@ -51,6 +51,17 @@ function filterChoices(options, query) {
   return [...exact, ...prefix, ...other];
 }
 
+function parameterOptions(object, key, choices) {
+  const current = object[key];
+  return choices.filter(value => {
+    if (key === "price_change_mode" && object.num_levels > 1 && value === "modify") return false;
+    if (object.type === "BookField" && key === "field" && object.exclude_own_orders) {
+      return value === "price" || value === "quantity";
+    }
+    return true;
+  }).map(label => ({ label, detail: "", selected: label === current }));
+}
+
 // The same picker serves the block finder, Signal inputs and the type catalog.
 function openPicker(trigger, options, choose, viewport, register) {
   const menu = document.getElementById("picker");
@@ -126,7 +137,8 @@ function openPicker(trigger, options, choose, viewport, register) {
       row.id = "choice-" + i;
       row.setAttribute("role", "option");
       row.setAttribute("aria-selected", Boolean(item.selected));
-      row.append(element("strong", "", item.label), element("small", "", item.detail));
+      row.append(element("strong", "", item.label));
+      if (item.detail) row.append(element("small", "", item.detail));
       row.onmouseenter = () => highlight(i);
       row.onclick = () => commit(i);
       return row;
@@ -201,7 +213,8 @@ function newSignal(type, name, schema, strategy, eligible = () => true) {
         : ["length", "half_life", "num_std", "weight"].includes(key) ? first("Constant") : null;
       signal[key] = preferred ?? fallback();
     } else {
-      signal[key] = param.default ?? examples[key];
+      const example = examples[key];
+      signal[key] = param.default ?? (param.choices && !param.choices.includes(example) ? param.choices[0] : example);
       if (signal[key] === undefined) throw Error("Set " + key + " in JSON for this Signal type.");
     }
   }
