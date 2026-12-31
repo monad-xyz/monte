@@ -55,6 +55,9 @@ function filterChoices(options, query) {
 function openPicker(trigger, options, choose, viewport, register) {
   const menu = document.getElementById("picker");
   if (menu.matches(":popover-open")) menu.hidePopover();
+  // A modal makes controls outside it inert. Keep the menu with its trigger.
+  const host = trigger.closest("dialog") ?? document.body;
+  if (menu.parentElement !== host) host.append(menu);
   const search = element("input", "");
   search.type = "search";
   search.placeholder = "Search…";

@@ -84,10 +84,10 @@ textarea { flex: 1; resize: none; white-space: pre; tab-size: 2; }
   <span class="tag">Live prices, simulated orders</span>
   <dl>
     <div><dt>Strategy</dt><dd id="state">…</dd></div>
-    <div><dt title="Profit and loss in USD, including the value of the current position">PnL</dt><dd id="pnl">–</dd></div>
-    <div><dt title="MON held. Negative means short.">Position</dt><dd id="position">–</dd></div>
+    <div><dt title="Profit and loss in quote currency, including the value of the current position">PnL</dt><dd id="pnl">–</dd></div>
+    <div><dt title="Position in the traded instrument. Negative means short.">Position</dt><dd id="position">–</dd></div>
     <div><dt title="Number of simulated trades">Fills</dt><dd id="fills">–</dd></div>
-    <div><dt title="The price the strategy thinks MON is worth">Fair value</dt><dd id="fair-value">–</dd></div>
+    <div><dt title="The estimated price of the traded instrument">Fair value</dt><dd id="fair-value">–</dd></div>
   </dl>
   <div class="controls">
     <button id="reset" title="Stop, and set position, PnL and fills to zero">Reset PnL and position</button>
@@ -147,6 +147,7 @@ textarea { flex: 1; resize: none; white-space: pre; tab-size: 2; }
   <section class="roster" aria-labelledby="list-title">
     <div class="roster-title">
       <h2 id="list-title">Paper strategies</h2>
+      <button id="new-strategy" disabled>New strategy</button>
       <button id="edit" disabled>Edit</button>
       <button id="clone" disabled>Clone</button>
       <button id="import" disabled>Import JSON</button>
@@ -244,6 +245,11 @@ textarea { flex: 1; resize: none; white-space: pre; tab-size: 2; }
     <h2 id="create-title">Clone strategy</h2>
     <label for="name">Strategy name</label>
     <input id="name" required maxlength="80" autocomplete="off" autofocus>
+    <div id="order-fields" hidden>
+      <label for="order-quantity">Order quantity</label>
+      <input type="number" id="order-quantity">
+      <small id="order-hint"></small>
+    </div>
     <p id="create-error" class="bad" role="alert"></p>
     <div class="controls">
       <button type="button" id="cancel">Cancel</button>
@@ -381,7 +387,7 @@ function drawButtons() {
   $("save").textContent = editing ? "Save" : "Save as…";
   $("save").disabled = busy || !libraryAvailable || (editing && !dirty());
   $("start").title = `${$("start").textContent} ${rowLabel(selected)}`;
-  for (const id of ["clone", "import"]) $(id).disabled = busy || !libraryAvailable;
+  for (const id of ["new-strategy", "clone", "import"]) $(id).disabled = busy || !libraryAvailable;
   $("undo").disabled = busy || !edits?.last;
   $("redo").disabled = busy || !edits?.next;
   for (const id of ["edit", "close-editor", "restore", "create", "cancel"]) $(id).disabled = busy;
@@ -401,9 +407,10 @@ function drawStatus() {
   $("state").textContent = state;
   $("state").className = state === "Running" ? "good" : status.state === "failed" ? "bad" : "";
   const pnl = status.pnl ?? 0;
-  $("pnl").textContent = `${pnl < 0 ? "−" : ""}$${Math.abs(pnl).toFixed(2)}`;
+  $("pnl").textContent = pnl.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 8 });
   $("pnl").className = pnl > 0.005 ? "good" : pnl < -0.005 ? "bad" : "";
-  $("position").textContent = `${(status.position ?? 0).toLocaleString()} MON`;
+  const position = (status.position ?? 0).toLocaleString(undefined, { maximumFractionDigits: 12 });
+  $("position").textContent = [position, status.instrument].filter(Boolean).join(" ");
   $("fills").textContent = (status.fills ?? 0).toLocaleString();
   $("fair-value").textContent = status.fair_value ? Number(status.fair_value).toFixed(7) : "–";
   drawButtons();
@@ -479,6 +486,7 @@ async function loadMarkets() {
   nativeSchemas = listing.native;
   graph.registerFeed = registerFeed;
   graph.markets = listing.markets;
+  graph.trading = new Map(Object.entries(listing.trading ?? {}));
   graph.marketErrors = listing.errors;
   graph.marketRequirements = listing.requirements;
   $("refresh-markets").disabled = listing.pending.length > 0;
@@ -599,7 +607,19 @@ function copyName(source) {
   }
 }
 
-function askName(title, name, text) {
+function askName(title, name, text, rules = null) {
+  $("order-fields").hidden = !rules;
+  const quantity = $("order-quantity");
+  quantity.disabled = !rules;
+  if (rules) {
+    quantity.required = true;
+    quantity.min = rules.minimum;
+    quantity.step = rules.step;
+    quantity.value = rules.notional ? "" : rules.minimum;
+    quantity.placeholder = "At least " + rules.minimum;
+    $("order-hint").textContent = "Minimum quantity " + rules.minimum + " · Size step " + rules.step +
+      (rules.notional ? " · Minimum order value " + rules.notional + " in quote currency" : "");
+  }
   pendingText = text;
   $("create-title").textContent = title;
   $("create-error").textContent = "";
@@ -661,6 +681,13 @@ $("save").addEventListener("click", () => {
   if (editing) saveStrategy(editing, editor.value, false);
   else askName("Save strategy as", "", editor.value);
 });
+$("new-strategy").addEventListener("click", () => {
+  const choices = [...graph.trading].map(([label, rules]) => ({ label, rules, detail: "Size step " + rules.step }));
+  if (!choices.length) return say("Waiting for market listings. Try again after the refresh.", true);
+  openPicker($("new-strategy"), choices, ({ label, rules }) => {
+    askName("Quote " + label, label + " Quoter", label, rules);
+  }, $("strategy-workspace"));
+});
 $("clone").addEventListener("click", () => {
   saveStrategy(copyName(rowLabel(selected)), rowText(selected), true);
 });
@@ -678,7 +705,9 @@ $("file").addEventListener("change", async event => {
 });
 $("create-form").addEventListener("submit", event => {
   event.preventDefault();
-  saveStrategy($("name").value.trim(), pendingText, true);
+  const text = $("order-fields").hidden ? pendingText :
+    JSON.stringify(singleMarketStrategy(starter, pendingText, $("order-quantity").valueAsNumber), null, 2);
+  saveStrategy($("name").value.trim(), text, true);
 });
 $("cancel").addEventListener("click", () => $("create-dialog").close());
 $("create-dialog").addEventListener("cancel", event => { if (busy) event.preventDefault(); });
@@ -691,7 +720,7 @@ window.addEventListener("beforeunload", event => {
 
 $("start").addEventListener("click", () => act("/api/start", rowText(selected),
   "Checking live prices…",
-  active() ? "Applied. The position carried over." : "Started. The first quotes can take a few seconds."));
+  active() ? "Applied. Resumed the position for this instrument." : "Started. Waiting for the next full order book can take a minute."));
 $("stop").addEventListener("click", () => act("/api/stop", "", "Canceling orders…", "Stopped. Start resumes from this position."));
 $("reset").addEventListener("click", () => act("/api/reset", "", "Resetting…", "Position, PnL and fills are zero."));
 $("restore").addEventListener("click", () => {
@@ -740,7 +769,7 @@ editor.addEventListener("input", event => {
   if (graph) {
     graph.catalog = setup.catalog;
     graph.markets = setup.markets ?? [];
-    graph.tradedInstrument = setup.traded_instrument ?? JSON.parse(setup.starter).actors[0].instrument;
+    graph.trading = new Map();
   }
   if (!setup.catalog) $("add-signal").disabled = true;
   starter = setup.starter;

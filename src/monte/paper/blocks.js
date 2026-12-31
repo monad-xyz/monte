@@ -127,6 +127,16 @@ function addReferencedFeeds(strategy, markets) {
   return added;
 }
 
+function singleMarketStrategy(starter, instrument, quantity) {
+  const strategy = JSON.parse(starter);
+  const valuation = "Microprice:price";
+  strategy.actors = [{ ...strategy.actors[0], instrument, quantity, valuation }];
+  strategy.signals = [{ id: valuation, type: "Microprice", instrument, exclude_own_orders: true }];
+  strategy.feeds = [{ instrument }];
+  delete strategy.pnl_mark_signal; // Use Monte's default Microprice on the traded book.
+  return strategy;
+}
+
 class StrategyGraph {
   constructor(get, update) {
     this.get = get;
@@ -357,7 +367,7 @@ class StrategyGraph {
     select.setAttribute("aria-label", "Instrument for " + (owner ?? object.id ?? object.type));
     select.setAttribute("aria-haspopup", "listbox");
     select.onclick = () => {
-      const choices = this.feedChoices(before).filter(item => owner || item.label === this.tradedInstrument);
+      const choices = this.feedChoices(before).filter(item => owner || this.trading.has(item.label));
       openPicker(select, choices, ({ label }) => {
         if (before === label) return;
         object.instrument = label;

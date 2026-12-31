@@ -234,3 +234,16 @@ test("add known referenced feeds once and preserve explicit feed settings", () =
   delete strategy.feeds;
   assert.equal(addFeeds(strategy, markets).length, 3);
 });
+
+test("a new strategy quotes only the chosen market and uses its default PnL mark", () => {
+  const create = vm.runInNewContext(read("blocks.js") + "\nsingleMarketStrategy");
+  const instrument = "EXTENDED.BTCUSDCP";
+  const strategy = JSON.parse(JSON.stringify(create(read("starter_strategy.json"), instrument, 0.001)));
+  assert.deepEqual(strategy.feeds, [{ instrument }]);
+  assert.equal(strategy.actors[0].instrument, instrument);
+  assert.equal(strategy.actors[0].quantity, 0.001);
+  assert.deepEqual(strategy.signals, [
+    { id: strategy.actors[0].valuation, type: "Microprice", instrument, exclude_own_orders: true },
+  ]);
+  assert.equal(strategy.pnl_mark_signal, undefined);
+});

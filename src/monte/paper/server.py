@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from monte.paper.catalog import editor_catalog
-from monte.paper.session import STARTER_PATH, STREAMS, TRADED_INSTRUMENT, PaperSession
+from monte.paper.session import STARTER_PATH, STREAMS, PaperSession, trading_rules
 
 PAGE_PATH = Path(__file__).with_name("page.html")
 MAX_BODY_BYTES = 5_000_000
@@ -46,7 +46,6 @@ class PaperHandler(BaseHTTPRequestHandler):
             self._json({
                 "viewer_url": session.viewer_url,
                 "markets": list(STREAMS),
-                "traded_instrument": TRADED_INSTRUMENT,
                 "catalog": editor_catalog(),
                 "strategy": session.strategy_text(),
                 "strategies": session.strategies(),
@@ -58,7 +57,13 @@ class PaperHandler(BaseHTTPRequestHandler):
         elif path == "/api/watchlists":
             self._json(session.watchlists)
         elif path == "/api/markets":
-            self._json(session.directory.snapshot())
+            listing = session.directory.snapshot()
+            rules = trading_rules(session.directory.streams(available_only=True))
+            listing["trading"] = {
+                name: dict(step=rule.step, minimum=rule.minimum, notional=rule.notional)
+                for name, rule in rules.items()
+            }
+            self._json(listing)
         elif path == "/api/status":
             self._json(session.status())
         else:
