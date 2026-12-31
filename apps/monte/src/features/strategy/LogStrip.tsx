@@ -34,8 +34,8 @@ export function LogStrip({ log, matching, chosen, onChoose }: {
   const bins = useMemo(() => countInBins(logBins(log, BINS), matching), [log, matching]);
   const track = useRef<HTMLDivElement>(null);
   // Where a drag, or a selection with the keyboard, began and where it is now.
-  const anchor = useRef<TimeWindow | null>(null);
-  const head = useRef<TimeWindow | null>(null);
+  const anchor = useRef<TimeWindow>(null);
+  const head = useRef<TimeWindow>(null);
   if (bins.length < 2) return null;
 
   const start = bins[0].from;
