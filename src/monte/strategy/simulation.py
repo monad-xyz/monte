@@ -15,6 +15,7 @@ from monte._cargo import (
     prebuilt_binary_override,
 )
 from monte.market_data.venue_names import canonicalize_payload
+from monte.simulation_research import SimulationResearch
 from .latency_model import LatencyModel
 from .queue_model import LevelQueueModel
 from .strategies import Strategy
@@ -299,6 +300,11 @@ class StrategySimulationBatch:
     #: order entry: ``{"KURU2.MONUSDC": {"priority_fee_gwei": 2}}``. Unlisted
     #: instruments pay none. See the config schema's Gas section.
     gas: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    #: What each listed venue charges for orders beyond the quota trading earns:
+    #: ``{"LIGHTER": {"earned_per_quote": 0.5, "price_quote": 0.0005,
+    #: "free_every_s": 15}}``. Reported as ``order_quota_quote``, outside
+    #: ``pnl``. See the config schema's Order quota section.
+    order_quota: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     #: Where the run starts, per instrument; unlisted instruments start flat.
     #: Simulation-only: a live run starts from the account.
     starting_positions: Mapping[str, int | float] = field(default_factory=dict)
@@ -376,6 +382,10 @@ class StrategySimulationBatch:
             }
         if self.gas:
             payload["gas"] = {instrument: dict(gas) for instrument, gas in self.gas.items()}
+        if self.order_quota:
+            payload["order_quota"] = {
+                venue: dict(quota) for venue, quota in self.order_quota.items()
+            }
         if self.starting_positions:
             payload["starting_positions"] = dict(self.starting_positions)
         return canonicalize_payload(payload)
@@ -397,6 +407,7 @@ class StrategySimulationBatch:
         *,
         cargo: str = "cargo",
         env: Mapping[str, str] | None = None,
+        research: SimulationResearch | None = None,
     ) -> SimulationBatchResult:
         if not self.cases:
             raise ValueError("simulation batch requires at least one case")
@@ -405,6 +416,9 @@ class StrategySimulationBatch:
             cases=[_with_absolute_output(case) for case in self.cases],
             config_json=self.config_json and self.config_json.absolute(),
         )
+        config_json = batch.to_json()
+        if research is not None:
+            research.validate(json.loads(config_json), *(case.output.directory for case in batch.cases))
         for case in batch.cases:
             case.output.prepare()
             case.strategy_json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -414,7 +428,7 @@ class StrategySimulationBatch:
             )
         config_path = batch.config_json_path
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(batch.to_json(), encoding="utf-8")
+        config_path.write_text(config_json, encoding="utf-8")
 
         merged_env = dict(env or {})
         if (
@@ -435,8 +449,11 @@ class StrategySimulationBatch:
             )
         emit_simulation_warnings(completed.stderr)
 
+        summary = json.loads(completed.stdout)
+        if research is not None:
+            research.publish(json.loads(config_json), summary)
         return SimulationBatchResult(
-            summary=json.loads(completed.stdout),
+            summary=summary,
             outputs={case.name: case.output for case in batch.cases},
             stdout=completed.stdout,
             stderr=completed.stderr,
@@ -477,6 +494,11 @@ class StrategySimulation:
     #: order entry: ``{"KURU2.MONUSDC": {"priority_fee_gwei": 2}}``. Unlisted
     #: instruments pay none. See the config schema's Gas section.
     gas: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    #: What each listed venue charges for orders beyond the quota trading earns:
+    #: ``{"LIGHTER": {"earned_per_quote": 0.5, "price_quote": 0.0005,
+    #: "free_every_s": 15}}``. Reported as ``order_quota_quote``, outside
+    #: ``pnl``. See the config schema's Order quota section.
+    order_quota: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     #: Where the run starts, per instrument; unlisted instruments start flat.
     #: Simulation-only: a live run starts from the account.
     starting_positions: Mapping[str, int | float] = field(default_factory=dict)
@@ -555,6 +577,10 @@ class StrategySimulation:
             }
         if self.gas:
             payload["gas"] = {instrument: dict(gas) for instrument, gas in self.gas.items()}
+        if self.order_quota:
+            payload["order_quota"] = {
+                venue: dict(quota) for venue, quota in self.order_quota.items()
+            }
         if self.starting_positions:
             payload["starting_positions"] = dict(self.starting_positions)
         return canonicalize_payload(payload)
@@ -581,8 +607,12 @@ class StrategySimulation:
         *,
         cargo: str = "cargo",
         env: Mapping[str, str] | None = None,
+        research: SimulationResearch | None = None,
     ) -> SimulationResult:
         simulation = _with_absolute_output(self)
+        config_json = simulation.to_json()
+        if research is not None:
+            research.validate(json.loads(config_json), simulation.output.directory)
         simulation.output.prepare()
         config_path = simulation.output.directory / "simulation.json"
         simulation.strategy_json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -590,7 +620,7 @@ class StrategySimulation:
             simulation.strategy.to_json(),
             encoding="utf-8",
         )
-        config_path.write_text(simulation.to_json(), encoding="utf-8")
+        config_path.write_text(config_json, encoding="utf-8")
 
         merged_env = dict(env or {})
         if (
@@ -611,8 +641,11 @@ class StrategySimulation:
             )
         emit_simulation_warnings(completed.stderr)
 
+        summary = json.loads(completed.stdout)
+        if research is not None:
+            research.publish(json.loads(config_json), summary)
         return SimulationResult(
-            summary=json.loads(completed.stdout),
+            summary=summary,
             output=simulation.output,
             stdout=completed.stdout,
             stderr=completed.stderr,

@@ -347,7 +347,11 @@ If a send goes wrong:
   completing. Transactions signed after the failed one can still land during
   shutdown.
 
-`send_done_ts` is when the receipt arrived. For what each venue records, see
+`send_done_ts`, when the request was written, stays empty, because the call returns
+only with the receipt. `answer_observed_ts` is when the receipt arrived. On Crystal,
+UNIV3 and UNIV4 the strategy gets the result later, once the worker has also read the
+transaction's block and logs from the chain.
+For what each venue records, see
 [Latency Timestamps](../core-workflow/post-trade-analysis.md#latency-timestamps).
 
 ### Nonces
@@ -645,6 +649,8 @@ More detail:
 
 - A failed round of cancels does not end shutdown; the first error is reported at the
   end. Step 3 ends at once if the venue reports itself unhealthy.
+- A KURU2 fill that does not fit its order stops the run, but the cancels still go
+  out. The shutdown summary names the fill under `rejected_fills`.
 - A new process does not learn about orders from an earlier run, so every live
   venue cancels them at startup
   ([Orders Resting At Startup](../operations/live-strategies.md#orders-resting-at-startup)).
