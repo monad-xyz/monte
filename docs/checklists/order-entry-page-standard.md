@@ -41,6 +41,9 @@ Use these level-two headings in order.
 1. **Orders** covers **Endpoints & wire mapping** and **Order mechanics**.
    Map submit, cancel and modify to venue requests. Explain rounding, limits,
    acknowledgements, rejects and the fate of the parent order.
+   Give the **In-flight limit**: how many requests can await replies at once, and
+   what makes a request wait. If it is one, say why, and warn about it under
+   **Watch out**.
    Document any differences between simulated and live order behavior here.
    Keep clock support and fill model assumptions on the market data page.
 2. **Fills and Fees** explains fill identification, deduplication, fee assets,

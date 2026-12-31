@@ -171,6 +171,23 @@ for an on-chain one.
 - If the venue offers several ways to send orders (websocket or REST, batch or
   single, direct or relayed), benchmark them and document the results and choice
   on its page.
+- Do not allow only one request in flight (sent, with no reply yet). If each
+  request waits for the last one's reply, a cancel can sit behind a slow submit
+  while the market moves and the resting order fills at a stale price. With a
+  100 ms reply time, the fifth request in a burst leaves 400 ms late.
+  - Send requests for different orders concurrently, up to a documented limit
+    (Hyperliquid allows 64). Batching helps, but one batch at a time still makes
+    the next request wait.
+  - Nonces (per-key sequence numbers) are not a reason to wait for replies.
+    Assign them locally and send in order, as Lighter does, or use several keys,
+    as KURU2 Relay does.
+  - Keep only the ordering that correctness needs, and only between the requests
+    that need it, such as a cancel that must follow its own order's placement.
+  - Test it: hold one submit's reply in the fake venue, and check that another
+    order's submit and cancel still go out. Then return replies out of order.
+  - If the venue itself forces one at a time, send waiting cancels before waiting
+    submits, and put the evidence and the measured delay on the venue's page and
+    in the PR description. Simpler code is not a sufficient reason.
 - Keep the hot path allocation-lean, and profile it before opening a PR:
   - **Prepare, encode, and sign:** measure wall-clock (`us/op`) and callgrind
     (`Ir`) for submit, cancel, and modify. Do not recompute EIP-712 domain
