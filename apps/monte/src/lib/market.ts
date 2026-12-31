@@ -1,7 +1,10 @@
 // What an instrument name says: venue, base and quote assets, spot or perp.
 // "HYPERLIQUID.MONUSDCP" → venue HYPERLIQUID, MON / USDC, perpetual.
+// "UNIV3.8453.ETHUSDC_500" → venue UNIV3, ETH / USDC: a pool, on chain 8453, with a 500 fee.
 
-const QUOTES = ["USDC", "USDT", "USDE", "USD", "EUR", "BTC", "ETH", "MON"];
+const QUOTES = ["AUSD", "USDC", "USDT", "USDE", "USD", "EUR", "BTC", "ETH", "MON"];
+/** The venues that can quote in AUSD. On any other, NVDAUSD is NVDA in USD. */
+const AUSD_VENUES = ["CRYSTAL", "KURU", "KURU1", "KURU2", "PERPL"];
 
 export interface Market {
   instrument: string;
@@ -14,8 +17,9 @@ export interface Market {
   pair: string;
 }
 
-function splitPair(text: string): { base: string; quote: string } | null {
+function splitPair(text: string, venue: string): { base: string; quote: string } | null {
   for (const quote of QUOTES) {
+    if (quote === "AUSD" && !AUSD_VENUES.includes(venue)) continue;
     if (text.length > quote.length && text.endsWith(quote)) return { base: text.slice(0, -quote.length), quote };
   }
   return null;
@@ -27,10 +31,11 @@ export function parseMarket(instrument: string): Market {
   const venue = dot < 0 ? "" : text.slice(0, dot);
   const symbol = dot < 0 ? text : text.slice(dot + 1);
   let perp = false;
-  let pair = splitPair(symbol);
+  const pool = /^\d+\.(\w+)_\d+$/.exec(symbol);
+  let pair = splitPair(pool ? pool[1] : symbol, venue);
   // Perpetuals carry a trailing P after the quote: BTCUSDTP.
   if (!pair && symbol.endsWith("P")) {
-    pair = splitPair(symbol.slice(0, -1));
+    pair = splitPair(symbol.slice(0, -1), venue);
     perp = pair != null;
   }
   const base = pair?.base ?? symbol;
@@ -40,7 +45,7 @@ export function parseMarket(instrument: string): Market {
 
 /** Readable venue name: "HYPERLIQUID" → "Hyperliquid", "KURU2" → "Kuru". */
 export function venueName(venue: string): string {
-  const known: Record<string, string> = { OKX: "OKX", KURU2: "Kuru", KURU: "Kuru", HYPERLIQUID: "Hyperliquid", COINBASE: "Coinbase", BINANCE: "Binance" };
+  const known: Record<string, string> = { OKX: "OKX", KURU2: "Kuru", KURU: "Kuru", HYPERLIQUID: "Hyperliquid", COINBASE: "Coinbase", BINANCE: "Binance", UNIV3: "Uniswap v3", UNIV4: "Uniswap v4" };
   if (known[venue]) return known[venue];
   const plain = venue.replace(/\d+$/, "").toLowerCase();
   return plain.charAt(0).toUpperCase() + plain.slice(1);
