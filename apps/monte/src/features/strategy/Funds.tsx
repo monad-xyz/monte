@@ -1,17 +1,16 @@
-// A strategy's funds: each wallet's deposit value and balances, the MON it
+// A strategy's funds: each wallet's deposit value and balances, what it
 // holds for gas and how long that lasts. Balances are read by the strategy
 // every 30 s; one that failed or is older than 90 s shows as unavailable
 // rather than as a number that may no longer be true.
 
 import { DataTable, EmptyState, Tag } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
+import { addressLink, chainOf } from "../../lib/chains.ts";
 import { walletState, wallets, type WalletState } from "../../lib/health.ts";
 import { dataNow } from "../../lib/store.ts";
 import type { Strategy, Wallet } from "../../lib/types.ts";
 import { MarketName } from "../assets/MarketIdentity.tsx";
 import "./funds.css";
-
-const EXPLORER = "https://monadscan.com/address/";
 
 function stateNote(wallet: Wallet, ws: WalletState): string {
   const at = Number(wallet.updated_unix_ms);
@@ -35,15 +34,19 @@ export function FundsCard({ strategy }: { strategy: Strategy }) {
       {list.map(wallet => {
         const ws = walletState(wallet, t);
         const deposit = wallet.deposit_value;
+        const explorer = addressLink(wallet.instrument, wallet.address);
+        const gas = chainOf(wallet.instrument)?.gas ?? "Native";
         return (
           <section key={`${wallet.address}|${wallet.instrument ?? ""}`} className="funds__wallet">
             <dl className="funds__facts">
               <div>
                 <dt>Wallet</dt>
                 <dd>
-                  <a className="mono" href={`${EXPLORER}${wallet.address}`} target="_blank" rel="noopener noreferrer" data-tip={wallet.address}>
-                    {f.shortHash(wallet.address)}
-                  </a>
+                  {explorer ? (
+                    <a className="mono" href={explorer} target="_blank" rel="noopener noreferrer" data-tip={wallet.address}>
+                      {f.shortHash(wallet.address)}
+                    </a>
+                  ) : <span className="mono" data-tip={wallet.address}>{f.shortHash(wallet.address)}</span>}
                   {wallet.instrument ? <MarketName instrument={wallet.instrument} size="sm" /> : null}
                 </dd>
               </div>
@@ -55,8 +58,8 @@ export function FundsCard({ strategy }: { strategy: Strategy }) {
               ) : null}
               {wallet.native_balance != null ? (
                 <div>
-                  <dt>MON for gas</dt>
-                  <dd><Amount ws={ws}>{`${f.fixed(wallet.native_balance, 2)} MON`}</Amount></dd>
+                  <dt>{gas} for gas</dt>
+                  <dd><Amount ws={ws}>{`${f.fixed(wallet.native_balance, 2)} ${gas}`}</Amount></dd>
                 </div>
               ) : null}
               <div>

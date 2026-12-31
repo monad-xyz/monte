@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { loadLog } from "../../lib/log.ts";
 import { Button, useArrivals, Card, CardHeader, EmptyState, Icon, IconButton, SearchField, Segmented, Skeleton, Switch, cx, useToast } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
+import { txLink } from "../../lib/chains.ts";
 import { countsAsError } from "../../lib/health.ts";
 import { inWindow, lineMs, type TimeWindow } from "../../lib/logActivity.ts";
 import { groupProblems } from "../../lib/problems.ts";
@@ -12,9 +13,6 @@ import { LogBones, LogStripBone } from "./StrategySkeleton.tsx";
 
 /** The most lines on screen at once: the latest of those that match. */
 const SHOWN = 600;
-
-/** Block explorer for transaction hashes. */
-const TX_EXPLORER = "https://monadvision.com/tx/";
 
 const FILTERS: { value: LogFilter; label: string; title?: string }[] = [
   { value: "all", label: "All" },
@@ -69,7 +67,7 @@ const LogRow = memo(function LogRow({ line, fresh, pointed, onCopy }: { line: Lo
   const kind = line.kind ?? "";
   const tint = level !== "info" || !line.side ? null
     : kind === "fill" ? "fill" : /^(submit|cancel|modify|ack|cancel_ack|modify_ack)$/.test(kind) ? (line.side === "buy" ? "bid" : "ask") : null;
-  const hash = line.transaction_hash && /^0x[0-9a-fA-F]{64}$/.test(line.transaction_hash) ? line.transaction_hash : null;
+  const explorer = txLink(line.instrument, line.transaction_hash);
   return (
     <div
       className={cx("log__line", `log__line--${level}`, tint && `log__line--${tint}`, pointed && level === "error" && "log__line--burst", fresh && "is-new")}
@@ -83,9 +81,9 @@ const LogRow = memo(function LogRow({ line, fresh, pointed, onCopy }: { line: Lo
       </span>
       {line.transaction_hash ? (
         <span className="log__tx">
-          {hash ? (
-            <a className="log__hash" href={`${TX_EXPLORER}${hash}`} target="_blank" rel="noopener noreferrer" data-tip="Open in the explorer">
-              {f.shortHash(hash)}
+          {explorer ? (
+            <a className="log__hash" href={explorer} target="_blank" rel="noopener noreferrer" data-tip="Open in the explorer">
+              {f.shortHash(line.transaction_hash)}
             </a>
           ) : <span className="log__hash">{f.shortHash(line.transaction_hash)}</span>}
           <button type="button" className="log__hash log__hash--copy" aria-label="Copy transaction hash" data-tip="Copy transaction hash" onClick={() => onCopy(line.transaction_hash!)}>

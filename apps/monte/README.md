@@ -893,6 +893,7 @@ act on that control, not on the page.
 | `src/lib/health.ts` | Alert rules and telemetry ages (pure, tested) |
 | `src/lib/format.ts` | Number, time and label formatting (pure, tested) |
 | `src/features/` | One folder per screen area: overview, strategy, books, markets, assets |
+| `src/lib/chains.ts` | The chain of a market: its explorer and its gas (pure, tested) |
 | `src/lib/market.ts` | Instrument names split into venue, base, quote and kind (pure, tested) |
 | `src/lib/marketHistory.ts` | Touch, fair values, order lifetimes and fills per market, 30 minutes (pure, tested) |
 | `src/lib/timeTicks.ts` | Time axis ticks on round UTC clock times (pure, tested) |
