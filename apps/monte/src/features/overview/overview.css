@@ -5,12 +5,12 @@
    nothing is left behind: not the card, not its gap. */
 .alerts { margin-top: calc(-1 * var(--space-4)); }
 .alerts__in { padding-top: var(--space-4); }
-/* One grid for every alert: names, titles and details line up down the list. More than five scroll. */
+/* One grid for every alert: names, titles and details line up down the list. Unfolded, more than ten scroll. */
 .alert-list {
   display: grid;
   grid-template-columns: auto auto auto minmax(0, 1fr) auto auto;
   list-style: none; margin: 0; padding: var(--space-2);
-  max-height: calc(5 * 40px + 2 * var(--space-2)); overflow: auto; overscroll-behavior: contain;
+  max-height: calc(10 * 40px + 2 * var(--space-2)); overflow: auto; overscroll-behavior: contain;
 }
 .alert-item { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; border-radius: var(--radius-sm); --arrive-tint: var(--color-warning-soft); }
 @media (hover: hover) { .alert-item:hover { background: var(--color-surface-hover); } }
@@ -38,6 +38,15 @@
 .alert-item__ack { margin-right: var(--space-2); color: var(--color-text-subtle); }
 .alert-item--acked :is(.alert-row, .alert-row__icon, .alert-row__detail) { color: var(--color-text-subtle); }
 .alert-item--acked .alert-row__source { font-weight: var(--weight-regular); }
+/* The rest, folded: one more row of the same card, its icon in line with theirs. */
+.alert-more { display: flex; align-items: center; gap: var(--space-4); width: calc(100% - 2 * var(--space-2)); min-height: 36px; margin: 0 var(--space-2) var(--space-2); padding: 0 var(--space-4); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-text-muted); font-size: var(--text-md); text-align: left; }
+@media (hover: hover) { .alert-more:hover { background: var(--color-surface-hover); color: var(--color-text); } }
+.alert-more:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset-inset); }
+.alert-more > .ds-icon { flex: none; transition: transform var(--duration-move) var(--ease-out); }
+.alert-more[aria-expanded="true"] > .ds-icon { transform: rotate(180deg); }
+.alert-more__critical { margin-left: calc(-1 * var(--space-2)); color: var(--color-critical); }
+
+.order-held { color: var(--color-text-subtle); }
 .acked-toggle { padding: 0; border: 0; background: none; color: var(--color-text-subtle); font: inherit; font-size: var(--text-sm); border-radius: var(--radius-2xs); }
 @media (hover: hover) { .acked-toggle:hover { color: var(--color-text); } }
 .acked-toggle:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
@@ -118,14 +127,22 @@ tr:hover .ladder-button, .ladder-button:focus-visible { opacity: 1; }
 @media (hover: hover) { .strategy-filter__choice:hover { background: var(--color-surface-hover); color: var(--color-text); } }
 .strategy-filter__choice[aria-checked="true"] { background: var(--color-accent-soft); color: var(--color-text); }
 .instrument-filter { width: min(320px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: var(--space-2); }
-.instrument-filter__bulk { display: flex; justify-content: flex-end; gap: var(--space-2); }
+.instrument-filter__head { display: flex; align-items: center; gap: var(--space-1); padding-left: var(--space-2); }
+.strategy-filter__section > :first-child:not(.instrument-filter__head) { padding: var(--space-1) var(--space-2) 0; }
+.instrument-filter__head > :first-child { flex: 1; }
 .instrument-filter .ds-button { --button-height: 24px; --button-pad: 0 var(--space-2); }
 .instrument-filter__list { max-height: 320px; overflow: auto; }
-.instrument-filter__option { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-0-5) 0; }
+.instrument-filter__option { position: relative; display: flex; align-items: center; min-height: 32px; padding: 0 var(--space-2); border-radius: var(--radius-sm); }
+@media (hover: hover) { .instrument-filter__option:hover { background: var(--color-surface-hover); } }
 .instrument-filter__option label { display: flex; flex: 1; align-items: center; gap: var(--space-2); min-width: 0; cursor: pointer; }
-.instrument-filter__only { opacity: 0; }
+/* Over a row, "Only" takes the count's place rather than keeping one of its own. */
+.instrument-filter .instrument-filter__only { position: absolute; right: 0; opacity: 0; }
 .instrument-filter__option:hover > .instrument-filter__only, .instrument-filter__only:focus-visible { opacity: 1; }
-@media (hover: none) { .instrument-filter__only { opacity: 1; } }
+.instrument-filter__option:is(:hover, :has(.instrument-filter__only:focus-visible)) .instrument-filter__count { opacity: 0; }
+@media (hover: none) {
+  .instrument-filter .instrument-filter__only { position: static; opacity: 1; }
+  .instrument-filter__option .instrument-filter__count { opacity: 1; }
+}
 .instrument-filter__venue { color: var(--color-text-muted); font-size: var(--text-sm); white-space: nowrap; }
 .instrument-filter__count { margin-left: auto; color: var(--color-text-subtle); font-variant-numeric: tabular-nums; }
 .mid-offsets { display: inline-flex; gap: var(--space-2); justify-content: flex-end; }

@@ -15,7 +15,7 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   strategies reporting now (**Online**, the default), those online in
   Normal or Reduce mode, excluding pauses and off hours (**Running**),
   or every one seen (**All**). One **Filter** control narrows it by health
-  and by instrument; it counts the filters that are on and its cross clears
+  and by instrument; it names the filters that are on and its cross clears
   them.
 - **Alert rules.** Telemetry lost or delayed, an invalid feed (crossed,
   gapped, stale), drawdown near the reduce or shutdown limit, Reduce or

@@ -218,8 +218,7 @@ export function animateCards(options?: { exits?: boolean }) {
  * The box eases to its content's height whenever that changes, so what sits
  * below glides instead of jumping. Put the ref on the box; its content is its
  * only child, which may be swapped for another (a keyed tab, say).
- */
-/**
+ *
  * While `still` (someone is aiming at what sits below), what is below does not
  * move: a box that grows scrolls the page by as much, and one that shrinks
  * keeps its room until it is let go.

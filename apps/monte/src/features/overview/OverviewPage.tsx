@@ -3,7 +3,7 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import {
-  useArrivals, Button, Card, CardHeader, Checkbox, DataTable, NativeSelect, EmptyState, FilterPill, Icon, IconButton, Popover, SearchField, Segmented, StatusDot, cx, useAutoHeight, SectionLabel, moveRadioFocus,
+  animateLayout, useArrivals, Button, Card, CardHeader, Checkbox, DataTable, NativeSelect, EmptyState, FilterPill, Icon, IconButton, Popover, SearchField, Segmented, StatusDot, cx, useAutoHeight, SectionLabel, moveRadioFocus,
   type Column,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
@@ -146,7 +146,11 @@ function AlertRow({ alerts, fresh }: { alerts: Alert[]; fresh: boolean }) {
         variant="ghost"
         className="alert-item__ack"
         label={worst.acked ? "Count again" : "Acknowledge: stop counting until something changes"}
-        onClick={() => { for (const alert of alerts) setAcked(alert, !worst.acked); }}
+        onClick={event => {
+          // The row leaves where it was, and those under it close the gap.
+          animateLayout([event.currentTarget.closest("ul")], { exits: true });
+          for (const alert of alerts) setAcked(alert, !worst.acked);
+        }}
       />
     </li>
   );
@@ -164,6 +168,9 @@ function byStrategy(alerts: Alert[]): { key: string; alerts: Alert[] }[] {
   return Array.from(groups, ([key, list]) => ({ key, alerts: list }));
 }
 
+/** Rows shown before the rest fold into one: a bad minute must not push the strategies off the screen. */
+const ALERT_ROWS = 3;
+
 /**
  * What needs the operator, and nothing else: with no alerts there is no card
  * and no space kept for one. The top bar's counts say that all is clear.
@@ -175,14 +182,26 @@ function Alerts({ showAcked, still }: { showAcked: boolean; still: boolean }) {
   const box = useAutoHeight(still);
   const listed = byStrategy(showAcked ? state.alerts : state.alerts.filter(a => !a.acked));
   const fresh = useArrivals(listed.map(group => group.key));
+  const [unfolded, setUnfolded] = useState(false);
+  // One more than fits is shown: a line saying "1 more" would take its place.
+  const folds = listed.length > ALERT_ROWS + 1;
+  const rows = folds && !unfolded ? listed.slice(0, ALERT_ROWS) : listed;
+  const rest = listed.slice(ALERT_ROWS);
+  const restCritical = rest.filter(({ alerts: [worst] }) => worst.severity === "critical" && !worst.acked).length;
   return (
     <div ref={box} className="alerts">
       {listed.length ? (
         <div className="alerts__in">
           <Card flush aria-label="Alerts">
             <ul className="alert-list">
-              {listed.map(group => <AlertRow key={group.key} alerts={group.alerts} fresh={fresh.has(group.key)} />)}
+              {rows.map(group => <AlertRow key={group.key} alerts={group.alerts} fresh={fresh.has(group.key)} />)}
             </ul>
+            {folds ? (
+              <button type="button" className="alert-more" aria-expanded={unfolded} onClick={() => setUnfolded(!unfolded)}>
+                <Icon name="chevronDown" size={16} />
+                {unfolded ? "Show fewer" : <>{rest.length} more strategies{restCritical ? <span className="alert-more__critical">{restCritical} critical</span> : null}</>}
+              </button>
+            ) : null}
           </Card>
         </div>
       ) : <div />}
@@ -192,7 +211,7 @@ function Alerts({ showAcked, still }: { showAcked: boolean; still: boolean }) {
 
 /**
  * One "Filter" control for the table: health and instruments. The button
- * counts the filters that are on and a cross clears them all; inside, health
+ * names the filters that are on and a cross clears them all; inside, health
  * is one choice and instruments are a checklist, each instrument counting the
  * strategies in the current view that trade it.
  */
@@ -222,7 +241,7 @@ function StrategyFilter({ shown, counts, total }: { shown: StrategyView; counts:
   const clear = () => { setHealthFilter(null); setInstrumentFilter(null); };
   const trigger = (
     <span className="strategy-filter__trigger">
-      <FilterPill size="sm" pressed={active > 0} onClick={() => setOpen(!open)} title={summary || "Filter by health or instrument"} count={active || undefined}>
+      <FilterPill size="sm" pressed={active > 0} onClick={() => setOpen(!open)} title={summary || "Filter by health or instrument"}>
         <Icon name="sliders" size={14} />
         {summary || "Filter"}
       </FilterPill>
@@ -254,12 +273,12 @@ function StrategyFilter({ shown, counts, total }: { shown: StrategyView; counts:
           </div>
         </div>
         <div className="strategy-filter__section" role="group" aria-label="Instruments">
-          <SectionLabel>Instruments</SectionLabel>
-          <SearchField value={query} onChange={setQuery} placeholder="Search instruments" aria-label="Search instruments" />
-          <div className="instrument-filter__bulk">
+          <div className="instrument-filter__head">
+            <SectionLabel>Instruments</SectionLabel>
             <Button size="sm" variant="ghost" onClick={() => setInstrumentFilter(new Set())}>Deselect all</Button>
             <Button size="sm" variant="ghost" onClick={() => setInstrumentFilter(null)}>Select all</Button>
           </div>
+          <SearchField value={query} onChange={setQuery} placeholder="Search instruments" aria-label="Search instruments" />
           <div className="instrument-filter__list">
             {options.length === 0 ? <EmptyState size="inline" title="No instruments match" /> : null}
             {options.map(instrument => {
@@ -358,10 +377,10 @@ function StrategiesCard({ acked, onHold }: { acked: ReactNode; onHold: (held: bo
       <CardHeader
         id="strategies-title"
         title="Strategies"
-        subtitle={<>
+        subtitle={acked || order.waiting ? <>
           {acked}
-          {order.waiting ? <span className="subtle" data-tip="Rows stay where they are while you are in the table. They sort again when you leave it.">Order held</span> : null}
-        </>}
+          {order.waiting ? <span className="order-held" data-tip="Rows stay where they are while you are in the table. They sort again when you leave it.">Order held</span> : null}
+        </> : null}
         actions={
           <>
             {lock.button}
