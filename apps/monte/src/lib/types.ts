@@ -146,6 +146,8 @@ export interface LogLine {
   replaces_order_id?: string | null;
   /** On a change of mode: the modes, and why as a stable code; `message` says more. */
   mode_change?: { from: string; to: string; reason: string } | null;
+  /** Whether a feed can be priced against from here on, and every reason why not. */
+  feed_status?: { valid: boolean; problems: string[] } | null;
   /** The strategy started again here. */
   new_session?: boolean;
 }

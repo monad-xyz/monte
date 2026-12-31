@@ -2,7 +2,7 @@
 // "HYPERLIQUID.MONUSDCP" → venue HYPERLIQUID, MON / USDC, perpetual.
 // "UNIV3.8453.ETHUSDC_500" → venue UNIV3, ETH / USDC: a pool, on chain 8453, with a 500 fee.
 
-const QUOTES = ["AUSD", "USDC", "USDT", "USDE", "USD", "EUR", "BTC", "ETH", "MON"];
+const QUOTES = ["AUSD", "USDC", "USDT", "USDE", "USDG", "USD", "EUR", "KRW", "BTC", "ETH", "MON"];
 /** The venues that can quote in AUSD. On any other, NVDAUSD is NVDA in USD. */
 const AUSD_VENUES = ["CRYSTAL", "KURU", "KURU1", "KURU2", "PERPL"];
 

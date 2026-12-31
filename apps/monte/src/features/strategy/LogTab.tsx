@@ -5,6 +5,7 @@ import * as f from "../../lib/format.ts";
 import { txLink } from "../../lib/chains.ts";
 import { countsAsError } from "../../lib/health.ts";
 import { inWindow, lineMs, type TimeWindow } from "../../lib/logActivity.ts";
+import { withoutRepeatedFeeds } from "../../lib/logLine.ts";
 import { groupProblems } from "../../lib/problems.ts";
 import { setLogFilter, setReadingLog, showLogBurst, state, ui, useTopics, type LogFilter } from "../../lib/store.ts";
 import type { LogLine } from "../../lib/types.ts";
@@ -129,7 +130,7 @@ export const LogTab = memo(function LogTab({ strategyId }: { strategyId: string 
   const log = state.logs.get(strategyId);
   // Once its last line has aged out of the log there is nothing left to choose.
   const chosen = stretch?.id === strategyId && log?.length && stretch.window.to > lineMs(log[0]) ? stretch.window : null;
-  const matching = useMemo(() => (log ?? []).filter(line => visible(line, filter, query)), [log, filter, query]);
+  const matching = useMemo(() => withoutRepeatedFeeds(log ?? []).filter(line => visible(line, filter, query)), [log, filter, query]);
   const found = useMemo(() => (chosen ? matching.filter(line => inWindow(lineMs(line), chosen)) : matching), [matching, chosen]);
   const lines = useMemo(() => found.slice(-SHOWN), [found]);
   // Live lines can come before the stored log: they are shown, but are not yet a history to draw.
