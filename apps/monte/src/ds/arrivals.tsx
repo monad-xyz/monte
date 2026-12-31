@@ -52,7 +52,8 @@ export function FeedList<T>({ items, keyOf, render, rows, rowHeight, empty, scop
   while (leading < keys.length && fresh.has(keys[leading])) leading++;
   useLayoutEffect(() => {
     const el = list.current;
-    if (!el || leading === 0 || reducedMotion()) return;
+    // A flood replaces the list: gliding most of it would never let a row be read.
+    if (!el || leading === 0 || leading > rows / 2 || reducedMotion()) return;
     el.style.transition = "none";
     el.style.transform = `translateY(${-leading * rowHeight}px)`;
     void el.offsetHeight;
