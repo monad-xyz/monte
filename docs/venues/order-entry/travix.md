@@ -38,7 +38,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **IOC** | `time_in_force: 2` |
 | **Post-only** | `time_in_force: 4`; crossing maps to `PostOnlyWouldCross` |
 | **Cancellation** | `DELETE /api/v1/order/{order_id}?contract_pair_id={pair_id}`. `OrderManager` waits for `venue_order_id` (`client_order_ids: false`); direct cancel of an unacked order fails locally with `InvalidOrder` |
-| **Concurrency** | Up to 8 submits and, separately, 8 cancels in flight at once. The rest wait their turn, and a stuck submit never delays a cancel. Travix does not publish its rate limits, so 8 is a guess. A cancel and a submit sent together can arrive in either order, so with `cancel_and_submit` both orders can briefly rest |
+| **Concurrency** | Up to `max_requests_in_flight` submits (default 16) and, separately, as many cancels await a reply at once. The rest wait their turn, and a stuck submit never delays a cancel. This is not a rate limit: with fast replies the adapter can still send many requests per second. A cancel and a submit sent together can arrive in either order, so with `cancel_and_submit` both orders can briefly rest |
 | **Modify** | Refused at startup (`price_change_mode: modify`) |
 | **Local checks** | `tick_size` must be an integer multiple of `price_tick`. Off-tick (`InvalidPrice`), off `quantity_step` or outside `[min_quantity, max_quantity]` (`InvalidSize`), and `< min_notional` (`BelowMinimumValue`) fail fast locally before HTTP send |
 | **Send times** | `send_start_ts` and `send_done_ts` recorded around each REST call (`sent: false` on local reject) |
@@ -153,6 +153,7 @@ to cancel outstanding orders and stops.
 | `private_key_env` | No | `STRATEGY_PRIVATE_KEY` | Env var holding hex EVM private key |
 | `leverage` | No | Market `default_leverage` | Positive integer ≤ `max_leverage` |
 | `margin_type` | No | `2` | `2` (cross) or `1` (isolated) |
+| `max_requests_in_flight` | No | `16` | Most submits, and separately cancels, awaiting a reply at once. Set it to at least the number of orders a full reprice sends, or part of the reprice waits |
 | `shutdown_grace_secs` | No | `10` | Seconds to wait for shutdown cancels |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
 | `max_order_quote_notional` | No | *(none)* | Optional per-order quote notional cap; `maker_fee_bps` / `taker_fee_bps` refused |

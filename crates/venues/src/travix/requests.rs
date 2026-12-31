@@ -13,9 +13,9 @@ use std::time::Duration;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 
-/// The most submits, and separately the most cancels, in flight at once.
-/// Travix does not publish its rate limits.
-pub(super) const MAX_IN_FLIGHT: usize = 8;
+/// The default for `max_requests_in_flight`: the most submits, and separately
+/// the most cancels, awaiting a reply at once.
+pub(super) const DEFAULT_MAX_IN_FLIGHT: usize = 16;
 /// How long REST may lag behind a reported fill before the worker recovers.
 const TRADE_LAG_LIMIT: Duration = Duration::from_secs(2);
 const FIRST_TRADE_RETRY: Duration = Duration::from_millis(50);
@@ -36,8 +36,8 @@ pub(super) struct WriteDone {
     pub(super) result: Result<Result<OrderAck, RejectReason>, String>,
 }
 
-#[derive(Default)]
 pub(super) struct Writes {
+    max_in_flight: usize,
     submits: VecDeque<SubmitOrderRequest>,
     cancels: VecDeque<CancelOrderRequest>,
     submits_sent: usize,
@@ -46,6 +46,21 @@ pub(super) struct Writes {
 }
 
 impl Writes {
+    pub(super) fn new(max_in_flight: usize) -> Self {
+        Self {
+            max_in_flight,
+            submits: VecDeque::new(),
+            cancels: VecDeque::new(),
+            submits_sent: 0,
+            cancels_sent: 0,
+            sent: JoinSet::new(),
+        }
+    }
+
+    pub(super) fn max_in_flight(&self) -> usize {
+        self.max_in_flight
+    }
+
     pub(super) fn queue_submit(&mut self, request: SubmitOrderRequest) {
         self.submits.push_back(request);
     }
@@ -55,11 +70,11 @@ impl Writes {
     }
 
     pub(super) fn next_submit(&mut self) -> Option<SubmitOrderRequest> {
-        (self.submits_sent < MAX_IN_FLIGHT).then(|| self.submits.pop_front())?
+        (self.submits_sent < self.max_in_flight).then(|| self.submits.pop_front())?
     }
 
     pub(super) fn next_cancel(&mut self) -> Option<CancelOrderRequest> {
-        (self.cancels_sent < MAX_IN_FLIGHT).then(|| self.cancels.pop_front())?
+        (self.cancels_sent < self.max_in_flight).then(|| self.cancels.pop_front())?
     }
 
     /// Everything queued but not sent.

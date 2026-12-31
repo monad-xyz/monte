@@ -501,6 +501,7 @@ fn test_config(server: &FakeTravixServer) -> TravixLiveConfig {
         private_key_hex: TEST_KEY.into(),
         leverage: Some(10),
         margin_type: Some(2),
+        max_requests_in_flight: None,
     }
 }
 
@@ -2028,13 +2029,20 @@ fn push_live_order(server: &FakeTravixServer, order_id: &str, status: u8, filled
 
 /// Connect to a server that already holds one trade from an earlier session.
 fn connect_with_old_trade() -> (FakeTravixServer, crate::WorkerVenue) {
+    connect_with_limit(None)
+}
+
+fn connect_with_limit(
+    max_requests_in_flight: Option<usize>,
+) -> (FakeTravixServer, crate::WorkerVenue) {
     let server = FakeTravixServer::start(FakeState {
         trades: vec![live_trade("1000", "4611686018800000000", "0.005", 1_798_672_000_000)],
         ..Default::default()
     });
     let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
     let limits = RecoveryLimits { poll: Duration::from_millis(20), ..Default::default() };
-    let venue = spawn_live_venue_with(test_config(&server), signer, limits).unwrap();
+    let config = TravixLiveConfig { max_requests_in_flight, ..test_config(&server) };
+    let venue = spawn_live_venue_with(config, signer, limits).unwrap();
     (server, venue)
 }
 
@@ -2415,7 +2423,7 @@ fn cancel_req(id: &str, venue_id: &str) -> CancelOrderRequest {
 
 #[test]
 fn stuck_submits_do_not_delay_cancels_or_fills() {
-    use super::requests::MAX_IN_FLIGHT;
+    use super::requests::DEFAULT_MAX_IN_FLIGHT as MAX_IN_FLIGHT;
     let (server, mut venue) = connect_with_old_trade();
     let filled = accept_order(&mut venue, "filled", 0.003);
     let canceled = accept_order(&mut venue, "canceled", 0.003);
@@ -2452,8 +2460,9 @@ fn stuck_submits_do_not_delay_cancels_or_fills() {
 
 #[test]
 fn cancels_in_flight_are_limited() {
-    use super::requests::MAX_IN_FLIGHT;
-    let (server, mut venue) = connect_with_old_trade();
+    // Set in the config, instead of the default.
+    const MAX_IN_FLIGHT: usize = 3;
+    let (server, mut venue) = connect_with_limit(Some(MAX_IN_FLIGHT));
     let count = MAX_IN_FLIGHT + 2;
     let orders: Vec<_> = (0..count)
         .map(|i| (format!("o-{i}"), accept_order(&mut venue, &format!("o-{i}"), 0.002)))
@@ -2549,7 +2558,7 @@ fn only_a_submit_unanswered_when_a_trade_was_read_can_explain_it() {
 
 #[test]
 fn recovery_waits_for_submits_in_flight_and_refuses_queued_ones() {
-    use super::requests::MAX_IN_FLIGHT;
+    use super::requests::DEFAULT_MAX_IN_FLIGHT as MAX_IN_FLIGHT;
     let (server, mut venue) = connect_with_old_trade();
     server.state.lock().unwrap().hold_submits = true;
     for i in 0..=MAX_IN_FLIGHT {

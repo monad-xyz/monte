@@ -35,7 +35,7 @@ use super::orders::recovery::Recovery;
 use crate::recovery::{Reply, Step};
 use crate::live_session::{Interrupt, reject_command_during_recovery};
 use super::orders::{TravixOrders, WsOrderUpdate, WsPositionUpdate};
-use super::requests::{MAX_IN_FLIGHT, TradeReads, WriteDone, WriteKind, Writes};
+use super::requests::{DEFAULT_MAX_IN_FLIGHT, TradeReads, WriteDone, WriteKind, Writes};
 use super::rest::{AuthSession, RestClient, UserTradeRecord, net_position_for_pair};
 use super::signing::TravixSigner;
 use super::units::MarketUnits;
@@ -81,6 +81,8 @@ pub struct TravixLiveConfig {
     pub leverage: Option<u32>,
     /// `1` = isolated, `2` = cross (defaults to `2`).
     pub margin_type: Option<u8>,
+    /// The most submits, and separately cancels, in flight (defaults to `16`).
+    pub max_requests_in_flight: Option<usize>,
 }
 
 /// Check the account, cancel resting orders, open the private WebSocket
@@ -130,6 +132,9 @@ fn validate_config(config: &TravixLiveConfig) -> Result<MarketUnits, String> {
                 "Travix leverage {lev} exceeds market max_leverage {max_lev}"
             ));
         }
+    }
+    if config.max_requests_in_flight == Some(0) {
+        return Err("Travix max_requests_in_flight must be > 0".to_string());
     }
     if let Some(mt) = config.margin_type
         && mt != 1
@@ -274,7 +279,7 @@ fn start(
         output,
         limits,
         untimed: UntimedRequests::default(),
-        writes: Writes::default(),
+        writes: Writes::new(config.max_requests_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT)),
         trades: TradeReads::default(),
     })
 }
@@ -306,13 +311,19 @@ async fn open_authenticated_socket(ws_url: &str, token: &str) -> Result<Socket, 
 
 /// Send a cancel for each order, several at a time. Returns those refused
 /// because the login expired.
-async fn cancel_each(rest: &RestClient, token: &str, ids: Vec<String>, pair_id: i64) -> Vec<String> {
+async fn cancel_each(
+    rest: &RestClient,
+    token: &str,
+    ids: Vec<String>,
+    pair_id: i64,
+    max_in_flight: usize,
+) -> Vec<String> {
     futures_util::stream::iter(ids)
         .map(|id| async move {
             let result = rest.cancel_order(token, &id, pair_id).await;
             result.is_err_and(|err| err.contains("401")).then_some(id)
         })
-        .buffer_unordered(MAX_IN_FLIGHT)
+        .buffer_unordered(max_in_flight)
         .filter_map(std::future::ready)
         .collect()
         .await
@@ -818,18 +829,19 @@ impl Session {
 
     async fn cancel_all_best_effort(&mut self) {
         let pair_id = self.orders.pair_id();
+        let limit = self.writes.max_in_flight();
         let mut token = self.auth.token.clone();
         let mut seen = std::collections::HashSet::new();
 
         // First cancel all locally tracked venue order IDs.
         let ids: Vec<_> = self.orders.active_venue_order_ids().into_iter().map(|(_, id)| id).collect();
         seen.extend(ids.iter().cloned());
-        let refused = cancel_each(&self.rest, &token, ids, pair_id).await;
+        let refused = cancel_each(&self.rest, &token, ids, pair_id, limit).await;
         if !refused.is_empty()
             && let Ok(fresh) = self.rest.login(&self.signer).await
         {
             token = fresh.token;
-            cancel_each(&self.rest, &token, refused, pair_id).await;
+            cancel_each(&self.rest, &token, refused, pair_id, limit).await;
         }
 
         // Then sweep GET /api/v1/order for this market to catch any order whose
@@ -853,7 +865,7 @@ impl Session {
         if let Ok(orders) = open {
             let found = orders.iter().map(|order| order.order_id_str());
             let ids = found.filter(|id| !id.is_empty() && seen.insert(id.clone())).collect();
-            cancel_each(&self.rest, &token, ids, pair_id).await;
+            cancel_each(&self.rest, &token, ids, pair_id, limit).await;
         }
     }
 
