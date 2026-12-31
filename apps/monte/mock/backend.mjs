@@ -637,6 +637,7 @@ class Strategy {
         // Requote one order if it drifted off the book or at random.
         const touch = side === "buy" ? book.bids[0].price : book.asks[0].price;
         for (const order of mine) {
+          if (!this.activeOrders.includes(order)) continue; // filled just now
           const ticksAway = Math.abs(order.price - touch) / market.tick;
           if (order.status === "resting" && (ticksAway > 6 || Math.random() < 0.05 || mine.length > wanted)) {
             if (this.spec.modifies && mine.length <= wanted) {
