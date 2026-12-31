@@ -28,6 +28,11 @@
 // also replays an incident on demo-quoter-2 every few minutes: it stops by
 // itself, restarts (new session, Stopped), and is set back to Normal by a
 // control command, logging each mode change as the bot does.
+//
+//   MOCK_LOG=fields node apps/monte/mock/backend.mjs
+//
+// sends each part of an order's log line in a field of its own, and its text
+// blank, instead of the text LiveViewer writes for it.
 
 import http from "node:http";
 import fs from "node:fs";
@@ -47,6 +52,9 @@ const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
 /** The actor manual orders are placed under, and how many may be open per strategy. */
 const MANUAL_ACTOR = "Manual";
 const MANUAL_MAX_OPEN = 10;
+/** Order lines as fields with a blank text, rather than as text with no price, quantity, message, fill or replaced order. */
+const LOG_FIELDS = process.env.MOCK_LOG === "fields";
+const NOT_AN_ORDER = ["error", "warn", "info", "note", "new_session", "mode_change", "feed_status"];
 const REPO = process.env.REPO || fileURLToPath(new URL("../../..", import.meta.url));
 const UI_SRC = path.join(REPO, "crates/live_viewer/src");
 
@@ -139,6 +147,7 @@ const hex = bytes => crypto.randomBytes(bytes).toString("hex");
 const underlyings = {
   MON: { price: 0.03412, vol: 0.00025 },
   BTC: { price: 97250, vol: 0.00012 },
+  ETH: { price: 3412, vol: 0.00016 },
 };
 
 const INSTRUMENTS = [
@@ -148,6 +157,7 @@ const INSTRUMENTS = [
   { id: "COINBASE.BTCUSD", underlying: "BTC", basis: 0, tick: 0.01, halfSpreadTicks: 1, qty: [0.001, 0.8], qtyDecimals: 4 },
   { id: "HYPERLIQUID.BTCUSDCP", underlying: "BTC", basis: 4, tick: 1, halfSpreadTicks: 1, qty: [0.001, 2.5], qtyDecimals: 5 },
   { id: "OKX.BTCUSDTP", underlying: "BTC", basis: -3, tick: 0.1, halfSpreadTicks: 1, qty: [0.01, 4], qtyDecimals: 2 },
+  { id: "UNIV3.8453.ETHUSDC_500", underlying: "ETH", basis: 0, tick: 0.1, halfSpreadTicks: 4, qty: [0.05, 12], qtyDecimals: 3 },
 ];
 
 const priceDecimals = tick => Math.max(0, Math.ceil(-Math.log10(tick) - 1e-9));
@@ -340,9 +350,13 @@ function formatEntry(entry) {
   const actions = {
     ack: ["ACK SUB", false], cancel_ack: ["ACK CXL", false], modify_ack: ["ACK MOD", false],
     submit: ["SUB", false], cancel: ["CXL", false], modify: ["MOD", false], fill: ["FILL", false],
+    expired: ["EXP", false],
     reject: ["SUB", true], cancel_reject: ["CXL", true], modify_reject: ["MOD", true],
   };
+  if (entry.kind === "note" || entry.kind === "new_session") return entry.message;
   if (entry.kind === "error") return `ERROR ${entry.message ?? "unknown"}`;
+  if (entry.mode_change) return `${entry.mode_change.to === "Stopped" ? "ERROR" : "INFO"} strategy mode ${entry.mode_change.from} -> ${entry.mode_change.to}: ${entry.message}`;
+  if (entry.feed_status) return `INFO feed ${entry.instrument} ${entry.feed_status.valid ? "valid" : `invalid: ${entry.feed_status.problems.join(", ")}`}`;
   const action = actions[entry.kind];
   if (!action) return `${entry.kind.toUpperCase()} ${entry.message ?? ""}`;
   const [label, rejected] = action;
@@ -367,9 +381,20 @@ function logLine(strategyId, entry) {
   const line = {
     id: ++nextLogId,
     timestamp_ns: entry.timestamp_ns,
-    level: entryLevel(entry.kind),
-    kind: entry.kind,
-    text: formatEntry(entry),
+    level: entry.mode_change?.to === "Stopped" ? "error" : entryLevel(entry.kind),
+    kind: !LOG_FIELDS && entry.kind === "new_session" ? "note" : entry.kind,
+    text: LOG_FIELDS && !NOT_AN_ORDER.includes(entry.kind) ? "" : formatEntry(entry),
+    ...(LOG_FIELDS ? {
+      session_id: entry.session_id ?? null,
+      price: entry.price ?? null,
+      quantity: entry.quantity ?? null,
+      message: entry.kind === "new_session" ? null : entry.message ?? null,
+      replaces_order_id: entry.replaces_order_id ?? null,
+      fill_id: entry.kind === "fill" ? `mock:${nextLogId}` : null,
+      mode_change: entry.mode_change ?? null,
+      feed_status: entry.feed_status ?? null,
+    } : null),
+    instrument: entry.instrument ?? null,
     side: entry.side ?? null,
     internal_order_id: entry.internal_order_id ?? null,
     transaction_hash: entry.transaction_hash ?? null,
@@ -444,6 +469,22 @@ const STRATEGY_SPECS = [
     pnlDrift: 0.006, pnlVol: 1.4, drawdownReduce: 500, drawdownShutdown: 1200,
     startingPosition: { "HYPERLIQUID.BTCUSDCP": 0 },
     wallet: { instrument: "HYPERLIQUID.BTCUSDCP", balances: [["USDC", "account_value"], ["USDC", "withdrawable"]], deposit: "USDC" },
+  },
+  // Two markets on two chains, several orders a side, each moved by modifying it.
+  {
+    name: "demo-maker-1",
+    prodId: 9004,
+    mode: "Normal",
+    onchain: true,
+    modifies: true,
+    actors: [
+      { actor_id: "Quoter:q1", actor_type: "Quoter", instrument: "UNIV3.8453.ETHUSDC_500", valuation: "Microprice:fair", ordersPerSide: 3, size: 0.8 },
+      { actor_id: "Quoter:q2", actor_type: "Quoter", instrument: "KURU2.MONUSDC", valuation: "LinearCombination:fair", ordersPerSide: 2, size: 3000 },
+    ],
+    references: ["COINBASE.MONUSD"],
+    pnlDrift: 0.005, pnlVol: 0.5, drawdownReduce: 200, drawdownShutdown: 500,
+    startingPosition: { "UNIV3.8453.ETHUSDC_500": 12, "KURU2.MONUSDC": 60000 },
+    wallet: { instrument: "UNIV3.8453.ETHUSDC_500", balances: [["ETH", "wallet"], ["USDC", "wallet"]], deposit: "USDC" },
   },
 ];
 
@@ -562,6 +603,8 @@ class Strategy {
           if (Math.random() < 0.15) {
             this.rejects += 1;
             this.log({ kind: "reject", internal_order_id: id, instrument: actor.instrument, side, price, quantity: actor.size, message: "price moved past the order's limit (IOC not filled)", reject_reason: "would_not_fill" }, live);
+          } else if (Math.random() < 0.1) {
+            this.log({ kind: "expired", internal_order_id: id, instrument: actor.instrument, side, price, quantity: actor.size }, live);
           } else {
             this.fill(actor, { internal_order_id: id, side, price, quantity: actor.size, order_type: "limit", time_in_force: "ioc", created_timestamp: tsNs }, live);
           }
@@ -596,6 +639,10 @@ class Strategy {
         for (const order of mine) {
           const ticksAway = Math.abs(order.price - touch) / market.tick;
           if (order.status === "resting" && (ticksAway > 6 || Math.random() < 0.05 || mine.length > wanted)) {
+            if (this.spec.modifies && mine.length <= wanted) {
+              this.modify(actor, order, live);
+              continue;
+            }
             order.status = "pending_cancel";
             order.updated_timestamp = tsNs;
             this.cancels += 1;
@@ -665,8 +712,8 @@ class Strategy {
     const { drawdownReduce: reduce, drawdownShutdown: shutdown } = this.spec;
     const drawdown = this.hwm - this.pnl;
     if (this.mode === "Stopped") return;
-    if (shutdown > 0 && drawdown >= shutdown) changeMode(this, "Stopped", `drawdown ${drawdown.toFixed(4)} reached drawdown_shutdown ${shutdown}`);
-    else if (reduce > 0 && drawdown >= reduce && this.mode !== "ReducePosition") changeMode(this, "ReducePosition", `drawdown ${drawdown.toFixed(4)} reached drawdown_reduce ${reduce}`);
+    if (shutdown > 0 && drawdown >= shutdown) changeMode(this, "Stopped", `drawdown ${drawdown.toFixed(4)} reached drawdown_shutdown ${shutdown}`, "drawdown_shutdown");
+    else if (reduce > 0 && drawdown >= reduce && this.mode !== "ReducePosition") changeMode(this, "ReducePosition", `drawdown ${drawdown.toFixed(4)} reached drawdown_reduce ${reduce}`, "drawdown_reduce");
   }
 
   // A control, answered as the strategy answers on its control subject.
@@ -768,6 +815,29 @@ class Strategy {
     return null;
   }
 
+  /** Moves a resting order by a few ticks: a new order takes its place, and the log has one line for both. */
+  modify(actor, order, live) {
+    const { book } = markets.get(order.instrument);
+    const levels = order.side === "buy" ? book.bids : book.asks;
+    const moved = {
+      ...order,
+      internal_order_id: this.newOrderId(actor, order.side),
+      price: levels[randInt(1, 5)].price,
+      quantity: order.remaining_quantity,
+      filled_quantity: 0,
+      fee_quote: 0,
+      created_timestamp: this.timestampNs,
+      updated_timestamp: this.timestampNs,
+    };
+    this.activeOrders[this.activeOrders.indexOf(order)] = moved;
+    this.submits += 1;
+    this.cancels += 1;
+    this.log({
+      kind: "modify_ack", internal_order_id: moved.internal_order_id, replaces_order_id: order.internal_order_id, instrument: moved.instrument,
+      side: moved.side, price: moved.price, quantity: moved.quantity, transaction_hash: this.txHash(),
+    }, live);
+  }
+
   fill(actor, order, live, qty = order.quantity) {
     const market = markets.get(actor.instrument);
     const signed = order.side === "buy" ? qty : -qty;
@@ -797,10 +867,14 @@ class Strategy {
 
   maybeFeedHold() {
     const now = nowMs();
-    if (this.feedHold && now >= this.feedHold.untilMs) this.feedHold = null;
+    if (this.feedHold && now >= this.feedHold.untilMs) {
+      if (LOG_FIELDS) this.log({ kind: "feed_status", instrument: this.feedHold.instrument, feed_status: { valid: true, problems: [] } }, true);
+      this.feedHold = null;
+    }
     if (!this.feedHold && Math.random() < 0.01) {
       this.feedHold = { instrument: pick(this.feedInstruments()), kind: pick(["stale", "gapped", "crossed"]), untilMs: now + randInt(3000, 7000) };
       this.log({ kind: "warn", message: `feed ${this.feedHold.instrument} ${this.feedHold.kind}; holding orders` }, true);
+      if (LOG_FIELDS) this.log({ kind: "feed_status", instrument: this.feedHold.instrument, feed_status: { valid: false, problems: [this.feedHold.kind] } }, true);
     }
   }
 
@@ -912,11 +986,12 @@ const strategies = STRATEGY_SPECS.map((spec, index) => new Strategy(spec, index)
 
 // Mirrors `log_mode_changes`: an error line when a change stops the strategy,
 // an info line otherwise, both "strategy mode <from> -> <to>: <reason>".
-function changeMode(strategy, to, reason) {
+function changeMode(strategy, to, reason, code) {
   const from = strategy.mode;
   strategy.mode = to;
-  const message = `strategy mode ${from} -> ${to}: ${reason}`;
-  emitLog(strategy.id, { kind: to === "Stopped" ? "error" : "info", message, timestamp_ns: nowNs() });
+  emitLog(strategy.id, LOG_FIELDS
+    ? { kind: "mode_change", message: reason, mode_change: { from, to, reason: code }, timestamp_ns: nowNs() }
+    : { kind: to === "Stopped" ? "error" : "info", message: `strategy mode ${from} -> ${to}: ${reason}`, timestamp_ns: nowNs() });
 }
 
 if (process.env.MOCK_INCIDENTS === "1") {
@@ -924,12 +999,13 @@ if (process.env.MOCK_INCIDENTS === "1") {
   const CYCLE_MS = 4 * 60_000;
   const run = () => {
     const shutdown = target.spec.drawdownShutdown;
-    changeMode(target, "Stopped", `drawdown ${(shutdown + 12.5).toFixed(4)} reached drawdown_shutdown ${shutdown}`);
+    changeMode(target, "Stopped", `drawdown ${(shutdown + 12.5).toFixed(4)} reached drawdown_shutdown ${shutdown}`, "drawdown_shutdown");
     setTimeout(() => {
       // A restart: new session, and a strategy always starts Stopped.
       target.sessionId = `mock-${hex(8)}`;
       target.mode = "Stopped";
-      setTimeout(() => changeMode(target, "Normal", "set by control command"), 45_000);
+      emitLog(target.id, { timestamp_ns: nowNs(), kind: "new_session", session_id: target.sessionId, message: `new session ${target.sessionId}` });
+      setTimeout(() => changeMode(target, "Normal", "set by control command", "control_command"), 45_000);
     }, 40_000);
   };
   setTimeout(run, 30_000);
