@@ -219,7 +219,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the `post`'s WebSocket write, once signed |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the signed `post` to the WebSocket |
 | `answer_observed_ts` | When the worker received the post reply, order update, or fill |
 | `venue_ts` | Hyperliquid milliseconds (same clock as market data): fill `time`, and `statusTimestamp` of order updates (`open`, terminal, rejected). Post replies carry no time; `accepted` records wait up to 200 ms for the `open` update to attach `venue_ts` (omitted if later or after fill/end) |
 

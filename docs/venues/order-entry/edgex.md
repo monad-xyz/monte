@@ -91,7 +91,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the signed REST call, to its response |
+| `send_start_ts` / `send_done_ts` | Just before the signed REST request, and when its response arrives |
 | `answer_observed_ts` | When the worker had the response. Status and fills are polled, so this includes the wait for the next poll |
 | `venue_ts` | `updatedTime` on an order status, `createdTime` on a fill. None for a create's acknowledgment |
 

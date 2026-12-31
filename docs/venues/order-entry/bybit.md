@@ -98,7 +98,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the Trade WS frame's write, or the REST `cancel-all` call on graceful shutdown |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the message to the Trade WS, or making the REST `cancel-all` call on graceful shutdown |
 | `answer_observed_ts` | When the worker had the Trade WS reply or Private WS message |
 | `venue_ts` | `updatedTime` (or `createdTime`) on an `order` update, `execTime` on an `execution`, and `header.Timenow` on a Trade WS error reply |
 

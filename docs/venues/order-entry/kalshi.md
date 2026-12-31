@@ -91,7 +91,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the REST call, after signing, to its response |
+| `send_start_ts` / `send_done_ts` | Just before the signed REST request, and when its response arrives |
 | `answer_observed_ts` | When the worker had the REST response or User WS `fill` / `user_orders` frame |
 | `venue_ts` | `ts_ms` on a REST reply, `ts_ms` or `ts` on a fill, and `last_updated_ts_ms` or `created_ts_ms` on a `user_orders` update, when reported. None for a local refusal or an error reply |
 

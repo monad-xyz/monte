@@ -99,7 +99,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the batch's write to the private WebSocket |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the batch to the private WebSocket |
 | `answer_observed_ts` | When the worker had the reply or `orders` push |
 | `venue_ts` | OKX milliseconds: `ts` on order and amend replies, `fillTime` on fills, `cTime` / `uTime` on `orders` updates. A reply without a per-order `ts` uses its `outTime` or `inTime`, which are in microseconds. None for a local refusal or untimed reply |
 

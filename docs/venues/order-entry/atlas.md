@@ -80,7 +80,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the signed transaction's write to `/seq/ws`. A write resent in recovery keeps its first timing |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the signed transaction to `/seq/ws`. A write resent in recovery keeps its first timing |
 | `answer_observed_ts` | When the worker had the answer: a write's reply or a `stream.orders` report |
 | `venue_ts` | A fill report's `timestamp`. A write's reply carries no time |
 

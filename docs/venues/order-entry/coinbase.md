@@ -91,7 +91,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the REST call, after JWT signing, to its response |
+| `send_start_ts` / `send_done_ts` | Just before the REST request, after JWT signing, and when its response arrives |
 | `answer_observed_ts` | When the worker had the REST reply or `user` WebSocket update |
 | `venue_ts` | The `user` message's `timestamp`, or `last_fill_time` when recovery settles a filled order over REST. None for a REST submit or cancel reply, or an unfilled order settled in recovery |
 

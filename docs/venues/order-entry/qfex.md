@@ -98,7 +98,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the Trade WS message's write |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the message to the Trade WS |
 | `answer_observed_ts` | When the worker received the `order_response`, `fill_response`, or `err` frame |
 | `venue_ts` | `update_time` on an `order_response`, `timestamp` on a `fill_response`. None for a local refusal or `err` frame |
 

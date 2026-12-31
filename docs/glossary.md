@@ -407,6 +407,13 @@ telemetry, and accepting control commands, but not trading.
     Crystal's cloid. A venue field named client order ID, such as KURU2's
     `bytes32 clientOrderId`, keeps the venue's name. `order_id` (`OrderId`) is
     any order in market data.
+- **Ack** (acknowledgment): the venue's reply that it accepted a request. Until a
+  new order's ack arrives, we do not know whether it is on the book, and it can
+  already have filled. An order is **pre-ack** during that wait.
+- **In flight**: sent, with no answer from the venue yet.
+- **Nonce**: a number that goes up with each request a key signs, so the venue or
+  chain can refuse a repeated request. Some also refuse one that arrives out of
+  order.
 - **Resting**: an order on the book.
   - Replaces: the `Live` variant of `OrderStatus` and `ActorOrderStatus`.
 - **Iterations**: a position measured in orders: `abs(position) / quantity`. An

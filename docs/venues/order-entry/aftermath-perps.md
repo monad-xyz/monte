@@ -314,7 +314,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the gRPC v2 `ExecuteTransaction` call, after encoding and signing |
+| `send_start_ts` / `send_done_ts` | Just before and just after the gRPC v2 `ExecuteTransaction` call. Encoding and signing come first |
 | `answer_observed_ts` | When the worker received the execution result, the reconciliation outcome, or the finalized checkpoint event with a maker fill (checkpoints come about every 225 ms) |
 | `venue_ts` | The transaction's `timestamp_ms` when reported, or the checkpoint's timestamp for a passive fill or an outside cancel. None for a refusal before the chain |
 

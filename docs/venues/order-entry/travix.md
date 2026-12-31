@@ -129,7 +129,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the REST call, to its response |
+| `send_start_ts` / `send_done_ts` | Just before the REST request, and when its response arrives |
 | `answer_observed_ts` | When the worker had the REST reply, `v1_orders` update, or `GET /api/v1/order/trades` result |
 | `venue_ts` | A trade's `created_at` or an order's `updated_at`. None for a local refusal or REST error reply |
 

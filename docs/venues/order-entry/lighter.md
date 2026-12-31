@@ -153,7 +153,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the batch's WebSocket write (`jsonapi/sendtx` or `jsonapi/sendtxbatch`), after signing |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the signed batch to the WebSocket (`jsonapi/sendtx` or `jsonapi/sendtxbatch`) |
 | `answer_observed_ts` | When the worker had the order update, trade, or transaction outcome |
 | `venue_ts` | An order update's `transaction_time` or a trade's `timestamp`. None for a refused transaction, unless recovery looks it up and finds its `transaction_time` |
 

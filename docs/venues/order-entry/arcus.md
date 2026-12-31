@@ -132,7 +132,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the signed message's WebSocket write |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the signed message to the WebSocket |
 | `answer_observed_ts` | When the worker had the answer: a refusal, an `orders` or `userFills` report, or a REST read in recovery |
 | `venue_ts` | The matching engine's time in microseconds: a report's `updatedAt` or a fill's `createdAt`. None for a refusal before the matching engine, or a cancel rejected in recovery |
 

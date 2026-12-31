@@ -3,7 +3,9 @@
 Read [Production Strategy Architecture](../architecture/prod-strategy-architecture.md)
 and [Order Management](../concepts/order-management.md) first. The reference
 adapters are Hyperliquid (#320, then #411) for an off-chain venue and Crystal
-for an on-chain one.
+for an on-chain one. For trading terms, see the
+[Trading Primer](../trading-primer.md); for Monte's own, the
+[Glossary](../glossary.md).
 
 ## Market data and simulation
 
@@ -175,12 +177,19 @@ for an on-chain one.
   every request wait for the replies to all those ahead of it. With a 100 ms
   reply time, the worker sends at most 10 requests a second, and the fifth in a
   burst leaves 400 ms late. That hurts in several ways:
-  - **Late cancels and modifies:** a resting order can fill at a stale price while
-    its cancel waits.
-  - **Late submits:** an Aggressor misses the price it saw, a hedge leaves the
-    position exposed for longer, and a new quote joins the queue behind others.
-  - **Incomplete quotes:** bids, asks and price levels go out one by one, so the
-    strategy quotes one side or too few levels in the meantime.
+  - **Late cancels and modifies:** when the market moves, a resting order's price
+    is out of date. Until its cancel gets through, faster traders can fill it at
+    a loss to us.
+  - **Late submits:**
+    - An Aggressor, which trades against orders already on the book, finds that
+      the one it wanted is gone.
+    - A [hedge](../trading-primer.md#7-quant-jargon-cheat-sheet), which offsets a
+      position's risk, leaves that risk open for longer.
+    - A new quote joins the back of the line. Most venues fill orders at one price
+      in arrival order, so it fills later or not at all.
+  - **Incomplete quotes:** a Quoter usually wants a bid and an ask resting
+    together, often at several prices. Sent one by one, some are missing in the
+    meantime. With only a bid resting, it can buy but not sell.
   - **Stalls:** one slow or lost reply holds up every other order until it arrives
     or times out.
 
@@ -188,7 +197,8 @@ for an on-chain one.
   - Send requests for different orders concurrently, up to a documented limit
     (Hyperliquid allows 64). Batching helps, but one batch at a time still makes
     the next request wait.
-  - Nonces (per-key sequence numbers) are not a reason to wait for replies.
+  - [Nonces](../glossary.md#orders) (numbers that go up with each request a key
+    signs) are not a reason to wait for replies.
     Assign them locally and send in order, as Lighter does, or use several keys,
     as KURU2 Relay does.
   - Keep only the ordering that correctness needs, and only between the requests

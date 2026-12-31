@@ -87,7 +87,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the frame's write to the private WebSocket |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the message to the private WebSocket |
 | `answer_observed_ts` | When the worker had the answer: a `trade` or `error` reply, an `order` or `fill` push, or a watchdog or recovery REST read |
 | `venue_ts` | A reply's `ts` (`cTime` when a `gtc` order is accepted), an `order` push's `updatedTime` or `createdTime`, or a fill's `execTime`. None for a local refusal |
 

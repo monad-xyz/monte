@@ -90,7 +90,7 @@ columns themselves.
 
 | Field | Through Relay | Direct |
 | --- | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the Relay call, once the intent is first signed (a resend keeps it), to its answer with the transaction hash. Older files start before signing | Around the `eth_sendRawTransactionSync` call, which returns the receipt |
+| `send_start_ts` / `send_done_ts` | Just before the Relay call, after signing, and when Relay answers with the transaction hash. A resend keeps the first start time. Older files start before signing | Just before and just after the `eth_sendRawTransactionSync` call, which returns the receipt (the transaction's result) |
 | `receipt_poll_start_ts` | Every order's receipt is polled | Only when the send returns no receipt |
 | `answer_observed_ts` | When the poll found the receipt | Equal to `send_done_ts`, or when the poll found the receipt |
 | `venue_ts` | The receipt's block time, in whole seconds | The block time on the receipt's logs, in whole seconds |

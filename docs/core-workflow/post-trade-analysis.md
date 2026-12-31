@@ -249,37 +249,50 @@ Columns 4 to 9 are in `actions.csv`. Where #1 to #3 come from is in
   strategy had seen, not times of their own.
 - The envelope's `normalized_ts_ns` is always a copy of `event_ts_ns`.
 
-**What #7 to #11 mean** depends on how the venue takes orders. The rest are the
-same everywhere:
+**The send and answer columns** (#7 to #11) depend on how the venue takes orders.
+The rest mean the same everywhere:
 
-| Orders go over | Send (#7, #8) | Answer (#10) | Venue's time (#11) |
+| Column | Websocket, such as Binance | REST API, such as Coinbase | On-chain transactions, such as Crystal |
 | --- | --- | --- | --- |
-| A websocket, such as Binance | The message's write starts and returns. #8 is not the venue's answer | The worker receives the reply or order update | The time in that message |
-| A REST API, such as Coinbase | The request starts, and its response arrives | The worker receives the response, or a later order update | The time in that update. The response itself often has none |
-| On-chain transactions, such as Crystal | The send starts, and returns with the transaction's result | The worker has that result, or finds a fill on the chain | The block's time |
+| `send_start_ts` | Just before writing the message | Just before the request | Just before sending the transaction |
+| `send_done_ts` | The write returned. This is not the venue's answer | The response arrived | The call returned with the transaction's result |
+| `answer_observed_ts` | The worker has the reply or order update | The worker has the response, or a later order update | The worker has that result, or found a fill on the chain |
+| `venue_ts` | The time in that message | The time in that update. The response itself often has none | The block's time |
 
-For example, suppose a venue takes 5 ms to reply. Over a websocket, #8 comes
-right after #7, when the write returns, and #10 comes 5 ms later. Over REST, #8
-and #10 both come about 5 ms after #7, when the response arrives.
+For example, suppose a venue takes 5 ms to reply:
 
-- #7 comes after signing, so signing time falls between #6 and #7.
+| Column | Over a websocket | Over REST |
+| --- | --- | --- |
+| `send_start_ts` | 0 ms | 0 ms |
+| `send_done_ts` | About 0 ms, when the write returns | About 5 ms, when the response arrives |
+| `answer_observed_ts` | About 5 ms | About 5 ms |
+
+So `send_done_ts - send_start_ts` measures the venue's reply time over REST, but
+not over a websocket. To compare the two, use
+`answer_observed_ts - send_start_ts`.
+
+- `send_start_ts` comes after signing, so signing time falls between
+  `worker_receive_ts` and `send_start_ts`.
 - A modify is timed under its new order.
-- A request nothing was sent for, such as one refused locally, has no #7 or #8.
-- #11 is empty for a local refusal, and wherever the venue gave no time.
+- A request nothing was sent for, such as one refused locally, has no
+  `send_start_ts` or `send_done_ts`.
+- `venue_ts` is empty for a local refusal, and wherever the venue gave no time.
 
-These venues differ:
+These venues differ. On KURU2 and Phoenix, the worker asks the chain repeatedly
+whether a transaction has landed (**receipt polling**), and
+`receipt_poll_start_ts` is when that starts. It is empty on every other venue:
 
 | Venue | Difference |
 | --- | --- |
-| [KURU2](../venues/order-entry/kuru2.md#timestamps) | Through Relay, its default, #8 is Relay's answer and the receipt is polled for, which sets #9. Direct sends are polled only when they return no receipt |
-| [Phoenix](../venues/order-entry/phoenix.md#timestamps) | #8 is the node's reply, before the transaction lands. Its status is then polled for, which sets #9 |
-| [Ondo Perps](../venues/order-entry/ondo.md#timestamps) | #8 is always empty |
+| [KURU2](../venues/order-entry/kuru2.md#timestamps) | By default, orders go through [Kuru Relay](../glossary.md#venues-and-instruments), a service that sends the transaction for us. `send_done_ts` is Relay's answer, before the transaction lands, and every receipt is polled for. Direct sends are polled only when they return no receipt |
+| [Phoenix](../venues/order-entry/phoenix.md#timestamps) | `send_done_ts` is the node's reply, before the transaction lands. The transaction's status is then polled for |
+| [Ondo Perps](../venues/order-entry/ondo.md#timestamps) | `send_done_ts` is always empty |
 
-No other venue sets #9. Each [order entry page](../venues/order-entry/README.md)
-names the exact messages and fields under **Timestamps**.
+Each [order entry page](../venues/order-entry/README.md) names the exact messages
+and fields under **Timestamps**.
 
-**#10 to #12** is the wait for the strategy to take the answer. Venue threads
-wake the live loop as they queue an answer (see
+**From `answer_observed_ts` to `response_apply_ts`** is the wait for the strategy
+to take the answer. Venue threads wake the live loop as they queue an answer (see
 [Live Data Path](../architecture/prod-strategy-architecture.md#live-data-path)), so it is the time
 to hand it over plus any strategy work already running, not a wait for the
 next market data message.

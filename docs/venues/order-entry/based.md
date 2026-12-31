@@ -74,7 +74,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the signed REST call |
+| `send_start_ts` / `send_done_ts` | Just before the signed REST request, and when its response arrives |
 | `answer_observed_ts` | When the worker had the REST reply or `ORDER_TRADE_UPDATE` |
 | `venue_ts` | `updateTime` or `transactTime` on a REST reply, `T` or `E` on `ORDER_TRADE_UPDATE`, rejections included. None for a local refusal or an error reply |
 

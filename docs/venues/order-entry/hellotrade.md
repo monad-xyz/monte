@@ -113,7 +113,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the message's WebSocket write, once signed. A cancel waiting for its order's placement reply starts when it is sent |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the signed message to the WebSocket. A cancel held until its order's placement reply starts when it is sent, not when it was requested |
 | `answer_observed_ts` | When the worker had the API reply or execution report |
 | `venue_ts` | An execution report's `eventTimestamp`. None for an error reply, or for what recovery settles over REST |
 

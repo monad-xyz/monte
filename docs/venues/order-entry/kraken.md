@@ -92,7 +92,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the `add_order` or `cancel_order` frame's WebSocket write |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the `add_order` or `cancel_order` message to the WebSocket |
 | `answer_observed_ts` | When the worker had the reply, `executions` update, or REST recovery result |
 | `venue_ts` | `time_in` on a WS reply, `timestamp` on `executions` (`new`, `trade`, `canceled`, `expired`), and `time` / `closetm` on REST recovery (`TradesHistory` / `QueryOrders` / `ClosedOrders`). None for a local refusal or an untimed recovery entry |
 

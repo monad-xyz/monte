@@ -75,7 +75,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around the `add_order` or `cancel_order` frame's WebSocket write |
+| `send_start_ts` / `send_done_ts` | Just before and just after writing the `add_order` or `cancel_order` message to the WebSocket |
 | `answer_observed_ts` | When the worker had the answer. A fill received before its order's acknowledgment keeps its own time |
 | `venue_ts` | A reply's `time_in` or an execution's `timestamp` |
 
