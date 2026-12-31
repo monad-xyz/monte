@@ -38,8 +38,8 @@
   - `worker_receive_ts` -> `send_start_ts`: venue worker queueing,
     serialization, and signing.
   - `send_start_ts` -> `send_done_ts`: writing the request, our own cost of
-    sending. `send_done_ts` is empty on REST and RPC sends, which can't measure
-    it.
+    sending. `send_done_ts` is empty on RPC sends and most REST ones, which
+    can't measure it. Coinbase can.
   - `send_done_ts` -> `answer_observed_ts`: the network and the venue, with
     `receipt_poll_start_ts` in between where receipts are polled. Without
     `send_done_ts`, use `send_start_ts` -> `answer_observed_ts`.

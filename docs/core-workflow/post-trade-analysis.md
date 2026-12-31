@@ -229,7 +229,7 @@ epoch, and live and shadow-live runs fill them; simulation leaves them empty.
 | 5 | Strategy decides, and then puts the orders on the venue worker's queue; shared by every action of one cycle | `decision_ts` | Strategy |
 | 6 | The venue client's worker takes the order off that queue, before signing or batching it; empty for a request nothing was sent for. Older files have `action_enqueue_ts` here instead, taken right after #5 | `worker_receive_ts` | Venue worker |
 | 7 | The send to the venue starts, after signing. Set whenever something was sent | `send_start_ts` | Venue sender |
-| 8 | We finish writing the request. Empty where nothing measures that, as on every REST and RPC send. [Older files differ](#older-files) | `send_done_ts` | Venue sender |
+| 8 | We finish writing the request. Empty where nothing measures that, as on RPC sends and most REST ones. [Older files differ](#older-files) | `send_done_ts` | Venue sender |
 | 9 | Receipt polling starts | `receipt_poll_start_ts` | Venue receipt poller |
 | 10 | The venue's answer is observed | `answer_observed_ts` in `responses.csv` and `fills.csv` | Venue client or worker |
 | 11 | The venue's own time for the answer: the time in its message off chain, the block's on chain (whole seconds); empty where it gave none | `venue_ts` in `responses.csv` and `fills.csv` | Venue or chain |
@@ -252,10 +252,10 @@ Columns 4 to 9 are in `actions.csv`. Where #1 to #3 come from is in
 **The send and answer columns** (#7 to #11) depend on how the venue takes orders.
 The rest mean the same everywhere:
 
-| Column | Websocket, such as Binance | REST API, such as Coinbase | On-chain transactions, such as Crystal |
+| Column | Websocket, such as Binance | REST API, such as Kalshi | On-chain transactions, such as Crystal |
 | --- | --- | --- | --- |
 | `send_start_ts` | Just before writing the message | Just before the request | Just before sending the transaction |
-| `send_done_ts` | The write returned. This is not the venue's answer | Empty: the HTTP client returns only with the response | Empty: the call returns only with the transaction's result |
+| `send_done_ts` | The write returned. This is not the venue's answer | Empty: the HTTP client returns only with the response. Coinbase [differs](#send-and-answer-differences) | Empty: the call returns only with the transaction's result |
 | `answer_observed_ts` | The worker has the reply or order update | The worker has the response, or a later order update | The worker has read the transaction's block and logs, after the call returned |
 | `venue_ts` | The time in that message | The time in that update. The response itself often has none | The block's time |
 
@@ -268,8 +268,8 @@ For example, suppose a venue takes 5 ms to reply:
 | `answer_observed_ts` | About 5 ms | About 5 ms |
 
 So `send_done_ts - send_start_ts` is our own cost of sending, and
-`answer_observed_ts - send_done_ts` is the network plus the venue. Over REST and
-RPC the two can't be separated. To measure those, or to compare venues, use
+`answer_observed_ts - send_done_ts` is the network plus the venue. Where
+`send_done_ts` is empty, the two can't be separated. To measure those, or to compare venues, use
 `answer_observed_ts - send_start_ts`.
 
 - `send_start_ts` comes after signing, so signing time falls between
@@ -280,12 +280,15 @@ RPC the two can't be separated. To measure those, or to compare venues, use
   `send_start_ts`: an empty `send_done_ts` alone does not mean it wasn't.
 - `venue_ts` is empty for a local refusal, and wherever the venue gave no time.
 
+#### Send and answer differences
+
 These venues differ. On KURU2 and Phoenix, the worker polls the chain until a
 transaction has landed, and `receipt_poll_start_ts` is when that starts. It is empty
 on every other venue:
 
 | Venue | Difference |
 | --- | --- |
+| [Coinbase](../venues/order-entry/coinbase.md#timestamps) | Orders go over REST, but Monte writes the request itself, so `send_done_ts` is set as on a websocket |
 | [KURU2](../venues/order-entry/kuru2.md#timestamps) | By default, orders go through [Kuru Relay](../glossary.md#venues-and-instruments), a service that sends the transaction for us. They are written to a websocket, so `send_done_ts` is set, and every receipt is polled for. Direct sends are polled only when they return no receipt |
 | [Phoenix](../venues/order-entry/phoenix.md#timestamps) | The node replies before the transaction lands. The transaction's status is then polled for |
 
@@ -331,13 +334,16 @@ to read; see
 
 On REST and RPC venues, `send_done_ts` used to be when the response or receipt
 arrived, so `send_done_ts - send_start_ts` was the whole round trip. A file from
-one of these venues with any `send_done_ts` filled in is an older one: newer files
-always leave it empty. A single empty value does not show that a file is new,
+one of these venues, except Coinbase, with any `send_done_ts` filled in is an older
+one: newer files always leave it empty. A single empty value does not show that a file is new,
 since a failed send could leave one before too.
 
-KURU2 through Relay fills it in both. In older files it is when Relay's response
-arrived, and in newer ones when the write finished. The columns don't say which,
-so don't compare it across old and new files.
+Coinbase and KURU2 through Relay fill it in both. In older files it is when the
+response arrived, and in newer ones when the write finished. The columns don't say
+which, so don't compare it across old and new files. On both, files from v0.17.0 and
+earlier are older ones. Coinbase leaves it empty in files from a build of `main`
+between [#1443](https://github.com/monad-xyz/monte/pull/1443) and the change that
+started measuring the write.
 
 `answer_observed_ts - send_start_ts` means the same in old and new files.
 `send_done_ts` never changed for orders sent over a websocket on other venues.

@@ -385,6 +385,7 @@ async fn contestants() -> Vec<Contestant> {
             connections: 2,
             // Longer than a run, so that no handshake is taken for an order.
             idle_limit: Duration::from_secs(3600),
+            warm_up_path: None,
         },
         sender_roots,
     );

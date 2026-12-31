@@ -38,6 +38,7 @@ New to these terms? [Reading a venue page](README.md#reading-a-venue-page) · Ve
 | **Endpoints** | `POST /api/v3/brokerage/orders`, `POST /api/v3/brokerage/orders/batch_cancel`, WS `wss://advanced-trade-ws-user.coinbase.com` |
 | **Order IDs** | Monte sends a unique `client_order_id` (`cb-<run_ms>-<seq>`), so a repeated request is not a second order and WS updates can be matched. Cancels need Coinbase's `order_id` (`client_order_ids: false`) |
 | **In-flight limit** | None. Each order is its own REST call, sent without waiting for earlier replies |
+| **Connections** | Orders and cancels use their own HTTP/1.1 connections, opened before they are needed. See [below](#connections) |
 | **GTC** | `OrderType::Limit`, `TimeInForce::Gtc` → `limit_limit_gtc` with `post_only` as configured |
 | **Post-only** | One that would cross is refused (`INVALID_LIMIT_PRICE_POST_ONLY` → `PostOnlyWouldCross`). This counts toward the [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects) |
 | **IOC** | `TimeInForce::Ioc` → `sor_limit_ioc` (`Ioc` + `post_only` rejected locally). What does not fill is `Expired`. See [below](#ioc-orders-that-do-not-fill) |
@@ -45,6 +46,25 @@ New to these terms? [Reading a venue page](README.md#reading-a-venue-page) · Ve
 | **Modify** | Refused by strategy validation (`price_change_mode: modify`), live and in simulation |
 | **Price & size checks** | Checked before sending, against limits read at startup. See [below](#price-and-size-checks) |
 | **Rate limits** | HTTP `429` is reported as `rate_limited`, so the strategy [waits before sending more](../../architecture/prod-strategy-architecture.md#rate-limits) |
+
+### Connections
+
+Opening a connection takes several network round trips, so Monte keeps 4 open for
+orders and cancels, and opens a spare whenever all are busy. Account and recovery
+reads use separate connections.
+
+- Coinbase closes a connection 15 seconds after it opens if it has carried no request,
+  and otherwise after 400 seconds idle (measured on 2026-12-31). So Monte sends one
+  request for the server time, a public endpoint, on each new connection, and
+  replaces a connection that has been idle for 300 seconds.
+- An order that finds no connection ready opens its own. The log then has a line such
+  as `Coinbase: an order request waited 30.1ms for a connection (1 of 900 so far)`.
+  That wait falls between `send_start_ts` and `send_done_ts`.
+- If a connection fails before any of the request is written, nothing was sent. If it
+  fails later, the order may have been sent. The log says which. Monte recovers
+  [the same way](#recovering-from-a-disconnect) after both, and never sends the
+  request again.
+- Orders do not go through a proxy set in the environment, such as `HTTPS_PROXY`.
 
 ### IOC orders that do not fill
 
@@ -119,7 +139,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | `send_start_ts` just before the REST request, after JWT signing. `send_done_ts` stays empty: the HTTP client returns only with the response |
+| `send_start_ts` / `send_done_ts` | `send_start_ts` just before the REST request, after JWT signing. `send_done_ts` once the whole request is written, or empty if the write failed. In files from v0.17.0 and earlier, it is when the response arrived: see [Older Files](../../core-workflow/post-trade-analysis.md#older-files) |
 | `answer_observed_ts` | When the worker had the REST reply or `user` WebSocket update |
 | `venue_ts` | The `user` message's `timestamp`, or `last_fill_time` when recovery settles a filled order over REST. None for a REST submit or cancel reply, or an unfilled order settled in recovery |
 
@@ -161,7 +181,7 @@ columns themselves.
 
 | Component | Path / Value |
 | --- | --- |
-| Code | `crates/venues/src/coinbase/`: `signing.rs` (CDP JWT `EdDSA` / `ES256`, matching `coinbase/coinbase-advanced-py`), `units.rs`, `orders.rs`, `live.rs`, `live/rest.rs`, `live/recovery.rs` · shared market def: `crates/venues/src/coinbase.rs` · runtime: `crates/runtime/src/coinbase.rs` |
+| Code | `crates/venues/src/coinbase/`: `signing.rs` (CDP JWT `EdDSA` / `ES256`, matching `coinbase/coinbase-advanced-py`), `units.rs`, `orders.rs`, `live.rs`, `live/rest.rs`, `live/recovery.rs` · order connections: `crates/venues/src/order_sender.rs` · shared market def: `crates/venues/src/coinbase.rs` · runtime: `crates/runtime/src/coinbase.rs` |
 | Capabilities (`COINBASE`) | `client_order_ids: false`, `modify: Unsupported`, `requires_post_only: false`, `fills_report_fees: true`, `cancel_all: false` |
 | Tests | `crates/venues/src/coinbase/order_entry_tests.rs` (fake REST + WS server covering signing, startup, lifecycle, cumulative fees, rejects, 429s, recovery, unknown fills, balance mismatch, and timing) |
 
