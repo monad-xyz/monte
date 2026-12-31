@@ -141,7 +141,7 @@ export function ControlsTab({ strategy }: { strategy: Strategy }) {
         : refused
           ? <Notice>The backend refuses controls: it was started read-only. Modes and limits can only be changed through a backend that accepts them. <Recheck /></Notice>
           : controlsEnabled
-            ? <Notice tone="warning">Changes go to the selected strategy. Confirm each change and check the reported status.</Notice>
+            ? <Notice>Changes go to the selected strategy. Confirm each change and check the reported status.</Notice>
             : <Notice>This console is read-only. Start it with <code>MONTE_CONTROLS=1</code>, against a backend that accepts controls, to change modes and limits.</Notice>}
       {controlsEnabled && !refused && reason ? <Notice live tone={busy ? "info" : "warning"}>{reason}.</Notice> : null}
       <div ref={sortable.container} className="card-slots">
