@@ -584,7 +584,6 @@ export function SimulationsPage() {
             options={[{ value: "local", label: "Imported" }, { value: "backend", label: "Backend" }]} onChange={switchTo} />}
           {!local && list.status === "ready" && <Button variant="ghost" busy={reload.busy} onClick={() => void reloadList()}>Reload</Button>}
           <ImportButton onImported={() => { setHistory(); switchTo("local"); }} onError={setError} />
-          {chosen.length > 0 && <CompareActions chosen={chosen} />}
         </>}
       />
       <div className="sims">
@@ -593,6 +592,7 @@ export function SimulationsPage() {
         {library.temporary && <Notice tone="warning">Local storage is unavailable. Imports will last until you reload.</Notice>}
         <SimulationJobs onCompare={setReview} />
         {body}
+        {chosen.length > 0 && <CompareActions chosen={chosen} />}
       </div>
     </div>
   );
