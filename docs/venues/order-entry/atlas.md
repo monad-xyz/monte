@@ -1,10 +1,10 @@
 # ATLAS Order Entry
 
-Live trading on ATLAS, an exchange for perpetuals (futures with no expiry) on
-LayerZero's Zero chain. Orders are matched off-chain. We sign each order with an instruction key: a
-key that the account's owner allows to trade for the account. Orders go over ATLAS's
-trading websocket, and each gets a reply there. Fills arrive on a second websocket,
-the account's order report stream. Trading costs no gas.
+Live trading on ATLAS, an exchange for perpetuals on LayerZero's Zero chain. Orders are
+matched off-chain. We sign each order with an instruction key: a key that the account's
+owner allows to trade for the account. Orders go over ATLAS's trading websocket, and
+each gets a reply there. Fills arrive on a second websocket, the account's order report
+stream. Trading costs no gas.
 
 | | |
 | --- | --- |

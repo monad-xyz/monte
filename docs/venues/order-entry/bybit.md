@@ -1,9 +1,9 @@
 # Bybit Order Entry
 
-Live trading on Bybit, a centralized exchange, in two markets: Spot (`category: "spot"`) and
-linear perpetuals (`category: "linear"`), which are futures with no expiry, settled in the
-quote currency. Orders go over one websocket (the V5 Trade WS). Order updates and fills
-come back on another (the Private WS). REST handles startup, shutdown and recovery.
+Live trading on Bybit, a centralized exchange, in two markets: Spot (`category: "spot"`)
+and linear perpetuals (`category: "linear"`), settled in the quote currency. Orders go
+over one websocket (the V5 Trade WS). Order updates and fills come back on another (the
+Private WS). REST handles startup, shutdown and recovery.
 
 | | |
 | --- | --- |

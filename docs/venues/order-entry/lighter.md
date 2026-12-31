@@ -1,9 +1,9 @@
 # Lighter Order Entry
 
 Live trading on Lighter, an exchange that runs its order book on its own blockchain.
-Monte trades its perpetuals (futures with no expiry). Each order or cancel is a transaction
-signed with a Lighter API key, sent over a WebSocket, with no gas. Order updates, fills and
-transaction results come back over a WebSocket too.
+Monte trades its perpetuals. Each order or cancel is a transaction signed with a Lighter
+API key, sent over a WebSocket, with no gas. Order updates, fills and transaction
+results come back over a WebSocket too.
 
 | | |
 | --- | --- |

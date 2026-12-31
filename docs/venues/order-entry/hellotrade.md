@@ -1,10 +1,10 @@
 # HelloTrade Order Entry
 
 Live trading on HelloTrade, an exchange that matches orders off chain and settles trades
-on the Monad blockchain (chain 143). It lists cross-margin perpetuals: futures with no
-expiry, all backed by one shared balance. Each order is a message signed with the strategy's
-wallet key and sent over a WebSocket, with no gas. Order updates and fills come back on
-the same WebSocket as execution reports.
+on the Monad blockchain (chain 143). It lists cross-margin perpetuals: one shared
+balance backs every position. Each order is a message signed with the strategy's wallet
+key and sent over a WebSocket, with no gas. Order updates and fills come back on the
+same WebSocket as execution reports.
 
 | | |
 | --- | --- |

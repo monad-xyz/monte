@@ -1,8 +1,8 @@
 # Ondo Perps Order Entry
 
 Live limit orders on Ondo Perps, an exchange that matches orders off-chain, in USD
-perpetuals (futures with no expiry). Orders go as signed REST requests. Order updates, fills
-and liquidations come back on a private WebSocket.
+perpetuals. Orders go as signed REST requests. Order updates, fills and liquidations
+come back on a private WebSocket.
 
 | | |
 | --- | --- |

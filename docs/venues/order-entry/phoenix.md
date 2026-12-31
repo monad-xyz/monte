@@ -1,11 +1,11 @@
 # Phoenix Eternal Order Entry
 
-Live trading on Phoenix Eternal, an exchange for perpetuals (futures with no expiry)
-that runs as a program on the Solana blockchain. Each order is an instruction to that
-program, inside a transaction we sign with a Solana wallet and send to a Solana node
-over JSON-RPC (using the repo's own Solana stack). Two sources say what happened: the
-node reports whether each transaction landed (`getSignatureStatuses`), and Phoenix's
-API streams our account's orders, fills and position (the `traderState` WebSocket).
+Live trading on Phoenix Eternal, an exchange for perpetuals that runs as a program on
+the Solana blockchain. Each order is an instruction to that program, inside a
+transaction we sign with a Solana wallet and send to a Solana node over JSON-RPC (using
+the repo's own Solana stack). Two sources say what happened: the node reports whether
+each transaction landed (`getSignatureStatuses`), and Phoenix's API streams our
+account's orders, fills and position (the `traderState` WebSocket).
 
 | | |
 | --- | --- |

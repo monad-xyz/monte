@@ -1,13 +1,13 @@
 # Aftermath Perps Order Entry
 
-Live trading on Aftermath Perpetuals, an exchange for perpetuals (futures with no
-expiry) that runs as a program on the Sui blockchain, with a full order book on chain.
-Orders go out as Sui transactions that Monte builds and signs itself, sent to a Sui
-node over gRPC. A transaction can hold several steps that all succeed or all fail
-together; Sui calls this a Programmable Transaction Block (PTB). The node's reply says
-what the transaction did, including any immediate fills. Fills of resting orders
-arrive later, in Sui's *checkpoints*: batches of finalized transactions, about every
-225 ms. One worker thread, `aftermath-perps-oe` (`WorkerVenue`), handles all of it.
+Live trading on Aftermath Perpetuals, an exchange for perpetuals that runs as a program
+on the Sui blockchain, with a full order book on chain. Orders go out as Sui
+transactions that Monte builds and signs itself, sent to a Sui node over gRPC. A
+transaction can hold several steps that all succeed or all fail together; Sui calls this
+a Programmable Transaction Block (PTB). The node's reply says what the transaction did,
+including any immediate fills. Fills of resting orders arrive later, in Sui's
+*checkpoints*: batches of finalized transactions, about every 225 ms. One worker thread,
+`aftermath-perps-oe` (`WorkerVenue`), handles all of it.
 
 | | |
 | --- | --- |

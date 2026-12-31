@@ -1,11 +1,11 @@
 # Hyperliquid Order Entry
 
 Live trading on Hyperliquid, an exchange that runs its order book on its own blockchain
-(its "L1"). Two products are supported: perpetuals (futures with no expiry), and
-outcome markets, whose shares pay out on a yes-or-no question. Hyperliquid calls
-outcome markets HIP-4, after the proposal that added them. Orders, cancels and
-modifies are signed messages ("L1 actions") sent over a WebSocket, with no gas. Replies,
-order updates and fills come back on the same WebSocket.
+(its "L1"). Two products are supported: perpetuals, and outcome markets, whose shares
+pay out on a yes-or-no question. Hyperliquid calls outcome markets HIP-4, after the
+proposal that added them. Orders, cancels and modifies are signed messages ("L1
+actions") sent over a WebSocket, with no gas. Replies, order updates and fills come back
+on the same WebSocket.
 
 | | |
 | --- | --- |

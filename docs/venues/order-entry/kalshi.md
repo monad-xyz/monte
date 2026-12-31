@@ -1,11 +1,11 @@
 # Kalshi Order Entry
 
 Live trading on Kalshi, an exchange with two kinds of market. An event market trades
-contracts on a yes-or-no question, and a YES contract pays $1 if the answer is yes and $0
-if not. Kalshi also lists perpetuals (futures with no expiry), which it calls Margin
-markets. Orders go over REST, each request signed with an Ed25519 or RSA key. Fills and
-order updates come back on a private stream, the User WebSocket (`fill` and
-`user_orders`). The two kinds of market use separate endpoints.
+contracts on a yes-or-no question, and a YES contract pays $1 if the answer is yes and
+$0 if not. Kalshi also lists perpetuals, which it calls Margin markets. Orders go over
+REST, each request signed with an Ed25519 or RSA key. Fills and order updates come back
+on a private stream, the User WebSocket (`fill` and `user_orders`). The two kinds of
+market use separate endpoints.
 
 | | |
 | --- | --- |

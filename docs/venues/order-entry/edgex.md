@@ -1,9 +1,8 @@
 # EdgeX Order Entry
 
-Live trading on EdgeX V2, an exchange that matches orders off-chain, in USDC perpetuals
-(futures with no expiry, margined in USDC). Orders go as signed REST requests. There is no
-private stream: Monte learns about fills and order status by asking for them over REST
-(polling).
+Live trading on EdgeX V2, an exchange that matches orders off-chain, in perpetuals
+margined in USDC. Orders go as signed REST requests. There is no private stream: Monte
+learns about fills and order status by asking for them over REST (polling).
 
 | | |
 | --- | --- |

@@ -1,10 +1,10 @@
 # OKX Order Entry
 
 Live trading on OKX, a centralized exchange, in two markets: Spot, and linear perpetual
-swaps (futures with no expiry, settled in the quote currency). Spot trades with cash only
-(`cash` mode). Swaps use `cross` margin, where positions share the account's balance.
-Orders go over OKX's v5 private WebSocket. Order updates and fills come back on it, on a
-channel called `orders`.
+swaps (OKX's name for perpetuals), settled in the quote currency. Spot trades with cash
+only (`cash` mode). Swaps use `cross` margin, where positions share the account's
+balance. Orders go over OKX's v5 private WebSocket. Order updates and fills come back on
+it, on a channel called `orders`.
 
 | | |
 | --- | --- |

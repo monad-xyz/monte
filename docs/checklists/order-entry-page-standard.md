@@ -20,6 +20,8 @@ Write for an engineer new to trading:
   defines the terms every page shares. Link any others to the
   [Trading Primer](../trading-primer.md) or the [Glossary](../glossary.md), or
   explain them where they first appear.
+- Do not explain what the primer covers, such as what a perpetual is, or common assets
+  such as USDG. Explain only what is specific to this venue.
 
 Use [Binance Order Entry](../venues/order-entry/binance.md) as the model.
 Start with `# <Venue> Order Entry` and the opening paragraph described above.

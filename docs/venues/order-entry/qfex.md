@@ -1,10 +1,10 @@
 # QFEX Order Entry
 
-Live trading on QFEX, an exchange for perpetuals (futures with no expiry) on stocks,
-indices and commodities. Orders, cancels and modifies go over a private connection, the
-Trade WebSocket (`wss://trade.qfex.com`), signed in with an API key (HMAC-SHA256). Order
-updates and fills come back on the same connection. The position is read over REST
-(`GET /user/positions`).
+Live trading on QFEX, an exchange for perpetuals on stocks, indices and commodities.
+Orders, cancels and modifies go over a private connection, the Trade WebSocket
+(`wss://trade.qfex.com`), signed in with an API key (HMAC-SHA256). Order updates and
+fills come back on the same connection. The position is read over REST (`GET
+/user/positions`).
 
 | | |
 | --- | --- |

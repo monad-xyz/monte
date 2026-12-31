@@ -1,9 +1,9 @@
 # Arcus Order Entry
 
-Live trading on Arcus, an exchange that matches orders off chain. Monte trades its perpetuals:
-futures with no expiry, on crypto, equities, commodities and indices. Signed orders go out
-over one WebSocket, and order updates and fills come back on it. REST is used to read the
-account and for safety controls. Collateral is USDG, a dollar stablecoin.
+Live trading on Arcus, an exchange that matches orders off chain. Monte trades its
+perpetuals on crypto, equities, commodities and indices. Signed orders go out over one
+WebSocket, and order updates and fills come back on it. REST is used to read the account
+and for safety controls. Collateral is USDG.
 
 | | |
 | --- | --- |

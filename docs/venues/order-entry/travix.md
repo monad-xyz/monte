@@ -1,10 +1,10 @@
 # Travix Order Entry
 
-Live trading on Travix, an exchange for perpetuals (futures with no expiry) that matches
-orders off-chain. Monte signs in with an Ethereum-style wallet by signing a message
-(EIP-191) and gets back a temporary login token (a JWT). It sends that token with every
-order and cancel, over REST. Order and position updates come back on a private WebSocket
-(`v1_orders`, `v1_positions`), but the details of each fill have to be read over REST.
+Live trading on Travix, an exchange for perpetuals that matches orders off-chain. Monte
+signs in with an Ethereum-style wallet by signing a message (EIP-191) and gets back a
+temporary login token (a JWT). It sends that token with every order and cancel, over
+REST. Order and position updates come back on a private WebSocket (`v1_orders`,
+`v1_positions`), but the details of each fill have to be read over REST.
 
 | | |
 | --- | --- |

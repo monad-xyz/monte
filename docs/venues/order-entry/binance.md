@@ -1,10 +1,10 @@
 # Binance Order Entry
 
 Live trading on Binance, a centralized exchange, in two markets: Spot, and USD-M
-perpetuals (futures with no expiry, margined in USDT or USDC). Orders go over
-Binance's WebSocket API. Fills and order updates come back on a private stream that
-Binance calls the User Data Stream. Spot and USD-M are separate APIs and behave
-differently in places, so many tables here have a column for each.
+perpetuals (margined in USDT or USDC). Orders go over Binance's WebSocket API. Fills and
+order updates come back on a private stream that Binance calls the User Data Stream.
+Spot and USD-M are separate APIs and behave differently in places, so many tables here
+have a column for each.
 
 | | |
 | --- | --- |
