@@ -13,7 +13,7 @@ export function ScrollArea({ as: Tag = "div", className, children, outerRef, ...
   /** The box itself, for a caller that needs it too. */
   outerRef?: RefObject<HTMLElement | null>;
 }) {
-  const own = useRef<HTMLElement | null>(null);
+  const own = useRef<HTMLElement>(null);
   const ref = outerRef ?? own;
   // Content changes with every render, so the fade is measured after each.
   useLayoutEffect(() => markFade(ref.current, "y"));
