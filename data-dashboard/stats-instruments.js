@@ -54,7 +54,8 @@ function createStatsInstrumentSearch(input, list, onSelect) {
   function choose(id) {
     if (!id) return;
     input.blur();
-    if (id !== selected) onSelect(id);
+    // Choosing the displayed instrument again must supersede any pending request.
+    onSelect(id);
   }
 
   input.addEventListener('focus', () => {

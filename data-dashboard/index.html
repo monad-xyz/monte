@@ -117,11 +117,16 @@
       const colos = data.colos.length > 1 ? data.colos : [];
       const columns = [["symbol", "Instrument"], ["exchange", "Exchange"], ["status", "Last 24h"], ["last", "Last data"],
         ...colos.map(colo => [`colo:${colo}`, colo])];
-      byId("instruments").tHead.innerHTML = `<tr>${columns.map(([key, label]) => {
+      // Percentages can reorder or filter rows while a table control has focus.
+      const table = byId("instruments");
+      const focused = table.contains(document.activeElement) ? document.activeElement : null;
+      const sortKey = focused?.dataset.sort;
+      const rowId = focused?.closest("tr")?.dataset.id;
+      table.tHead.innerHTML = `<tr>${columns.map(([key, label]) => {
         const order = sorts[0]?.key === key ? (sorts[0].descending ? "descending" : "ascending") : "none";
         return `<th aria-sort="${order}"><button type="button" data-sort="${esc(key)}">${esc(label)}${order === "none" ? "" : order === "descending" ? " ↓" : " ↑"}</button></th>`;
       }).join("")}</tr>`;
-      byId("instruments").tBodies[0].innerHTML = shown.map(row => `<tr data-id="${esc(row.id)}">
+      table.tBodies[0].innerHTML = shown.map(row => `<tr data-id="${esc(row.id)}">
         <td><a href="/instrument?id=${encodeURIComponent(row.id)}">${esc(row.symbol)}</a></td>
         <td>${esc(row.exchange)}</td>
         <td><span class="pill ${row.status}">${labels[row.status]}</span>${row.status !== "none" && row.best !== null ? ` ${row.best}%` : ""}</td>
@@ -133,6 +138,8 @@
           return `<td title="Last data ${utc(entry.last_ns)}">${pct === undefined ? "" : `${pct}% · `}<span class="muted">${ago(entry.last_ns)}</span></td>`;
         }).join("")}</tr>`).join("");
       markSelected();
+      if (sortKey) table.querySelector(`[data-sort="${CSS.escape(sortKey)}"]`)?.focus();
+      if (rowId) (table.querySelector(`[data-id="${CSS.escape(rowId)}"] a`) ?? byId("search")).focus();
       byId("message").hidden = shown.length > 0;
       byId("message").textContent = rows.length ? "No instruments match." : "Nothing has been recorded yet.";
     }

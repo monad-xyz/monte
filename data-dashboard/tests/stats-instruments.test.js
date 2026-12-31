@@ -66,3 +66,22 @@ test("old links name renamed venues by their current names", () => {
   const { currentExchange } = require("../instrument-family");
   assert.deepEqual(["KURU", "DATABENTO", "OKX"].map(currentExchange), ["KURU1", "DB", "OKX"]);
 });
+
+test('selecting the displayed instrument supersedes a pending Stats request', () => {
+  const input = new EventTarget();
+  input.removeAttribute = input.setAttribute = () => {};
+  input.blur = () => input.dispatchEvent(new Event('blur'));
+  const list = new EventTarget();
+  list.children = [];
+  const choices = [];
+  const page = vm.createContext({ document: new EventTarget() });
+  vm.runInContext(fs.readFileSync(require.resolve('../stats-instruments.js'), 'utf8'), page);
+  const search = page.createStatsInstrumentSearch(input, list, id => choices.push(id));
+  const ids = ['OKX.BTCUSDT', 'OKX.ETHUSDT'];
+  search.setData(ids, ids[0]);
+  for (const id of [ids[1], ids[0]]) {
+    list.closest = () => ({ textContent: id });
+    list.dispatchEvent(new Event('click'));
+  }
+  assert.deepEqual(choices, [ids[1], ids[0]]);
+});
