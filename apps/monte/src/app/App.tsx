@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CommandMenu, ConfirmProvider, ToastProvider, TooltipLayer, animateCards, animateLayout, cx, useToast, type Command, type ToastFn } from "../ds/index.ts";
 import { invalidateLogReads, loadLog } from "../lib/log.ts";
 import * as api from "../lib/api.ts";
@@ -28,9 +28,11 @@ import { initSounds } from "../lib/sounds.ts";
 import { desktopIntro, initialIntro, listenForSetup, rememberIntro, type IntroKey } from "../features/onboarding/intro.ts";
 import { IntroCover } from "../features/onboarding/IntroCover.tsx";
 import { watchConnection } from "../features/connection/desktop.ts";
+import { deferred } from "./deferred.tsx";
+import { PageSkeleton } from "./PageSkeleton.tsx";
 
-const StrategyPage = lazy(() => import("../features/strategy/StrategyPage.tsx").then(m => ({ default: m.StrategyPage })));
-const MarketsPage = lazy(() => import("../features/markets/MarketsPage.tsx").then(m => ({ default: m.MarketsPage })));
+const StrategyPage = deferred(() => import("../features/strategy/StrategyPage.tsx").then(m => m.StrategyPage));
+const MarketsPage = deferred(() => import("../features/markets/MarketsPage.tsx").then(m => m.MarketsPage));
 const ShellGlow = lazy(() => import("./ShellGlow.tsx"));
 const Onboarding = lazy(() => import("../features/onboarding/Onboarding.tsx").then(m => ({ default: m.Onboarding })));
 
@@ -39,12 +41,17 @@ const Onboarding = lazy(() => import("../features/onboarding/Onboarding.tsx").th
 const DrawerPage = lazy(() => import("../features/drawer/DrawerPage.tsx").then(m => ({ default: m.DrawerPage })));
 const WatchPage = lazy(() => import("../features/watch/WatchPage.tsx").then(m => ({ default: m.WatchPage })));
 // Simulations are read now and then, away from the live pages.
-const SimulationsPage = lazy(() => import("../features/simulations/SimulationsPage.tsx").then(m => ({ default: m.SimulationsPage })));
-const SimulationPage = lazy(() => import("../features/simulations/SimulationPage.tsx").then(m => ({ default: m.SimulationPage })));
-const loadSettings = () => import("../features/settings/SettingsPage.tsx");
-const SettingsPage = lazy(() => loadSettings().then(m => ({ default: m.SettingsPage })));
-// Fetched once the console is idle, so Settings still opens at once.
-if (typeof window !== "undefined" && !/^#\/?(drawer|watch)\b/.test(window.location.hash)) setTimeout(() => void loadSettings(), 3000);
+const SimulationsPage = deferred(() => import("../features/simulations/SimulationsPage.tsx").then(m => m.SimulationsPage));
+const SimulationPage = deferred(() => import("../features/simulations/SimulationPage.tsx").then(m => m.SimulationPage));
+const SettingsPage = deferred(() => import("../features/settings/SettingsPage.tsx").then(m => m.SettingsPage));
+
+// Every page is fetched shortly after the first one is up, the live ones
+// first, so going to one does not wait. The skeletons are for whoever is
+// faster than that, and for slow lines.
+if (typeof window !== "undefined" && !/^#\/?(drawer|watch)\b/.test(window.location.hash)) {
+  setTimeout(() => { StrategyPage.preload(); MarketsPage.preload(); }, 1000);
+  setTimeout(() => { SimulationsPage.preload(); SimulationPage.preload(); SettingsPage.preload(); }, 3000);
+}
 
 // Cards travel to their new places when a preference rearranges them, and
 // the open alerts close up over one that was acknowledged.
@@ -417,6 +424,10 @@ function Console() {
 
   // Only what the frame itself shows: each page follows its own data.
   const frozen = useStore(dataFrozen);
+  // A page that took the place of a skeleton had no entrance; the next one has its own.
+  const page = useRef<HTMLElement>(null);
+  const address = "id" in route ? `${route.page}/${route.id ?? ""}` : route.page;
+  useLayoutEffect(() => { delete page.current?.dataset.skeleton; }, [address]);
   if (intro === "checking") return <IntroCover onSettings={goToConnection} />;
   if (route.page === "drawer") {
     return (
@@ -449,8 +460,8 @@ function Console() {
       <div className="main">
         <TopBar onSearch={openMenu} />
         <div className="frame">
-          <main className="frame__page">
-            <Suspense fallback={<p role="status">Loading view…</p>}>
+          <main ref={page} className="frame__page">
+            <Suspense fallback={<PageSkeleton route={route} />}>
               {route.page === "overview" ? <OverviewPage /> : null}
               {route.page === "strategy" ? <StrategyPage key={route.id} id={route.id} /> : null}
               {route.page === "markets" ? <MarketsPage /> : null}

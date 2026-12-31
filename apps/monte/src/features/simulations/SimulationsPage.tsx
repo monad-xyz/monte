@@ -6,7 +6,7 @@
 
 import { useEffect, useState, type CSSProperties } from "react";
 import {
-  Button, Card, Checkbox, CardHeader, DataTable, EmptyState, IconButton, Legend, Notice, PageHeader, Segmented, Select, Sparkline, Tag, TimeChart, cx,
+  Button, Card, Checkbox, CardHeader, DataTable, EmptyState, IconButton, Legend, Notice, PageHeader, Segmented, Select, Skeleton, Sparkline, Stack, Tag, TimeChart, cx,
   prefersReducedMotion, useToast, type Column, type Series, type ToastFn,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
@@ -25,6 +25,7 @@ import type { ImportedRun } from "./importResults.ts";
 import { navigate, routeHref } from "../../app/router.ts";
 import { MarketName } from "../assets/MarketIdentity.tsx";
 import { loadDetail, reloadList, useListReload, useSimulationList, useSimulations } from "./data.ts";
+import { RunBones } from "./SimulationsSkeleton.tsx";
 import "./simulations.css";
 
 const MS_PER_NS = 1e-6;
@@ -528,7 +529,7 @@ export function SimulationsPage() {
   }, [review, compare, library.failed, library.loadedComparison]);
   let body;
   if (!library.ready || list.status === "loading") {
-    body = <EmptyState icon="flask" title="Reading simulations…" />;
+    body = <Skeleton label="simulations"><Stack gap={4}><RunBones /></Stack></Skeleton>;
   } else if (list.status === "unsupported") {
     body = (
       <EmptyState icon="flask" title="This backend serves no simulations">

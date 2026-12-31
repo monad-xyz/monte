@@ -932,6 +932,12 @@ where it went, that a press registered. The rules, all in `src/ds/`:
   whose content changes height (the alert list, the strategies table, a
   tab) ease to the new height, so what sits below glides (`useAutoHeight`).
   New content fades in over the old (`.motion-enter`).
+- Waiting looks like what is coming. Pages are fetched shortly after the
+  first one is up (`src/app/deferred.tsx`), so going to one does not wait;
+  when it does, a skeleton has the page's own layout and the words already
+  known, with bones only where data goes (`Skeleton`, `Bone`). It is shown
+  after 120 ms, and the page takes its place without an entrance. A change
+  to a page's layout goes to its skeleton too.
 - A tab underline or segmented pill moved from the keyboard lands at once;
   the user is already looking at the result. Every animation has a
   `prefers-reduced-motion` path.

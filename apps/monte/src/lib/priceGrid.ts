@@ -250,3 +250,12 @@ export function priceToY(grid: Grid, offset = 0): (price: number) => number {
     return last.y;
   };
 }
+
+/**
+ * Height of the grid's rows: as tall as a level list of the same depth,
+ * spread included, up to a cap. The grid's zoom decides how many prices fit,
+ * so more height adds nothing but a canvas too large for the browser
+ * (200 levels would be close to 10,000 px).
+ */
+const GRID_MAX_PX = 720;
+export const gridHeight = (levels: number) => Math.min(GRID_MAX_PX, (2 * levels + 1) * 24);

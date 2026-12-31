@@ -23,6 +23,7 @@ import { ImportedResults, baseQuantity } from "./ImportedResults.tsx";
 import { PhaseTag } from "./ResearchHistory.tsx";
 import { useImportedRun } from "./library.ts";
 import type { ImportedRun } from "./importResults.ts";
+import { SimulationSkeleton } from "./SimulationsSkeleton.tsx";
 import "../charts.css";
 import "../strategy/strategy.css";
 import "./simulations.css";
@@ -533,13 +534,12 @@ function BackendPage({ id }: { id: string }) {
     if (list.status !== "ready") void reloadList();
   }, [id]);
 
+  if (entry.status === "loading") return <SimulationSkeleton id={id} />;
   if (entry.status !== "ready") {
     return (
       <div className="page">
         <PageHeader compact title={id.split("--").pop() ?? id} subtitle={<Tag outline>Simulation</Tag>} actions={back} />
-        {entry.status === "loading"
-          ? <EmptyState icon="flask" title="Reading the case…" />
-          : <EmptyState icon="alert" title="Could not read this case" action={<Button onClick={() => loadDetail(id, true)}>Try again</Button>}>{entry.status === "error" ? entry.message : "This backend serves no simulations."}</EmptyState>}
+        <EmptyState icon="alert" title="Could not read this case" action={<Button onClick={() => loadDetail(id, true)}>Try again</Button>}>{entry.status === "error" ? entry.message : "This backend serves no simulations."}</EmptyState>
       </div>
     );
   }
