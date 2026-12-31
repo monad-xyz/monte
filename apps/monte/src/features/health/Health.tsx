@@ -2,7 +2,7 @@
 // minute by minute, and every market data feed the strategies read.
 
 import { useState } from "react";
-import { Button, Icon, Popover, StatusDot, Tag, UptimeBar, cx, type UptimeSegment, EmptyState, List, ListItem, SectionLabel } from "../../ds/index.ts";
+import { Button, Icon, Popover, StatusDot, Tag, UptimeAxis, UptimeBar, cx, type UptimeSegment, EmptyState, List, ListItem, SectionLabel } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { backendLabel } from "../../lib/api.ts";
 import { BACKEND_KEY, HEALTH_MINUTES, MINUTE_MS, healthStrip, healthyShare, minuteOf, type Mark } from "../../lib/healthHistory.ts";
@@ -26,11 +26,13 @@ function segments(marks: Mark[], nowMs: number): UptimeSegment[] {
 
 function summary(marks: Mark[]): string {
   const share = healthyShare(marks);
-  return share == null ? "Nothing recorded yet" : `${Math.round(share * 100)}% healthy`;
+  if (share == null) return "Nothing recorded yet";
+  const minutes = marks.filter(mark => mark !== "none").length;
+  return `${Math.round(share * 100)}% healthy over the ${minutes} min recorded`;
 }
 
 /** One row's last hour: a strategy's, or with `key` BACKEND_KEY the connection's. */
-export function HealthStrip({ id, title, compact }: { id: string; title?: string; compact?: boolean }) {
+export function HealthStrip({ id, title }: { id: string; title: string }) {
   useTopics("tick");
   const nowMs = Date.now();
   const marks = healthStrip(id, nowMs);
@@ -39,14 +41,10 @@ export function HealthStrip({ id, title, compact }: { id: string; title?: string
     : severityOf(id);
   return (
     <UptimeBar
-      compact={compact}
-      title={title}
+      title={<span data-tip={`${title}\n${summary(marks)}`}>{title}</span>}
       status={current ? <><StatusDot tone={current === "ok" ? "neutral" : current} />{SEVERITY_LABEL[current] ?? MARK_LABEL[current]}</> : null}
       segments={segments(marks, nowMs)}
-      start={`${HEALTH_MINUTES} min ago`}
-      summary={summary(marks)}
-      end="Now"
-      label={`${title ?? "Health"}, last ${HEALTH_MINUTES} minutes: ${summary(marks)}`}
+      label={`${title}, last ${HEALTH_MINUTES} minutes: ${summary(marks)}`}
     />
   );
 }
@@ -102,7 +100,7 @@ function Connections({ onLeave }: { onLeave: () => void }) {
         title="Backend"
         tags={<Tag className="health-item__tag">This console</Tag>}
         detail={<span className="health-item__mono">{backendLabel}</span>}
-        status={<><StatusDot tone={tone} /><span className={cx(tone !== "ok" && "health-item__problem")}>{connection.state === "live" ? `Last event ${f.age(since)}` : connection.message || capital(connection.state)}</span></>}
+        status={<><StatusDot tone={tone === "ok" ? "neutral" : tone} /><span className={cx(tone !== "ok" && "health-item__problem")}>{connection.state === "live" ? `Last event ${f.age(since)}` : connection.message || capital(connection.state)}</span></>}
       />
       {waitingForStrategies() ? <EmptyState as="li" size="inline" title="The backend is connected but has sent no strategies. Check the backend in Overview." /> : null}
       {list.map(entry => {
@@ -122,7 +120,7 @@ function Connections({ onLeave }: { onLeave: () => void }) {
               {entry.feed.feed_id ? <> · <span className="health-item__mono">{entry.feed.feed_id}</span></> : null}
             </>}
             status={<>
-              <StatusDot tone={bad ? "critical" : entry.unseeded ? "neutral" : "ok"} />
+              <StatusDot tone={bad ? "critical" : "neutral"} />
               <span className={cx(bad && "health-item__problem")}>
                 {entry.unseeded ? "Waiting for its first snapshot" : entry.ageMs == null ? "No tick yet" : `Last tick ${f.age(entry.ageMs)}`}
               </span>
@@ -144,8 +142,9 @@ export function HealthPanel({ onLeave = () => {} }: { onLeave?: () => void }) {
       <section className="health__section" aria-label="Last hour">
         <SectionLabel as="h2" className="health__heading">Last hour</SectionLabel>
         <div className="health__strips">
-          <HealthStrip id={BACKEND_KEY} title="Backend" compact />
-          {sortedStrategies(null).map(s => <HealthStrip key={s.strategy_id} id={s.strategy_id} title={f.strategyName(s.strategy_id)} compact />)}
+          <HealthStrip id={BACKEND_KEY} title="Backend" />
+          {sortedStrategies(null).map(s => <HealthStrip key={s.strategy_id} id={s.strategy_id} title={f.strategyName(s.strategy_id)} />)}
+          <UptimeAxis start={`${HEALTH_MINUTES} min ago`} end="Now" />
         </div>
       </section>
       <section className="health__section" aria-label="Connections and feeds">

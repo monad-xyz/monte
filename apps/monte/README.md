@@ -152,8 +152,8 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
 - **Top bar** with back and forward, search centred, fleet health counts that stay in view on every
   page, connection and control state.
 - **Health**, from the connection pill at the top bar's right: the last hour
-  of the backend connection and of each strategy, one bar a minute coloured
-  by the worst it was (grey when healthy, hatched when nobody was looking),
+  of the backend connection and of each strategy, a row each, one bar a
+  minute coloured by the worst it was (grey when healthy, hatched when nobody was looking),
   and every market data feed the strategies read with its last tick and any
   problem. The console records the hour itself, as the backend keeps no
   such history, and keeps it between launches.

@@ -1,6 +1,7 @@
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cx } from "./cx.ts";
+import { markFade } from "./scrollFade.ts";
 import { Icon } from "./Icon.tsx";
 import { Button } from "./Button.tsx";
 import { Kbd } from "./Status.tsx";
@@ -28,6 +29,23 @@ export function useDismiss(open: boolean, onClose: () => void) {
     };
   }, [open, onClose]);
   return ref;
+}
+
+/** What a popover holds: it scrolls when it is too tall, and fades where there is more. */
+function PopoverScroll({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  // Content changes with every render, so the fade is measured after each.
+  useLayoutEffect(() => markFade(ref.current, "y"));
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver !== "function") return;
+    // The panel grows with its content until its limit, then the content alone does.
+    const observer = new ResizeObserver(() => markFade(el, "y"));
+    observer.observe(el);
+    for (const child of el.children) observer.observe(child);
+    return () => observer.disconnect();
+  }, []);
+  return <div ref={ref} className="ds-popover__scroll" onScroll={event => markFade(event.currentTarget, "y")}>{children}</div>;
 }
 
 export function Popover({ trigger, open, onClose, align = "end", children, label }: {
@@ -58,7 +76,7 @@ export function Popover({ trigger, open, onClose, align = "end", children, label
   return (
     <div className="ds-popover-anchor" ref={ref}>
       {trigger}
-      {open ? <div className={cx("ds-popover", `ds-popover--${align}`)} role="dialog" aria-label={label}>{children}</div> : null}
+      {open ? <div className={cx("ds-popover", `ds-popover--${align}`)} role="dialog" aria-label={label}><PopoverScroll>{children}</PopoverScroll></div> : null}
     </div>
   );
 }
