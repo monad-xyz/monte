@@ -88,7 +88,7 @@ An account update can arrive before the reply to the request that caused it. Whi
 | Extended's own time on a post-only order | 6.5 ms |
 | Extended's own time on any other order | 106.5 ms |
 
-Extended held every order without post-only for about 100 ms, including orders that could not fill. The test covered 100 orders over 22 seconds on one market, so other markets or times may differ. Extended's docs did not mention the delay. The reply comes back before the hold ends, so it does not show that such an order is on the book yet.
+Extended held every order without post-only for about 100 ms, including orders that could not fill. The test covered 100 orders over 22 seconds on one market, so other markets or times may differ. Extended's docs did not mention the delay. The reply comes back before the hold ends, so it does not show that such an order is on the book yet. We have not tested whether the old order keeps resting while a modify without post-only is held. If it does, a request that waited for the reply can still cross it.
 
 #### Rate Limit
 
