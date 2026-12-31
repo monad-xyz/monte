@@ -18,6 +18,8 @@
 .ds-table th:first-child, .ds-table td:first-child { padding-left: var(--space-6); }
 .ds-table th:last-child, .ds-table td:last-child { padding-right: var(--space-6); }
 .ds-table th.ds-table__right, .ds-table td.ds-table__right { text-align: right; }
+/* A unit every row shares, said once in the header. */
+.ds-table__unit { color: var(--color-text-subtle); font-weight: var(--weight-regular); }
 .ds-table__sort {
   display: inline-flex; align-items: center; gap: var(--space-1);
   /* As tall as the header cell, so sortable and plain headers share one centre line. */

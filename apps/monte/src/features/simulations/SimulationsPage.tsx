@@ -69,6 +69,11 @@ function columns(run: SimulationRun, chosen: string[], toast: ToastFn): Column<R
   const context = local && "title" in run ? ` in ${run.title} (${run.id.slice(-6)})` : "";
   const gas = run.cases.some(sim => sim.summary?.gas_quote != null);
   const full = chosen.length >= COMPARE_LIMIT;
+  // One currency for the whole run is said once, in the header.
+  const quotes = new Set(run.cases.map(sim => caseFigures(sim).quote));
+  const unit = !local && quotes.size === 1 ? [...quotes][0] : "";
+  const inUnit = (label: string) => unit ? <>{label} <span className="ds-table__unit">{unit}</span></> : label;
+  const amount = (value: number | null, fig: CaseFigures) => unit ? f.signed(value, 2) : caseAmount(value, fig.quote, local);
   const fields: Column<Row>[] = [
     {
       key: "pick",
@@ -116,13 +121,13 @@ function columns(run: SimulationRun, chosen: string[], toast: ToastFn): Column<R
       header: "Over the run",
       render: ({ sim, fig }) => <Sparkline values={sim.pnl_trend ?? []} width={112} height={24} baseline={0} tone={f.tone(fig.pnl)} />,
     },
-    { key: "pnl", header: "PnL", align: "right", title: local ? "PnL at the end of the simulation" : "Net of fees, marked to the fair value at the end", render: ({ fig }) => <span className={f.tone(fig.pnl)}>{caseAmount(fig.pnl, fig.quote, local)}</span> },
-    ...(gas ? [{ key: "net", header: "After gas", align: "right" as const, title: "PnL less the gas the spec counted", render: ({ fig }: Row) => fig.gas == null ? "—" : <span className={f.tone(fig.net)}>{caseAmount(fig.net, fig.quote, local)}</span> }] : []),
-    { key: "dd", header: "Max drawdown", align: "right", title: "The deepest fall from the high water mark", render: ({ fig }) => drawdownIn(fig.maxDrawdown, fig.quote) },
+    { key: "pnl", header: inUnit("PnL"), align: "right", title: local ? "PnL at the end of the simulation" : "Net of fees, marked to the fair value at the end", render: ({ fig }) => <span className={f.tone(fig.pnl)}>{amount(fig.pnl, fig)}</span> },
+    ...(gas ? [{ key: "net", header: "After gas", align: "right" as const, title: "PnL less the gas the spec counted", render: ({ fig }: Row) => fig.gas == null ? "—" : <span className={f.tone(fig.net)}>{amount(fig.net, fig)}</span> }] : []),
+    { key: "dd", header: "Max drawdown", align: "right", title: "The deepest fall from the high water mark", render: ({ fig }) => drawdownIn(fig.maxDrawdown, unit ? "" : fig.quote) },
     { key: "fills", header: "Fills", align: "right", render: ({ fig }) => fig.fills.toLocaleString("en-US") },
     { key: "volume", header: local ? "Volume (base)" : "Volume", align: "right",
       title: local ? "Base quantity filled for a single instrument" : "Quote amount filled",
-      render: ({ fig }) => local ? baseQuantity(fig.volume) : f.money(fig.volume, fig.quote) },
+      render: ({ fig }) => local ? baseQuantity(fig.volume) : f.money(fig.volume, unit ? "" : fig.quote) },
     { key: "passive", header: "Passive", align: "right", title: "Share of the volume that rested on the book", render: ({ fig }) => f.percent(fig.passiveShare, 0) },
     { key: "rejects", header: "Rejects", align: "right", title: "Share of submits the venue refused", render: ({ fig }) => f.percent(fig.rejectRate, 1) },
     { key: "exposure", header: "Max position", align: "right", title: "The furthest from flat, either side", render: ({ fig }) => local ? baseQuantity(fig.maxExposure) : f.compact(fig.maxExposure) },

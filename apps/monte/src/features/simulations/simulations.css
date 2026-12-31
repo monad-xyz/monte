@@ -21,10 +21,10 @@
 /* The way into a case: pinned to the right edge, always shown, quiet until pointed at. */
 .sims__table th[data-col="open"], .sims__table td[data-col="open"] { position: sticky; right: 0; padding-left: 0; }
 /* Opaque under the button, so figures scrolled beneath it never show through; tinted as its row is. */
-.sims__table td[data-col="open"] { background: linear-gradient(90deg, transparent, var(--color-surface) 45%); }
-.sims__table tr[aria-selected="true"] td[data-col="open"] { background: linear-gradient(90deg, transparent, var(--color-surface-active) 45%), linear-gradient(90deg, transparent, var(--color-surface) 45%); }
+.sims__table td[data-col="open"] { background: linear-gradient(90deg, transparent, var(--color-surface) 12px); }
+.sims__table tr[aria-selected="true"] td[data-col="open"] { background: linear-gradient(90deg, transparent, var(--color-surface-active) 12px), linear-gradient(90deg, transparent, var(--color-surface) 12px); }
 @media (hover: hover) {
-  .sims__table tr:hover td[data-col="open"] { background: linear-gradient(90deg, transparent, var(--color-surface-hover) 45%), linear-gradient(90deg, transparent, var(--color-surface) 45%); }
+  .sims__table tr:hover td[data-col="open"] { background: linear-gradient(90deg, transparent, var(--color-surface-hover) 12px), linear-gradient(90deg, transparent, var(--color-surface) 12px); }
 }
 .sims__open { display: inline-flex; }
 .sims__open .ds-button.ds-button--ghost { --button-fg: var(--color-text-subtle); }
