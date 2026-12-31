@@ -231,7 +231,7 @@ export function TimeChart({
     .filter((tag): tag is { s: Series; v: number; y: number } => tag != null)
     .sort((a, b) => a.y - b.y);
   for (let i = 1; i < tags.length; i++) tags[i].y = Math.max(tags[i].y, tags[i - 1].y + 18);
-  const hiddenLabel = (v: number) => tags.some(tag => Math.abs(tag.y - y(v)) < 12);
+  const hiddenLabel = (v: number) => tags.some(tag => Math.abs(tag.y - y(v)) < 17);
 
   return (
     <div
