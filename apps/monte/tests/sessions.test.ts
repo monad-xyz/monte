@@ -38,6 +38,27 @@ test("log backfill fills gaps and retains overlapping streamed lines exactly onc
   assert.equal(state.logs.get("example")?.[3].text, "live");
 });
 
+test("a backend that restarted starts the log again", () => {
+  const at = (id: number, s: number) => ({ id, timestamp_ns: s * 1e9 });
+  applyLog({ strategy_id: "restarted", lines: [at(900, 10), at(901, 11)] });
+  // Its first lines are numbered as if they were long past.
+  applyLog({ strategy_id: "restarted", lines: [at(1, 30), at(2, 31)] });
+  assert.deepEqual(state.logs.get("restarted")?.map(line => line.id), [1, 2]);
+  applyLog({ strategy_id: "refetched", lines: [at(900, 10)] });
+  replaceLog("refetched", [at(1, 30), at(2, 31)]);
+  assert.deepEqual(state.logs.get("refetched")?.map(line => line.id), [1, 2]);
+  // A short log: the new lines reuse the numbers of the old ones, and go past them.
+  applyLog({ strategy_id: "short", lines: [at(1, 10), at(2, 11)] });
+  applyLog({ strategy_id: "short", lines: [{ ...at(1, 30), level: "error" }, at(3, 31)] });
+  assert.deepEqual(state.logs.get("short")?.map(line => line.timestamp_ns), [30e9, 31e9]);
+  assert.equal(state.unreadErrors.get("short"), 1);
+  // The stream was first, then the whole log is read.
+  applyLog({ strategy_id: "both", lines: [at(4, 10)] });
+  applyLog({ strategy_id: "both", lines: [at(6, 32)] });
+  replaceLog("both", [at(4, 30), at(6, 32)]);
+  assert.deepEqual(state.logs.get("both")?.map(line => line.timestamp_ns), [30e9, 32e9]);
+});
+
 test("log recovery counts each missed error once and preserves the newest mode", () => {
   const id = "recovered";
   applyLog({ strategy_id: id, lines: [{ id: 2 }, { id: 6, text: "strategy mode Normal -> Stopped: latest" }] });

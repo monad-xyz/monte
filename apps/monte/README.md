@@ -596,7 +596,9 @@ npm run dev       # console on http://127.0.0.1:8790
 one strategy stops by itself, restarts, and is set back to Normal, logging
 each mode change as the bot does. `MOCK_CONTROL_TOKEN=<token> npm run mock`
 wants that control token instead of refusing every control as read-only,
-as a viewer started with a fixed token does.
+as a viewer started with a fixed token does. `MOCK_LOG=fields npm run mock`
+sends log lines as fields rather than as text; the console reads both
+(`src/lib/logLine.ts`).
 
 Against production, through an SSH tunnel to the LiveViewer host. The host
 is reached through a jump host: ask the team for the `~/.ssh/config`
@@ -893,6 +895,8 @@ act on that control, not on the page.
 | `src/lib/health.ts` | Alert rules and telemetry ages (pure, tested) |
 | `src/lib/format.ts` | Number, time and label formatting (pure, tested) |
 | `src/features/` | One folder per screen area: overview, strategy, books, markets, assets |
+| `src/lib/logLine.ts` | A strategy's log line as the backend sends it, read into its fields and its text (pure, tested) |
+| `src/lib/chains.ts` | The chain of a market: its explorer and its gas (pure, tested) |
 | `src/lib/market.ts` | Instrument names split into venue, base, quote and kind (pure, tested) |
 | `src/lib/marketHistory.ts` | Touch, fair values, order lifetimes and fills per market, 30 minutes (pure, tested) |
 | `src/lib/timeTicks.ts` | Time axis ticks on round UTC clock times (pure, tested) |

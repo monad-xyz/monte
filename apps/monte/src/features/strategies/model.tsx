@@ -8,7 +8,7 @@ import { feesPaid, netMarkouts, SEVERITY_RANK, DRAWDOWN_WARN_SHARE, strategyList
 import { changeKey, dataLive, dataNow, midOffsets, now, severityOf, state, onlyPosition, tradedInstruments, ui, type StrategyView } from "../../lib/store.ts";
 import type { Strategy } from "../../lib/types.ts";
 import { pnlPoints, recentRun } from "../../lib/fleetHistory.ts";
-import { parseMarket, quoteOf } from "../../lib/market.ts";
+import { parseMarket, quoteOf, venueName } from "../../lib/market.ts";
 
 export interface MetricColumn {
   label: string;
@@ -119,7 +119,10 @@ export const COLUMNS: Record<string, MetricColumn> = {
       // One line per instrument, as the LiveViewer shows them.
       return (
         <span className="position-list">
-          {positions.map(p => <span key={p.instrument}>{f.compact(Number(p.position))} <span className="subtle">{parseMarket(p.instrument).pair}</span></span>)}
+          {positions.map(p => {
+            const market = parseMarket(p.instrument);
+            return <span key={p.instrument} data-tip={`${market.pair} · ${venueName(market.venue)}`}>{f.compact(Number(p.position))} <span className="subtle">{market.base}</span></span>;
+          })}
         </span>
       );
     },

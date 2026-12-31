@@ -15,6 +15,19 @@ test("spot and perpetual instruments split into venue, base and quote", () => {
   assert.equal(parseMarket("HYPERLIQUID.MONUSDCP").base, "MON");
 });
 
+test("AUSD is a quote only where it is one", () => {
+  assert.equal(parseMarket("KURU2.MONAUSD").pair, "MON/AUSD");
+  assert.equal(parseMarket("QFEX.NVDAUSDP").pair, "NVDA/USD");
+  assert.equal(parseMarket("KURU1.AUSDUSDC").pair, "AUSD/USDC");
+});
+
+test("a pool is named by its pair, without its chain and its fee", () => {
+  const pool = parseMarket("UNIV3.8453.ETHUSDC_500");
+  assert.deepEqual([pool.pair, pool.quote, pool.perp, venueName(pool.venue)], ["ETH/USDC", "USDC", false, "Uniswap v3"]);
+  // Not a pair: a dated token keeps its whole name.
+  assert.equal(parseMarket("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C").pair, "143.PT_SUSDE_28JAN2027_9BF15C");
+});
+
 test("unknown symbols are kept whole", () => {
   const market = parseMarket("FOO");
   assert.equal(market.venue, "");

@@ -2,7 +2,8 @@
 // the same rules can be tested without a browser.
 
 
-import { duration, finite } from "./format.ts";
+import { chainOf } from "./chains.ts";
+import { duration, finite, gasAmount } from "./format.ts";
 import type { StrategyView } from "./prefs.ts";
 import type { Alert, Feed, LogLine, Severity, Strategy, Wallet } from "./types.ts";
 
@@ -210,22 +211,29 @@ export function ackId(alert: Pick<Alert, "key" | "severity" | "title">): string 
   return `${alert.key}|${alert.severity}|${alert.title}`;
 }
 
-/** A mode change as the strategy logs it: `strategy mode Normal -> Stopped: <reason>`. */
+/** A mode change as the strategy logs it. */
 export interface ModeChange {
   from: string;
   to: string;
   reason: string;
   /** Set by an operator's control rather than by the strategy's own rules. */
   manual: boolean;
+  /** The mode it was started in. */
+  atStart: boolean;
 }
 
 const MODE_CHANGE = /strategy mode (\w+) -> (\w+): (.+)$/;
 
-export function parseModeChange(text: string | undefined): ModeChange | null {
-  const match = MODE_CHANGE.exec(text ?? "");
+/** From its fields, or from `strategy mode Normal -> Stopped: <reason>` where a strategy only sent that. */
+export function modeChangeOf(line: LogLine): ModeChange | null {
+  const sent = line.mode_change;
+  if (sent) {
+    return { from: sent.from, to: sent.to, reason: line.message?.trim() || sent.reason, manual: sent.reason === "control_command", atStart: sent.reason === "startup" };
+  }
+  const match = MODE_CHANGE.exec(line.text ?? "");
   if (!match) return null;
   const reason = match[3].trim();
-  return { from: match[1], to: match[2], reason, manual: reason.startsWith("set by control command") };
+  return { from: match[1], to: match[2], reason, manual: reason.startsWith("set by control command"), atStart: reason === "initial mode at startup" };
 }
 
 export interface AlertContext {
@@ -289,13 +297,13 @@ export function strategyAlerts(strategy: Strategy, nowMs: number, context: Alert
   const automatic = change != null && !change.manual;
   if (isStopped(strategy.mode)) {
     if (automatic) {
-      alerts.push({ key: `${id}|mode`, strategyId: id, severity: "critical", title: "Switched to Stopped by itself", detail: change.reason, notify: true });
+      alerts.push({ key: `${id}|mode`, strategyId: id, severity: "critical", title: change.atStart ? "Started in Stopped" : "Switched to Stopped by itself", detail: change.reason, notify: true });
     } else {
       add("mode", "warning", "Stopped", change ? "Not quoting; set to Stopped by a control" : "The strategy is not quoting");
     }
   } else if (isReduceMode(strategy.mode)) {
     if (automatic) {
-      alerts.push({ key: `${id}|mode`, strategyId: id, severity: "warning", title: "Reducing position by itself", detail: change.reason, notify: true });
+      alerts.push({ key: `${id}|mode`, strategyId: id, severity: "warning", title: change.atStart ? "Started reducing position" : "Reducing position by itself", detail: change.reason, notify: true });
     } else {
       add("mode", "warning", "Reducing position", "Only orders that reduce the position are placed");
     }
@@ -315,7 +323,7 @@ export function strategyAlerts(strategy: Strategy, nowMs: number, context: Alert
 
   const runway = context.gasRunwayMs;
   if (runway != null && context.gasBalance != null) {
-    const left = `${context.gasBalance.toFixed(2)} MON left`;
+    const left = `${gasAmount(context.gasBalance)} ${chainOf(wallets(strategy)[0]?.instrument)?.gas ?? "MON"} left`;
     if (runway <= 0) {
       add("gas", "critical", "Out of gas", `${left}: on-chain orders will fail`);
     } else if (runway <= GAS_CRITICAL_MS) {

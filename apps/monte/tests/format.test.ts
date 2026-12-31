@@ -10,6 +10,14 @@ test("signed amounts always carry their sign", () => {
   assert.equal(f.signed(null), "—");
 });
 
+test("a little gas does not read as none", () => {
+  assert.equal(f.gasAmount("0.003"), "0.00300");
+  assert.equal(f.gasAmount(0.0421), "0.0421");
+  assert.equal(f.gasAmount("399.6"), "399.60");
+  assert.equal(f.gasAmount(0), "0.00");
+  assert.equal(f.gasAmount(null), "—");
+});
+
 test("compact quantities", () => {
   assert.equal(f.compact(1_014_326), "1M");
   assert.equal(f.compact(-2_500_000), "−2.5M");

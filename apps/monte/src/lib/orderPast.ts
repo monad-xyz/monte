@@ -13,8 +13,6 @@ export interface OrderPast {
   fills: (FillEvent & { instrument: string })[];
 }
 
-const ORDER = /(Bid|Ask) ([\d.]+) \S+ @ ([\d.]+)/;
-
 /**
  * Follows each order of the current run through its lines. `market` is where
  * a line that does not name its market belongs; with null such a line is left
@@ -32,7 +30,7 @@ export function orderPast(
   const orders = new Map<string, { left: number | null; span: PastSpan | null }>();
   /** The orders resting per actor and side: a changed price is a new order in the place of one of them. */
   const resting = new Map<string, Set<string>>();
-  const run = lines.findLastIndex(line => /new session/.test(line.text ?? ""));
+  const run = lines.findLastIndex(line => line.new_session);
   for (let i = run + 1; i < lines.length; i++) {
     const line = lines[i];
     const id = line.internal_order_id;
@@ -40,10 +38,8 @@ export function orderPast(
     if (!id || !instrument) continue;
     const t = timeOf(line.timestamp_ns);
     if (!Number.isFinite(t)) continue;
-    const parts = ORDER.exec(line.text ?? "");
-    const quantity = parts ? Number(parts[2]) : NaN;
-    const price = parts ? Number(parts[3]) : NaN;
-    const side = parts?.[1] === "Bid" ? "buy" : "sell";
+    const { side, price, quantity } = line;
+    const known = side != null && price != null && quantity != null;
     const order = orders.get(id);
     const place = `${instrument}|${id.slice(0, id.lastIndexOf("|") + 1) || side}`;
     const beside = resting.get(place) ?? new Set<string>();
@@ -53,16 +49,16 @@ export function orderPast(
       if (span) Object.assign(span, { end: t, outcome });
       beside.delete(which);
     };
-    // The line does not say which order was replaced. It is only known when
-    // one alone was resting there; with more, their ends stay unknown.
-    const replaced = beside.size === 1 ? [...beside][0] : null;
+    // Which order was replaced. A line that does not say leaves it known only
+    // when one alone was resting there; with more, their ends stay unknown.
+    const replaced = line.replaces_order_id ?? (beside.size === 1 ? [...beside][0] : null);
     switch (line.kind) {
       case "submit":
-        if (parts) orders.set(id, { left: quantity, span: null });
+        if (known) orders.set(id, { left: quantity, span: null });
         break;
       case "ack":
       case "modify_ack": {
-        if (!parts) break;
+        if (!known) break;
         if (line.kind === "modify_ack" && replaced != null) end("moved", replaced);
         const span: PastSpan = { id, strategy, instrument, side, price, remaining: quantity, filled: 0, start: t, end: null, outcome: "active" };
         past.spans.push(span);
@@ -72,7 +68,7 @@ export function orderPast(
         break;
       }
       case "fill": {
-        if (!parts) break;
+        if (!known) break;
         const left = order?.left == null ? 0 : order.left - quantity;
         const partial = left > quantity * 1e-6;
         past.fills.push({ t, strategy, instrument, side, price, quantity, orderId: id, partial });
@@ -84,6 +80,7 @@ export function orderPast(
         break;
       }
       case "cancel_ack":
+      case "expired":
         end("canceled");
         orders.delete(id);
         break;
@@ -92,7 +89,7 @@ export function orderPast(
         break;
       case "modify_reject":
         // The order it would have replaced may be gone or still resting: do not take it for the next one's.
-        if (replaced != null) beside.delete(replaced);
+        if (line.replaces_order_id == null && replaced != null) beside.delete(replaced);
         break;
     }
   }

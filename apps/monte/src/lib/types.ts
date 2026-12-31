@@ -132,11 +132,22 @@ export interface LogLine {
   kind?: string;
   /** The market of an order or a fill. */
   instrument?: string | null;
+  /** The line as it is shown. `readLine` (logLine.ts) writes it, and fills in the fields, where the backend did not. */
   text?: string;
-  reject_reason?: string;
-  transaction_hash?: string;
+  /** Why an order was refused, or what a line that is not about an order says. */
+  message?: string | null;
+  reject_reason?: string | null;
+  transaction_hash?: string | null;
   side?: "buy" | "sell" | null;
+  price?: number | null;
+  quantity?: number | null;
   internal_order_id?: string | null;
+  /** The order a modified one took the place of. */
+  replaces_order_id?: string | null;
+  /** On a change of mode: the modes, and why as a stable code; `message` says more. */
+  mode_change?: { from: string; to: string; reason: string } | null;
+  /** The strategy started again here. */
+  new_session?: boolean;
 }
 
 export interface HistoryPoint {
