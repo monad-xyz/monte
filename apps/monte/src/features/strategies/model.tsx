@@ -162,8 +162,14 @@ export const COLUMNS: Record<string, MetricColumn> = {
     },
     render: s => {
       const line = lastHour(s);
-      const delta = line.length > 1 ? line[line.length - 1] - line[0] : 0;
-      return <Sparkline values={line} width={92} height={24} tone={f.tone(delta)} />;
+      const delta = line.length > 1 ? line[line.length - 1] - line[0] : null;
+      // Grey: the PnL beside it has the colour, and it can have the other sign.
+      return (
+        <span className="trend-cell" data-tip={delta == null ? undefined : `${f.signed(delta, 2)} in the last hour`}>
+          <Sparkline values={line} width={92} height={24} />
+          {delta == null ? null : <span className="sr-only">{f.signed(delta, 2)} in the last hour</span>}
+        </span>
+      );
     },
   },
   fills: numeric("Fills", s => f.finite(s.fills), count),
