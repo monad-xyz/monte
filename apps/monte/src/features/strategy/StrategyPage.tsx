@@ -60,6 +60,9 @@ function runStart(strategyId: string): { at: number; exact: boolean } | null {
   return first ? { at: Number(first.timestamp_ns) / 1e6, exact: false } : null;
 }
 
+/** Under this a status is simply current: tenths of a second ticking by would be motion with nothing to say. */
+const FRESH_MS = 2000;
+
 export function StrategyPage({ id }: { id: string }) {
   useTopics("strategies", "alerts", "tick", "prefs", "history");
   const strategy = state.strategies.get(id);
@@ -102,11 +105,11 @@ export function StrategyPage({ id }: { id: string }) {
         }
         subtitle={
           <>
-            <TelemetryLabel strategy={strategy} pulse />
+            <TelemetryLabel strategy={strategy} />
             {/* With controls on, the mode is in the switch at the other end of this line. */}
             {canControl() && !state.pending.has(id) ? null : <ModeState strategy={strategy} />}
             {/* Frozen, the age would stop at the last update and look current: the time says what it is. */}
-            <span>{tele.ageMs == null ? "Status never received" : dataFrozen() ? `Status as of ${statusClock(strategy) ?? "—"}` : `Status ${f.age(tele.ageMs)}`}</span>
+            <span>{tele.ageMs == null ? "Status never received" : dataFrozen() ? `Status as of ${statusClock(strategy) ?? "—"}` : tele.ageMs < FRESH_MS ? "Status now" : `Status ${f.age(tele.ageMs)}`}</span>
             {/* Not reporting, the run may be long over: only its last status is known. */}
             {start && tele.state === "online" ? <span data-tip={start.exact ? undefined : "Counted from when the backend first saw this run"} tabIndex={start.exact ? undefined : 0}>{start.exact ? "Running for" : "Up for at least"} {f.duration(now() - start.at)}</span> : null}
           </>

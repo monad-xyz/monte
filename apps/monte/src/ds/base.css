@@ -74,5 +74,7 @@ svg { display: block; }
   :not(.ds-tooltip, .ds-popover)::after { animation: none !important; }
 }
 
-/* A panel focused from the keyboard is ringed along its first card's corners. */
-[role="tabpanel"]:focus-visible { border-radius: var(--radius-lg); }
+/* A key that opens a panel moves focus to it. A ring around a whole page of
+   cards shouts, so the line under the tab that names it takes the focus colour. */
+[role="tabpanel"]:focus-visible { outline: 0; }
+:has(> [role="tabpanel"]:focus-visible) > .ds-tabs .ds-tabs__indicator { background: var(--color-focus); }

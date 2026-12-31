@@ -16,6 +16,8 @@
 .ds-popover--start { transform-origin: top left; }
 .ds-popover--start { left: 0; }
 .ds-popover--end { right: 0; }
+/* A choice with a line of help needs room for it on one line. */
+.ds-popover:has(.ds-menu__item-hint) { width: max-content; max-width: min(380px, calc(100vw - 32px)); }
 /* Menus open quickly from their pill, never from nothing. */
 @keyframes ds-pop-in { from { opacity: 0; transform: translateY(-2px) scale(0.97); } }
 @media (prefers-reduced-motion: reduce) {

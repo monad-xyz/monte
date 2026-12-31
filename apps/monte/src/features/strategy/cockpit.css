@@ -42,6 +42,8 @@
 .problem__count { justify-self: center; font-size: var(--text-md); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
 .problem__text { display: flex; flex-direction: column; min-width: 0; font-size: var(--text-sm); line-height: 1.4; color: var(--color-text-subtle); }
 .problem__text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* What went wrong is read whole: two lines before it is cut. */
+.problem__text > .problem__title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; }
 .problem__text > :is(b, .problem__title) { color: var(--color-text); font-weight: var(--weight-regular); font-size: var(--text-md); }
 .problem--alert .problem__text > b { font-weight: var(--weight-medium); }
 .problem--critical .problem__open > .ds-icon { color: var(--color-critical); }

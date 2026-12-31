@@ -269,8 +269,11 @@
 .status-pill--controls { color: var(--color-text); cursor: pointer; }
 .status-pill--controls:hover { background: var(--color-surface-active); }
 .status-pill--controls:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
-.control-status { display: grid; gap: var(--space-2); padding: var(--space-4); max-width: min(32ch, 84vw); }
-.control-status p { margin: 0; color: var(--color-text-muted); }
+.control-status { display: grid; gap: var(--space-0-5); padding: var(--space-3); width: max-content; max-width: min(300px, 84vw); font-size: var(--text-md); }
+.control-status b { font-weight: var(--weight-medium); }
+.control-status p { margin: 0; color: var(--color-text-muted); text-wrap: pretty; }
+.control-status p + b { margin-top: var(--space-3); }
+.control-status .ds-button { justify-self: start; margin-top: var(--space-3); }
 /* Armed click trading: loud on purpose, and one click away from off. */
 .status-pill--trading { color: var(--color-critical); background: var(--color-critical-soft); cursor: pointer; font: inherit; font-size: var(--text-md); font-weight: var(--weight-medium); transition: background var(--duration-base) var(--ease-out); }
 .status-pill--trading:hover { background: color-mix(in srgb, var(--color-critical-soft), var(--color-critical) 12%); }
