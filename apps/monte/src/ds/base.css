@@ -73,3 +73,6 @@ svg { display: block; }
   :not(.ds-tooltip, .ds-popover)::before,
   :not(.ds-tooltip, .ds-popover)::after { animation: none !important; }
 }
+
+/* A panel focused from the keyboard is ringed along its first card's corners. */
+[role="tabpanel"]:focus-visible { border-radius: var(--radius-lg); }

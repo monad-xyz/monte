@@ -36,7 +36,7 @@
 .alert-row__detail { min-width: 0; color: var(--color-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .alert-row__age { color: var(--color-text-subtle); font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .alert-item__ack { margin-right: var(--space-2); color: var(--color-text-subtle); }
-.alert-item--acked .alert-row, .alert-item--acked .alert-row__icon { color: var(--color-text-subtle); }
+.alert-item--acked :is(.alert-row, .alert-row__icon, .alert-row__detail) { color: var(--color-text-subtle); }
 .alert-item--acked .alert-row__source { font-weight: var(--weight-regular); }
 .acked-toggle { padding: 0; border: 0; background: none; color: var(--color-text-subtle); font: inherit; font-size: var(--text-sm); border-radius: var(--radius-2xs); }
 @media (hover: hover) { .acked-toggle:hover { color: var(--color-text); } }
