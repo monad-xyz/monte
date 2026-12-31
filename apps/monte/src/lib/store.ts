@@ -851,11 +851,12 @@ function recomputeAlerts() {
     const times = (state.errorTimes.get(id) ?? []).filter(time => t - time <= ERROR_WINDOW_MS);
     state.errorTimes.set(id, times);
     const gas = gasBalance(strategy, t);
+    const change = state.modeChanges.get(id);
     const alerts = strategyAlerts(strategy, t, {
       recentErrors: times.length,
       gasBalance: gas,
       gasRunwayMs: gasRunwayMs(gas, gasRate(id)),
-      modeChange: state.modeChanges.get(id) ?? null,
+      modeChange: change ? { ...change, at: change.at == null ? null : botTimeMs(strategy, change.at * 1e6) } : null,
       restartedAt: state.restarts.get(id) ?? null,
     });
     for (const alert of alerts) alert.acked = state.acks.has(alertIdentity(alert));

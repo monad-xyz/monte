@@ -49,6 +49,18 @@ test("a pause is not a change of mode: who set it stands", () => {
   assert.equal(state.modeChanges.get(id)?.manual, false);
 });
 
+test("the age of a mode does not depend on the bot's clock", () => {
+  for (const skewMs of [-3_600_000, 3_600_000]) {
+    const id = `skewed${skewMs}`;
+    const received = Date.now();
+    applyLog({ strategy_id: id, lines: [{ id: 1, kind: "mode_change", level: "error", text: "", timestamp_ns: (received + skewMs - 60_000) * 1e6,
+      message: "drawdown", mode_change: { from: "Normal", to: "Stopped", reason: "drawdown_shutdown" } }] });
+    applySnapshot({ status, strategies: [{ strategy_id: id, mode: "Stopped", received_unix_ms: received, timestamp_ns: (received + skewMs) * 1e6 }] });
+    const { since } = state.alerts.find(a => a.key === `${id}|mode`)!;
+    assert.ok(Math.abs(received - 60_000 - since!) < 1000, `${skewMs}: ${received - since!}`);
+  }
+});
+
 test("a backend that restarted starts the log again", () => {
   const at = (id: number, s: number) => ({ id, timestamp_ns: s * 1e9 });
   applyLog({ strategy_id: "restarted", lines: [at(900, 10), at(901, 11)] });

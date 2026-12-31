@@ -220,7 +220,7 @@ export interface ModeChange {
   manual: boolean;
   /** The mode it was started in. */
   atStart: boolean;
-  /** When, in Unix ms; null for a line without its time. */
+  /** When, in Unix ms on the clock of whoever wrote the line; null for a line without its time. */
   at: number | null;
 }
 
@@ -243,7 +243,7 @@ export interface AlertContext {
   recentErrors?: number;
   gasBalance?: number | null;
   gasRunwayMs?: number | null;
-  /** The last mode change seen in the strategy's log, if any. */
+  /** The last mode change seen in the strategy's log, if any, its time on the backend's clock. */
   modeChange?: ModeChange | null;
   /** When a new session of the strategy was noticed. */
   restartedAt?: number | null;
