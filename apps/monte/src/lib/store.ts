@@ -7,7 +7,7 @@
 import { activePanels, editPanels, selectView, type Panel } from "./instrumentViews.ts";
 import { validSort } from "./strategyColumns.ts";
 import { changesOf, type Access, type Change } from "./controlPolicy.ts";
-import { backendRestarted, readLine } from "./logLine.ts";
+import { readLine, sameRun } from "./logLine.ts";
 import { resolveMode, type ThemeMode } from "./appearance.ts";
 import { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, PREFS_KEY, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS, loadPrefs, validPrefs, type MarketView, type Prefs, type StrategyTab, type StrategyView, type TableView } from "./prefs.ts";
 import { BACKEND_KEY, recordHealth } from "./healthHistory.ts";
@@ -628,9 +628,8 @@ export function applyLog(update: { strategy_id: string; lines?: LogLine[] }) {
   const id = update.strategy_id;
   const lines = (update.lines ?? []).map(readLine);
   if (!id || lines.length === 0) return;
-  // Numbered anew: what is here has numbers these lines would be taken to have already.
-  const held = state.logs.get(id) ?? [];
-  const existing = backendRestarted(held.at(-1), lines.at(-1)) ? [] : held;
+  // Numbered anew after a restart: with the old lines here, the new ones would be taken for them.
+  const existing = sameRun(state.logs.get(id) ?? [], lines);
   const lastId = existing.length ? existing[existing.length - 1].id ?? -Infinity : -Infinity;
   const fresh = lines.filter(line => line.id == null || line.id > lastId);
   state.logs.set(id, existing.concat(fresh).slice(-LOG_LIMIT));
@@ -675,8 +674,7 @@ function countLines(id: string, fresh: LogLine[], modes = fresh) {
  */
 export function replaceLog(strategyId: string, sent: LogLine[]) {
   const lines = sent.map(readLine);
-  const held = state.logs.get(strategyId) ?? [];
-  const streamed = backendRestarted(held.at(-1), lines.at(-1)) ? [] : held;
+  const streamed = sameRun(state.logs.get(strategyId) ?? [], lines);
   const firstStreamed = streamed.find(line => line.id != null)?.id ?? Infinity;
   const known = new Set(streamed.map(line => line.id));
   const byId = new Map<string, LogLine>();

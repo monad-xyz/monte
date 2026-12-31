@@ -67,11 +67,22 @@ export function readLine(sent: LogLine): LogLine {
 }
 
 /**
- * Whether `next` was numbered by another run of the backend than `last`: it
- * counts its lines from 1 each time it starts, so a later line has a lower
- * number. By more than a moment, as lines a moment apart can swap places.
+ * The lines held that are from the same run of the backend as the ones it
+ * sends now: it counts its lines from 1 each time it starts. A line sent with
+ * the number of a held one, or a lower one, but written later is from a new
+ * run, and that one and all before it are from the old. Later by more than a
+ * moment, as lines a moment apart can swap places. Both lists are in order.
  */
-export function backendRestarted(last: LogLine | undefined, next: LogLine | undefined): boolean {
-  return last?.id != null && next?.id != null && next.id < last.id
-    && Number(next.timestamp_ns) - Number(last.timestamp_ns) > 1e9;
+export function sameRun(held: LogLine[], sent: readonly LogLine[]): LogLine[] {
+  let next = 0;
+  let latest = -Infinity;
+  let old = 0;
+  held.forEach((line, i) => {
+    if (line.id == null) return;
+    for (; next < sent.length && (sent[next].id ?? -Infinity) <= line.id; next++) {
+      if (sent[next].id != null) latest = Math.max(latest, Number(sent[next].timestamp_ns));
+    }
+    if (latest - Number(line.timestamp_ns) > 1e9) old = i + 1;
+  });
+  return old ? held.slice(old) : held;
 }

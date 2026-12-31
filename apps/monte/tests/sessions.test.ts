@@ -47,6 +47,16 @@ test("a backend that restarted starts the log again", () => {
   applyLog({ strategy_id: "refetched", lines: [at(900, 10)] });
   replaceLog("refetched", [at(1, 30), at(2, 31)]);
   assert.deepEqual(state.logs.get("refetched")?.map(line => line.id), [1, 2]);
+  // A short log: the new lines reuse the numbers of the old ones, and go past them.
+  applyLog({ strategy_id: "short", lines: [at(1, 10), at(2, 11)] });
+  applyLog({ strategy_id: "short", lines: [{ ...at(1, 30), level: "error" }, at(3, 31)] });
+  assert.deepEqual(state.logs.get("short")?.map(line => line.timestamp_ns), [30e9, 31e9]);
+  assert.equal(state.unreadErrors.get("short"), 1);
+  // The stream was first, then the whole log is read.
+  applyLog({ strategy_id: "both", lines: [at(4, 10)] });
+  applyLog({ strategy_id: "both", lines: [at(6, 32)] });
+  replaceLog("both", [at(4, 30), at(6, 32)]);
+  assert.deepEqual(state.logs.get("both")?.map(line => line.timestamp_ns), [30e9, 32e9]);
 });
 
 test("log recovery counts each missed error once and preserves the newest mode", () => {
