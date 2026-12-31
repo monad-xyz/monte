@@ -104,7 +104,7 @@ function Drawdown({ strategy, asOf }: { strategy: Strategy; asOf: string | null 
             label="Drawdown limits"
             trigger={<IconButton size="sm" variant="ghost" icon="sliders" label="Change the drawdown limits" aria-expanded={open} onClick={() => setOpen(!open)} />}
           >
-            <div className="limits-pop"><LimitsForm strategy={strategy} /></div>
+            <div className="limits-pop"><h3>Drawdown limits</h3><LimitsForm strategy={strategy} /></div>
           </Popover>
         </div>
       ) : null}

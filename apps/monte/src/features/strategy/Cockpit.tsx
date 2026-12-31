@@ -10,7 +10,7 @@ import { latest } from "../../lib/orderLog.ts";
 import { groupProblems } from "../../lib/problems.ts";
 import { dataNow, setAcked, setLogFilter, setPref, state, tradedInstruments, useTopics } from "../../lib/store.ts";
 import type { Strategy } from "../../lib/types.ts";
-import { LadderCard, toggleExpanded } from "../books/Ladder.tsx";
+import { LadderCard, bookDecimals, toggleExpanded } from "../books/Ladder.tsx";
 import { MarketChart } from "./MarketChart.tsx";
 import { FillHeight } from "./FillHeight.tsx";
 import { openAlert } from "./openAlert.ts";
@@ -91,6 +91,10 @@ function Pnl({ strategy }: { strategy: Strategy }) {
   );
 }
 
+/** As many decimals as the market's tick has, as its book shows them. */
+const decimalsOf = (instrument: string | null) =>
+  (instrument && state.books.has(instrument) ? bookDecimals(state.books.get(instrument), state.market.get(instrument)?.tick) : undefined);
+
 const STREAM_ROWS = 8;
 const STREAM_ROW_PX = 28;
 
@@ -121,7 +125,7 @@ function Stream({ strategy }: { strategy: Strategy }) {
           <div className={cx("stream__row", show === "orders" && "stream__row--orders")}>
             {show === "orders" ? <span className={cx("stream__action", event.action === "Rejected" && "critical-text")}>{event.action}</span> : null}
             <span className={event.side === "buy" ? "bid-text" : "ask-text"}>{event.side === "buy" ? "Buy" : "Sell"}</span>
-            <span className="stream__what">{f.quantity(event.quantity)}{several && event.instrument ? ` ${parseMarket(event.instrument).base}` : ""} <span className="subtle">@</span> {f.price(event.price)}</span>
+            <span className="stream__what">{f.quantity(event.quantity)}{several && event.instrument ? ` ${parseMarket(event.instrument).base}` : ""} <span className="subtle">@</span> {f.price(event.price, decimalsOf(event.instrument))}</span>
             <span className="stream__age" data-tip={`${f.clockMs(event.atMs)} UTC`}>{f.age(dataNow() - event.atMs).replace(" ago", "")}</span>
           </div>
         )}

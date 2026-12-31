@@ -107,7 +107,8 @@ export function StrategyPage({ id }: { id: string }) {
             {canControl() && !state.pending.has(id) ? null : <ModeState strategy={strategy} />}
             {/* Frozen, the age would stop at the last update and look current: the time says what it is. */}
             <span>{tele.ageMs == null ? "Status never received" : dataFrozen() ? `Status as of ${statusClock(strategy) ?? "—"}` : `Status ${f.age(tele.ageMs)}`}</span>
-            {start ? <span data-tip={start.exact ? undefined : "Counted from when the backend first saw this run"} tabIndex={start.exact ? undefined : 0}>{start.exact ? "Running for" : "Up for at least"} {f.duration(now() - start.at)}</span> : null}
+            {/* Not reporting, the run may be long over: only its last status is known. */}
+            {start && tele.state === "online" ? <span data-tip={start.exact ? undefined : "Counted from when the backend first saw this run"} tabIndex={start.exact ? undefined : 0}>{start.exact ? "Running for" : "Up for at least"} {f.duration(now() - start.at)}</span> : null}
           </>
         }
         actions={

@@ -44,8 +44,8 @@
 .problem__text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .problem__text > :is(b, .problem__title) { color: var(--color-text); font-weight: var(--weight-regular); font-size: var(--text-md); }
 .problem--alert .problem__text > b { font-weight: var(--weight-medium); }
-.problem--critical .ds-icon:first-child { color: var(--color-critical); }
-.problem--warning .ds-icon:first-child { color: var(--color-warning); }
+.problem--critical .problem__open > .ds-icon { color: var(--color-critical); }
+.problem--warning .problem__open > .ds-icon { color: var(--color-warning); }
 .problem .ds-button { flex: none; margin-right: var(--space-2); color: var(--color-text-subtle); }
 .problems-none { display: flex; flex: 1; align-items: center; justify-content: center; gap: var(--space-2); min-height: 200px; padding-bottom: 40px; color: var(--color-text-subtle); font-size: var(--text-md); }
 .problems-none .ds-icon { color: var(--color-ok); }

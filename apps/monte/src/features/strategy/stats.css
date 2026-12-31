@@ -19,8 +19,10 @@
 .stats-strip__unit, .stats-strip__of { color: var(--color-text-muted); font-size: var(--text-md); font-weight: var(--weight-regular); letter-spacing: 0; }
 .stats-strip__edit { position: absolute; top: var(--space-2); right: var(--space-3); }
 .stats-strip__edit > * > .ds-button { color: var(--color-text-subtle); }
-.limits-pop { width: min(420px, calc(100vw - 32px)); }
-.limits-pop .limits { padding: 0; }
+.limits-pop { display: flex; flex-direction: column; gap: var(--space-4); width: min(320px, calc(100vw - 48px)); padding: var(--space-3); }
+.limits-pop h3 { font-size: var(--text-base); font-weight: var(--weight-semibold); }
+.limits-pop .limits { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 0; }
+.limits-pop .limits > .ds-button { grid-column: 1 / -1; }
 /* A strategy gone quiet: its last figures stay, muted, so they do not read as live. */
 .stats-strip--stale dd { color: var(--color-text-muted); }
 
