@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { countInBins, inWindow, lineMs, logBins, spanOf } from "../src/lib/logActivity.ts";
+import { binAfter, countInBins, countInWindow, inWindow, lineMs, logBins, spanOf } from "../src/lib/logActivity.ts";
 import type { LogLine } from "../src/lib/types.ts";
 
 const T0 = Date.UTC(2026, 0, 5, 11, 47, 3);
@@ -48,6 +48,22 @@ test("a window holds the lines its bins counted, whichever way it was dragged", 
   assert.deepEqual(window, spanOf(bins[3], bins[6]));
   const counted = bins.slice(3, 7).reduce((sum, bin) => sum + bin.lines, 0);
   assert.equal(log.filter(item => inWindow(lineMs(item), window)).length, counted);
+});
+
+test("a window keeps its own count when the bins become wider", () => {
+  const log = Array.from({ length: 101 }, (_, i) => line(i, i % 2 ? { level: "error" } : {}));
+  const chosen = spanOf(logBins(log, 120)[42], logBins(log, 120)[42]);
+  assert.equal(chosen.to - chosen.from, 1000);
+  const longer = [...log, line(150)];
+  const wider = logBins(longer, 120);
+  assert.ok(wider[0].to - wider[0].from > 1000);
+  const { lines, errors } = countInWindow(longer, chosen);
+  assert.deepEqual([lines, errors], [1, 0]);
+  assert.equal(longer.filter(item => inWindow(lineMs(item), chosen)).length, lines);
+  // The arrows go on from the bin that now holds it.
+  const at = wider[binAfter(wider, chosen.from)];
+  assert.ok(at.from <= chosen.from && at.to > chosen.from);
+  assert.equal(binAfter(wider, wider[wider.length - 1].to), -1);
 });
 
 test("a few old lines do not press the rest into the last bars", () => {

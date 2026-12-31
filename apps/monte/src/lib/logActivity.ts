@@ -7,11 +7,9 @@ import type { LogLine } from "./types.ts";
 
 export interface TimeWindow { from: number; to: number }
 
-export interface ActivityBin extends TimeWindow {
-  lines: number;
-  errors: number;
-  warnings: number;
-}
+export interface Tally { lines: number; errors: number; warnings: number }
+
+export interface ActivityBin extends TimeWindow, Tally {}
 
 export const lineMs = (line: LogLine) => Number(line.timestamp_ns) / 1e6;
 
@@ -39,7 +37,8 @@ function startOf(times: number[]): number {
 /**
  * The time a log covers, cut in about `count` equal bins on round clock
  * times: as lines arrive the last bin fills and new ones are added, and none
- * of the earlier ones changes what it counts.
+ * of the earlier ones changes what it counts, until the log outgrows `count`
+ * and every bin gets wider.
  */
 export function logBins(lines: readonly LogLine[], count: number): ActivityBin[] {
   const times = lines.map(lineMs).filter(at => at > 0).sort((a, b) => a - b);
@@ -53,20 +52,34 @@ export function logBins(lines: readonly LogLine[], count: number): ActivityBin[]
   return bins;
 }
 
-/** Counts `lines` in `bins`, which it fills. Fill races are not errors, as everywhere else. */
+/** Fill races are not errors, as everywhere else. */
+function add(to: Tally, line: LogLine) {
+  to.lines += 1;
+  if (countsAsError(line)) to.errors += 1;
+  else if (line.level === "warn") to.warnings += 1;
+}
+
+/** Counts `lines` in `bins`, which it fills. */
 export function countInBins(bins: ActivityBin[], lines: readonly LogLine[]): ActivityBin[] {
   if (!bins.length) return bins;
   const start = bins[0].from;
   const step = bins[0].to - start;
   for (const line of lines) {
     const bin = bins[Math.floor((lineMs(line) - start) / step)];
-    if (!bin) continue;
-    bin.lines += 1;
-    if (countsAsError(line)) bin.errors += 1;
-    else if (line.level === "warn") bin.warnings += 1;
+    if (bin) add(bin, line);
   }
   return bins;
 }
+
+/** What a window holds. Not the sum of its bins: they may have become wider since it was chosen. */
+export function countInWindow(lines: readonly LogLine[], window: TimeWindow): Tally {
+  const tally: Tally = { lines: 0, errors: 0, warnings: 0 };
+  for (const line of lines) if (inWindow(lineMs(line), window)) add(tally, line);
+  return tally;
+}
+
+/** The bin a time falls in, or the first one after it; -1 past the last. */
+export const binAfter = (bins: readonly TimeWindow[], at: number) => bins.findIndex(bin => bin.to > at);
 
 /** The window two bins span, whichever of them the drag began at. */
 export function spanOf(a: TimeWindow, b: TimeWindow): TimeWindow {

@@ -1,7 +1,7 @@
 import { useMemo, useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { cx } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
-import { countInBins, logBins, spanOf, type ActivityBin, type TimeWindow } from "../../lib/logActivity.ts";
+import { binAfter, countInBins, countInWindow, logBins, spanOf, type Tally, type TimeWindow } from "../../lib/logActivity.ts";
 import { timeTicks } from "../../lib/timeTicks.ts";
 import type { LogLine } from "../../lib/types.ts";
 
@@ -11,7 +11,7 @@ const time = (ms: number) => f.clockMs(ms).slice(0, 8);
 /** "11:47:50–11:48:00", in UTC like the lines below. */
 export const windowLabel = ({ from, to }: TimeWindow) => `${time(from)}–${time(to)}`;
 
-function contents({ lines, errors, warnings }: Pick<ActivityBin, "lines" | "errors" | "warnings">) {
+function contents({ lines, errors, warnings }: Tally) {
   return [
     `${lines} ${f.plural(lines, "line")}`,
     errors ? `${errors} ${f.plural(errors, "error")}` : "",
@@ -74,14 +74,13 @@ export function LogStrip({ log, matching, chosen, onChoose }: {
     event.preventDefault();
     event.stopPropagation();
     // The first arrow lands on the newest bar; from there each one moves it, and Shift stretches it.
-    const at = chosen && head.current ? bins.findIndex(bin => bin.from >= head.current!.from) : -1;
+    const at = chosen && head.current ? binAfter(bins, head.current.from) : -1;
     const next = bins[at < 0 ? bins.length - 1 : Math.min(bins.length - 1, Math.max(0, at + step))];
     if (!event.shiftKey || !chosen || !anchor.current) anchor.current = next;
     choose(anchor.current, next);
   };
 
   const inside = chosen ? bins.filter(bin => bin.from < chosen.to && bin.to > chosen.from) : [];
-  const sum = (key: "lines" | "errors" | "warnings") => inside.reduce((total, bin) => total + bin[key], 0);
   const { ticks, format } = timeTicks(start, end, 8);
   return (
     <div className="log-strip">
@@ -94,7 +93,7 @@ export function LogStrip({ log, matching, chosen, onChoose }: {
         aria-valuemin={0}
         aria-valuemax={bins.length - 1}
         aria-valuenow={chosen ? Math.max(0, bins.indexOf(inside[0])) : bins.length - 1}
-        aria-valuetext={chosen ? `${windowLabel(chosen)}, ${contents({ lines: sum("lines"), errors: sum("errors"), warnings: sum("warnings") })}` : "The whole log"}
+        aria-valuetext={chosen ? `${windowLabel(chosen)}, ${contents(countInWindow(matching, chosen))}` : "The whole log"}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onKeyDown={onKeyDown}
