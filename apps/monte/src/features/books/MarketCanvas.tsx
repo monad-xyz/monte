@@ -30,6 +30,9 @@ interface DrawOptions {
   hoverX: number | null;
 }
 
+/** A stretch shorter than this is drawn without its end mark: over minutes of quotes the marks would hide the prices. */
+const END_MARK_PX = 12;
+
 const FV_COLORS = ["--chart-1", "--chart-2", "--chart-3", "--chart-4", "--chart-5"];
 
 // Reading custom properties forces a style pass, so the colours are read
@@ -158,11 +161,11 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
     const boundary = Math.min(pad.left + plotW, xOf(firstT));
     const w = boundary - pad.left;
     const earlier = spans.some(span => span.start < firstT) || fills.some(fill => fill.t < firstT);
-    const note = earlier ? "Before this, orders and fills only" : "Prices start when the page opens";
-    const nw = ctx.measureText(note).width;
-    if (w > nw + 24) {
+    if (!earlier) {
+      const note = "Prices start when the page opens";
+      const nw = ctx.measureText(note).width;
       ctx.fillStyle = colors.muted;
-      ctx.fillText(note, earlier ? boundary - nw - 8 : pad.left + (w - nw) / 2, earlier ? pad.top + 12 : pad.top + plotH / 2);
+      if (w > nw + 24) ctx.fillText(note, pad.left + (w - nw) / 2, pad.top + plotH / 2);
     }
     if (earlier && w > 8) {
       ctx.strokeStyle = colors.muted;
@@ -231,7 +234,7 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
       ctx.beginPath();
       ctx.arc(x2 - 4, y, 3, 0, Math.PI * 2);
       ctx.fill();
-    } else if (span.outcome === "canceled" || span.outcome === "moved") {
+    } else if ((span.outcome === "canceled" || span.outcome === "moved") && x2 - x1 >= END_MARK_PX) {
       ctx.lineWidth = 1.5;
       // A short upright bar where it left without filling.
       ctx.beginPath();
@@ -335,6 +338,22 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
       ctx.fill();
       ctx.strokeStyle = colors.panel;
       ctx.stroke();
+    }
+  }
+
+  // Said over the orders it is about, cut out of them so none runs through it.
+  if (firstT > t0 && (spans.some(span => span.start < firstT) || fills.some(fill => fill.t < firstT))) {
+    const boundary = Math.min(pad.left + plotW, xOf(firstT));
+    const note = "Before this, orders and fills only";
+    const nw = ctx.measureText(note).width;
+    if (boundary - pad.left > nw + 24) {
+      ctx.lineJoin = "round";
+      ctx.lineWidth = 5;
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.strokeText(note, boundary - nw - 8, pad.top + 12);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = colors.muted;
+      ctx.fillText(note, boundary - nw - 8, pad.top + 12);
     }
   }
 
