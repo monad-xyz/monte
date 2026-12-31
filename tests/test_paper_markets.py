@@ -79,6 +79,21 @@ class ListingTests(unittest.TestCase):
             else:
                 self.assertIsNone(market.rules)
 
+    def test_futures_rules_and_contract_units(self):
+        from monte.paper.trading import Market
+
+        kraken = Market({"pair": "PF_XBTUSD"}, "kraken_futures", {
+            "tickSize": 0.5, "contractValueTradePrecision": 4, "makerProtectionMillis": 20,
+        })
+        config = session.sim_config(0, "KRAKEN.BTCUSDP", kraken.rules)
+        self.assertEqual(config["simulators"][0]["kraken_futures"], dict(tick_size=0.5, maker_protection_millis=20))
+        self.assertEqual(config["size_steps"], {"KRAKEN.BTCUSDP": 0.0001})
+        okx = Market({"inst_id": "BTC-USDT-SWAP"}, "okx", dict(
+            instType="SWAP", ctVal="0.01", tickSz="0.1", lotSz="0.01", minSz="0.1",
+        ))
+        self.assertEqual((okx.rules.step, okx.rules.minimum), (0.0001, 0.001))
+        self.assertEqual(okx.rules.venue["leverage"], 1)
+
     def test_extended_excludes_rfq_and_preserves_native_name(self):
         btc = dict(active=True, assetName="BTC", collateralAssetName="USD", type="PERPETUAL", name="BTC-USD")
         rows = [btc, dict(btc, type="SPOT", assetName="BTCSPOT", name="BTCSPOT-USD"),

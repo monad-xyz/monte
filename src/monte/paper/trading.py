@@ -40,7 +40,9 @@ def _rules(venue, entry, row):
         tick, step, minimum = float(tick), float(step), float(minimum)
         if not (0 < tick < math.inf and 0 < step < math.inf and 0 <= minimum < math.inf):
             return None
-        if not step.is_integer() and not math.isclose(round(1 / step), 1 / step, abs_tol=1e-8, rel_tol=0):
+        # Match size_units_for_step in market_data/src/replay/size_rules.rs.
+        units = round(1 / step)
+        if not step.is_integer() and (units < 1 or abs(1 / step - units) > units * 1e-9):
             return None
         if notional is not None:
             notional = float(notional)
@@ -69,7 +71,8 @@ def _rules(venue, entry, row):
         # significant digits, capped at integer prices and 6 - szDecimals).
         digits = int(row["szDecimals"])
         places = min(6 - digits, max(0, 4 - math.floor(math.log10(float(row["mid"])))))
-        return rules("Hyperliquid", _precision(places), _precision(digits), native_id=entry["coin"], leverage=1)
+        return rules("Hyperliquid", _precision(places), _precision(digits), notional=10,
+                     native_id=entry["coin"], leverage=1)
     leverage = {"leverage": 1} if entry.get("category") in ("perp", "linear") or row.get("instType") == "SWAP" else {}
     if venue in ("binance", "based"):
         filters = {f["filterType"]: f for f in row["filters"]}
