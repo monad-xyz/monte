@@ -1501,7 +1501,7 @@ function renderLogLine(line) {
   ].filter(Boolean).join("\n");
   const classes = `log-line log-${escapeHtml(line.level)}${kindClass ? ` ${kindClass}` : ""}`;
   return `<div class="${classes}"${title ? ` title="${escapeHtml(title)}"` : ""}>
-    <span class="log-time">${escapeHtml(formatLogTime(line.timestamp_ns))}</span><span class="log-text">${escapeHtml(line.text)}</span>${renderLogTx(line.transaction_hash, line.instrument)}
+    <span class="log-time">${escapeHtml(formatLogTime(line.timestamp_ns))}</span><span class="log-text">${escapeHtml(OrderLog.text(line))}</span>${renderLogTx(line.transaction_hash, line.instrument)}
   </div>`;
 }
 

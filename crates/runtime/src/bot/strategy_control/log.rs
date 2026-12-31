@@ -166,12 +166,7 @@ pub(crate) fn order_event_entry(
         OrderEvent::Accepted {
             transaction_hash, ..
         } => match parent {
-            Some(parent) => (
-                StrategyLogKind::ModifyAck,
-                Some(format!("replaces {parent}")),
-                transaction_hash,
-                None,
-            ),
+            Some(_) => (StrategyLogKind::ModifyAck, None, transaction_hash, None),
             None => (StrategyLogKind::Ack, None, transaction_hash, None),
         },
         OrderEvent::CancelAccepted {
@@ -590,7 +585,7 @@ mod tests {
                 side: Some("buy"),
                 price: Some(0.0342),
                 quantity: Some(100.0),
-                message: Some(format!("replaces {BID}")),
+                message: None,
                 transaction_hash: Some("0xmodify".to_owned()),
                 reject_reason: None,
                 replaces_order_id: Some(BID.to_owned()),

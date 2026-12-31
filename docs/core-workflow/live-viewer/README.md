@@ -327,14 +327,16 @@ account balances on each venue (with a block explorer link for on-chain wallets)
   [strategy log file](../../operations/live-strategies.md#strategy-log-file) is
   the complete record of a run.
 - `GET /strategy-log?strategy_id=...` returns the stored lines; the
-  `strategy_log` server-sent event streams new ones. Besides the display
-  `text`, each line has the order's fields, such as `internal_order_id`,
-  `instrument`, and `replaces_order_id`, so a client can follow an order
-  without parsing text. See
+  `strategy_log` server-sent event streams new ones. A line about an
+  order has the order's fields, such as `kind`, `internal_order_id`,
+  `instrument`, `price`, and `replaces_order_id`, and a blank `text`: the page
+  builds the wording above from the fields. Errors, warnings, and notes have
+  `text`. See
   [strategy log file](../../operations/live-strategies.md#strategy-log-file)
   for what they mean. Fields a strategy did not send are `null`.
 - The viewer notes skipped batch sequence numbers and strategy process restarts
-  in the log.
+  in the log. A restart's line has the `kind` `new_session` and the new
+  `session_id`; order IDs from before it belong to the earlier run.
 
 ## Market Ladders
 
