@@ -180,7 +180,7 @@
 .sidenav__strategies { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: var(--space-0-5); margin: 0 calc(-1 * var(--space-3)); padding: 0 var(--space-3); scrollbar-width: none; }
 /* The list item only carries the role; the link inside lays out as if it were the child. */
 .sidenav__item { display: contents; }
-.sidenav__strategy { min-height: 40px; font-size: var(--text-md); }
+.sidenav__strategy { min-height: 36px; font-size: var(--text-md); }
 /* The dot sits in the icons' column, so the names line up with the pages'. */
 .sidenav__dot { flex: none; display: inline-flex; justify-content: center; width: 18px; }
 

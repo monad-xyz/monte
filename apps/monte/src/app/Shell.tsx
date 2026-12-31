@@ -2,7 +2,7 @@
 // with search, fleet health and connection.
 
 import { useState, type ReactNode } from "react";
-import { Button, Popover, cx, Icon, IconButton, KeyCombo, StatusDot, type IconName, EmptyState } from "../ds/index.ts";
+import { Button, Popover, cx, Icon, IconButton, KeyCombo, Name, StatusDot, type IconName, EmptyState } from "../ds/index.ts";
 import * as f from "../lib/format.ts";
 import { controlsEnabled } from "../lib/api.ts";
 import { setArmed, trading } from "../lib/clickTrading.ts";
@@ -110,7 +110,7 @@ export function SideNav({ route }: { route: Route }) {
                   data-tip={folded ? `${f.strategyName(s.strategy_id)} · ${f.signed(s.pnl, 2)}` : undefined}
                 >
                   <span className="sidenav__dot"><StatusDot tone={severity ?? "neutral"} /></span>
-                  <span className="sidenav__label">{f.strategyName(s.strategy_id)}</span>
+                  <Name className="sidenav__label">{f.strategyName(s.strategy_id)}</Name>
                   {/* The dot's colour, in words, for a screen reader. */}
                   {severity === "critical" || severity === "warning" ? <span className="sr-only">, {SEVERITY_LABEL[severity]}</span>
                     : unknown ? <span className="sr-only">, health unknown</span> : null}

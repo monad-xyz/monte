@@ -3,7 +3,7 @@
 // a row grows a second line only when it has an open alert, and the mode
 // shows only when it is not Normal.
 
-import { Meter, cx, EmptyState } from "../../ds/index.ts";
+import { Meter, Name, cx, EmptyState } from "../../ds/index.ts";
 import { focusMain, isDesktop } from "../../lib/desktop.ts";
 import * as f from "../../lib/format.ts";
 import { SEVERITY_RANK } from "../../lib/health.ts";
@@ -65,7 +65,7 @@ function Row({ strategy }: { strategy: Strategy }) {
     <li>
       <button type="button" className={cx("watch__row", alert && `watch__row--${alert.severity}`)} onClick={() => open(id, alert)}>
         <SeverityDot severity={severityOf(id)} />
-        <span className="watch__name">{f.strategyName(id)}</span>
+        <Name className="watch__name">{f.strategyName(id)}</Name>
         {mode ? <span className={cx("watch__mode", `watch__mode--${MODE_TONE[mode] ?? "warning"}`)}>{f.modeLabel(mode)}</span> : <span />}
         <span className={cx("watch__pnl", f.tone(pnl))}>{pnl == null ? "—" : f.signed(pnl, 2)}</span>
         <span className="watch__gauge">

@@ -14,6 +14,7 @@ export {
 } from "./Controls.tsx";
 export { MenuItem, MenuLabel, Popover, Select, useDismiss, type SelectOption } from "./Popover.tsx";
 export { DataTable, type Column } from "./DataTable.tsx";
+export { Name } from "./Name.tsx";
 export { TimeChart, Legend, Sparkline, axisNumber, niceTicks, type Series, type Band, type Point, type Marker } from "./Chart.tsx";
 export {
   Modal, ModalNote, CompareTable, ConfirmProvider, useConfirm, ToastProvider, useToast, CommandMenu,
