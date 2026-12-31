@@ -4,9 +4,10 @@
 import type { ReactNode } from "react";
 import { Meter, Sparkline } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
-import { feesPaid, netMarkouts, telemetry, SEVERITY_RANK, DRAWDOWN_WARN_SHARE, strategyLists } from "../../lib/health.ts";
-import { changeKey, dataLive, dataNow, midOffsets, severityOf, state, onlyPosition, tradedInstruments, ui, type StrategyView } from "../../lib/store.ts";
+import { feesPaid, netMarkouts, SEVERITY_RANK, DRAWDOWN_WARN_SHARE, strategyLists } from "../../lib/health.ts";
+import { changeKey, dataLive, dataNow, midOffsets, now, severityOf, state, onlyPosition, tradedInstruments, ui, type StrategyView } from "../../lib/store.ts";
 import type { Strategy } from "../../lib/types.ts";
+import { pnlPoints, recentRun } from "../../lib/fleetHistory.ts";
 import { parseMarket, quoteOf } from "../../lib/market.ts";
 
 export interface MetricColumn {
@@ -58,6 +59,20 @@ const numeric = (
     return v == null ? <span className="subtle">—</span> : <span className={toneOf?.(v)}>{text(v, s)}</span>;
   },
 });
+
+const HOUR_MS = 3_600_000;
+
+/**
+ * A strategy's PnL over the last hour, from its run's history; until that is
+ * read, from what the console sampled itself. It ends at the PnL shown now.
+ */
+function lastHour(s: Strategy): number[] {
+  const history = state.history.get(s.strategy_id);
+  const pnl = f.finite(s.pnl);
+  if (!history) return (state.samples.get(s.strategy_id) ?? []).map(point => point.pnl);
+  const line = recentRun(pnlPoints(history.points ?? []), now(), HOUR_MS).map(point => point.v);
+  return pnl == null ? line : [...line, pnl];
+}
 
 const count = (v: number) => v.toLocaleString("en-US");
 
@@ -138,20 +153,29 @@ export const COLUMNS: Record<string, MetricColumn> = {
     },
   },
   trend: {
-    label: "Last 5 min",
-    title: "PnL over the last five minutes",
+    label: "Last hour",
+    title: "PnL over the last hour, or since the run began if that is less. Sorts by how much it moved.",
+    align: "right",
     value: s => {
-      const series = state.samples.get(s.strategy_id) ?? [];
-      return series.length > 1 ? series[series.length - 1].pnl - series[0].pnl : null;
+      const line = lastHour(s);
+      return line.length > 1 ? line[line.length - 1] - line[0] : null;
     },
     render: s => {
-      const series = (state.samples.get(s.strategy_id) ?? []).map(p => p.pnl);
-      const delta = series.length > 1 ? series[series.length - 1] - series[0] : 0;
-      return <Sparkline values={series} width={88} height={24} tone={f.tone(delta)} />;
+      const line = lastHour(s);
+      const delta = line.length > 1 ? line[line.length - 1] - line[0] : 0;
+      return <Sparkline values={line} width={92} height={24} tone={f.tone(delta)} />;
     },
   },
   fills: numeric("Fills", s => f.finite(s.fills), count),
-  volume: numeric("Volume", s => f.finite(s.fill_volume_quote), (v, s) => f.money(v, quoteOf(tradedInstruments(s))), "Quote amount filled this run"),
+  volume: {
+    label: "Volume", title: "Quote amount filled this run", align: "right",
+    value: s => f.finite(s.fill_volume_quote),
+    render: (s, mixedQuotes) => {
+      const v = f.finite(s.fill_volume_quote);
+      if (v == null) return <span className="subtle">—</span>;
+      return <>{mixedQuotes ? f.money(v, quoteOf(tradedInstruments(s))) : f.compact(v)}</>;
+    },
+  },
   fairValue: numeric("Fair value", s => f.finite(s.fair_value), (v, s) => (s.pnl_mark_valid === false ? <span className="warning-text">invalid</span> : f.price(v))),
   midOffset: {
     label: "Δ mid",
@@ -197,7 +221,6 @@ export const COLUMNS: Record<string, MetricColumn> = {
 const FIXED_SORTS: Record<string, (s: Strategy) => number | string | null> = {
   severity: s => SEVERITY_RANK[severityOf(s.strategy_id)],
   name: s => f.strategyName(s.strategy_id),
-  telemetry: s => ({ online: 0, stale: 1, offline: 2, unknown: 3 })[telemetry(s, dataNow()).state],
   mode: s => s.mode ?? "",
 };
 
@@ -264,5 +287,5 @@ export function sortedStrategies(filter: string | null, view: StrategyView = "al
 
 /** The direction a column sorts in when first chosen: names A→Z, figures high→low. */
 export function firstDirection(key: string): 1 | -1 {
-  return key === "name" || key === "severity" || key === "telemetry" || key === "mode" ? 1 : -1;
+  return key === "name" || key === "severity" || key === "mode" ? 1 : -1;
 }

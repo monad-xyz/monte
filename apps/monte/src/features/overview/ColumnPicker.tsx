@@ -17,7 +17,7 @@ export function ColumnPicker() {
   const { tableView, customColumns } = state.prefs;
   return (
     <>
-      <Select<TableView> label="Columns" value={tableView}
+      <Select<TableView> size="sm" label="Columns" value={tableView}
         options={customColumns ? [...presets, { value: "custom", label: "Custom" }] : presets}
         onChange={view => setPref("tableView", view)}
         action={{ label: customColumns ? "Edit custom columns…" : "Customize columns…", onClick: () => setEditing(true) }}

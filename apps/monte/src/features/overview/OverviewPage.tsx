@@ -18,7 +18,7 @@ import { connectionActions } from "../../app/connection.ts";
 import { navigate } from "../../app/router.ts";
 import { COLUMNS, VIEW_LABEL, firstDirection, strategiesIn, onChosenMarkets, sortedStrategies } from "../strategies/model.tsx";
 import { MarketName } from "../assets/MarketIdentity.tsx";
-import { ModeState, SEVERITY_ICON, SEVERITY_LABEL, SeverityDot, StrategyTitle, TelemetryLabel } from "../strategies/bits.tsx";
+import { ModeState, SEVERITY_ICON, SEVERITY_LABEL, SeverityDot, StrategyTitle } from "../strategies/bits.tsx";
 import { MODE_CHOICES, controlState, settableMode, useStrategyControl } from "../../app/controls.tsx";
 import { addPanels } from "../markets/panels.ts";
 import { metricWidth, visibleColumns } from "../../lib/strategyColumns.ts";
@@ -156,7 +156,7 @@ function StrategyFilter({ shown, counts, total }: { shown: StrategyView; counts:
   const clear = () => { setHealthFilter(null); setInstrumentFilter(null); };
   const trigger = (
     <span className="strategy-filter__trigger">
-      <FilterPill pressed={active > 0} onClick={() => setOpen(!open)} title={summary || "Filter by health or instrument"} count={active || undefined}>
+      <FilterPill size="sm" pressed={active > 0} onClick={() => setOpen(!open)} title={summary || "Filter by health or instrument"} count={active || undefined}>
         <Icon name="sliders" size={14} />
         {summary || "Filter"}
       </FilterPill>
@@ -247,7 +247,7 @@ function EmptyStream() {
 
 function StrategiesCard({ acked }: { acked: ReactNode }) {
   const metrics = visibleColumns(state.prefs);
-  useTopics("status", metrics.includes("midOffset") ? "books" : "strategies");
+  useTopics("status", "history", metrics.includes("midOffset") ? "books" : "strategies");
   const { prefs } = state;
   // A filter or another list changes the row count: the table eases to it.
   const tableBox = useAutoHeight();
@@ -262,19 +262,20 @@ function StrategiesCard({ acked }: { acked: ReactNode }) {
   const hidden = state.strategies.size - listed.length;
 
   const columns: Column<Strategy>[] = [
-    { key: "severity", header: <span className="sr-only">Severity</span>, sortable: true, restingDir: 1, title: "Sort by severity", width: 50, render: s => <SeverityDot severity={severityOf(s.strategy_id)} /> },
-    { key: "name", header: "Strategy", sortable: true, width: 224, render: s => <StrategyTitle strategy={s} markets={tradedInstruments(s)} link /> },
-    { key: "telemetry", header: "Status", sortable: true, width: 98, render: s => <TelemetryLabel strategy={s} /> },
+    { key: "severity", header: <span className="sr-only">Severity</span>, sortable: true, restingDir: 1, title: "Sort by severity", width: 48, render: s => <SeverityDot severity={severityOf(s.strategy_id)} /> },
+    {
+      key: "name", header: "Strategy", sortable: true, width: 256,
+      render: s => <span className="name-cell"><StrategyTitle strategy={s} markets={tradedInstruments(s)} link /><LadderButton strategy={s} /></span>,
+    },
     { key: "mode", header: "Mode", sortable: true, width: controlsEnabled ? 192 : 92, render: s => <ModeCell strategy={s} /> },
     ...metrics.map(key => {
       const column = COLUMNS[key];
       return {
         key, header: column.header ?? column.label, title: column.title, sortable: true,
-        width: key === "pnl" && mixedQuotes ? 144 : metricWidth(key),
+        width: mixedQuotes && (key === "pnl" || key === "volume") ? 132 : metricWidth(key),
         align: column.align ?? "left", render: s => column.render(s, mixedQuotes),
       } satisfies Column<Strategy>;
     }),
-    { key: "ladder", header: <span className="sr-only">Ladders</span>, width: 66, align: "right", render: s => <LadderButton strategy={s} /> },
   ];
 
   const onSort = (key: string) => {

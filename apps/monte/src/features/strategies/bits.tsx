@@ -84,8 +84,24 @@ export function ModeState({ strategy }: { strategy: Strategy }) {
   );
 }
 
+/**
+ * What a strategy's second line says: that it is not reporting, else what its
+ * worst open alert is, so its mark is explained where it is read. Null when
+ * all is well, and the line names its markets.
+ */
+export function strategyNote(strategy: Strategy): { text: string; tone: "critical" | "warning" } | null {
+  if (!dataLive()) return null;
+  const tele = telemetry(strategy, dataNow());
+  if (tele.state === "stale" || tele.state === "offline") {
+    return { text: `${tele.label}, last status ${f.age(tele.ageMs)}`, tone: tele.state === "offline" ? "critical" : "warning" };
+  }
+  const worst = (state.alertsByStrategy.get(strategy.strategy_id) ?? []).find(alert => !alert.acked);
+  return worst ? { text: worst.title, tone: worst.severity === "critical" ? "critical" : "warning" } : null;
+}
+
 export function StrategyTitle({ strategy, markets, link = false }: { strategy: Strategy; markets: string[]; link?: boolean }) {
   const name = f.strategyName(strategy.strategy_id);
+  const note = strategyNote(strategy);
   return (
     <span className="strategy-title">
       <MarketStack instruments={markets} />
@@ -94,13 +110,16 @@ export function StrategyTitle({ strategy, markets, link = false }: { strategy: S
           // A real link, so it can open in a new tab; a plain click is left to the row.
           <a
             className="strategy-title__name"
+            data-tip={name}
             href={routeHref({ page: "strategy", id: strategy.strategy_id })}
             onClick={event => event.stopPropagation()}
           >
             {name}
           </a>
         ) : <span className="strategy-title__name">{name}</span>}
-        <span className="strategy-title__markets">{markets.map(m => parseMarket(m).pair).join(" · ")}</span>
+        {note
+          ? <span className={`strategy-title__markets strategy-title__note--${note.tone}`}>{note.text}</span>
+          : <span className="strategy-title__markets">{markets.map(m => parseMarket(m).pair).join(" · ")}</span>}
       </span>
     </span>
   );

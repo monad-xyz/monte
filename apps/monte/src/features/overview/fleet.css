@@ -5,7 +5,7 @@
 .fleet__label { color: var(--color-text-muted); font-size: var(--text-md); }
 .fleet__pnl {
   display: flex; align-items: baseline; gap: 0.2em;
-  font-size: 44px; font-weight: var(--weight-medium); line-height: 1.1; letter-spacing: -0.035em;
+  font-size: 44px; font-weight: var(--weight-medium); line-height: 1.1; letter-spacing: -0.025em;
   font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 .fleet__unit { color: var(--color-text-muted); font-size: var(--text-lg); font-weight: var(--weight-regular); letter-spacing: 0; }

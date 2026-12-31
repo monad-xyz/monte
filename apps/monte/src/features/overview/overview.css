@@ -46,12 +46,15 @@
 .strategies-table .ds-table { table-layout: fixed; font-feature-settings: "ss01", "ss03", "tnum"; }
 .strategies-table .ds-table :is(th, td):not(:first-child) { padding-left: var(--space-2); }
 .strategies-table .ds-table :is(th, td):not(:last-child) { padding-right: var(--space-2); }
-.strategies-table .ds-table td { white-space: normal; overflow-wrap: anywhere; }
-.strategies-table .strategy-title__markets { white-space: nowrap; }
+/* Two lines a row, always: twelve strategies fit on a screen under the fleet's PnL. */
+.strategies-table .ds-table td { --row-height: 52px; }
+[data-density="compact"] .strategies-table .ds-table td { --row-height: 44px; }
+.strategies-table .ds-spark { margin-left: auto; }
+/* The last row's tint follows the card's corners. */
+.strategies-table { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
 .strategies-table :is(.metric-pair, .position-list, .mid-offsets, .mode-cell, .mode-state) { max-width: 100%; }
 .strategies-table .position-list { white-space: normal; }
 .strategies-table :is(.mid-offsets, .mode-cell, .mode-state) { flex-wrap: wrap; row-gap: var(--space-0-5); }
-.strategies-table .ds-tag { white-space: normal; height: auto; min-height: 22px; }
 .metric-pair { display: inline-flex; flex-direction: column; align-items: flex-end; gap: var(--space-0-5); line-height: 1.25; }
 .metric-pair > .muted { font-size: var(--text-sm); }
 /* Keep the strategy in view when scrolling through a wide set of metrics. */
@@ -62,12 +65,11 @@
   @media (hover: hover) {
     .strategies-table tr:not([aria-selected="true"]):hover td[data-col="name"] { background-image: linear-gradient(var(--color-surface-hover), var(--color-surface-hover)); }
   }
-  .strategies-table :is(button, select) { scroll-margin-inline-start: 224px; }
+  .strategies-table :is(button, select) { scroll-margin-inline-start: 256px; }
 }
 @container strategies (max-width: 1180px) {
   .strategies-table .ds-table th:first-child, .strategies-table .ds-table td:first-child { padding-left: var(--space-5); }
   .strategies-table .ds-table th:last-child, .strategies-table .ds-table td:last-child { padding-right: var(--space-5); }
-  .strategies-table .strategy-title__markets { max-width: 22ch; }
 }
 @container main (max-width: 900px) {
   /* Narrow: who and what stay; the detail is on the strategy's page. */
@@ -83,10 +85,13 @@
 tr:hover .mode-cell__select, tr[aria-selected="true"] .mode-cell__select, .mode-cell__select:focus-visible { opacity: 1; }
 @media (hover: none) { .mode-cell__select { opacity: 1; } }
 
-/* Quiet until the row is looked at, like the mode menu; always there on touch. */
-.ladder-button { opacity: 0; }
-tr:hover .ladder-button, tr[aria-selected="true"] .ladder-button, .ladder-button:focus-visible, .ladder-button.is-open { opacity: 1; color: var(--color-accent); }
-@media (hover: none) { .ladder-button { opacity: 1; } }
+/* The row's own action, at the end of its name: there when the row is looked at, over the end of a long name. */
+.name-cell { position: relative; display: flex; align-items: center; min-width: 0; }
+.name-cell .strategy-title { flex: 1; }
+.ladder-button { position: absolute; right: 0; opacity: 0; background: var(--color-surface-raised); }
+tr:hover .ladder-button, .ladder-button:focus-visible { opacity: 1; }
+.ladder-button.is-open { color: var(--color-accent); }
+@media (hover: none) { .ladder-button { display: none; } }
 
 /* Market filter */
 .strategy-filter__trigger { display: inline-flex; align-items: center; gap: var(--space-0-5); }
