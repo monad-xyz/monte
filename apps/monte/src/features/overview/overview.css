@@ -43,7 +43,7 @@
 .acked-toggle:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 
 .strategies-table { max-height: none; container: strategies / inline-size; }
-.strategies-table .ds-table { table-layout: fixed; font-feature-settings: "ss01", "ss03", "tnum"; }
+.strategies-table .ds-table { table-layout: fixed; }
 .strategies-table .ds-table :is(th, td):not(:first-child) { padding-left: var(--space-2); }
 .strategies-table .ds-table :is(th, td):not(:last-child) { padding-right: var(--space-2); }
 .strategies-table .ds-spark { margin-left: auto; }

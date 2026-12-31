@@ -80,7 +80,7 @@
   --radius-xl: 26px;
   --radius-pill: 999px;
 
-  --font-sans: "Allo", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Roboto Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
   /* Small labels: section names, table and ladder headers, counts. */
   --font-label: var(--font-sans);

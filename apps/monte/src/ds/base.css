@@ -11,8 +11,7 @@ body {
   font-family: var(--font-sans);
   font-size: var(--text-base);
   line-height: var(--leading-normal);
-  /* Single-storey a and open 4, 6, 9. */
-  font-feature-settings: "ss01", "ss03", "tnum" 0;
+  font-optical-sizing: auto;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }

@@ -5,8 +5,8 @@ LiveViewer (`crates/live_viewer`) and answers one question first: does
 anything need my attention right now?
 
 It carries the monte wordmark (the "m" alone as the tab icon) and sets type
-in the LiveViewer's own embedded faces, Inter and Roboto Mono
-(`crates/live_viewer/src/ui/fonts.css`), so the two UIs read alike.
+in the LiveViewer's families, Inter and Roboto Mono, bundled in
+`src/ds/fonts.css`, so the two UIs read alike.
 
 - **Overview.** The fleet's net PnL over time (15m, 1h, 4h or since the
   oldest run began) and how much it moved, with volume, fees, fills and PnL

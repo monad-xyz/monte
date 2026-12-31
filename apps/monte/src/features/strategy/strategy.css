@@ -3,7 +3,7 @@
 
 .performance, .controls { display: flex; flex-direction: column; gap: var(--space-4); }
 /* Order updates and elapsed times must not resize adjacent columns. */
-.orders .ds-table { table-layout: fixed; font-feature-settings: "ss01", "ss03", "tnum"; }
+.orders .ds-table { table-layout: fixed; }
 .orders .ds-table-scroll { scrollbar-gutter: stable; }
 .orders .ds-table th { width: 128px; }
 .orders .ds-table th[data-col="side"] { width: 84px; }
