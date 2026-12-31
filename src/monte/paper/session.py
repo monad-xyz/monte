@@ -617,7 +617,8 @@ class PaperSession:
         ]
         self._last_status = {}
         self._bot_dir = run_dir
-        self._bot = Process("monte_bot", command, self.sources.environment(""), run_dir / "bot.log")
+        env = self.sources.environment("") | {"MONTE_PAPER_SIGNAL_VALUES": "1"}
+        self._bot = Process("monte_bot", command, env, run_dir / "bot.log")
         self._bot.start()
 
     def stop(self) -> None:
@@ -690,7 +691,7 @@ class PaperSession:
             return "Connecting"
         return "Unavailable" if name in self._required else "Subscribed"
 
-    def status(self) -> dict[str, Any]:
+    def status(self, known_run: str = "") -> dict[str, Any]:
         with self._lock:
             if self._bot is not None or self._opened:
                 self._refresh_status()
@@ -703,8 +704,19 @@ class PaperSession:
             else:
                 state, error = "failed", self._bot.log_tail()
             actors = status.get("actors") or [{}]
+            run = status.get("session_id") if state == "running" else None
+            # Send the exact config once per run, including starts in another tab.
+            signal_status = {}
+            if run:
+                signal_status["run"] = run
+                if run != known_run:
+                    signal_status["strategy"] = (self._bot_dir / "strategy.json").read_text(encoding="utf-8")
+                if time.time() * 1000 - status.get("received_unix_ms", 0) < 5000:
+                    signal_status["values"] = status.get("signal_values")
+                    signal_status["feeds"] = status.get("feeds", [])
             return {
                 "state": state,
+                "signals": signal_status,
                 "error": error,
                 "mode": status.get("mode"),
                 "instrument": self._instrument,

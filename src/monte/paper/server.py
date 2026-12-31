@@ -65,7 +65,7 @@ class PaperHandler(BaseHTTPRequestHandler):
             }
             self._json(listing)
         elif path == "/api/status":
-            self._json(session.status())
+            self._json(session.status(parse_qs(urlsplit(self.path).query).get("run", [""])[0]))
         else:
             self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 

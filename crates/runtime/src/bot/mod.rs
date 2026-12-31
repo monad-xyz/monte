@@ -2512,12 +2512,36 @@ mod tests {
     }
 
     #[test]
+    fn paper_reports_invalid_signal_values_as_null() {
+        let config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let runtime = ShadowRuntime::from_config(&config, sink, 0).unwrap();
+        let mut comms = strategy_control::StrategyComms::offline("Strategy:paper_sim");
+        comms.context.include_signal_values = true;
+        let paper = strategy_control::build_status_snapshot(
+            &runtime.runner.engine,
+            &comms.context,
+            1,
+            1,
+            None,
+            Default::default(),
+            &Default::default(),
+        );
+        let values = serde_json::to_value(paper).unwrap();
+        assert_eq!(
+            values["signal_values"].get("Midpoint:fair"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
     fn external_hold_is_visible_in_status_without_changing_the_operator_mode() {
         let config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
         let sink = open_post_trade_sink(&config, &test_output()).unwrap();
         let mut runtime = ShadowRuntime::from_config(&config, sink, 0).unwrap();
         let runner = &mut runtime.runner;
         let context = strategy_control::StrategyStatusContext {
+            include_signal_values: false,
             strategy_id: "test".into(),
             prod_strategy_id: 0,
             session_id: "test".into(),
@@ -2538,6 +2562,7 @@ mod tests {
         };
         let before = serde_json::to_value(snapshot(&runner.engine)).unwrap();
         assert!(before.get("active_holds").is_none());
+        assert!(before.get("signal_values").is_none());
         let key = runner.engine.strategy.register_hold("connection");
         runner.hold(key, 1).unwrap();
         runner.engine.strategy.state.reset_to_normal();

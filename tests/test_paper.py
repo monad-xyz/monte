@@ -208,6 +208,20 @@ class PaperSessionTests(unittest.TestCase):
         self.assertEqual(self.session.status()["position"], 5)
         self.assertEqual(self.session.status()["fills"], 2)
 
+    def test_signals_are_current_and_scoped_to_the_running_config(self):
+        self.start()
+        self.assertEqual(self.session._bot.env["MONTE_PAPER_SIGNAL_VALUES"], "1")
+        values = {"Microprice:lighter_price": 0.0, "LinearCombination:fair_value": None}
+        self.state = status(signal_values=values, received_unix_ms=time.time() * 1000)
+        first = self.session.status()["signals"]
+        self.assertEqual(first["strategy"], STARTER)
+        self.assertEqual(first["values"], values)
+        self.assertNotIn("strategy", self.session.status(first["run"])["signals"])
+        self.state = status(signal_values=values, received_unix_ms=1)
+        self.assertNotIn("values", self.session.status()["signals"])
+        self.session.stop()
+        self.assertEqual(self.session.status()["signals"], {})
+
     def test_position_and_totals_carry_over(self) -> None:
         self.start()
         self.state = status(fills=1, pnl=0.0, positions=[])

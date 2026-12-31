@@ -18,6 +18,7 @@ pub(crate) struct StrategyStatusContext {
     pub(crate) session_id: String,
     pub(crate) status_subject: String,
     pub(crate) control_subject: String,
+    pub(crate) include_signal_values: bool,
     /// One per venue, in config order.
     pub(crate) wallet_monitors: Vec<crate::wallet_telemetry::WalletMonitor>,
 }
@@ -87,6 +88,9 @@ pub(crate) struct StrategyStatusSnapshot {
     pub(crate) feeds_valid: bool,
     pub(crate) feeds: Vec<StrategyFeedSnapshot>,
     pub(crate) actors: Vec<StrategyActorSnapshot>,
+    /// Opt-in Paper telemetry. Null means the current value is invalid.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) signal_values: BTreeMap<SignalId, JsonValue>,
     pub(crate) active_orders: Vec<StrategyOrderSnapshot>,
     #[serde(default)]
     pub(crate) recently_filled_orders: Vec<StrategyOrderSnapshot>,
@@ -152,6 +156,25 @@ pub(crate) fn build_status_snapshot(
         feeds_valid: engine.feeds_valid(),
         feeds: feed_snapshots(engine),
         actors: actor_snapshots(engine),
+        signal_values: if context.include_signal_values {
+            engine
+                .market_data
+                .signal_graph
+                .topological_order()
+                .iter()
+                .map(|id| {
+                    let value = engine
+                        .market_data
+                        .signal_snapshot(id)
+                        .filter(|snapshot| snapshot.is_valid)
+                        .as_ref()
+                        .map_or(JsonValue::Null, signal_snapshot_value);
+                    (id.clone(), value)
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        },
         active_orders,
         recently_filled_orders,
     }

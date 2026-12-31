@@ -528,6 +528,8 @@ pub(crate) struct ViewerStrategy {
     pub(crate) feeds: Vec<ViewerStrategyFeed>,
     #[serde(default)]
     pub(crate) actors: Vec<ViewerStrategyActor>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) signal_values: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub(crate) active_orders: Vec<ViewerStrategyOrder>,
     #[serde(default)]

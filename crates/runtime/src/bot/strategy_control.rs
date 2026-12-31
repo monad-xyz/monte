@@ -99,6 +99,8 @@ impl StrategyComms {
         let control_subject =
             control_subject.unwrap_or_else(|| default_control_subject(&strategy_id));
         let context = StrategyStatusContext {
+            include_signal_values: strategy_id.ends_with("_sim")
+                && std::env::var("MONTE_PAPER_SIGNAL_VALUES").as_deref() == Ok("1"),
             strategy_id,
             prod_strategy_id,
             session_id,
@@ -157,6 +159,7 @@ impl StrategyComms {
             telemetry: StrategyTelemetryHandle { sender },
             control_rx,
             context: StrategyStatusContext {
+                include_signal_values: false,
                 strategy_id: strategy_id.to_owned(),
                 prod_strategy_id: 0,
                 session_id: new_strategy_session_id(strategy_id),
