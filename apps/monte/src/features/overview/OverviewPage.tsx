@@ -8,7 +8,7 @@ import {
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import {
-  countBySeverity, dataFrozen, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, workspace, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, ui, useTopics,
+  countBySeverity, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, workspace, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, ui, useTopics,
   STRATEGY_VIEWS, type StrategyView,
 } from "../../lib/store.ts";
 import { parseMarket, quoteOf, venueName } from "../../lib/market.ts";
@@ -83,11 +83,10 @@ function AlertRow({ alert, fresh }: { alert: Alert; fresh: boolean }) {
       <button type="button" className={`alert-row alert-row--${alert.severity}`} onClick={() => navigate({ page: "strategy", id: alert.strategyId })}>
         {/* Acknowledged keeps its severity's shape, in grey: a check would read as healthy. */}
         <span className="alert-row__icon"><Icon name={SEVERITY_ICON[alert.severity]} size={16} /></span>
-        <span className="alert-row__title">{alert.title}</span>
         <span className="alert-row__source">{f.strategyName(alert.strategyId)}</span>
+        <span className="alert-row__title">{alert.title}</span>
         <span className="alert-row__detail" data-tip={alert.detail}>{alert.detail}</span>
-        <span className="alert-row__age">{[alert.acked ? "Acknowledged" : "", alert.since ? `for ${f.duration(now() - alert.since)}` : ""].filter(Boolean).join(" · ")}</span>
-        <Icon name="chevronRight" size={14} className="alert-row__go" />
+        <span className="alert-row__age">{alert.acked ? "Acknowledged" : alert.since ? f.duration(now() - alert.since) : ""}</span>
       </button>
       <IconButton
         icon={alert.acked ? "undo" : "check"}
@@ -101,58 +100,28 @@ function AlertRow({ alert, fresh }: { alert: Alert; fresh: boolean }) {
   );
 }
 
-function AlertsCard() {
+/**
+ * What needs the operator, and nothing else: with no alerts there is no card
+ * and no space kept for one. The top bar's counts say that all is clear.
+ */
+function Alerts({ showAcked }: { showAcked: boolean }) {
   useTopics("alerts");
   const fresh = useArrivals(state.alerts.map(a => a.key));
-  const [showAcked, setShowAcked] = useState(false);
-  // The card eases to its new height, so the table below glides when alerts come and go.
-  const listBox = useAutoHeight();
-  const alerts = state.alerts;
-  const open = alerts.filter(a => !a.acked);
-  const acked = alerts.length - open.length;
-  // Acknowledged alerts fold into one line, so open ones get the room.
-  const listed = showAcked ? alerts : open;
-  // No data is not the same as nothing wrong: say which it is.
-  const noData = state.connection.lastEventMs == null || state.strategies.size === 0;
-  const frozen = dataFrozen();
-  const critical = open.filter(a => a.severity === "critical").length;
-  const summary: ReactNode[] = [];
-  if (open.length) summary.push(`${open.length} ${f.plural(open.length, "alert")}${critical ? `, ${critical} critical` : ""}`);
-  if (acked) summary.push(`${acked} acknowledged`);
+  // Alerts come and go; the table below glides to its place instead of jumping.
+  const box = useAutoHeight();
+  const listed = showAcked ? state.alerts : state.alerts.filter(a => !a.acked);
   return (
-    <Card flush className="alerts-card" aria-labelledby="alerts-title">
-      <CardHeader
-        id="alerts-title"
-        title="Alerts"
-        subtitle={summary.length ? summary.join(" · ") : noData ? "Waiting for strategy data" : frozen ? "None when the data froze" : "All clear"}
-      />
-      <div ref={listBox}>
-      <ul className="alert-list">
-        {open.length === 0 ? (
-          noData ? (
-            <EmptyState as="li" size="inline" tone="unknown" icon="info" className="alert-list__clear" title="Waiting for strategy data to evaluate alerts" />
-          ) : (
-            <EmptyState
-              as="li"
-              size="inline"
-              tone={frozen || acked ? "unknown" : "ok"}
-              icon={frozen || acked ? "info" : "check"}
-              className={cx("alert-list__clear", acked > 0 && "alert-list__clear--short")}
-              title={acked ? "All current alerts acknowledged" : frozen ? "No open alerts when data froze" : "Nothing needs attention"}
-            />
-          )
-        ) : null}
-        {listed.map(alert => <AlertRow key={alert.key} alert={alert} fresh={fresh.has(alert.key)} />)}
-        {acked ? (
-          <li className="alert-list__fold">
-            <Button size="sm" variant="ghost" icon={showAcked ? "chevronUp" : "chevronDown"} aria-expanded={showAcked} onClick={() => setShowAcked(!showAcked)}>
-              {showAcked ? "Hide acknowledged" : `${acked} acknowledged`}
-            </Button>
-          </li>
-        ) : null}
-      </ul>
-      </div>
-    </Card>
+    <div ref={box} className="alerts">
+      {listed.length ? (
+        <div className="alerts__in">
+          <Card flush aria-label="Alerts">
+            <ul className="alert-list">
+              {listed.map(alert => <AlertRow key={alert.key} alert={alert} fresh={fresh.has(alert.key)} />)}
+            </ul>
+          </Card>
+        </div>
+      ) : <div />}
+    </div>
   );
 }
 
@@ -277,7 +246,7 @@ function EmptyStream() {
   );
 }
 
-function StrategiesCard() {
+function StrategiesCard({ acked }: { acked: ReactNode }) {
   const metrics = visibleColumns(state.prefs);
   useTopics("status", metrics.includes("midOffset") ? "books" : "strategies");
   const { prefs } = state;
@@ -319,6 +288,7 @@ function StrategiesCard() {
       <CardHeader
         id="strategies-title"
         title="Strategies"
+        subtitle={acked}
         actions={
           <>
             <Segmented<StrategyView>
@@ -431,14 +401,20 @@ function SelectedBooks() {
 }
 
 export function OverviewPage() {
-  useTopics("strategies", "alerts", "tick", "prefs");
+  useTopics("alerts");
+  const [showAcked, setShowAcked] = useState(false);
+  const acked = state.alerts.filter(alert => alert.acked).length;
   return (
     <div className="page">
       <h1 className="sr-only">Overview</h1>
       <div className="overview">
         <FleetCard />
-        <AlertsCard />
-        <StrategiesCard />
+        <Alerts showAcked={showAcked} />
+        <StrategiesCard acked={acked ? (
+          <button type="button" className="acked-toggle" aria-expanded={showAcked} onClick={() => setShowAcked(!showAcked)}>
+            {showAcked ? "Hide" : "Show"} {acked} acknowledged {f.plural(acked, "alert")}
+          </button>
+        ) : null} />
         <SelectedBooks />
       </div>
     </div>
