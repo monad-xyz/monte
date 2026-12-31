@@ -842,6 +842,16 @@ async fn a_warmed_up_connection_outlives_one_the_venue_drops_unused() {
 }
 
 #[tokio::test]
+async fn a_venue_that_closes_every_new_connection_is_not_flooded() {
+    let venue = Venue::new(|peer| async move { drop(peer) }).await;
+    let _sender = venue.sender(2, PATIENT).await;
+    sleep(Duration::from_millis(1500)).await;
+    // Two at the start, and two or so a second later.
+    let opened = venue.connections();
+    assert!((3..=6).contains(&opened), "{opened} opened");
+}
+
+#[tokio::test]
 async fn idle_connections_are_replaced_before_the_venue_closes_them() {
     let venue = Venue::new(Peer::answer_all).await;
     let mut config = venue.config(2, PATIENT);
@@ -959,6 +969,16 @@ async fn an_address_that_fails_tls_does_not_hide_one_that_works() {
     assert!(dialer.open_any(vec![broken_address]).await.is_err());
     let addresses = vec![broken_address, ([127, 0, 0, 1], port).into()];
     assert!(dialer.open_any(addresses).await.is_ok());
+
+    // If none works, the error says why for each.
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refusing_address = unused.local_addr().unwrap();
+    drop(unused);
+    let addresses = vec![broken_address, refusing_address];
+    let error = dialer.open_any(addresses).await.err().unwrap();
+    for address in [broken_address, refusing_address] {
+        assert!(error.contains(&address.to_string()), "{error}");
+    }
     server.abort();
 }
 
