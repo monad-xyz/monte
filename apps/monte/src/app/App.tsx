@@ -6,12 +6,12 @@ import { applyAppearance, resolveMode } from "../lib/appearance.ts";
 import { isDesktop, isSecondaryWindow } from "../lib/desktop.ts";
 import * as f from "../lib/format.ts";
 import * as store from "../lib/store.ts";
-import { dataFrozen, onAlerts, onLayoutChange, setPref, state, strategyInstruments, useStore, useTopics } from "../lib/store.ts";
+import { dataFrozen, dataLive, onAlerts, onLayoutChange, setPref, state, strategyInstruments, useStore, useTopics } from "../lib/store.ts";
 import { OverviewPage } from "../features/overview/OverviewPage.tsx";
 import { STRATEGY_TABS } from "../features/strategy/navigation.ts";
 import { addPanels } from "../features/markets/panels.ts";
 import { simulationPageName } from "../lib/simulations.ts";
-import { sortedStrategies } from "../features/strategies/model.tsx";
+import { sortedStrategies, strategiesIn } from "../features/strategies/model.tsx";
 import { PRESETS, PRESET_KEYS, visibleColumns } from "../lib/strategyColumns.ts";
 import { ConnectionBanner, SideNav, TopBar } from "./Shell.tsx";
 import { toggleNotifications } from "./notifications.ts";
@@ -59,6 +59,9 @@ function useBackend(route: Route) {
   const focused = route.page === "strategy" ? route.id : route.page === "drawer" || route.page === "watch" ? null : state.prefs.selected;
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
+  // The overview charts every strategy, so it needs every history.
+  const fleetRef = useRef(false);
+  fleetRef.current = route.page === "overview";
   // Only the books this page shows. The drawer and the watch window show none.
   const needs: store.BookNeeds = route.page === "strategy" ? { strategy: route.id, traded: true }
     : route.page === "overview" ? {
@@ -84,7 +87,11 @@ function useBackend(route: Route) {
         instruments: store.applyInstruments,
         open: ({ resumed }) => {
           // Log lines broadcast while the stream was down were missed: read the logs again.
-          if (resumed) invalidateLogReads();
+          if (resumed) {
+            invalidateLogReads();
+            // The histories have a gap too; the focused one is read just below.
+            for (const id of state.history.keys()) staleHistory.add(id);
+          }
           // Also what failed before the backend could be reached; what was read is not read twice.
           if (focusedRef.current) load(focusedRef.current);
         },
@@ -142,15 +149,32 @@ function useBackend(route: Route) {
       const id = focusedRef.current;
       if (id && !state.logStatus.has(id)) void loadLog(id);
       if (id && (!state.history.has(id) || state.historyErrors.has(id))) void loadHistory(id);
+      if (fleetRef.current) loadFleetHistory();
     }, 1000);
     return () => clearInterval(timer);
   }, []);
 }
 
 const historyLoading = new Set<string>();
+/** Histories read before the stream dropped: kept on screen until read again. */
+const staleHistory = new Set<string>();
+/** A long run's history is close to a megabyte: a few at a time, so live updates keep their turn. */
+const FLEET_LOADS = 3;
+
+/** Reads the history of the strategies reporting now, once each; the stream keeps them current. */
+function loadFleetHistory() {
+  if (!dataLive()) return;
+  for (const strategy of strategiesIn("online")) {
+    if (historyLoading.size >= FLEET_LOADS) return;
+    const id = strategy.strategy_id;
+    if (!state.history.has(id) || staleHistory.has(id)) void loadHistory(id);
+  }
+}
+
 async function loadHistory(id: string) {
   if (historyLoading.has(id)) return;
   historyLoading.add(id);
+  staleHistory.delete(id);
   const session = state.sessions.get(id);
   let failed = false;
   try {
