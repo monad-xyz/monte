@@ -7,6 +7,38 @@ for an on-chain one. For trading terms, see the
 [Trading Primer](../trading-primer.md); for Monte's own, the
 [Glossary](../glossary.md).
 
+## Design for the core invariants
+
+Think about the adapter as a whole before working through the details below. Aim
+for the simplest design that always keeps these true:
+
+- **Every order is accounted for.** We know whether each order we sent is open,
+  filled, canceled or rejected, or we are finding out. Until we know, it counts as
+  one that could still fill, and is never sent again.
+- **Every fill counts once,** on the right order, so our position matches the
+  account's.
+- **Cancels get out,** including while submits are slow or rate limited.
+- **A stop leaves nothing behind.** Shutdown cancels our open orders, and the next
+  startup clears any that remain.
+- **The main thread never waits** on the network.
+
+Then keep it simple:
+
+- **Handle what will happen in normal trading:** partial fills, rejects, rate
+  limits, disconnects, lost replies, and a fill racing a cancel.
+- **For anything rare, stop safely.** If a case is very unlikely but could break an
+  invariant, detect it, report a fatal error, and let shutdown and the next startup
+  clean up. Do not write a recovery path for it.
+- **Leave out theoretical cases.** If you cannot say how a case would happen on
+  this venue, or it would break no invariant, do not add code for it.
+- **Prefer one mechanism to many special cases.** For example, reading the
+  account's orders and fills after any disconnect covers lost acks, fills and
+  cancels together. If each new case needs its own flag or state, rethink the
+  design.
+
+The rest of this checklist is there to check these invariants. Skip an item that
+cannot apply to the venue, and say why in the PR description.
+
 ## Market data and simulation
 
 - Record the venue first (see [New Market Data Sources](new-market-data-source.md)):
@@ -263,7 +295,8 @@ for an on-chain one. For trading terms, see the
   each, with total lines added and removed, counted separately
   (`git diff --stat origin/main...HEAD` for a PR targeting `main`).
 - **Decisions and trade-offs:** each nontrivial decision, why you made it, and any
-  venue-specific constraints or consequences. Cover transport, batching, signing
+  venue-specific constraints or consequences. Say which rare cases stop the
+  strategy instead of being handled. Cover transport, batching, signing
   or nonces, rate limits, rejects, and recovery where relevant.
 - **Live verification:** what you checked live, and what remains unverified,
   including any routine reply you could not observe.
