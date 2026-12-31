@@ -267,7 +267,7 @@ pub struct ActionLifecycleTimestamps {
     #[serde(alias = "rpc_submit_start_ts")]
     pub send_start_ts: Option<Timestamp>,
     /// We finished writing the request. Empty where nothing measures that,
-    /// such as an HTTP or gRPC call that returns only with the response, so
+    /// such as an RPC or gRPC call that returns only with the response, so
     /// `send_start_ts` alone says a request was sent. In older files, REST
     /// and RPC sends recorded the response's time here. Formerly
     /// `rpc_submit_done_ts`.
