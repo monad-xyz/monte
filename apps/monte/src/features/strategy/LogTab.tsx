@@ -1,11 +1,16 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { loadLog } from "../../lib/log.ts";
 import { Button, useArrivals, Card, CardHeader, EmptyState, Icon, IconButton, SearchField, Segmented, Switch, cx, useToast } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { countsAsError } from "../../lib/health.ts";
+import { inWindow, lineMs, type TimeWindow } from "../../lib/logActivity.ts";
 import { groupProblems } from "../../lib/problems.ts";
 import { setLogFilter, setReadingLog, showLogBurst, state, ui, useTopics, type LogFilter } from "../../lib/store.ts";
 import type { LogLine } from "../../lib/types.ts";
+import { LogStrip, windowLabel } from "./LogStrip.tsx";
+
+/** The most lines on screen at once: the latest of those that match. */
+const SHOWN = 600;
 
 /** Block explorer for transaction hashes. */
 const TX_EXPLORER = "https://monadvision.com/tx/";
@@ -31,7 +36,7 @@ const lineKey = (line: LogLine) => String(line.id ?? `${line.timestamp_ns}|${lin
 const LEVEL_WORD: Record<string, string> = { error: "Error", race: "Race", warn: "Warning" };
 
 const within = (line: LogLine, fromMs: number, toMs: number) => {
-  const at = Number(line.timestamp_ns) / 1e6;
+  const at = lineMs(line);
   return at >= fromMs && at <= toMs;
 };
 
@@ -56,6 +61,41 @@ function Burst({ lines, sinceMs, untilMs }: { lines: LogLine[]; sinceMs: number;
   );
 }
 
+/** One line. Kept as it is while its neighbours come and go: a busy log changes several times a second. */
+const LogRow = memo(function LogRow({ line, fresh, pointed, onCopy }: { line: LogLine; fresh: boolean; pointed: boolean; onCopy: (hash: string) => void }) {
+  const level = line.level === "error" ? (countsAsError(line) ? "error" : "race") : line.level ?? "info";
+  // Order actions take the book's side colours; fills keep their own.
+  const kind = line.kind ?? "";
+  const tint = level !== "info" || !line.side ? null
+    : kind === "fill" ? "fill" : /^(submit|cancel|modify|ack|cancel_ack|modify_ack)$/.test(kind) ? (line.side === "buy" ? "bid" : "ask") : null;
+  const hash = line.transaction_hash && /^0x[0-9a-fA-F]{64}$/.test(line.transaction_hash) ? line.transaction_hash : null;
+  return (
+    <div
+      className={cx("log__line", `log__line--${level}`, tint && `log__line--${tint}`, pointed && level === "error" && "log__line--burst", fresh && "is-new")}
+      data-tip={line.internal_order_id ? `Order ${line.internal_order_id}` : undefined}
+    >
+      <span className="log__time">{f.clockMs(Number(line.timestamp_ns) / 1e6)}</span>
+      <span className="log__text">
+        {LEVEL_WORD[level] ? <span className="sr-only">{LEVEL_WORD[level]}: </span> : null}
+        {line.text}
+        {line.reject_reason ? <em> {line.reject_reason}</em> : null}
+      </span>
+      {line.transaction_hash ? (
+        <span className="log__tx">
+          {hash ? (
+            <a className="log__hash" href={`${TX_EXPLORER}${hash}`} target="_blank" rel="noopener noreferrer" data-tip="Open in the explorer">
+              {f.shortHash(hash)}
+            </a>
+          ) : <span className="log__hash">{f.shortHash(line.transaction_hash)}</span>}
+          <button type="button" className="log__hash log__hash--copy" aria-label="Copy transaction hash" data-tip="Copy transaction hash" onClick={() => onCopy(line.transaction_hash!)}>
+            <Icon name="copy" size={12} />
+          </button>
+        </span>
+      ) : null}
+    </div>
+  );
+});
+
 /** Re-renders when the log or its filters change, not on every tick of the page. */
 export const LogTab = memo(function LogTab({ strategyId }: { strategyId: string }) {
   useTopics("log");
@@ -64,6 +104,8 @@ export const LogTab = memo(function LogTab({ strategyId }: { strategyId: string 
   const filter = ui.logFilter;
   const [query, setQuery] = useState("");
   const [follow, setFollow] = useState(true);
+  // The stretch of time chosen on the strip, in one strategy's log.
+  const [stretch, setStretch] = useState<{ id: string; window: TimeWindow } | null>(null);
   const list = useRef<HTMLDivElement>(null);
 
   // Errors count as read only while this log is actually on screen: the tab
@@ -86,85 +128,64 @@ export const LogTab = memo(function LogTab({ strategyId }: { strategyId: string 
   }, [strategyId]);
 
   const log = state.logs.get(strategyId);
-  const lines = useMemo(() => (log ?? []).filter(line => visible(line, filter, query)).slice(-600), [log, filter, query]);
+  // Once its last line has aged out of the log there is nothing left to choose.
+  const chosen = stretch?.id === strategyId && log?.length && stretch.window.to > lineMs(log[0]) ? stretch.window : null;
+  const matching = useMemo(() => (log ?? []).filter(line => visible(line, filter, query)), [log, filter, query]);
+  const found = useMemo(() => (chosen ? matching.filter(line => inWindow(lineMs(line), chosen)) : matching), [matching, chosen]);
+  const lines = useMemo(() => found.slice(-SHOWN), [found]);
+  // A chosen window is read from its start; following resumes when it is let go.
+  const following = follow && !chosen;
   const burst = ui.logBurst?.id === strategyId ? ui.logBurst : null;
   const keys = useMemo(() => lines.map(lineKey), [lines]);
   // New lines tint briefly; changing strategy or filter is a new list, not news.
-  const fresh = useArrivals(keys, `${strategyId}|${filter}|${query}`);
+  const fresh = useArrivals(keys, `${strategyId}|${filter}|${query}|${chosen?.from}|${chosen?.to}`);
 
   // Follow the newest line, scrolling only when the lines changed.
   const newest = keys[keys.length - 1];
   useLayoutEffect(() => {
-    if (follow && list.current) list.current.scrollTop = list.current.scrollHeight;
-  }, [newest, keys.length, follow]);
+    if (following && list.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [newest, keys.length, following]);
+  useLayoutEffect(() => {
+    if (chosen && list.current) list.current.scrollTop = 0;
+  }, [chosen]);
 
   const onScroll = () => {
     const el = list.current;
-    if (!el) return;
+    if (!el || chosen) return;
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
     if (atBottom !== follow) setFollow(atBottom);
   };
 
-  const copy = (hash: string) => {
+  const copy = useCallback((hash: string) => {
     navigator.clipboard?.writeText(hash).then(
       () => toast("Transaction hash copied", "ok", 1800),
       () => toast("Could not copy", "error", 4000),
     );
-  };
+  }, [toast]);
 
   return (
     <Card flush>
       <CardHeader
         title="Log"
-        subtitle={`${lines.length} ${f.plural(lines.length, "line")}`}
+        subtitle={found.length > lines.length ? `Last ${SHOWN} of ${found.length.toLocaleString("en-US")} lines` : `${lines.length} ${f.plural(lines.length, "line")}`}
         actions={
           <>
+            {chosen ? <Button size="sm" icon="close" aria-label={`Show the whole log, not only ${windowLabel(chosen)}`} onClick={() => setStretch(null)}>{windowLabel(chosen)}</Button> : null}
             <Segmented label="Log filter" value={filter} onChange={setLogFilter} options={FILTERS} />
             <SearchField value={query} onChange={setQuery} placeholder="Filter lines" aria-label="Filter log lines" className="log-search" />
-            <Switch checked={follow} onChange={setFollow}>Follow</Switch>
+            <Switch checked={following} onChange={on => { setFollow(on); if (on) setStretch(null); }}>Follow</Switch>
           </>
         }
       />
       {status === "error" ? <div role="alert">Stored log unavailable. Live lines may be incomplete. <Button size="sm" onClick={() => void loadLog(strategyId)}>Retry</Button></div> : null}
+      {log?.length ? <LogStrip log={log} matching={matching} chosen={chosen} onChoose={window => setStretch(window && { id: strategyId, window })} /> : null}
       {burst ? <Burst lines={log ?? []} sinceMs={burst.sinceMs} untilMs={burst.untilMs} /> : null}
       {/* A busy strategy writes several lines a second: not read out as they arrive. */}
       <div className="log" ref={list} onScroll={onScroll} role="log" aria-live="off" aria-label="Strategy log">
-        {lines.length === 0 && status !== "error" ? <EmptyState size="inline" title={status !== "ready" ? "Loading log…" : query || filter !== "all" ? "No matching lines" : "No lines yet"} /> : null}
-        {lines.map((line, index) => {
-          const level = line.level === "error" ? (countsAsError(line) ? "error" : "race") : line.level ?? "info";
-          // Order actions take the book's side colours; fills keep their own.
-          const kind = line.kind ?? "";
-          const tint = level !== "info" || !line.side ? null
-            : kind === "fill" ? "fill" : /^(submit|cancel|modify|ack|cancel_ack|modify_ack)$/.test(kind) ? (line.side === "buy" ? "bid" : "ask") : null;
-          const hash = line.transaction_hash && /^0x[0-9a-fA-F]{64}$/.test(line.transaction_hash) ? line.transaction_hash : null;
-          const key = keys[index];
-          return (
-            <div
-              key={key}
-              className={cx("log__line", `log__line--${level}`, tint && `log__line--${tint}`, burst && level === "error" && within(line, burst.sinceMs, burst.untilMs) && "log__line--burst", fresh.has(key) && "is-new")}
-              data-tip={line.internal_order_id ? `Order ${line.internal_order_id}` : undefined}
-            >
-              <span className="log__time">{f.clockMs(Number(line.timestamp_ns) / 1e6)}</span>
-              <span className="log__text">
-                {LEVEL_WORD[level] ? <span className="sr-only">{LEVEL_WORD[level]}: </span> : null}
-                {line.text}
-                {line.reject_reason ? <em> {line.reject_reason}</em> : null}
-              </span>
-              {line.transaction_hash ? (
-                <span className="log__tx">
-                  {hash ? (
-                    <a className="log__hash" href={`${TX_EXPLORER}${hash}`} target="_blank" rel="noopener noreferrer" data-tip="Open in the explorer">
-                      {f.shortHash(hash)}
-                    </a>
-                  ) : <span className="log__hash">{f.shortHash(line.transaction_hash)}</span>}
-                  <button type="button" className="log__hash log__hash--copy" aria-label="Copy transaction hash" data-tip="Copy transaction hash" onClick={() => copy(line.transaction_hash!)}>
-                    <Icon name="copy" size={12} />
-                  </button>
-                </span>
-              ) : null}
-            </div>
-          );
-        })}
+        {lines.length === 0 && status !== "error" ? <EmptyState size="inline" title={status !== "ready" ? "Loading log…" : chosen && !query && filter === "all" ? "Nothing was logged then" : query || chosen || filter !== "all" ? "No matching lines" : "No lines yet"} /> : null}
+        {lines.map((line, index) => (
+          <LogRow key={keys[index]} line={line} fresh={fresh.has(keys[index])} pointed={burst != null && within(line, burst.sinceMs, burst.untilMs)} onCopy={copy} />
+        ))}
       </div>
     </Card>
   );

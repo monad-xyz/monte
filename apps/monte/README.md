@@ -69,7 +69,10 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   orders, and its problems, each cause once with how often it happened in
   the last hour. With controls on, the header switches its mode and holds to
   stop, and the drawdown figure opens its limits. Under it are the tabs:
-  markouts, every order, the log and the controls.
+  markouts, every order, the log and the controls. A strip over the log
+  shows when its lines were written, with the errors in red: dragging across
+  it, or a press on a bar, leaves the lines of that time. Hours of silence
+  before the rest are left off the strip, not off the log.
 - **Book.** The strategy's orders on each price as `remaining / filled`,
   market trades, and its fair value against the midpoint. **Chart** opens it
   to the full width with its price grid and chart, and lists the open orders
