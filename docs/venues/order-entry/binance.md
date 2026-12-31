@@ -110,7 +110,7 @@ columns themselves.
 | --- | --- |
 | `send_start_ts` / `send_done_ts` | Around the signed request's write to the WebSocket API. The USD-M cancel-all is a REST call, timed to its response |
 | `answer_observed_ts` | When the worker had the WebSocket API reply, Spot `executionReport`, or USD-M `ORDER_TRADE_UPDATE` |
-| `venue_ts` | `transactTime`, `updateTime`, or `T` / `E`. None for a refusal |
+| `venue_ts` | `transactTime`, `updateTime`, or `T` / `E`. A rejection reported on the User Data Stream carries its time too. None for a local refusal or an error reply |
 
 ## Configuration
 
