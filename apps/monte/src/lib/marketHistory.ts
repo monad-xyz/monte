@@ -142,6 +142,8 @@ interface Tracking {
 /** An order no longer listed is forgotten after this, so one that reappears is not counted twice meanwhile. */
 const FORGET_MS = 60_000;
 
+const total = (fills: { quantity: number }[]) => fills.reduce((sum, fill) => sum + fill.quantity, 0);
+
 export class MarketHistory {
   readonly byInstrument = new Map<string, InstrumentHistory>();
   private tracking = new Map<string, Tracking>();
@@ -191,13 +193,11 @@ export class MarketHistory {
     this.readBack.add(strategy);
 
     const recorded = new Map<string, OrderSpan>();
-    const filled = new Set<string>();
     for (const entry of this.byInstrument.values()) {
       for (const span of entry.spans) if (span.strategy === strategy && !recorded.has(span.id)) recorded.set(span.id, span);
-      for (const fill of entry.fills) if (fill.strategy === strategy) filled.add(fill.orderId);
     }
     // The stretch an order was in when first seen is already here, but it was
-    // taken to start when the order was made: it starts where it last moved.
+    // taken to start when the order was made: it starts where the log confirms it.
     const last = new Map(past.spans.filter(span => span.start < since && recorded.has(span.id)).map(span => [span.id, span]));
     for (const [id, span] of last) {
       const seen = recorded.get(id)!;
@@ -212,10 +212,17 @@ export class MarketHistory {
       entry.spans.push(span);
       touched.add(entry);
     }
-    for (const { instrument, ...fill } of past.fills) {
-      if (fill.t >= since || filled.has(fill.orderId)) continue;
-      const entry = this.ensure(instrument);
-      entry.fills.push(fill);
+    // What an order had filled when first seen was recorded as one fill. The
+    // log has each of them, so they take its place, unless the log starts too
+    // late to have them all.
+    const earlier = past.fills.filter(fill => fill.t <= since);
+    for (const id of new Set(earlier.map(fill => fill.orderId))) {
+      const fills = earlier.filter(fill => fill.orderId === id);
+      const entry = this.ensure(fills[0].instrument);
+      const merged = entry.fills.filter(fill => fill.strategy === strategy && fill.orderId === id && fill.t <= since);
+      if (total(fills) < total(merged) * (1 - 1e-6)) continue;
+      entry.fills = entry.fills.filter(fill => !merged.includes(fill));
+      for (const { instrument: _, ...fill } of fills) entry.fills.push(fill);
       touched.add(entry);
     }
     for (const entry of touched) this.expire(entry, since - MARKET_HISTORY_MS);
