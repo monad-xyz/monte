@@ -6,7 +6,7 @@
 
 import { activePanels, editPanels, selectView, type Panel } from "./instrumentViews.ts";
 import { validSort } from "./strategyColumns.ts";
-import type { Access } from "./controlPolicy.ts";
+import { changesOf, type Access, type Change } from "./controlPolicy.ts";
 import { resolveMode, type ThemeMode } from "./appearance.ts";
 import { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, PREFS_KEY, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS, loadPrefs, validPrefs, type MarketView, type Prefs, type StrategyTab, type StrategyView, type TableView } from "./prefs.ts";
 import { BACKEND_KEY, recordHealth } from "./healthHistory.ts";
@@ -64,6 +64,8 @@ export type ConnectionState = "connecting" | "live" | "degraded" | "down";
 export interface ControlAction {
   at: number;
   what: string;
+  /** What it was to change, from what to what. */
+  changes: Change[];
   outcome: "sending" | "waiting" | "applied" | "refused" | "unconfirmed" | "no reply";
   detail?: string;
 }
@@ -932,7 +934,8 @@ const ACTION_LIMIT = 12;
 
 /** Records a control being sent; returns a function that records how it went. */
 export function startAction(strategyId: string, what: string, payload: ControlPayload): (outcome: ControlAction["outcome"], detail?: string) => void {
-  const action: ControlAction = { at: Date.now(), what, outcome: "sending" };
+  const strategy = state.strategies.get(strategyId);
+  const action: ControlAction = { at: Date.now(), what, changes: strategy ? changesOf(strategy, payload) : [], outcome: "sending" };
   state.actions.set(strategyId, [action, ...(state.actions.get(strategyId) ?? [])].slice(0, ACTION_LIMIT));
   // A Stop supersedes both the outstanding request and any previous watch.
   const previous = state.pending.get(strategyId);

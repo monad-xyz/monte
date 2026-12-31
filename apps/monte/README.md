@@ -233,7 +233,7 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   says how old the status it is based on is, and new drawdown limits at or
   below the current drawdown are flagged as acting the moment they apply.
   The form shows the distance to each limit as it is typed. The Controls tab
-  lists what this console sent and how each one ended.
+  lists what this console sent, from what to what, and how each one ended.
   The top bar separates connection health from execution mode. The mock
   identifies itself. Missing execution metadata displays Unknown and must
   be treated as potentially real.

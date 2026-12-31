@@ -1,5 +1,5 @@
 import { sameMode, telemetry } from "./health.ts";
-import { finite } from "./format.ts";
+import { exactLimit, finite, fixed, modeLabel } from "./format.ts";
 import type { ControlPayload, ControlRefusal, Strategy } from "./types.ts";
 
 export type Access = "checking" | "available" | "unknown" | ControlRefusal;
@@ -30,6 +30,22 @@ export function refusalNote(refusal: ControlRefusal) {
 export function limitEffect(strategy: Strategy, reduce: number, shutdown: number) {
   const d = finite(strategy.drawdown);
   return d == null ? "unknown" : shutdown > 0 && shutdown <= d ? "Stopped" : reduce > 0 && reduce <= d ? "Reduce" : null;
+}
+
+/** What a control changes, as it stood when it was sent. `after` is left out when only the strategy knows it. */
+export interface Change { label: string; before: string; after?: string }
+
+export function changesOf(strategy: Strategy, command: ControlPayload): Change[] {
+  switch (command.command) {
+    case "set_mode": return [{ label: "Mode", before: modeLabel(strategy.mode), after: modeLabel(command.mode) }];
+    case "set_drawdown_params": return [
+      { label: "Reduce at", before: exactLimit(strategy.drawdown_reduce), after: exactLimit(command.drawdown_reduce) },
+      { label: "Stop at", before: exactLimit(strategy.drawdown_shutdown), after: exactLimit(command.drawdown_shutdown) },
+    ].filter(change => change.before !== change.after);
+    // It moves to whatever the PnL is when the strategy gets it.
+    case "reset_high_water_mark": return [{ label: "High water mark reset", before: fixed(strategy.high_water_mark, 2) }];
+    default: return [];
+  }
 }
 
 /** Check the facts that made the operator's decision meaningful. */
