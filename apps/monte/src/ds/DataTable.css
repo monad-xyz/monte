@@ -37,7 +37,8 @@
 }
 .ds-table tbody tr:last-child td { border-bottom: 0; }
 /* Icons, tags and boxes sit on the row's centre line; plain figures keep one baseline across it. */
-.ds-table td > :is(.ds-tag, .ds-spark, .ds-check, .severity-mark, .market-name, .mode-cell, .sims__pick, .sims__open, svg) { vertical-align: middle; }
+.ds-table td > :is(.ds-tag, .ds-spark, .ds-check, .market-name, .mode-cell, .sims__pick, .sims__open, svg) { vertical-align: middle; }
+.ds-table td > .severity-mark { display: flex; }
 /* Closing a card, the last row's tint follows its corners. */
 .ds-card--flush > .ds-table-scroll:last-child { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
 .ds-table--dense td { --row-height: var(--table-row-dense); }

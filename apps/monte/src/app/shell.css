@@ -266,7 +266,7 @@
 .status-pill--trading:focus-visible { outline: 2px solid var(--color-critical); outline-offset: 2px; }
 
 /* One phrase in two inks: the gap between them is the dot's own space. */
-.status-pill__text { margin-left: calc(-1 * var(--space-1)); color: var(--color-text-muted); }
+.status-pill--controls .status-pill__text { margin-left: calc(-1 * var(--space-1)); color: var(--color-text-muted); }
 @container topbar (max-width: 900px) {
   .search-pill__label, .search-pill .ds-keycombo { display: none; }
   .topbar--nav > .search-pill { padding: 0; justify-content: center; }

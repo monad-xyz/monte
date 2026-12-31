@@ -129,7 +129,6 @@ html:has(.watch-shell) body { overflow: hidden; }
 
 .watch__pnl {
   justify-self: end;
-  font-family: var(--font-mono);
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

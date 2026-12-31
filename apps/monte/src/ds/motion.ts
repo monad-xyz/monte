@@ -99,6 +99,8 @@ export function useIndicator<T extends HTMLElement>(selector: string, key: unkno
       place(false);
     });
     observer.observe(root);
+    // An item can grow on its own: a count that gains a digit.
+    for (const item of root.children) observer.observe(item);
     return () => observer.disconnect();
   }, [selector, key]);
 
