@@ -9,6 +9,7 @@ import webbrowser
 
 from monte.paper.binaries import monte_binaries, nats_server
 from monte.paper.server import PaperServer
+from monte.paper.sources import configured_sources
 from monte.paper.session import BINARIES, PaperSession
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -31,7 +32,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     binaries = monte_binaries(REPO_ROOT, BINARIES, build=args.build)
-    session = PaperSession(args.data_dir.expanduser().resolve(), binaries, nats_server())
+    session = PaperSession(args.data_dir.expanduser().resolve(), binaries, nats_server(),
+                           configured=configured_sources(binaries["recorder"]))
     try:
         server = PaperServer(args.port, session)
     except OSError as error:

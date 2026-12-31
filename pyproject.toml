@@ -35,7 +35,7 @@ where = ["src"]
 include = ["monte*"]
 
 [tool.setuptools.package-data]
-"monte.paper" = ["*.html", "*.json"]
+"monte.paper" = ["*.html", "*.json", "*.js", "*.css"]
 
 [tool.ruff]
 target-version = "py310"

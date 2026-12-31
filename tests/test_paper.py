@@ -14,7 +14,8 @@ import unittest
 from unittest import mock
 
 from monte.paper import session as paper
-from monte.paper.server import PaperServer
+from monte.paper.catalog import editor_catalog
+from monte.paper.server import PAGE_PATH, PaperServer
 
 STARTER = paper.STARTER_PATH.read_text(encoding="utf-8")
 FILL_HEADER = "side,price,quantity,fee_quote,position_instr_after_fill,best_bid_price,best_ask_price"
@@ -46,13 +47,38 @@ class ParseStrategyTests(unittest.TestCase):
     def test_accepts_the_starter(self) -> None:
         paper.parse_strategy(STARTER)
 
+    def test_lighter_and_reference_markets(self) -> None:
+        strategy = paper.parse_strategy(STARTER)
+        self.assertEqual(strategy["actors"][0]["instrument"], "LIGHTER.MONUSDCP")
+        self.assertEqual({feed["instrument"] for feed in strategy["feeds"]}, {"LIGHTER.MONUSDCP", "COINBASE.MONUSD"})
+        for instrument in ("BINANCE.MONUSDTP", "BINANCE.MONUSDT"):
+            strategy["feeds"].append({"instrument": instrument})
+        paper.parse_strategy(json.dumps(strategy))
+        self.assertEqual(paper.runtime_config()["venue"]["market_index"], 91)
+        self.assertEqual(paper.sim_config(10)["starting_positions"], {"LIGHTER.MONUSDCP": 10})
+
+    def test_adds_only_missing_feeds_and_keeps_existing_settings(self) -> None:
+        strategy = json.loads(STARTER)
+        strategy["feeds"][0]["setting"] = 7
+        strategy["signals"].extend([{"instrument": "BINANCE.MONUSDT"}] * 2)
+        text = paper.complete_feeds(json.dumps(strategy))
+        feeds = json.loads(text)["feeds"]
+        self.assertEqual(feeds, strategy["feeds"] + [{"instrument": "BINANCE.MONUSDT"}])
+        self.assertEqual(paper.complete_feeds(text), text)
+        self.assertEqual(paper.complete_feeds(STARTER), STARTER)
+        del strategy["feeds"]
+        self.assertEqual(len(json.loads(paper.complete_feeds(json.dumps(strategy)))["feeds"]), 3)
+        strategy["signals"].append({"instrument": "UNKNOWN.MONUSD"})
+        with self.assertRaisesRegex(paper.StrategyError, "No live prices"):
+            paper.complete_feeds(json.dumps(strategy))
+
     def test_explains_what_it_cannot_run(self) -> None:
         cases = {
             "{": "Not valid JSON.*line 1",
             "[]": "JSON object",
             "{}": "no actor",
             STARTER.replace("COINBASE.MONUSD", "OKX.MONUSDT"): "No live prices for OKX.MONUSDT",
-            STARTER.replace(paper.TRADED_INSTRUMENT, "KURU2.MONUSDC"): "trades only HYPERLIQUID.MONUSDCP",
+            STARTER.replace(paper.TRADED_INSTRUMENT, "KURU2.MONUSDC"): "trades only LIGHTER.MONUSDCP",
         }
         for text, message in cases.items():
             with self.subTest(message), self.assertRaisesRegex(paper.StrategyError, message):
@@ -74,6 +100,56 @@ class PaperSessionTests(unittest.TestCase):
         )
         self.replies: list[dict] = []
         self.addCleanup(self.session.close)
+
+    def test_missing_feeds_are_saved_and_passed_to_the_bot(self) -> None:
+        strategy = json.loads(STARTER)
+        del strategy["feeds"]
+        text = json.dumps(strategy)
+        saved = self.session.save_strategy("Imported", text, create=True)
+        self.assertEqual(json.loads(saved)["feeds"], json.loads(STARTER)["feeds"])
+        self.assertEqual(self.session.strategies()["Imported"], saved)
+        self.session.start(text)
+        self.assertEqual(self.session.strategy_text(), saved)
+        self.assertEqual((self.session._bot_dir / "strategy.json").read_text(), saved)
+
+    def test_named_strategies_are_independent_of_the_running_bot(self) -> None:
+        self.start()
+        bot = self.session._bot
+        self.session.save_strategy("First", STARTER, create=True)
+        self.session.save_strategy("Copy", STARTER, create=True)
+        changed = STARTER.replace('"quantity": 2000', '"quantity": 3000')
+        self.session.save_strategy("Copy", changed, create=False)
+        with self.assertRaisesRegex(paper.StrategyError, "already in use"):
+            self.session.save_strategy(" first ", changed, create=True)
+        with self.assertRaisesRegex(paper.StrategyError, "not found"):
+            self.session.save_strategy("Missing", changed, create=False)
+        with self.assertRaises(paper.StrategyError):
+            self.session.save_strategy("First", "{", create=False)
+        self.assertEqual(self.session.strategies(), {"First": STARTER, "Copy": changed})
+        self.assertEqual(self.session.strategy_text(), STARTER)
+        self.assertIs(self.session._bot, bot)
+        self.assertTrue(bot.running)
+
+    def test_recorder_inputs_and_saved_strategy(self) -> None:
+        root = self.session.data_dir
+        (root / "strategy.json").write_text("old strategy")
+        self.assertEqual(self.session.strategy_text(), STARTER)
+        self.assertEqual(json.loads((root / "lighter_instruments.json").read_text())["instruments"], [{"market_index": 91}])
+        self.assertCountEqual(json.loads((root / "binance_instruments.json").read_text())["instruments"], [
+            {"category": "perp", "symbol": "MONUSDT"},
+            {"category": "spot", "symbol": "MONUSDT"},
+        ])
+
+    def test_binance_access_restriction_stops_retries(self) -> None:
+        process = next(item for item in self.session.streams if item.name == "binance recorder")
+        process.log_path.write_text("451 Unavailable For Legal Reasons")
+        with mock.patch.object(self.session, "streams", [process]), mock.patch.object(
+            self.session._closing, "wait", side_effect=[False, True]
+        ), mock.patch.object(process, "start") as start:
+            self.session._watch_streams()
+            start.assert_not_called()
+            self.assertTrue(self.session.status()["binance_blocked"])
+            self.assertEqual(self.session.status()["stopped_streams"], [])
 
     def request(self, port: int, subject: str, payload: dict) -> dict:
         self.assertEqual((payload["command"], payload["mode"]), ("set_mode", "Stopped"))
@@ -175,6 +251,7 @@ from unittest import mock
 from monte.paper import cli
 binary = pathlib.Path({str(binary)!r})
 with (mock.patch.object(cli, "monte_binaries", return_value=dict.fromkeys(cli.BINARIES, binary)),
+      mock.patch.object(cli, "configured_sources", return_value=set()),
       mock.patch.object(cli, "nats_server", return_value=binary)):
     cli.main(["--no-browser", "--port", "0", "--data-dir", {str(Path(tmp) / "data")!r}])
 """
@@ -187,7 +264,7 @@ with (mock.patch.object(cli, "monte_binaries", return_value=dict.fromkeys(cli.BI
             )
             self.addCleanup(process.kill)
             deadline = time.monotonic() + 20
-            while len(pids := list(Path(tmp).glob("*.pid"))) < 4:
+            while len(pids := list(Path(tmp).glob("*.pid"))) < 5:
                 self.assertLess(time.monotonic(), deadline, "the processes did not start")
                 time.sleep(0.02)
             started = time.monotonic()
@@ -215,6 +292,93 @@ class PaperServerTests(unittest.TestCase):
         connection.request(method, path, body, {key.replace("_", "-"): value for key, value in headers.items()})
         response = connection.getresponse()
         return response.status, json.loads(response.read())
+
+    def test_source_descriptions_and_defaults(self) -> None:
+        catalog = editor_catalog()
+        self.assertIn("base units", catalog["actor"]["quantity"]["text"].lower())
+        self.assertIn("peak", catalog["strategy"]["drawdown_reduce"]["text"])
+        for name, entry in catalog["signals"].items():
+            for key, param in entry["params"].items():
+                with self.subTest(name=name, key=key):
+                    self.assertTrue(param["text"])
+                    self.assertTrue(param["source"].endswith(".rs"))
+        depth = catalog["signals"]["PriceForSize"]["params"]
+        self.assertIn("insufficient displayed depth makes the signal invalid", depth["invalid_if_out_of_size"]["text"])
+        self.assertEqual(depth["metric"]["default"], "mean")
+        self.assertEqual(depth["exclude_own_orders"]["source"], "microprice.rs")
+
+    def test_block_docs_cover_every_signal_and_actor(self) -> None:
+        catalog = editor_catalog()
+        docs = catalog["docs"]
+        self.assertEqual(set(docs), set(catalog["signals"]) | {"Strategy", "Quoter", "Aggressor"})
+        self.assertEqual(docs["LinearCombination"], "/signals/linear-combination")
+        self.assertEqual(docs["PassiveOFIImpulse"], "/signals/passive-ofi-impulse")
+        self.assertEqual(docs["EWCovariance"], "/signals/ew-covariance")
+        root = Path(__file__).resolve().parents[1] / "docs"
+        for name, route in docs.items():
+            with self.subTest(name=name):
+                self.assertTrue((root / (route.lstrip("/") + ".md")).is_file())
+
+    def test_editor_assets(self) -> None:
+        for path, mime in [
+            ("/watch.js", "text/javascript"),
+            ("/watch.css", "text/css"),
+            ("/blocks.js", "text/javascript"),
+            ("/block_controls.js", "text/javascript"),
+            ("/blocks.css", "text/css"),
+        ]:
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+            self.addCleanup(connection.close)
+            connection.request("GET", path)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get_content_type(), mime)
+            self.assertEqual(response.read(), PAGE_PATH.with_name(path[1:]).read_bytes())
+        self.assertEqual(self.request("GET", "/session.py")[0], 404)
+
+    def test_viewer_opens_the_simulated_strategy_log(self) -> None:
+        name = paper.STATUS_STRATEGY_ID.removeprefix("Strategy:")
+        self.assertIn(f"&log={name}&", PAGE_PATH.read_text(encoding="utf-8"))
+
+    def test_create_and_update_named_strategy(self) -> None:
+        for action in ("create", "save"):
+            path = f"/api/{action}?name=My%20strategy"
+            self.assertEqual(self.request("POST", path, STARTER)[0], 403)
+            self.assertEqual(self.request("POST", path, STARTER, X_Monte_Paper="1")[0], 200)
+            self.session.save_strategy.assert_called_with("My strategy", STARTER, create=action == "create")
+        self.session.start.assert_not_called()
+
+    def test_watchlist_requests_never_start_the_bot(self) -> None:
+        lists = {"active": "BTC", "revision": 2, "lists": {"BTC": {"markets": ["KRAKEN.BTCUSD"],
+                                                                  "layout": "charts", "minutes": 5}}}
+        self.session.watchlists = lists
+        self.assertEqual(self.request("GET", "/api/watchlists"), (200, lists))
+        body = json.dumps(lists)
+        self.assertEqual(self.request("POST", "/api/watchlists", body)[0], 403)
+        self.assertEqual(self.request("POST", "/api/watchlists", body, X_Monte_Paper="1")[0], 200)
+        self.session.update_watchlists.assert_called_once_with(body)
+        self.session.start.assert_not_called()
+        self.session.stop.assert_not_called()
+
+    def test_import_returns_completed_strategy(self) -> None:
+        strategy = json.loads(STARTER)
+        strategy.pop("feeds")
+        text = json.dumps(strategy)
+        self.session.save_strategy.return_value = paper.complete_feeds(text)
+        code, response = self.request("POST", "/api/create?name=Imported", text, X_Monte_Paper="1")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(response["strategy"])["feeds"], json.loads(STARTER)["feeds"])
+
+    def test_source_settings_require_local_post_and_return_only_status(self):
+        body = json.dumps({"venue": "pyth", "action": "save", "fields": {"PYTH_PRO_API_KEY": "placeholder"}})
+        status = {"pyth": {"origin": "Session", "enabled": True}}
+        self.session.source_status.return_value = status
+        self.assertEqual(self.request("POST", "/api/sources", body)[0], 403)
+        self.assertEqual(self.request("POST", "/api/sources", body, Origin="https://example.org", X_Monte_Paper="1")[0], 403)
+        self.session.update_source.assert_not_called()
+        self.assertEqual(self.request("POST", "/api/sources", body, X_Monte_Paper="1"), (200, status))
+        self.session.update_source.assert_called_once_with(body)
+        self.assertEqual(self.request("GET", "/api/sources"), (200, status))
 
     def test_runs_actions(self) -> None:
         self.assertEqual(self.request("GET", "/api/status"), (200, {"state": "stopped"}))

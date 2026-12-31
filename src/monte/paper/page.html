@@ -15,8 +15,24 @@
   --bad: #f87171; --mono: "Roboto Mono", ui-monospace, monospace;
 }
 * { box-sizing: border-box; }
-body { margin: 0; height: 100vh; display: grid; grid-template: auto 1fr / minmax(0, 1fr) 460px;
+body { margin: 0; height: 100vh; display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
   background: var(--bg); color: var(--text); font: 14px/1.45 Inter, system-ui, sans-serif; }
+[hidden] { display: none !important; }
+main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.roster { background: var(--panel); padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.roster-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.roster-title h2 { margin: 0 auto 0 0; font-size: 16px; }
+.roster button { padding: 4px 12px; }
+#strategies { overflow: auto; max-height: min(26vh, 215px); border: 1px solid var(--line); border-radius: 6px; }
+.strategy-row { display: flex; align-items: center; padding: 7px 12px; gap: 12px; cursor: pointer; }
+.strategy-row + .strategy-row { border-top: 1px solid var(--line); }
+.strategy-row:hover { background: #ffffff06; }
+.strategy-row:has(:checked) { background: #a99bff18; box-shadow: inset 3px 0 var(--accent); }
+.strategy-row input { width: auto; margin: 0; accent-color: var(--accent); }
+.strategy-row strong { margin-right: auto; font-weight: 500; overflow-wrap: anywhere; }
+.strategy-row small { color: var(--muted); }
+#editing-name { overflow-wrap: anywhere; color: var(--accent); }
+#message:empty { display: none; }
 header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center;
   padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
 h1 { margin: 0; font-size: 16px; }
@@ -32,28 +48,39 @@ button { padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; b
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 button:disabled { opacity: .45; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-iframe { width: 100%; height: 100%; border: 0; }
-aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; padding: 14px 16px; overflow: auto;
-  background: var(--panel); border-left: 1px solid var(--line); }
+iframe { width: 100%; flex: 1; min-height: 0; border: 0; }
 p { margin: 0 0 8px; color: var(--muted); }
-.weight { display: grid; grid-template-columns: 1fr 110px; gap: 8px; align-items: center; margin-bottom: 6px; }
-.weight label { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
 input, textarea { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--bg); color: var(--text); font: 13px/1.5 var(--mono); }
-.json { display: flex; flex: 1; flex-direction: column; min-height: 280px; }
+#dirty { color: var(--accent); font-size: 12px; }
+dialog { width: min(380px, 95vw); background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+dialog::backdrop { background: #0009; }
+#create-dialog input { margin: 6px 0 12px; }
+dialog .controls { justify-content: flex-end; }
+dialog p { overflow-wrap: anywhere; white-space: pre-wrap; }
+button:enabled:hover { border-color: var(--accent); }
 textarea { flex: 1; resize: none; white-space: pre; tab-size: 2; }
 #message { margin: 0; min-height: 1.5em; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
 #message.bad { color: var(--bad); }
 .good { color: var(--good); } .bad { color: var(--bad); }
 @media (max-width: 900px) {
-  body { height: auto; grid-template: auto 60vh auto / 1fr; }
-  aside { border-left: 0; border-top: 1px solid var(--line); }
+  body { height: auto; grid-template: auto 80vh auto / minmax(0, 1fr); }
+
 }
 </style>
+<link rel="stylesheet" href="/blocks.css">
+<link rel="stylesheet" href="/watch.css">
+<link rel="stylesheet" href="/sources.css">
 </head>
-<body>
+<body class="watching">
 <header>
   <h1>monte paper</h1>
+  <nav class="switch" aria-label="Workspace">
+    <button id="watch-tab" aria-pressed="true">Watch</button>
+    <button id="strategy-tab" aria-pressed="false">Strategies</button>
+  </nav>
+  <span id="watch-status" role="status">Connecting…</span>
   <span class="tag">Live prices, simulated orders</span>
   <dl>
     <div><dt>Strategy</dt><dd id="state">…</dd></div>
@@ -63,33 +90,182 @@ textarea { flex: 1; resize: none; white-space: pre; tab-size: 2; }
     <div><dt title="The price the strategy thinks MON is worth">Fair value</dt><dd id="fair-value">–</dd></div>
   </dl>
   <div class="controls">
+    <button id="reset" title="Stop, and set position, PnL and fills to zero">Reset PnL and position</button>
     <button id="stop" disabled>Stop</button>
     <button id="start" class="primary" disabled>Start</button>
   </div>
+  <button id="settings" title="Settings" aria-label="Settings" aria-haspopup="dialog">
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+      <path d="M10 2h4l.6 2.6 2 .9 2.4-1.4 2.8 3-1.5 2.3.8 1.9 1.4.4v2.5l-2.1.6-.9 1.9.9 2-2.8 2.4-2.1-1.3-2 .7-.4 1.5H10l-.6-2.2-2-.9-2.3 1.3-2.7-2.9 1.4-2.3-.8-2-1.5-.4V10l2.1-.7.9-1.8-1-2L6.4 3l2.1 1.3 1-.4Z"/>
+      <circle cx="12" cy="12" r="3.5"/>
+    </svg>
+  </button>
 </header>
-<iframe id="viewer" title="Live order books"></iframe>
-<aside>
-  <section>
-    <h2>Fair value weights</h2>
-    <p id="weights-help">The strategy buys below its fair value and sells above it. Fair value is each signal below
-      times its weight, added up. Try raising <code>coinbase_move</code> to follow Coinbase more closely.</p>
-    <div id="weights"></div>
-  </section>
-  <section class="json">
-    <h2><label for="strategy">Strategy JSON</label></h2>
-    <textarea id="strategy" spellcheck="false" autocomplete="off" wrap="off"></textarea>
-  </section>
-  <p id="message" role="status"></p>
-  <div class="controls" style="margin-left:0">
-    <button id="restore">Restore starter</button>
-    <button id="reset" title="Stop, and set position, PnL and fills to zero">Reset PnL and position</button>
+<dialog id="sources" aria-labelledby="sources-title">
+  <div class="source-heading">
+    <h2 id="sources-title">Data sources</h2>
+    <button id="sources-close" aria-label="Close settings">×</button>
   </div>
-</aside>
+  <p>Connect a provider to add its markets to Watch and the strategy editor.</p>
+  <div id="source-options"></div>
+  <p id="source-message" role="status"></p>
+</dialog>
+<main id="watch">
+  <div class="watch-tools">
+    <select id="watch-list" aria-label="Watchlist"></select>
+    <button id="watch-new">+ New list</button>
+    <button id="watch-rename">Rename</button>
+    <button id="watch-delete">Delete</button>
+    <button id="watch-add" class="primary" aria-haspopup="listbox" disabled>+ Add market</button>
+    <button id="watch-refresh" title="Refresh market listings" aria-label="Refresh market listings">↻</button>
+    <span id="watch-count"></span>
+    <div class="switch" aria-label="Layout">
+      <button data-layout="charts">Charts</button>
+      <button data-layout="books">Books</button>
+      <button data-layout="compare">Compare</button>
+    </div>
+    <select id="watch-minutes" aria-label="Chart time window">
+      <option value="1">1 min</option><option value="5">5 min</option>
+      <option value="15">15 min</option><option value="30">30 min</option>
+    </select>
+  </div>
+  <div id="watch-message" role="status" hidden></div>
+  <div id="watch-grid"></div>
+</main>
+<dialog id="list-dialog" aria-labelledby="watch-title">
+  <form id="list-form">
+    <h2 id="watch-title"></h2>
+    <label for="list-name">Watchlist name</label>
+    <input id="list-name" maxlength="60" required autofocus autocomplete="off">
+    <div class="controls">
+      <button type="button" id="list-cancel">Cancel</button>
+      <button class="primary" id="list-submit">Create</button>
+    </div>
+  </form>
+</dialog>
+<main id="strategy-workspace">
+  <section class="roster" aria-labelledby="list-title">
+    <div class="roster-title">
+      <h2 id="list-title">Paper strategies</h2>
+      <button id="edit" disabled>Edit</button>
+      <button id="clone" disabled>Clone</button>
+      <button id="import" disabled>Import JSON</button>
+      <input type="file" id="file" accept=".json,application/json" hidden>
+    </div>
+    <div id="strategies" role="radiogroup" aria-label="Paper strategies"></div>
+    <p id="binance-blocked" hidden>Binance data is unavailable in this location (HTTP 451).</p>
+    <p id="message" role="status"></p>
+  </section>
+  <iframe id="viewer" title="Live order books"></iframe>
+</main>
+<dialog id="pane" aria-labelledby="editor-title">
+  <div class="editor-bar">
+    <div class="editor-heading">
+      <h2 id="editor-title">Strategy editor</h2>
+      <strong id="editing-name"></strong>
+    </div>
+    <div class="switch" role="group" aria-label="Editor view">
+      <button id="blocks-view" aria-pressed="true">Blocks</button>
+      <button id="json-view" aria-pressed="false">JSON</button>
+    </div>
+    <div class="controls">
+      <button id="save" class="primary">Save</button>
+      <button id="close-editor" aria-label="Close editor">Close</button>
+    </div>
+  </div>
+  <div id="visual">
+    <div class="graph-tools">
+      <button id="add-signal" aria-haspopup="listbox">+ Add Signal</button>
+      <button id="add-feed" aria-haspopup="listbox">+ Add Feed</button>
+      <button id="refresh-markets" title="Refresh market listings" aria-label="Refresh market listings">↻</button>
+      <span id="market-count"></span>
+      <button id="jump" aria-haspopup="listbox">Find block… ▾</button>
+      <span id="counts"></span>
+      <div class="controls">
+        <button id="smaller" aria-label="Zoom out">−</button>
+        <button id="scale" title="Reset zoom">100%</button>
+        <button id="larger" aria-label="Zoom in">+</button>
+        <button id="fit">Fit</button>
+      </div>
+    </div>
+    <div id="viewport" tabindex="0" aria-label="Strategy dependencies">
+      <div id="sheet"><div id="canvas"></div></div>
+    </div>
+  </div>
+  <textarea hidden aria-label="Strategy JSON" id="strategy" spellcheck="false" autocomplete="off" wrap="off"></textarea>
+  <div id="picker" popover="auto"></div>
+  <div id="parameter-tip" role="tooltip" hidden></div>
+  <div id="last-change" hidden>
+    <span id="change-heading">Last change</span>
+    <div role="status" aria-atomic="true">
+      <strong id="change-label"></strong>
+      <del id="change-before"></del><span>→</span><ins id="change-after"></ins>
+    </div>
+    <small id="history-position"></small>
+    <button id="undo">↶ Undo</button>
+    <button id="redo">Redo ↷</button>
+  </div>
+  <div class="editor-bar editor-footer">
+    <span id="dirty" hidden>Unsaved changes</span>
+    <span id="feedback" role="status"></span>
+    <button id="restore">Restore starter</button>
+  </div>
+</dialog>
+<dialog id="feed-dialog" aria-labelledby="feed-title">
+  <form id="feed-form">
+    <h2 id="feed-title">Add a feed by native ID</h2>
+    <p>Use the instrument name that Monte publishes and the ID used by the venue.
+    Paper saves this mapping locally and checks for prices on Start or Apply.</p>
+    <label>Venue<select id="feed-venue"></select></label>
+    <label>Monte instrument<input id="feed-instrument" required autocomplete="off"></label>
+    <div id="native-fields"></div>
+    <p class="bad" role="alert" id="feed-error"></p>
+    <div class="controls">
+      <button type="button" id="cancel-feed">Cancel</button>
+      <button id="register-feed" class="primary">Add Feed</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="signal-dialog" aria-labelledby="signal-title">
+  <form id="signal-form">
+    <h2 id="signal-title"></h2>
+    <p id="signal-summary"></p>
+    <label for="signal-name">Signal name</label>
+    <input id="signal-name" required maxlength="80" autocomplete="off" autofocus>
+    <p id="signal-error" class="bad" role="alert"></p>
+    <div class="controls">
+      <button type="button" id="cancel-signal">Cancel</button>
+      <button class="primary">Add Signal</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="create-dialog" aria-labelledby="create-title">
+  <form id="create-form">
+    <h2 id="create-title">Clone strategy</h2>
+    <label for="name">Strategy name</label>
+    <input id="name" required maxlength="80" autocomplete="off" autofocus>
+    <p id="create-error" class="bad" role="alert"></p>
+    <div class="controls">
+      <button type="button" id="cancel">Cancel</button>
+      <button class="primary" id="create">Create</button>
+    </div>
+  </form>
+</dialog>
+<script src="/block_controls.js"></script>
+<script src="/blocks.js"></script>
+<script src="/watch.js"></script>
+<script src="/sources.js"></script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
 const editor = $("strategy");
 let starter = "", applied = null, status = {}, busy = false, validateTimer = 0, validation = 0;
+
+const library = new Map(), drafts = new Map();
+let selected = "", editing = "", pendingText = "", libraryAvailable = false;
+const rowText = name => drafts.get(name) ?? library.get(name);
+const rowLabel = name => name || (library.get("") === starter ? "Starter" : "Last started");
+const dirty = () => editor.value !== library.get(editing);
 
 async function api(path, body) {
   const options = body === undefined ? {} : { method: "POST", headers: { "X-Monte-Paper": "1" }, body };
@@ -100,68 +276,94 @@ async function api(path, body) {
 }
 
 function say(text, bad = false) {
-  $("message").textContent = text;
-  $("message").classList.toggle("bad", bad);
+  const target = $("pane").open ? $("feedback") : $("message");
+  target.textContent = text || (target.id === "feedback" && editor.hidden
+    ? "Drag the background to pan. Select a green dot to follow an input." : "");
+  target.classList.toggle("bad", bad);
 }
 
 function parsed() {
   try { return JSON.parse(editor.value); } catch { return null; }
 }
 
-// The weighted sum the first actor uses as its fair value, if it is one.
-function fairValue(strategy) {
-  const id = strategy?.actors?.[0]?.valuation;
-  const signal = Array.isArray(strategy?.signals) ? strategy.signals.find((item) => item?.id === id) : null;
-  return signal?.type === "LinearCombination" && Array.isArray(signal.weights) && Array.isArray(signal.signals)
-    && signal.signals.every((name) => typeof name === "string") ? signal : null;
+let edits, jsonGroup, lastTyping = 0;
+
+function showChange() {
+  const change = edits.last ?? edits.next;
+  $("last-change").hidden = !change;
+  if (!change) return;
+  $("change-heading").textContent = edits.last ? "Last change" : "Next change";
+  $("history-position").textContent = edits.steps.length + " / " + (edits.steps.length + edits.future.length);
+  for (const key of ["label", "before", "after"]) {
+    const field = $("change-" + key);
+    field.textContent = field.title = String(change[key]) || '""';
+  }
 }
 
-// Like JSON.stringify, but keeps short arrays of plain values on one line.
-function format(strategy) {
-  return JSON.stringify(strategy, null, 2).replace(/\[\n\s+([^[\]{}]*?)\n\s+\]/g, (whole, items) => {
-    const line = `[${items.replace(/\n\s+/g, " ")}]`;
-    return line.length <= 90 ? line : whole;
+const graph = typeof StrategyGraph === "undefined" ? null : new StrategyGraph($, (strategy, change) => {
+  editor.value = JSON.stringify(strategy, null, 2);
+  edited(change);
+});
+
+function blockStrategy() {
+  return JSON.parse(editor.value, (_, value) => {
+    if (typeof value === "number" && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) {
+      throw Error("This strategy contains a number outside the block editor’s safe range. Edit it in JSON.");
+    }
+    return value;
   });
 }
 
-function drawWeights() {
-  const signal = fairValue(parsed());
-  $("weights-help").hidden = !signal;
-  if (!signal) {
-    $("weights").textContent = parsed() ? "This strategy's fair value is not a weighted sum; edit the JSON below." : "";
-    return;
+function viewBlocks(keepPosition = false) {
+  try {
+    if (!graph?.catalog) throw Error("Restart monte paper to load the block editor.");
+    const strategy = blockStrategy();
+    const added = keepPosition ? [] : addReferencedFeeds(strategy, graph.markets);
+    if (added.length) graph.update(strategy, { label: "Feeds", before: "Missing", after: added.join(", ") });
+    $("visual").hidden = false;
+    editor.hidden = true;
+    graph.render(strategy, keepPosition);
+    $("blocks-view").setAttribute("aria-pressed", "true");
+    $("json-view").setAttribute("aria-pressed", "false");
+    say("");
+  } catch (error) {
+    viewJson();
+    say(error.message, true);
   }
-  $("weights").replaceChildren(...signal.signals.map((name, index) => {
-    const row = document.createElement("div");
-    const label = document.createElement("label");
-    const input = document.createElement("input");
-    row.className = "weight";
-    label.textContent = name.slice(name.indexOf(":") + 1);
-    label.title = name;
-    label.htmlFor = input.id = `weight-${index}`;
-    input.type = "number";
-    input.step = "0.1";
-    input.value = signal.weights[index];
-    input.addEventListener("input", () => {
-      const strategy = parsed();
-      if (!strategy || !Number.isFinite(input.valueAsNumber)) return;
-      fairValue(strategy).weights[index] = input.valueAsNumber;
-      editor.value = format(strategy);
-      edited();
-    });
-    row.append(label, input);
-    return row;
-  }));
 }
 
-function edited() {
+function viewJson() {
+  $("visual").hidden = true;
+  editor.hidden = false;
+  $("blocks-view").setAttribute("aria-pressed", "false");
+  $("json-view").setAttribute("aria-pressed", "true");
+  say("");
+}
+
+$("blocks-view").addEventListener("click", () => viewBlocks());
+$("json-view").addEventListener("click", () => {
+  if (editor.hidden && graph.hasAliases) graph.update(graph.strategy);
+  viewJson();
+});
+
+function edited(change, group) {
+  edits.record(editor.value, change, group);
+  showChange();
+  refreshDraft();
+}
+
+function refreshDraft() {
+  selected = editing;
+  if (dirty()) drafts.set(editing, editor.value);
+  else drafts.delete(editing);
+  drawRows();
   drawButtons();
   clearTimeout(validateTimer);
   const mine = ++validation;
   validateTimer = setTimeout(async () => {
     try {
       await api("/api/validate", editor.value);
-      if (mine === validation) say(changed() ? "Valid. Press Apply to use it." : "");
+      if (mine === validation) say(changed() ? "Valid. Close the editor and press Apply to use it." : "");
     } catch (error) {
       if (mine === validation) say(error.message, true);
     }
@@ -169,13 +371,23 @@ function edited() {
 }
 
 const active = () => status.state === "running" || status.state === "starting";
-const changed = () => active() && applied !== null && editor.value !== applied;
+const changed = () => active() && applied !== null && rowText(selected) !== applied;
 
 function drawButtons() {
   $("start").textContent = active() ? "Apply" : "Start";
   $("start").disabled = busy || !status.state || (active() && !changed());
   $("stop").disabled = busy || !active();
-  $("restore").disabled = busy;
+  $("dirty").hidden = !dirty();
+  $("save").textContent = editing ? "Save" : "Save as…";
+  $("save").disabled = busy || !libraryAvailable || (editing && !dirty());
+  $("start").title = `${$("start").textContent} ${rowLabel(selected)}`;
+  for (const id of ["clone", "import"]) $(id).disabled = busy || !libraryAvailable;
+  $("undo").disabled = busy || !edits?.last;
+  $("redo").disabled = busy || !edits?.next;
+  for (const id of ["edit", "close-editor", "restore", "create", "cancel"]) $(id).disabled = busy;
+  $("strategies").inert = busy;
+  editor.readOnly = busy;
+  $("visual").inert = busy;
   $("reset").disabled = busy;
 }
 
@@ -197,12 +409,116 @@ function drawStatus() {
   drawButtons();
 }
 
+let watch, marketRevision, viewerUrl, viewerMarkets, nativeSchemas;
+function nativeFields() {
+  const venue = $("feed-venue").value;
+  $("feed-instrument").value = venue + ".";
+  $("native-fields").replaceChildren();
+  for (const [key, type] of Object.entries(nativeSchemas[venue])) {
+    const label = element("label", "", fieldName(key));
+    const field = element("input", "");
+    field.name = key;
+    field.required = true;
+    if (type === "int") field.pattern = "[0-9]+";
+    label.append(field);
+    $("native-fields").append(label);
+  }
+}
+
+let addRegisteredFeed;
+function registerFeed(query, add = id => graph.addFeed(id)) {
+  addRegisteredFeed = add;
+  const venues = Object.keys(nativeSchemas).sort();
+  $("feed-venue").replaceChildren(...venues.map(venue => new Option(venue, venue)));
+  const prefix = query.split(".")[0].toUpperCase();
+  if (venues.includes(prefix)) $("feed-venue").value = prefix;
+  nativeFields();
+  if (venues.includes(prefix) && query.includes(".")) $("feed-instrument").value = query.toUpperCase();
+  $("feed-error").textContent = "";
+  $("feed-dialog").showModal();
+}
+
+$("feed-venue").onchange = nativeFields;
+$("cancel-feed").onclick = () => $("feed-dialog").close();
+$("feed-dialog").oncancel = event => { if ($("register-feed").disabled) event.preventDefault(); };
+$("feed-form").onsubmit = async event => {
+  event.preventDefault();
+  const venue = $("feed-venue").value;
+  const instrument = $("feed-instrument").value.trim().toUpperCase();
+  const entry = {};
+  $("register-feed").disabled = $("cancel-feed").disabled = true;
+  try {
+    if (!instrument.startsWith(venue + ".")) throw Error("The instrument must start with " + venue + ".");
+    for (const field of $("native-fields").querySelectorAll("input")) {
+      const integer = nativeSchemas[venue][field.name] === "int";
+      if (integer && !Number.isSafeInteger(Number(field.value))) throw Error("Integer outside the safe range.");
+      entry[field.name] = integer ? Number(field.value) : field.value.trim();
+    }
+    await api("/api/register-market", JSON.stringify({ instrument, entry }));
+    await loadMarkets();
+    $("feed-dialog").close();
+    addRegisteredFeed(instrument);
+  } catch (error) {
+    $("feed-error").textContent = error.message;
+  } finally {
+    $("register-feed").disabled = $("cancel-feed").disabled = false;
+  }
+};
+
+
+function showMarkets(markets) {
+  if (!viewerUrl || !markets || viewerMarkets === markets.join(",")) return;
+  viewerMarkets = markets.join(",");
+  $("viewer").src = `${viewerUrl}/?strategies=collapsed&log=paper_sim&view=both&markets=${viewerMarkets}`;
+}
+
+async function loadMarkets() {
+  const listing = await api("/api/markets");
+  if (listing.revision < marketRevision) return;
+  marketRevision = listing.revision;
+  nativeSchemas = listing.native;
+  graph.registerFeed = registerFeed;
+  graph.markets = listing.markets;
+  graph.marketErrors = listing.errors;
+  graph.marketRequirements = listing.requirements;
+  $("refresh-markets").disabled = listing.pending.length > 0;
+  const errors = Object.entries(listing.errors);
+  const count = $("market-count");
+  count.textContent = listing.markets.length.toLocaleString() + " markets" +
+    (listing.pending.length ? " · Updating…" : errors.length ? " · " + errors.length + " unavailable" : "");
+  count.title = errors.map(([venue, message]) => venue + " — " + message).join("\n");
+  graph.updateFeeds(status.feed_status);
+  $("watch-refresh").disabled = $("refresh-markets").disabled;
+  $("watch-count").textContent = count.textContent;
+  $("watch-count").title = count.title;
+  $("watch-add").disabled = false;
+}
+
+$("refresh-markets").onclick = async () => {
+  try {
+    $("refresh-markets").disabled = true;
+    await api("/api/refresh-markets", "");
+    await loadMarkets();
+  } catch (error) {
+    $("refresh-markets").disabled = false;
+    say(error.message, true);
+  }
+};
+
 async function poll() {
   const before = status.state;
   try {
     status = await api("/api/status");
+    if (!watch?.visible) showMarkets(status.viewer_markets);
+    watch?.sync(status);
+    if (graph) {
+      graph.updateFeeds(status.feed_status);
+      if (status.market_revision !== marketRevision) await loadMarkets();
+    }
+    if (busy && status.checking?.length) say("Waiting for prices from " + status.checking.join(", "));
+    $("binance-blocked").hidden = !status.binance_blocked;
     if (status.state === "failed" && before !== "failed") say(status.error || "The strategy stopped unexpectedly.", true);
-    else if (status.stopped_streams.length) say(`Restarting ${status.stopped_streams.join(", ")}…`, true);
+    else if (!busy && !$("pane").open && status.stopped_streams.length) say(`Restarting ${status.stopped_streams.join(", ")}…`, true);
   } catch {
     status = {};
     say("monte paper is not running. Start it again in the terminal.", true);
@@ -217,8 +533,15 @@ async function act(path, body, before, after) {
   say(before);
   drawButtons();
   try {
-    await api(path, body);
-    if (path === "/api/start") applied = body;
+    const result = await api(path, body);
+    body = result.strategy ?? body;
+    if (path === "/api/start") {
+      applied = body;
+      library.set("", body);
+      if (!selected) drafts.delete("");
+      if (!editing && !drafts.has("")) editor.value = body;
+      drawRows();
+    }
     await poll();
     say(after);
   } catch (error) {
@@ -228,25 +551,211 @@ async function act(path, body, before, after) {
   drawButtons();
 }
 
-$("start").addEventListener("click", () => act("/api/start", editor.value,
-  active() ? "Restarting with your changes…" : "Starting…",
+function drawRows() {
+  const rows = [...library.keys()].map(name => {
+    const row = document.createElement("label");
+    row.className = "strategy-row";
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "paper-strategy";
+    radio.value = name;
+    radio.checked = name === selected;
+    const title = document.createElement("strong");
+    title.textContent = rowLabel(name);
+    const details = document.createElement("small");
+    details.textContent = [
+      drafts.has(name) && "Unsaved",
+      $("pane").open && name === editing && "Editing",
+      name ? !drafts.has(name) && "Saved" : "Session",
+    ].filter(Boolean).join(" · ");
+    row.append(radio, title, details);
+    return row;
+  });
+  $("strategies").replaceChildren(...rows);
+  $("editing-name").textContent = rowLabel(editing);
+}
+
+function openEditor(name) {
+  clearTimeout(validateTimer);
+  validation++;
+  selected = editing = name;
+  editor.value = rowText(name);
+  edits = new EditHistory(editor.value);
+  showChange();
+  if (!$("pane").open) $("pane").showModal();
+  drawRows();
+  drawButtons();
+  $("message").textContent = "";
+  viewBlocks();
+  if (editor.hidden) say(changed() ? "Close the editor and press Apply to replace the running strategy." : "");
+}
+
+function copyName(source) {
+  const names = new Set([...library.keys()].map(name => name.toLowerCase()));
+  for (let i = 1; ; i++) {
+    const suffix = i === 1 ? " copy" : ` copy ${i}`;
+    const name = source.slice(0, 80 - suffix.length) + suffix;
+    if (!names.has(name.toLowerCase())) return name;
+  }
+}
+
+function askName(title, name, text) {
+  pendingText = text;
+  $("create-title").textContent = title;
+  $("create-error").textContent = "";
+  $("name").value = name.slice(0, 80);
+  $("create-dialog").showModal();
+  $("name").select();
+}
+
+async function saveStrategy(name, text, create) {
+  busy = true;
+  clearTimeout(validateTimer);
+  validation++;
+  drawButtons();
+  try {
+    const action = create ? "create" : "save";
+    const result = await api(`/api/${action}?name=${encodeURIComponent(name)}`, text);
+    if (result.strategy) {
+      if (!create) {
+        editor.value = result.strategy;
+        edited();
+      }
+      text = result.strategy;
+    }
+    library.set(name, text);
+    drafts.delete(name);
+    if (create) {
+      if ($("create-dialog").open) {
+        $("create-dialog").close();
+        if (!editing && editor.value === text) drafts.delete("");
+      }
+      openEditor(name);
+    } else drawRows();
+    say(changed() ? "Saved. Press Apply to replace the running strategy." : "Saved.");
+  } catch (error) {
+    if ($("create-dialog").open) $("create-error").textContent = error.message;
+    else say(error.message, true);
+  } finally {
+    busy = false;
+    drawButtons();
+  }
+}
+
+$("strategies").addEventListener("change", event => {
+  validation++;
+  clearTimeout(validateTimer);
+  selected = event.target.value;
+  drawButtons();
+  say("");
+});
+$("edit").addEventListener("click", () => openEditor(selected));
+$("close-editor").addEventListener("click", () => $("pane").close());
+$("pane").addEventListener("cancel", event => { if (busy) event.preventDefault(); });
+$("pane").addEventListener("close", () => {
+  drawRows();
+  $("strategies").querySelector(":checked")?.scrollIntoView({ block: "nearest" });
+  $("edit").focus();
+});
+$("save").addEventListener("click", () => {
+  if (editing) saveStrategy(editing, editor.value, false);
+  else askName("Save strategy as", "", editor.value);
+});
+$("clone").addEventListener("click", () => {
+  saveStrategy(copyName(rowLabel(selected)), rowText(selected), true);
+});
+$("import").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  event.target.value = "";
+  if (file.size > 5000000) return say("Choose a JSON file up to 5 MB.", true);
+  try {
+    askName("Import strategy", file.name.replace(/\.json$/i, ""), await file.text());
+  } catch (error) {
+    say(error.message, true);
+  }
+});
+$("create-form").addEventListener("submit", event => {
+  event.preventDefault();
+  saveStrategy($("name").value.trim(), pendingText, true);
+});
+$("cancel").addEventListener("click", () => $("create-dialog").close());
+$("create-dialog").addEventListener("cancel", event => { if (busy) event.preventDefault(); });
+window.addEventListener("beforeunload", event => {
+  if (drafts.size) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});
+
+$("start").addEventListener("click", () => act("/api/start", rowText(selected),
+  "Checking live prices…",
   active() ? "Applied. The position carried over." : "Started. The first quotes can take a few seconds."));
 $("stop").addEventListener("click", () => act("/api/stop", "", "Canceling orders…", "Stopped. Start resumes from this position."));
 $("reset").addEventListener("click", () => act("/api/reset", "", "Resetting…", "Position, PnL and fills are zero."));
 $("restore").addEventListener("click", () => {
   if (editor.value !== starter && !confirm("Replace the strategy in the editor with the starter?")) return;
   editor.value = starter;
-  drawWeights();
-  edited();
+  if (editor.hidden) viewBlocks();
+  edited({ label: "Strategy", before: rowLabel(editing) + " draft", after: "Starter" });
 });
-editor.addEventListener("input", () => { drawWeights(); edited(); });
+function moveHistory(forward) {
+  if (busy || !(forward ? edits.next : edits.last)) return;
+  jsonGroup = null;
+  editor.value = forward ? edits.redo() : edits.undo();
+  if (editor.hidden) viewBlocks(true);
+  showChange();
+  refreshDraft();
+}
+$("undo").addEventListener("click", () => moveHistory(false));
+$("redo").addEventListener("click", () => moveHistory(true));
+// Wait for the end of a JSON edit. One valid instrument can be a prefix
+// of another, and rewriting the text while typing would move the caret.
+editor.addEventListener("blur", () => {
+  if (!jsonGroup) return;
+  const group = jsonGroup;
+  jsonGroup = null;
+  let strategy;
+  try {
+    strategy = blockStrategy();
+    if (!addReferencedFeeds(strategy, graph.markets).length) return;
+  } catch {
+    return; // Incomplete or unsafe JSON stays editable. The server validates it.
+  }
+  editor.value = JSON.stringify(strategy, null, 2);
+  edited(null, group);
+});
+editor.addEventListener("input", event => {
+  const now = performance.now();
+  const typing = ["insertText", "deleteContentBackward", "deleteContentForward"].includes(event.inputType);
+  if (!typing || !jsonGroup || now - lastTyping > 800) jsonGroup = {};
+  lastTyping = typing ? now : -Infinity;
+  edited(null, jsonGroup);
+});
 
 (async () => {
   const setup = await api("/api/setup");
+  setupSources(setup.data_dir);
+  if (graph) {
+    graph.catalog = setup.catalog;
+    graph.markets = setup.markets ?? [];
+    graph.tradedInstrument = setup.traded_instrument ?? JSON.parse(setup.starter).actors[0].instrument;
+  }
+  if (!setup.catalog) $("add-signal").disabled = true;
   starter = setup.starter;
+  library.set("", setup.strategy);
+  for (const [name, text] of Object.entries(setup.strategies ?? {})) library.set(name, text);
   editor.value = setup.strategy;
-  $("viewer").src = `${setup.viewer_url}/?strategies=collapsed&view=both&markets=HYPERLIQUID.MONUSDCP,COINBASE.MONUSD`;
-  drawWeights();
+  drawRows();
+  libraryAvailable = Boolean(setup.strategies);
+  if (!libraryAvailable) {
+    say("Restart monte paper to use saved strategies.", true);
+  }
+  const markets = setup.markets ?? parsed()?.feeds?.map(feed => feed.instrument) ?? [];
+  viewerUrl = setup.viewer_url;
+  watch = new Watch(viewerUrl, markets);
+  await watch.load();
   await poll();
   if (active()) applied = setup.strategy;
   drawButtons();

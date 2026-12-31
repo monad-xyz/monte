@@ -146,7 +146,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 ./monte paper
 ```
 
-This opens a page where you can edit a strategy while it quotes live Hyperliquid MON prices with simulated orders. It needs no server, Docker, or API keys. See [Paper Trade on Your Laptop](docs/core-workflow/paper-trading.md).
+Use **Watch** to compare live prices and save watchlists. Select **Strategies** to run and edit a strategy that quotes Lighter MON with simulated orders. It needs no server, Docker, or API keys. See [Paper Trade on Your Laptop](docs/core-workflow/paper-trading.md).
 
 ### 4. Run the Live Stack Locally (Docker Compose)
 

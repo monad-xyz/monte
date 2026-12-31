@@ -3,7 +3,7 @@
     {
       "id": "Quoter:quoter",
       "type": "Quoter",
-      "instrument": "HYPERLIQUID.MONUSDCP",
+      "instrument": "LIGHTER.MONUSDCP",
       "valuation": "LinearCombination:fair_value",
       "quantity": 2000,
       "baseline_edge_bps": 2,
@@ -18,16 +18,17 @@
   ],
   "signals": [
     {
-      "id": "Microprice:hyperliquid_price",
+      "id": "Microprice:lighter_price",
       "type": "Microprice",
-      "instrument": "HYPERLIQUID.MONUSDCP",
+      "instrument": "LIGHTER.MONUSDCP",
       "exclude_own_orders": true
     },
     {
-      "id": "PriceForSize:hyperliquid_deep_price",
+      "id": "PriceForSize:lighter_deep_price",
       "type": "PriceForSize",
-      "instrument": "HYPERLIQUID.MONUSDCP",
+      "instrument": "LIGHTER.MONUSDCP",
       "target_qty": 100000,
+      "max_depth_bps": 200,
       "metric": "mean",
       "invalid_if_out_of_size": true,
       "exclude_own_orders": true
@@ -64,14 +65,14 @@
       "id": "LinearCombination:depth_lean",
       "type": "LinearCombination",
       "weights": [1, -1],
-      "signals": ["PriceForSize:hyperliquid_deep_price", "Microprice:hyperliquid_price"]
+      "signals": ["PriceForSize:lighter_deep_price", "Microprice:lighter_price"]
     },
     {
       "id": "LinearCombination:fair_value",
       "type": "LinearCombination",
       "weights": [1, 0.5, 0.2],
       "signals": [
-        "Microprice:hyperliquid_price",
+        "Microprice:lighter_price",
         "LinearCombination:coinbase_move",
         "LinearCombination:depth_lean"
       ]
@@ -82,10 +83,10 @@
       "instrument": "COINBASE.MONUSD"
     },
     {
-      "instrument": "HYPERLIQUID.MONUSDCP"
+      "instrument": "LIGHTER.MONUSDCP"
     }
   ],
-  "pnl_mark_signal": "Microprice:hyperliquid_price",
+  "pnl_mark_signal": "Microprice:lighter_price",
   "pnl_monitor_params": {
     "drawdown_reduce": 50,
     "drawdown_shutdown": 100,
