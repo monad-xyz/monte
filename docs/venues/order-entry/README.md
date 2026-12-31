@@ -44,7 +44,7 @@ running a strategy; the rest is for looking things up. Every page uses these ter
 | **Worker** (`<venue>-oe`) | The thread that sends our orders to this venue and reads its answers |
 | **Private stream** | A websocket the venue sends only our own account's order updates and fills on. Market data comes separately |
 | **[Ack](../../glossary.md#orders)** | The venue's reply that it accepted an order. A **pre-ack cancel** is one sent before that reply arrives |
-| **Client order ID** | An ID we choose and attach to an order. With one, we can cancel the order before the venue tells us its own ID |
+| **Client order ID** | An ID we choose and attach to an order before sending it. It lets us recognize the order if the reply is lost. On some venues it also allows a pre-ack cancel; on others, a cancel must wait for the ack |
 | **Post-only** | The order must rest on the book. If it would **cross** (trade immediately), the venue refuses it |
 | **GTC**, **IOC** | GTC rests until filled or canceled. IOC trades what it can immediately, and the rest expires |
 | **Modify**, **parent**, **child** | A modify replaces a resting order (the parent) with a new one (the child) in one request. See [Modifies](../../concepts/order-management.md#modifies) |
