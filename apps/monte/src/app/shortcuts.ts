@@ -263,7 +263,6 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
     },
     { id: "ov-scope-next", keys: "]", label: "Next list: online, running, all", group: "Strategies table", scope: "overview", run: () => setPref("strategyView", cycle(STRATEGY_VIEWS, state.prefs.strategyView, 1)) },
     { id: "ov-scope-prev", keys: "[", label: "Previous list", group: "Strategies table", scope: "overview", run: () => setPref("strategyView", cycle(STRATEGY_VIEWS, state.prefs.strategyView, -1)) },
-    { id: "ov-books", keys: "b", label: "Show or hide the selected strategy's books", group: "Strategies table", scope: "overview", run: () => setPref("overviewBooks", !state.prefs.overviewBooks), command: { icon: "book", label: "Show or hide books under the table" } },
     { id: "ov-filter", keys: "f", label: "Filter by health or instrument", group: "Strategies table", scope: "overview", run: () => { if (!press(".strategy-filter__trigger .ds-filter")) return false; }, command: { icon: "sliders" } },
     {
       id: "ov-clear", keys: "Escape", label: "Clear filters", group: "Strategies table", scope: "overview",

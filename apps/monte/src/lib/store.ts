@@ -1044,7 +1044,7 @@ export function setBookShown(strategy: Strategy, instrument: string, on: boolean
 
 /** What is on screen that needs live books. */
 export interface BookNeeds {
-  /** The strategy whose chosen books are shown (its page, or the overview's books). */
+  /** The strategy whose page is open. */
   strategy: string | null;
   /** Its traded markets too, shown or not: its price chart is drawn from them. */
   traded?: boolean;

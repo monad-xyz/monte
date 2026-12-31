@@ -64,10 +64,7 @@ function useBackend(route: Route) {
   fleetRef.current = route.page === "overview";
   // Only the books this page shows. The drawer and the watch window show none.
   const needs: store.BookNeeds = route.page === "strategy" ? { strategy: route.id, traded: true }
-    : route.page === "overview" ? {
-      strategy: state.prefs.overviewBooks ? state.prefs.selected : null,
-      everyTraded: visibleColumns(state.prefs).includes("midOffset"),
-    }
+    : route.page === "overview" ? { strategy: null, everyTraded: visibleColumns(state.prefs).includes("midOffset") }
       : route.page === "markets" ? { strategy: null, workspace: true }
         : { strategy: null };
   const needsRef = useRef(needs);

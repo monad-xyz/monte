@@ -33,10 +33,9 @@ test("validPrefs clamps numbers and drops malformed lists", () => {
 });
 
 test("validPrefs reads booleans strictly where off is the default, loosely where on is", () => {
-  const out = prefs({ notify: "yes", characterKeys: undefined, overviewBooks: 0, marketOrders: null });
+  const out = prefs({ notify: "yes", characterKeys: undefined, marketOrders: null });
   assert.equal(out.notify, false);
   assert.equal(out.characterKeys, true);
-  assert.equal(out.overviewBooks, true);
   assert.equal(out.marketOrders, true);
 });
 

@@ -97,10 +97,6 @@ export function SettingsPage({ tab: requested = "general", onShortcuts }: { tab?
           ) : null}
           {tab === "views" ? (
             <>
-              <Group>Overview</Group>
-              <Row icon="book" title="Books under the table" detail="The selected strategy's traded books, open below the strategies.">
-                <Toggle label="Books under the table" checked={prefs.overviewBooks} onChange={on => setPref("overviewBooks", on)} />
-              </Row>
               <Group>Strategy page</Group>
               <Row icon="chart" title="Performance range" detail="How much history the performance charts show.">
                 <Segmented label="Performance range" value={prefs.chartRange} onChange={value => setPref("chartRange", value)} options={RANGES} />

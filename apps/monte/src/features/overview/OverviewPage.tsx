@@ -3,20 +3,19 @@
 
 import { useState, type ReactNode } from "react";
 import {
-  useArrivals, Button, Card, CardHeader, DataTable, NativeSelect, EmptyState, FilterPill, Icon, IconButton, Popover, SearchField, Segmented, Select, StatusDot, cx, useAutoHeight, SectionLabel, moveRadioFocus,
+  useArrivals, Button, Card, CardHeader, DataTable, NativeSelect, EmptyState, FilterPill, Icon, IconButton, Popover, SearchField, Segmented, StatusDot, cx, useAutoHeight, SectionLabel, moveRadioFocus,
   type Column,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import {
-  countBySeverity, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, workspace, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, ui, useTopics,
+  countBySeverity, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, workspace, setPref, severityOf, state, strategyInstruments, tradedInstruments, ui, useTopics,
   STRATEGY_VIEWS, type StrategyView,
 } from "../../lib/store.ts";
 import { parseMarket, quoteOf, venueName } from "../../lib/market.ts";
 import type { Alert, Severity, Strategy } from "../../lib/types.ts";
 import { backendLabel, checkStrategyCount, controlsEnabled } from "../../lib/api.ts";
 import { connectionActions } from "../../app/connection.ts";
-import { navigate, routeHref } from "../../app/router.ts";
-import { LadderCard } from "../books/Ladder.tsx";
+import { navigate } from "../../app/router.ts";
 import { COLUMNS, VIEW_LABEL, firstDirection, strategiesIn, onChosenMarkets, sortedStrategies } from "../strategies/model.tsx";
 import { MarketName } from "../assets/MarketIdentity.tsx";
 import { ModeState, SEVERITY_ICON, SEVERITY_LABEL, SeverityDot, StrategyTitle, TelemetryLabel } from "../strategies/bits.tsx";
@@ -336,70 +335,6 @@ function StrategiesCard({ acked }: { acked: ReactNode }) {
   );
 }
 
-/** Levels per side in the overview's books: enough to read the touch and our quotes. */
-const OVERVIEW_LEVELS = 6;
-
-/**
- * The selected strategy's traded books under the table, so the fleet and one
- * strategy's market are on one screen. Folds away to its header.
- */
-function SelectedBooks() {
-  useTopics("prefs", "strategies", "books", "tick");
-  const box = useAutoHeight();
-  const open = state.prefs.overviewBooks;
-  const id = state.prefs.selected;
-  const strategy = id ? state.strategies.get(id) : undefined;
-  // The books chosen on the strategy's page: by default its traded ones.
-  const instruments = shownBooks(strategy);
-  const traded = new Set(tradedInstruments(strategy));
-  const choices = sortedStrategies(null);
-  const picker = choices.length ? (
-    <Select<string>
-      label="Strategy"
-      value={strategy?.strategy_id ?? ""}
-      onChange={value => setPref("selected", value)}
-      options={choices.map(s => ({ value: s.strategy_id, label: f.strategyName(s.strategy_id) }))}
-    />
-  ) : null;
-  const toggle = (
-    <IconButton
-      icon={open ? "chevronUp" : "chevronDown"}
-      label={open ? "Hide books" : "Show books"}
-      shortcut="b"
-      aria-expanded={open}
-      aria-controls="overview-books-body"
-      onClick={() => setPref("overviewBooks", !open)}
-    />
-  );
-  return (
-    <Card flush className="overview-books" aria-labelledby="overview-books-title">
-      <CardHeader
-        id="overview-books-title"
-        title="Books"
-        subtitle={strategy ? <a href={routeHref({ page: "strategy", id: strategy.strategy_id })}>Open strategy</a> : "No strategy selected"}
-        actions={<>{open ? picker : null}{toggle}</>}
-      />
-      <div ref={box} id="overview-books-body">
-        {open ? (
-          <div key={id ?? "none"} className="motion-enter overview-books__body">
-            {!strategy ? (
-              <EmptyState icon="book" title="Pick a strategy">Choose one above, or move through the table with j and k: its books open here.</EmptyState>
-            ) : instruments.length ? (
-              <div className="ladder-grid overview-books__grid">
-                {instruments.map(instrument => (
-                  <LadderCard key={instrument} instrument={instrument} strategyId={strategy.strategy_id} levels={OVERVIEW_LEVELS} role={traded.has(instrument) ? "traded" : "reference"} />
-                ))}
-              </div>
-            ) : (
-              <EmptyState icon="book" title={tradedInstruments(strategy).length ? "No books shown" : "This strategy reports no traded instrument"}>{tradedInstruments(strategy).length ? "Choose them on the strategy's page." : null}</EmptyState>
-            )}
-          </div>
-        ) : <div />}
-      </div>
-    </Card>
-  );
-}
-
 export function OverviewPage() {
   useTopics("alerts");
   const [showAcked, setShowAcked] = useState(false);
@@ -415,7 +350,6 @@ export function OverviewPage() {
             {showAcked ? "Hide" : "Show"} {acked} acknowledged {f.plural(acked, "alert")}
           </button>
         ) : null} />
-        <SelectedBooks />
       </div>
     </div>
   );

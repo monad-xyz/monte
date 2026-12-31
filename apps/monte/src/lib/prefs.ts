@@ -66,8 +66,6 @@ export interface Prefs {
   notify: boolean;
   /** Shortcuts of a single character ("j", "g o"); off for speech input and the like. */
   characterKeys: boolean;
-  /** Overview: the selected strategy's traded books open under the table. */
-  overviewBooks: boolean;
   /** Sounds for click trading's moments: arming, disarming, an order placed or not. */
   sounds: boolean;
   /** Keep the existing completion flag for direct connections, including the mock. */
@@ -124,7 +122,6 @@ export const DEFAULT_PREFS: Prefs = {
   // The desktop app notifies from the start; macOS asks for permission once.
   notify: isDesktop,
   characterKeys: true,
-  overviewBooks: true,
   sounds: true,
   introDone: false,
   tunnelIntroDone: false,
@@ -174,7 +171,6 @@ export function validPrefs(prefs: Prefs): Prefs {
   }
   out.notify = out.notify === true;
   out.characterKeys = out.characterKeys !== false;
-  out.overviewBooks = out.overviewBooks !== false;
   out.sounds = out.sounds !== false;
   out.introDone = out.introDone === true;
   out.tunnelIntroDone = out.tunnelIntroDone === true;
