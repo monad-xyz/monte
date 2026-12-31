@@ -55,7 +55,7 @@ export function OrdersTab({ strategy }: { strategy: Strategy }) {
     (a.side === b.side ? 0 : a.side === "sell" ? -1 : 1) || Number(b.price) - Number(a.price));
   // What this console saw fill, partial fills included; the bot itself only lists the last few seconds.
   const filled = (state.fillTape.get(strategy.strategy_id) ?? []).slice().reverse();
-  const orderKey = (o: Order) => `${o.side}|${o.instrument}|${o.price}|${o.created_timestamp}|${o.actor_id}`;
+  const orderKey = (o: Order) => o.internal_order_id || `${o.side}|${o.instrument}|${o.price}|${o.created_timestamp}|${o.actor_id}`;
   const sortable = useSortable("orders", ORDER_CARDS, { label: id => ORDER_LABEL[id], swap: true });
   const cards: Record<string, ReactNode> = {
     open: (

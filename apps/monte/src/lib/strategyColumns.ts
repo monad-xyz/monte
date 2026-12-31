@@ -28,7 +28,7 @@ export const METRICS = [...new Set<MetricKey>([...PRESET_KEYS.flatMap(key => PRE
 // Include padding and the sort arrow. Each layout keeps its column widths
 // as live counts, signs and decimal places change.
 const widths: Partial<Record<MetricKey, number>> = {
-  pnl: 92, position: 92, activity: 90, fills: 72, fees: 76, volume: 88, trend: 116, mo16: 88,
+  pnl: 92, position: 96, activity: 90, fills: 72, fees: 76, volume: 88, trend: 116, mo16: 88,
   drawdown: 170, midOffset: 114, fairValue: 116, hwm: 108, errors: 116, gas: 128,
 };
 
