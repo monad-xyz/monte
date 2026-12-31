@@ -153,6 +153,11 @@ class PaperSessionTests(unittest.TestCase):
             {"category": "spot", "symbol": "MONUSDT"},
         ])
 
+    def test_status_without_a_binance_recorder(self):
+        self.session._configure({})
+        self.assertFalse(self.session.status()["binance_blocked"])
+        self.assertEqual(self.session.status()["feed_status"], {})
+
     def test_binance_access_restriction_stops_retries(self) -> None:
         process = next(item for item in self.session.streams if item.name == "binance recorder")
         process.log_path.write_text("451 Unavailable For Legal Reasons")

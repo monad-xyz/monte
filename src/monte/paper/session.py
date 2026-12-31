@@ -713,7 +713,7 @@ class PaperSession:
                 "fills": self._totals["fills"] + int(status.get("fills") or 0),
                 "fair_value": actors[0].get("fair_value") if actors[0].get("fair_value_is_valid") else None,
                 "waiting_for": [feed["instrument"] for feed in status.get("feeds", []) if not feed.get("valid")],
-                "binance_blocked": self._recorders["binance"].access_blocked,
+                "binance_blocked": "binance" in self._recorders and self._recorders["binance"].access_blocked,
                 "market_revision": self.directory.revision,
                 "watch_revision": self.watchlists["revision"],
                 "checking": sorted(self._pending - self._live),
