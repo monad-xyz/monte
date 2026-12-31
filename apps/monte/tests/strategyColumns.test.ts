@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canAdd, PRESETS, PRESET_KEYS, readColumns, visibleColumns } from "../src/lib/strategyColumns.ts";
+import { canAdd, METRICS, PRESETS, PRESET_KEYS, readColumns, visibleColumns } from "../src/lib/strategyColumns.ts";
 import { DEFAULT_PREFS, validPrefs, type Prefs } from "../src/lib/prefs.ts";
 import { moved } from "../src/lib/layout.ts";
 
-test("Overview leads with PnL and its last hour, then what it cost", () => {
+test("Overview leads with PnL and its last hour, how near its limits it is, then what it cost", () => {
   assert.deepEqual(visibleColumns(DEFAULT_PREFS), [
-    "pnl", "trend", "position", "volume", "fees", "activity", "fills", "mo16",
+    "pnl", "trend", "drawdown", "position", "volume", "fees", "mo16",
   ]);
   assert.deepEqual(PRESET_KEYS, ["overview", "risk", "execution", "markouts"]);
   for (const key of PRESET_KEYS) {
@@ -23,6 +23,11 @@ test("a paired counter and its parts cannot appear twice", () => {
   assert.equal(canAdd(["submits"], "cancels"), true);
   assert.deepEqual(readColumns(["submits", "cancels", "activity", "rejections", "rejects"]), ["submits", "cancels", "rejections"]);
   assert.deepEqual(readColumns(["position", "position", "missing", null, "constructor", "trend"]), ["position", "trend"]);
+});
+
+test("the paired columns stay available to a custom layout", () => {
+  assert.deepEqual(readColumns(["activity", "rejections"]), ["activity", "rejections"]);
+  assert.ok(METRICS.includes("activity"));
 });
 
 test("a local custom layout survives preset changes and keeps its order", () => {

@@ -126,7 +126,7 @@ export const COLUMNS: Record<string, MetricColumn> = {
   },
   drawdown: {
     label: "Drawdown",
-    title: "Drawdown against the stop limit; the mark is the reduce limit",
+    title: "Drawdown against the stop limit; the mark is the reduce limit, and past it the track is hatched",
     // With no shutdown limit, any drawdown has nothing to stop it: it sorts as
     // the worst, not last. Only an unknown drawdown (mark invalid) is missing.
     value: s => {
@@ -136,17 +136,15 @@ export const COLUMNS: Record<string, MetricColumn> = {
       return drawdown == null ? null : drawdown > 0 ? Infinity : 0;
     },
     render: s => {
-      const share = drawdownShare(s);
-      if (share == null) {
+      const gauge = drawdownGauge(s);
+      if (!gauge) {
         // No drawdown (mark invalid), or no shutdown limit to measure it against.
         const drawdown = f.finite(s.drawdown);
         return drawdown == null ? <span className="subtle">—</span> : <span className="meter-cell__text">{f.fixed(drawdown, 1)}</span>;
       }
-      const reduce = Number(s.drawdown_reduce) > 0 ? Number(s.drawdown_reduce) / Number(s.drawdown_shutdown) : NaN;
-      const tone = share >= DRAWDOWN_WARN_SHARE ? "critical" : Number.isFinite(reduce) && share >= reduce * DRAWDOWN_WARN_SHARE ? "warning" : "";
       return (
         <span className="meter-cell">
-          <Meter value={share} mark={Number.isFinite(reduce) ? reduce : null} tone={tone} label={`${f.fixed(s.drawdown, 2)} of ${f.fixed(s.drawdown_shutdown, 0)} stop limit`} />
+          <Meter value={gauge.share} mark={gauge.reduce} tone={gauge.tone} label={gauge.label} />
           <span className="meter-cell__text">{f.fixed(s.drawdown, 1)}</span>
         </span>
       );

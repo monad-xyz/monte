@@ -1,8 +1,8 @@
 // The strategy, its mode and its alert indicator stay in place in every layout.
 export const PRESETS = {
   overview: {
-    label: "Overview", hint: "PnL and its last hour, volume, fees, activity",
-    columns: ["pnl", "trend", "position", "volume", "fees", "activity", "fills", "mo16"],
+    label: "Overview", hint: "PnL and its last hour, drawdown, volume, fees",
+    columns: ["pnl", "trend", "drawdown", "position", "volume", "fees", "mo16"],
   },
   risk: {
     label: "Risk", hint: "Limits, high water, fair value",
@@ -21,9 +21,9 @@ export const PRESETS = {
 export const PRESET_KEYS = Object.keys(PRESETS) as (keyof typeof PRESETS)[];
 export const TABLE_VIEWS = [...PRESET_KEYS, "custom"] as const;
 export type TableView = (typeof TABLE_VIEWS)[number];
-export type MetricKey = (typeof PRESETS)[keyof typeof PRESETS]["columns"][number] | "rejections";
-/** Every column a custom layout can take: those of the presets, and rejects with cancel rejects in one. */
-export const METRICS = [...new Set<MetricKey>([...PRESET_KEYS.flatMap(key => PRESETS[key].columns), "rejections"])];
+export type MetricKey = (typeof PRESETS)[keyof typeof PRESETS]["columns"][number] | "activity" | "rejections";
+/** Every column a custom layout can take: those of the presets, and two pairs in one column: submits with cancels, rejects with cancel rejects. */
+export const METRICS = [...new Set<MetricKey>([...PRESET_KEYS.flatMap(key => PRESETS[key].columns), "activity", "rejections"])];
 
 // Include padding and the sort arrow. Each layout keeps its column widths
 // as live counts, signs and decimal places change.

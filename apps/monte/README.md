@@ -29,9 +29,11 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   changes or clears. Acknowledged alerts leave the list; **Show acknowledged**
   by the table's title brings them back, to be undone. A strategy stopped on purpose or
   retired is the usual case.
-- **Strategies table.** Overview pairs submits with cancels and order
-  rejects with cancel rejects. Each pair sorts by the top number. Execution
-  exposes the individual counters. Drawdown stays available in Risk.
+- **Strategies table.** Overview shows each strategy's drawdown on the way
+  to its stop limit: the mark is the reduce limit, and past it the track is
+  hatched. Execution has the counters of orders; a custom layout can also
+  pair submits with cancels and order rejects with cancel rejects, sorted by
+  the top number.
   Narrow the table by market (search, `Only`, counts per market). Δ mid is each
   actor's fair value against its book's mid, one figure per value. With controls
   on, each row's mode can be changed from the table, behind the same
@@ -230,7 +232,8 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   limits and immediate effect before sending. Every confirmation
   says how old the status it is based on is, and new drawdown limits at or
   below the current drawdown are flagged as acting the moment they apply.
-  The Controls tab lists what this console sent and how each one ended.
+  The form shows the distance to each limit as it is typed. The Controls tab
+  lists what this console sent and how each one ended.
   The top bar separates connection health from execution mode. The mock
   identifies itself. Missing execution metadata displays Unknown and must
   be treated as potentially real.

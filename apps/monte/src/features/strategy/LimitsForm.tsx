@@ -1,9 +1,45 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Button, TextField } from "../../ds/index.ts";
+import { Button, Meter, TextField, cx } from "../../ds/index.ts";
 import type { Strategy } from "../../lib/types.ts";
+import * as f from "../../lib/format.ts";
+import { drawdownLevel, sameMode } from "../../lib/health.ts";
+import { limitEffect } from "../../lib/controlPolicy.ts";
 import { controlState, useStrategyControl } from "../../app/controls.tsx";
 import { state, tradedInstruments } from "../../lib/store.ts";
 import { quoteOf } from "../../lib/market.ts";
+
+/** A limit as typed: a number of 0 or more, or null for anything else. */
+const typed = (text: string) => (text.trim() !== "" && Number(text) >= 0 ? f.finite(text) : null);
+
+/**
+ * How far the drawdown is from the limits in the form, which moves as they
+ * are typed: what they would do is seen before they are applied.
+ */
+function LimitsPreview({ strategy, reduce, shutdown }: { strategy: Strategy; reduce: number; shutdown: number }) {
+  const drawdown = f.finite(strategy.drawdown);
+  if (drawdown == null) return <div className="limits__preview">The distance to a limit is unknown: the PnL mark is invalid.</div>;
+  // The track ends at the last limit that is on.
+  const end = shutdown || reduce;
+  if (!end) return <div className="limits__preview">Both limits are off: no drawdown would stop it.</div>;
+  if (shutdown && reduce > shutdown) return <div className="limits__preview limits__preview--warning">Reduce must not be above Stop.</div>;
+  const effect = limitEffect(strategy, reduce, shutdown);
+  const level = effect === "Stopped" ? "critical" : drawdownLevel({ ...strategy, drawdown_reduce: reduce, drawdown_shutdown: shutdown });
+  const left = [
+    reduce ? `${f.fixed(reduce - drawdown, 2)} to Reduce` : "Reduce is off",
+    shutdown ? `${f.fixed(shutdown - drawdown, 2)} to Stop` : "Stop is off",
+  ];
+  const changed = reduce !== Number(strategy.drawdown_reduce) || shutdown !== Number(strategy.drawdown_shutdown);
+  // Limits already passed say so; the ones being typed say what applying them does.
+  const text = !effect ? left.join(" · ")
+    : changed && !sameMode(strategy.mode, effect === "Stopped" ? "Stopped" : "ReducePosition") ? `Drawdown is already past this: it would switch to ${effect} at once`
+      : `Drawdown is past the ${effect === "Stopped" ? "Stop" : "Reduce"} limit`;
+  return (
+    <div className={cx("limits__preview", effect && `limits__preview--${effect === "Stopped" ? "critical" : "warning"}`)}>
+      <Meter value={drawdown / end} mark={reduce && shutdown ? reduce / shutdown : null} tone={level === "ok" ? "" : level} label={`Drawdown ${f.fixed(drawdown, 2)} of ${f.exactLimit(end)}`} />
+      <span>{text}</span>
+    </div>
+  );
+}
 
 /** The drawdown limits, to change: in the Controls tab, and by the drawdown figure itself. */
 export function LimitsForm({ strategy }: { strategy: Strategy }) {
@@ -44,6 +80,7 @@ export function LimitsForm({ strategy }: { strategy: Strategy }) {
       <Button type="submit" variant="primary" disabled={locked || unchanged} data-tip={unchanged ? "These are the limits in effect" : undefined}>
         {pending?.kind === "limits" ? "Applying…" : "Apply limits"}
       </Button>
+      <LimitsPreview strategy={strategy} reduce={typed(reduce) ?? Number(strategy.drawdown_reduce)} shutdown={typed(shutdown) ?? Number(strategy.drawdown_shutdown)} />
     </form>
   );
 }
