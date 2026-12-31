@@ -53,7 +53,7 @@ function PriceTile({ instrument, actions, reorder }: {
         <MarketName instrument={instrument} size="sm" />
         <ScrollRow as="span" className="price-tile__facts" data-selectable>
           {book?.spread_bps != null ? <span data-tip="Spread"><span className="sr-only">Spread </span>{f.bps(book.spread_bps, 1)}</span> : null}
-          {offset != null ? <span className={offset >= 0 ? "pos" : "neg"} data-tip="Fair value against the mid"><span className="sr-only">Fair value against the mid </span>Δ {f.signed(offset, 1)} bps</span> : null}
+          {offset != null ? <span className={offset >= 0 ? "pos" : "neg"} data-tip="Fair value against the mid, in bps"><span className="sr-only">Fair value against the mid in bps </span>Δ {f.signed(offset, 1)}</span> : null}
         </ScrollRow>
         <span className="ladder-card__end">{actions}</span>
       </header>

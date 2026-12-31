@@ -20,7 +20,7 @@
   min-width: 0;
 }
 .ds-stat::before { content: ""; position: absolute; inset: var(--space-4) auto var(--space-4) -1px; width: 1px; background: var(--color-divider); }
-.ds-stat::after { content: ""; position: absolute; inset: -1px 0 auto; height: 1px; background: var(--color-divider); }
+.ds-stat::after { content: ""; position: absolute; inset: -1px -100vw auto 0; height: 1px; background: var(--color-divider); }
 .ds-stat__label {
   display: flex;
   align-items: center;
