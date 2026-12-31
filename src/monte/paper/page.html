@@ -231,12 +231,12 @@ textarea { flex: 1; resize: none; white-space: pre; tab-size: 2; }
   <form id="signal-form">
     <h2 id="signal-title"></h2>
     <p id="signal-summary"></p>
-    <label for="signal-name">Signal name</label>
+    <label id="block-name-label" for="signal-name">Signal name</label>
     <input id="signal-name" required maxlength="80" autocomplete="off" autofocus>
     <p id="signal-error" class="bad" role="alert"></p>
     <div class="controls">
       <button type="button" id="cancel-signal">Cancel</button>
-      <button class="primary">Add Signal</button>
+      <button id="block-submit" class="primary">Add Signal</button>
     </div>
   </form>
 </dialog>

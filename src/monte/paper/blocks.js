@@ -46,6 +46,27 @@ function compactConstants(strategy, disconnected) {
   return before !== strategy.signals.length;
 }
 
+function renameBlock(strategy, object, name) {
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) throw Error("Use letters, numbers, underscores or hyphens.");
+  const before = object.id;
+  const prefix = before == null ? object.type + ":" : before.slice(0, before.indexOf(":") + 1);
+  const after = prefix + name;
+  if (before === after) return null;
+  if ([...strategy.actors, ...(strategy.signals ?? [])].some(item => item.id === after)) {
+    throw Error("That ID already exists. Choose another name.");
+  }
+  function replaceReferences(container) {
+    for (const [key, value] of Object.entries(container)) {
+      if (key === "id" || key === "type") continue;
+      if (value && typeof value === "object") replaceReferences(value);
+      else if (value === before) container[key] = after;
+    }
+  }
+  if (before) replaceReferences(strategy);
+  object.id = after;
+  return { label: "Rename " + object.type, before: before ?? object.type, after };
+}
+
 function setReference(strategy, object, key, id) {
   const previous = object[key];
   object[key] = id;
@@ -195,26 +216,35 @@ class StrategyGraph {
   }
 
   askSignal({ label: type, detail, schema }, owner, connect) {
-    const get = this.get;
-    get("signal-title").textContent = "Add " + type;
-    get("signal-summary").textContent = detail;
-    get("signal-error").textContent = "";
     const base = type.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
     let name = base;
     for (let n = 2; this.nodes.has(type + ":" + name); n++) name = base + "_" + n;
+    this.askBlockName("Add " + type, detail, name, "Signal", "Add Signal", value => {
+      const eligible = id => !owner || !this.dependsOn(id, owner);
+      const signal = newSignal(type, value, schema, this.strategy, eligible);
+      (this.strategy.signals ??= []).push(signal);
+      if (connect) connect(signal);
+      else this.rebuild({ label: "Signal", before: "None", after: signal.id });
+      return this.nodes.get(signal.id).card;
+    });
+  }
+
+  askBlockName(title, detail, name, kind, action, apply) {
+    const get = this.get;
+    get("signal-title").textContent = title;
+    get("signal-summary").textContent = detail;
+    get("signal-error").textContent = "";
+    get("block-name-label").textContent = kind + " name";
+    get("block-submit").textContent = action;
     get("signal-name").value = name;
     get("signal-dialog").showModal();
     get("signal-name").select();
     get("signal-form").onsubmit = event => {
       event.preventDefault();
       try {
-        const eligible = id => !owner || !this.dependsOn(id, owner);
-        const signal = newSignal(type, get("signal-name").value.trim(), schema, this.strategy, eligible);
-        (this.strategy.signals ??= []).push(signal);
+        const card = apply(get("signal-name").value.trim());
         get("signal-dialog").close();
-        if (connect) connect(signal);
-        else this.rebuild({ label: "Signal", before: "None", after: signal.id });
-        this.focusBlock(this.nodes.get(signal.id).card);
+        if (card) this.focusBlock(card);
       } catch (error) {
         get("signal-error").textContent = error.message;
       }
@@ -272,15 +302,31 @@ class StrategyGraph {
       return columns[index];
     };
     this.get("parameter-tip").hidden = true;
-    const block = (kind, type, title) => {
+    const block = (kind, type, title, object) => {
       const label = kind === "actor" ? "ACTOR · " + type : kind === "strategy" ? "STRATEGY" : type;
       const box = element("section", "block " + kind);
       box.tabIndex = -1;
       box.setAttribute("aria-label", label + " " + title);
       const head = element("div", "block-head");
       head.append(this.docsLink(type, kind), element("small", "", label), element("strong", "", title));
+      if (object || this.renameStrategy) {
+        const rename = element("button", "rename-block", "Rename");
+        rename.setAttribute("aria-label", "Rename " + kind + " " + title);
+        rename.onclick = () => {
+          if (!object) return this.renameStrategy();
+          const label = kind === "actor" ? "Actor" : "Signal";
+          this.askBlockName("Rename " + type, "All references in this strategy will update.", title,
+            label, "Rename", name => {
+              const change = renameBlock(this.strategy, object, name);
+              if (!change) return;
+              this.rebuild(change);
+              return this.blocks.find(item => item.object === object)?.block;
+            });
+        };
+        head.append(rename);
+      }
       box.append(head);
-      this.blocks.push({ label: title, detail: label, block: box });
+      this.blocks.push({ label: title, detail: label, block: box, object });
       return box;
     };
     const root = block("strategy", "Strategy", this.get("editing-name").textContent);
@@ -289,7 +335,7 @@ class StrategyGraph {
     root.append(this.feedList(strategy));
     for (const actor of strategy.actors) {
       if (!actor || typeof actor !== "object") throw Error("Expected an actor object in JSON.");
-      const card = block("actor", actor.type, shortId(String(actor.id ?? actor.type)));
+      const card = block("actor", actor.type, shortId(String(actor.id ?? actor.type)), actor);
       card.append(this.fields(actor, null, ["id", "type"]));
       root.append(card);
     }
@@ -298,7 +344,7 @@ class StrategyGraph {
     for (const node of nodes.values()) node.inputs.forEach(id => used.add(id));
     for (const [id, node] of nodes) {
       if (isConstant(node.signal)) continue;
-      const card = block("signal", node.signal.type || "Signal", shortId(id));
+      const card = block("signal", node.signal.type || "Signal", shortId(id), node.signal);
       if (!used.has(id)) {
         const badge = element("small", "unlinked", "Unused");
         badge.title = "Choose this Signal in another block to connect it.";

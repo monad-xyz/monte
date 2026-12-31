@@ -35,9 +35,12 @@
 .block.strategy { --tint: var(--accent); border-color: #7364a9; background: #211f30; padding: 0 11px 11px; }
 .block.actor { --tint: var(--blue); border-color: #435672; background: #1b202a; margin-bottom: 10px; }
 .block.lit, .block:focus-within { border-color: var(--tint); box-shadow: 0 0 0 2px color-mix(in srgb, var(--tint) 25%, transparent); }
-.block-head { position: relative; padding: 10px 42px 10px 12px; border-radius: 11px 11px 0 0; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--tint) 6%, transparent); }
+.block-head { position: relative; padding: 10px 98px 10px 12px; border-radius: 11px 11px 0 0; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--tint) 6%, transparent); }
 .strategy > .block-head { background: none; padding-left: 2px; border: 0; }
 .block-head small { color: var(--tint); display: block; font: 600 11px/16px var(--mono); letter-spacing: .04em; }
+#pane .rename-block { position: absolute; top: 12px; right: 37px; font-size: 11px;
+  color: var(--muted); padding: 3px 5px; border: none; background: transparent; }
+#pane .rename-block:hover, #pane .rename-block:focus-visible { background: #ffffff18; color: var(--text); }
 .block-head strong { display: block; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 .slots { padding: 9px 11px; display: grid; gap: 6px; min-width: 0; }
 .strategy > .slots { padding: 2px; }

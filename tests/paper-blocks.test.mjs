@@ -272,3 +272,26 @@ test("Add Signal avoids circular inputs and leaves failed additions out of the d
   assert.equal(added.input, "Constant:1");
   assert.equal(graph(strategy).dependsOn("EMA:two", added.id), true);
 });
+
+test("renaming a block updates full IDs in nested inputs, actors and the PnL mark", () => {
+  const rename = vm.runInNewContext(read("blocks.js") + "\nrenameBlock");
+  const strategy = JSON.parse(read("starter_strategy.json"));
+  const actor = strategy.actors[0];
+  const price = strategy.signals[0];
+  const fair = strategy.signals.at(-1);
+  actor.nested = [{ value: price.id, note: "See " + price.id }];
+  const change = rename(strategy, price, "book");
+  assert.equal(change.before, "Microprice:lighter_price");
+  assert.equal(strategy.pnl_mark_signal, "Microprice:book");
+  assert.equal(actor.nested[0].value, "Microprice:book");
+  assert.equal(actor.nested[0].note, "See Microprice:lighter_price");
+  assert.equal(fair.signals[0], price.id);
+  assert.throws(() => rename(strategy, fair, "depth_lean"), /already exists/);
+  assert.throws(() => rename(strategy, fair, "bad name"), /letters/);
+  assert.equal(actor.valuation, fair.id);
+  rename(strategy, fair, "new_price");
+  assert.equal(actor.valuation, "LinearCombination:new_price");
+  rename(strategy, actor, "maker");
+  assert.equal(actor.id, "Quoter:maker");
+  assert.ok(graph(strategy).dependsOn(actor.valuation, price.id));
+});
