@@ -224,10 +224,18 @@ export function botAgeMs(strategy: Strategy | undefined, timestampNs: unknown): 
   return published - at + Math.max(0, dataNow() - received);
 }
 
-/** When, on the backend's clock, something the bot timestamped happened. */
+/**
+ * When, on the backend's clock, something the bot timestamped happened: its
+ * own time, moved by how far apart the two clocks put the last status. A
+ * moment, so it stays the same while time passes, connected or not.
+ */
 export function botTimeMs(strategy: Strategy | undefined, timestampNs: unknown): number | null {
-  const age = botAgeMs(strategy, timestampNs);
-  return age == null ? null : now() - age;
+  const at = Number(timestampNs) / 1e6;
+  if (!Number.isFinite(at) || at <= 0) return null;
+  const published = Number(strategy?.timestamp_ns) / 1e6;
+  const received = Number(strategy?.received_unix_ms);
+  if (!Number.isFinite(published) || published <= 0 || !Number.isFinite(received) || received <= 0) return at;
+  return at + received - published;
 }
 
 /** The stream reported a connected backend. Its strategy list may be empty. */

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applySnapshot, backendAlive, dataLive, waitingForStrategies, setAcked, state, replaceLog, applyLog } from "../src/lib/store.ts";
+import { applySnapshot, backendAlive, dataLive, waitingForStrategies, setAcked, state, replaceLog, applyLog, sample } from "../src/lib/store.ts";
 import { invalidateLogReads, loadLog } from "../src/lib/log.ts";
 
 Object.assign(globalThis, { requestAnimationFrame: () => 1 });
@@ -58,6 +58,30 @@ test("the age of a mode does not depend on the bot's clock", () => {
     applySnapshot({ status, strategies: [{ strategy_id: id, mode: "Stopped", received_unix_ms: received, timestamp_ns: (received + skewMs) * 1e6 }] });
     const { since } = state.alerts.find(a => a.key === `${id}|mode`)!;
     assert.ok(Math.abs(received - 60_000 - since!) < 1000, `${skewMs}: ${received - since!}`);
+  }
+});
+
+test("an alert began when it did, however long the console is disconnected", () => {
+  const id = "frozen";
+  const received = Date.now();
+  applyLog({ strategy_id: id, lines: [{ id: 1, kind: "mode_change", level: "error", text: "", timestamp_ns: (received - 60_000) * 1e6,
+    message: "drawdown", mode_change: { from: "Normal", to: "Stopped", reason: "drawdown_shutdown" } }] });
+  applySnapshot({ status, strategies: [{ strategy_id: id, mode: "Stopped", pnl_mark_valid: false, received_unix_ms: received, timestamp_ns: received * 1e6 }] });
+  const began = () => state.alerts.filter(a => a.strategyId === id).map(a => [a.key, a.since]);
+  const before = began();
+  assert.equal(before.length, 2);
+  const { now: clock } = Date;
+  const { connection } = state;
+  try {
+    state.connection = { ...connection, state: "down" };
+    for (const minutes of [1, 10]) {
+      Date.now = () => received + minutes * 60_000;
+      sample();
+      assert.deepEqual(began(), before);
+    }
+  } finally {
+    Date.now = clock;
+    state.connection = connection;
   }
 });
 
