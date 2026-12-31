@@ -179,6 +179,14 @@ pub(crate) fn refuse_to_mix_archives(
     Ok(())
 }
 
+/// Open the production market data connection without subscribing or recording.
+pub async fn check_connection() -> Result<()> {
+    dotenv().ok();
+    let key = config::ApiKey::from_env()?;
+    stream::connect(config::DEFAULT_WS_URLS[0], &key).await?;
+    Ok(())
+}
+
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
     let config = Config::from_env().await?;

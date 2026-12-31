@@ -69,6 +69,16 @@ const RESYNC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Old deltas ignored in a row before concluding that `seq` moved backwards.
 const MAX_REPEATED_DELTAS: u32 = 10;
 
+/// Open the production market data connection without subscribing or recording.
+pub async fn check_connection() -> Result<()> {
+    dotenv().ok();
+    let credentials = load_credentials_from_env()?;
+    let signer = KalshiSigner::from_credentials(&credentials).map_err(|e| anyhow!(e))?;
+    let url = KalshiEnvironment::Prod.default_market_ws_url(KalshiCategory::Event);
+    connect_authenticated_ws(url, &signer).await?;
+    Ok(())
+}
+
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
 

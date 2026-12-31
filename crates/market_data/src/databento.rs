@@ -86,6 +86,18 @@ fn parse_snapshot_schema() -> Result<&'static AvroSchema> {
     )))
 }
 
+/// Open the production market data connection without subscribing or recording.
+pub async fn check_connection() -> Result<()> {
+    dotenv().ok();
+    LiveClient::builder()
+        .key_from_env()
+        .context("DATABENTO_API_KEY is required")?
+        .dataset(EQUS_MINI)
+        .build()
+        .await?;
+    Ok(())
+}
+
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
 

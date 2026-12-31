@@ -81,6 +81,26 @@ pub fn env_var_any(keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| env::var(key).ok())
 }
 
+/// Report only the venue names for which the recorder can find credentials.
+/// This does not read private key files or contact a venue.
+pub fn configured_sources() -> Vec<&'static str> {
+    dotenvy::dotenv().ok();
+    let has = |keys: &[&str]| env_var_any(keys).is_some_and(|s| !s.trim().is_empty());
+    let mut sources = Vec::new();
+    if has(&["KALSHI_API_KEY_ID", "KALSHI_API_KEY"])
+        && has(&["KALSHI_PRIVATE_KEY_PEM", "KALSHI_PRIVATE_KEY", "KALSHI_PRIVATE_KEY_PATH"])
+    {
+        sources.push("kalshi");
+    }
+    if has(&["PYTH_PRO_API_KEY"]) {
+        sources.push("pyth");
+    }
+    if has(&["DATABENTO_API_KEY"]) {
+        sources.push("databento");
+    }
+    sources
+}
+
 /// `MARKET_DATA_ROOT` (or `DATA_DIR`), defaulting to `data`.
 pub fn market_data_root_env() -> PathBuf {
     env_var_any(&["MARKET_DATA_ROOT", "DATA_DIR"])

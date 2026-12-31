@@ -85,11 +85,31 @@ fn multi_thread(recorder: impl Future<Output = Result<()>>) -> Result<()> {
 }
 
 fn usage() -> String {
-    format!("usage: recorder <venue>\nvenues: {}", VENUES.join(" "))
+    format!("usage: recorder <venue> | --configured-sources | --check-connection <venue>\nvenues: {}", VENUES.join(" "))
 }
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--configured-sources"] {
+        for source in md::recorder_common::configured_sources() {
+            println!("{source}");
+        }
+        return Ok(());
+    }
+    if let [flag, venue] = args.as_slice()
+        && flag == "--check-connection"
+    {
+        // Never include authentication errors or HTTP bodies in the output.
+        return multi_thread(async {
+            let result = match venue.as_str() {
+                "kalshi" => md::kalshi::check_connection().await,
+                "pyth" => md::pyth::check_connection().await,
+                "databento" => md::databento::check_connection().await,
+                _ => bail!("unsupported data source"),
+            };
+            result.map_err(|_| anyhow::anyhow!("market data connection failed"))
+        });
+    }
     let [venue] = args.as_slice() else {
         bail!("{}", usage());
     };
