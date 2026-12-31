@@ -196,7 +196,7 @@ the time it arrives. These columns of `fills.csv` tell the cases apart:
 | Rested, and still wanted | `passive` | `gtc` | `false` | `passive_not_canceling` |
 | Rested, but the cancel was too late | `passive` | `gtc` | `true` | `passive_canceling` |
 | Crossed on arrival, because it was late or priced through the book | `aggressive` | `gtc` | either | `aggressive_gtc` |
-| Took on purpose, as an Aggressor does | `aggressive` | `ioc` | either | `aggressive_ioc` |
+| Took on purpose, as an Aggressor does | any | `ioc` | either | `aggressive_ioc` |
 
 The last column is the fill's [category](build-a-strategy.md#fill-categories) in
 a simulation's summary. A GTC fill whose `liquidity` is `unknown` is in the
