@@ -142,20 +142,86 @@ Book seeding for order-by-order feeds:
 
 ## Threading Model
 
-| Worker | Responsibility | Cadence |
+One thread, the main thread, makes every trading decision. Anything that could
+make it wait, such as a network call or a disk write, runs on another thread and
+passes results back through a queue. A slow disk or venue then cannot delay the
+strategy's next decision.
+
+Every strategy runs these:
+
+| Thread | What it does | Runs |
 | --- | --- | --- |
-| Main thread | Market data, signals, actors, controls, and venue events. | Each bus message, and each venue event as it is queued; wakes after 100 ms of silence to take controls and check feed holds and shutdown. |
-| Post-trade writer | Write JSONL and CSV records. | Each queued record. |
-| Status publisher | Serialize and publish telemetry; append the strategy log file. | Each queued message: a status at most every 250 ms unless forced, and a log batch per runtime step. While disconnected, each message tries one reconnect; on failure the message is dropped and the thread pauses 500 ms. |
-| Control listener | Forward operator commands to the main thread. | Each command. On a dropped connection, retries every 1 s until reconnected. |
-| Kuru signer | KURU2 with `order_entry` `direct`: assign nonces and sign. | Each order request. |
-| KURU2 Relay workers (`kuru2-relay-<n>`) | KURU2 through Kuru Relay, one per trading key: take the next call from a shared queue, sign it as that key's intent, submit it, hand the `BROADCAST` hash to the receipt poller, and wait for its receipt before taking another (see [Kuru Relay order entry](kuru-relay.md)). | Each order request; checks every 5 s while idle and between orders once 5 s has passed, renewing the Relay token 2 min before expiry and reopening its socket. |
-| Send workers | On-chain venues: send transactions concurrently and decode synchronous receipts. | One per transaction, alive at most 22 s (send, one resend, slack). At most 256 at once; a refusal at that ceiling is a fatal execution error. |
-| Receipt poller | KURU2: resolve sends that returned no receipt, and every Relay broadcast. | Every 15 ms for the first 300 ms after a send is tracked, then every 50 ms while unresolved; gives up after 30 s, or for a direct send whose nonce is still unused, after up to 5.5 min. |
-| Order-entry worker (`<venue>-oe`) | Every venue except KURU2: run the venue's order-entry client, so the main thread only enqueues requests and drains events. Websocket and REST venues send queued requests over their session and keep it alive. On EVM venues (Crystal, UNIV3, UNIV4) it signs here and polls the chain for the account's order events. Market data does not pass through it. [Order Entry](../venues/order-entry/README.md#comparison) names each venue's worker and transport. | Each request. EVM venues also poll every 250 ms, at once after a send or a read's answer, and every 25 ms while behind. |
-| Chain reader (`<venue>-reads`) | Crystal, UNIV3 and UNIV4: makes the order-entry worker's polling reads (head, block headers, logs, receipts), so a request never waits behind a poll's round trips to the node. A poll runs until its first read not yet answered, then again with each answer. | Each read a poll asks for. |
-| Gas-price worker | On-chain venues: refresh the cached gas price, unless both fees are fixed. | 1 s between fetches. |
-| Wallet balances | With a signing key: read the strategy wallet's balances for telemetry. | 30 s between reads. |
+| Main | Applies market data, updates signals, runs Actors, and applies operator commands and venue answers | On each message or venue answer, and at least every 100 ms |
+| Post-trade writer | Writes the [post-trade records](#post-trade-records) to disk | On each record |
+| Status publisher | Sends status and logs to [LiveViewer](#liveviewer), and writes the strategy log file | Status at most every 250 ms unless forced, and logs after each step that produced any |
+| Control listener | Receives operator commands and hands them to the main thread | On each command |
+| Wallet balances | Reads the strategy wallet's balances for display. Runs only with a signing key | 30 s after each read |
+
+Sending orders takes more threads, and which ones depends on the venue:
+
+| Venue | Threads |
+| --- | --- |
+| Off-chain venues, such as Binance, plus Phoenix and Aftermath Perps | [Order-entry worker](#order-entry-worker) |
+| Crystal, UNIV3 and UNIV4 | Order-entry worker, [chain reader](#threads-for-evm-venues), send threads, gas-price thread |
+| KURU2 through [Kuru Relay](kuru-relay.md), its default | [Relay workers](#threads-for-kuru2), receipt poller, slot checks, gas-price thread |
+| KURU2 with `"order_entry": "direct"` | Signer, send threads, receipt poller, slot checks, gas-price thread |
+
+#### Order-entry worker
+
+Named `<venue>-oe`, this thread runs the venue's order-entry client. It takes
+requests off a queue, signs and sends them, and queues the venue's answers for the
+main thread. It also keeps the connection alive. Every venue has one except KURU2.
+Market data does not pass through it.
+[Order Entry](../venues/order-entry/README.md#comparison) names each venue's
+worker and transport.
+
+#### Threads for EVM venues
+
+On an EVM chain, an order is a transaction. Its result, the **receipt**, exists
+only once a block includes it, so sending one can take a while.
+
+- **Send threads:** each send has a thread to itself, so a slow one does not hold
+  up the next. A thread that finishes is reused for a later send. A send takes at
+  most 22 s, including one resend, and at most 256 run at once. Reaching that
+  limit means sends have stopped completing, so it is a fatal error.
+- **Chain reader (`<venue>-reads`)**, on Crystal, UNIV3 and UNIV4: the order-entry
+  worker also polls the chain for its account's fills. This thread makes those
+  reads (latest block, block headers, logs and receipts), so an order never waits
+  behind one. A poll starts every 250 ms and right after a send, and every 25 ms
+  while behind the chain. It continues as each read is answered.
+- **Gas-price thread:** refreshes the cached gas price 1 s after each fetch, so
+  signing never waits for it. It does not run when both gas fees are fixed. On
+  KURU2 it also runs through Relay, although Relay pays the gas.
+
+#### Threads for KURU2
+
+KURU2 has its own client instead of an order-entry worker.
+
+- **Relay workers (`kuru2-relay-<n>`):** one per trading key. Each takes the next
+  call from a shared queue, signs it, sends it to Relay, and waits for its receipt
+  before taking another. [Kuru Relay order entry](kuru-relay.md) explains why, and
+  how a worker keeps its connection open. Two helper threads feed that queue
+  (`kuru2-relay-dispatch`) and catch calls that ran when we thought they had not
+  (`kuru2-relay-verify`). The second checks the chain once a call that was retried
+  or reported failed has expired.
+- **Signer**, for direct sends: gives each transaction its
+  [nonce](../glossary.md#orders) and signs it, in the order the strategy asked.
+- **Receipt poller:** asks the chain for the receipt of every call sent through
+  Relay, and of any direct send that returned none. It asks every 15 ms for the
+  first 300 ms, then every 50 ms. It gives up after 30 s, or after up to 5.5 min
+  for a direct send whose nonce is still unused, since that one can still land.
+- **Slot checks:** KURU2 keeps each account's resting orders in numbered slots.
+  `kuru2-slot-confirm` checks that a slot is empty when market data says its order
+  is gone. `kuru2-reconcile` regularly compares all slots and the base balance
+  with the strategy's own record, through a second node.
+
+#### When the telemetry connection drops
+
+- **Status publisher:** each message tries to reconnect once. If that fails, the
+  message is dropped and the thread pauses for 500 ms.
+- **Control listener:** retries every 1 s.
+
+#### Queues
 
 Queues isolate the main loop from I/O:
 
@@ -240,8 +306,8 @@ and `evm::live`). Other venues work differently: see each venue's page in
 
 - The strategy loop puts each order request on a bounded command queue and
   does not wait for signing, submission, or receipts.
-- One signer thread assigns nonces and signs in queue order, then gives each
-  transaction its own thread for one `eth_sendRawTransactionSync` call, which
+- One signer thread assigns nonces and signs in queue order, then hands each
+  transaction to a thread of its own, reusing idle ones, for one `eth_sendRawTransactionSync` call, which
   returns the receipt once the transaction's block executes. Up to 256 sends
   run concurrently.
 - Because nonces follow request order, transactions execute on chain in the
