@@ -86,3 +86,26 @@ export function sameRun(held: LogLine[], sent: readonly LogLine[]): LogLine[] {
   });
   return old ? held.slice(old) : held;
 }
+
+/**
+ * A log without the feed statuses another line already explains. A missing
+ * book often has none, so what stays is a feed that lost its book, and the
+ * first time it is valid after that.
+ */
+export function withoutRepeatedFeeds(lines: readonly LogLine[]): LogLine[] {
+  /** The feeds last seen with a book. Each starts a session without one. */
+  const seeded = new Set<string>();
+  return lines.filter(line => {
+    if (line.new_session) seeded.clear();
+    if (!line.feed_status) return true;
+    const feed = line.instrument ?? "";
+    if (line.feed_status.valid) {
+      const news = !seeded.has(feed);
+      seeded.add(feed);
+      return news;
+    }
+    const lost = line.feed_status.problems.includes("unseeded");
+    if (lost) seeded.delete(feed);
+    return lost;
+  });
+}

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readLine, sameRun } from "../src/lib/logLine.ts";
+import { readLine, sameRun, withoutRepeatedFeeds } from "../src/lib/logLine.ts";
 import { orderEvent } from "../src/lib/orderLog.ts";
 import { groupProblems } from "../src/lib/problems.ts";
 import { countsAsError, modeChangeOf } from "../src/lib/health.ts";
@@ -70,4 +70,23 @@ test("lines numbered from 1 again leave out the ones of the run before", () => {
   assert.deepEqual(kept(held, [at(700, 8), at(899, 9), at(900, 10)]), [899, 900], "lines already here, sent again");
   assert.deepEqual(kept([at(900, 10)], [at(898, 10.5)]), [900], "a moment apart");
   assert.deepEqual(kept([], [at(1, 1)]), []);
+});
+
+test("a feed's status shows only when it loses its book or gets one", () => {
+  const status = (instrument: string, ...problems: string[]): LogLine => ({ kind: "feed_status", level: "info", instrument, feed_status: { valid: problems.length === 0, problems } });
+  const cases: [LogLine, boolean][] = [
+    [status("A"), true], // its first book
+    [status("A", "stale"), false],
+    [status("A"), false],
+    [status("A", "unseeded"), true],
+    [status("B"), true],
+    [status("A", "stale", "unseeded"), true],
+    [status("A", "stale"), false],
+    [status("A"), true],
+    [{ kind: "new_session", text: "new session x", new_session: true }, true],
+    [status("A"), true],
+    [{ kind: "ack", text: "ACK" }, true],
+  ];
+  const shown = new Set(withoutRepeatedFeeds(cases.map(([line]) => line)));
+  assert.deepEqual(cases.map(([line]) => shown.has(line)), cases.map(([, expected]) => expected));
 });
