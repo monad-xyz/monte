@@ -21,17 +21,15 @@
 .column-editor__lists section { display: flex; flex-direction: column; min-height: 0; gap: var(--space-2); }
 .column-editor__lists h3 { font-size: var(--text-md); font-weight: var(--weight-semibold); }
 .column-editor__lists h3 span { color: var(--color-text-muted); margin-left: var(--space-1); font-weight: var(--weight-medium); }
-.column-editor__list {
-  background: var(--color-surface-sunken);
-  padding: var(--space-1);
-  border-radius: var(--radius-md);
-  overflow: hidden auto;
-  overscroll-behavior: contain;
-  flex: 1;
-}
+/* The box stays whole; what it holds scrolls and fades inside it. */
+.column-editor__box { display: flex; flex: 1; flex-direction: column; min-height: 0; border-radius: var(--radius-md); background: var(--color-surface-sunken); }
+.column-editor__list { flex: 1; min-height: 0; padding: var(--space-1); border-radius: inherit; }
 .column-editor__list p { padding: var(--space-3); }
+/* A slot stretches what it holds to its own height; here the row sets it. */
+.column-editor__list > .ds-slot { min-height: var(--control-height-md); }
 .column-editor__row {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--space-2);
   width: 100%;
@@ -56,5 +54,6 @@ button.column-editor__row > svg { color: var(--color-text-muted); }
   .column-editor { overflow: auto; }
   .column-editor__lists { grid-template-columns: 1fr; height: auto; min-height: auto; }
   .column-editor__lists section { min-height: auto; }
-  .column-editor__list { flex: none; overflow: clip; }
+  .column-editor__box, .column-editor__list { flex: none; }
+  .column-editor__list { overflow: clip; }
 }

@@ -3,7 +3,7 @@
 // what has gone wrong. Everything deeper is in the tabs under it.
 
 import { useState } from "react";
-import { Button, Card, CardHeader, EmptyState, FeedList, Icon, IconButton, Segmented, TimeChart, cx, useArrivals } from "../../ds/index.ts";
+import { Button, Card, CardHeader, EmptyState, FeedList, Icon, IconButton, Segmented, TimeChart, ScrollArea, cx, useArrivals } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { parseMarket } from "../../lib/market.ts";
 import { latest } from "../../lib/orderLog.ts";
@@ -158,7 +158,7 @@ function Problems({ strategy }: { strategy: Strategy }) {
       {/* Only what an alert is gets announced; its detail holds numbers that change every second. */}
       <span className="sr-only" role="status">{alerts[0] ? `${alerts[0].severity}: ${alerts[0].title}` : "No open alerts"}</span>
       {alerts.length || problems.length ? (
-        <ul className="problems">
+        <ScrollArea as="ul" className="problems">
           {alerts.map(alert => (
             <li key={alert.key} className={cx("problem", "problem--alert", `problem--${alert.severity}`)}>
               <button type="button" className="problem__open" onClick={() => openAlert(alert)}>
@@ -179,7 +179,7 @@ function Problems({ strategy }: { strategy: Strategy }) {
               </button>
             </li>
           ))}
-        </ul>
+        </ScrollArea>
       ) : (
         <div className="problems-none"><Icon name="check" size={16} />{state.logStatus.get(id) === "ready" ? "Nothing in the last hour" : "Loading log…"}</div>
       )}
