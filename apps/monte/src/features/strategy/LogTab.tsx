@@ -49,7 +49,7 @@ function Burst({ lines, sinceMs, untilMs }: { lines: LogLine[]; sinceMs: number;
       <b>{total} {f.plural(total, "error")} at {f.clockMs(untilMs).slice(0, 8)}</b>
       <ul>
         {causes.slice(0, 3).map(p => <li key={p.key} data-tip={p.title}><span className="log-burst__count">{p.count}×</span> {p.action ? `${p.action} · ` : ""}{p.title}</li>)}
-        {causes.length > 3 ? <li>{causes.length - 3} more</li> : null}
+        {causes.length > 3 ? <li className="log-burst__more">{causes.length - 3} more</li> : null}
       </ul>
       <IconButton icon="close" size="sm" variant="ghost" label="Stop pointing out these errors" onClick={() => showLogBurst(null)} />
     </div>
