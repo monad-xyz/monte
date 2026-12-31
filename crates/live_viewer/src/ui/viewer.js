@@ -1481,6 +1481,8 @@ const LOG_SIDE_CLASS = {
   "cancel_ack:sell": "log-ask",
   "modify_ack:buy": "log-bid",
   "modify_ack:sell": "log-ask",
+  "expired:buy": "log-bid",
+  "expired:sell": "log-ask",
   "submit:buy": "log-bid",
   "submit:sell": "log-ask",
   "cancel:buy": "log-bid",

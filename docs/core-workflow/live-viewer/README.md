@@ -302,9 +302,10 @@ account balances on each venue (with a block explorer link for on-chain wallets)
   ```
 
   Common tags: `SUB` (submit order), `CXL` (cancel order), `MOD` (modify
-  order), `ACK` (venue accepted request), `REJ` (venue rejected request), and
-  `FILL` (order executed).
-- Submit, cancel, and modify acks take the ladder's side colours (bid blue,
+  order), `ACK` (venue accepted request), `REJ` (venue rejected request),
+  `FILL` (order executed), and `EXP` (order expired with some or all of it
+  unfilled, such as what is left of an immediate-or-cancel order).
+- Submit, cancel, and modify acks and expiries take the ladder's side colours (bid blue,
   ask red); anything at error level is orange. The text names the action
   either way, so colour is only a scanning aid.
 - **Errors badge and expected race conditions:** the strategy table's **Errors**
@@ -326,7 +327,12 @@ account balances on each venue (with a block explorer link for on-chain wallets)
   [strategy log file](../../operations/live-strategies.md#strategy-log-file) is
   the complete record of a run.
 - `GET /strategy-log?strategy_id=...` returns the stored lines; the
-  `strategy_log` server-sent event streams new ones.
+  `strategy_log` server-sent event streams new ones. Besides the display
+  `text`, each line has the order's fields, such as `internal_order_id`,
+  `instrument`, and `replaces_order_id`, so a client can follow an order
+  without parsing text. See
+  [strategy log file](../../operations/live-strategies.md#strategy-log-file)
+  for what they mean. Fields a strategy did not send are `null`.
 - The viewer notes skipped batch sequence numbers and strategy process restarts
   in the log.
 

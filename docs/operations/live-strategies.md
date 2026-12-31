@@ -831,8 +831,8 @@ timer-driven feed silence cancels, omit that object.
 
 ### Strategy Log File
 
-Both modes write every venue ack, fill, reject, mode change, and runtime error
-to `<session_id>-strategy_log.jsonl` — the durable copy of what LiveViewer
+Both modes write every venue ack, fill, reject, expiry, mode change, and runtime
+error to `<session_id>-strategy_log.jsonl` — the durable copy of what LiveViewer
 streams on `strategy.<id>.log`.
 
 Each line is one JSON entry tagged with its batch `sequence`:
@@ -842,8 +842,18 @@ Each line is one JSON entry tagged with its batch `sequence`:
 ```
 
 - **`kind`:** `ack`, `cancel_ack`, `modify_ack`, `fill`, `reject`,
-  `cancel_reject`, `modify_reject`, `error`, `warn`, or `info`. Modifies log
-  once as the new order's `modify_ack` or `modify_reject`.
+  `cancel_reject`, `modify_reject`, `expired`, `error`, `warn`, or `info`.
+- **Modifies:** a modify replaces an order with a new one that has its own ID.
+  It logs once, as the new order's `modify_ack` or `modify_reject`, and
+  `replaces_order_id` is the old order's ID. After a `modify_ack` the old order
+  is gone. A `modify_reject` does not say whether the old order is still open:
+  some venues cancel it before refusing the new one.
+- **Expiries:** `expired` means the order ended without a cancel, such as the
+  unfilled part of an immediate-or-cancel order. `quantity` is what had not
+  filled.
+- **Fills:** `fill` includes the venue's `fill_id`. If the venue later cancels
+  that trade, a `warn` with the same `internal_order_id` and `fill_id` follows.
+  Match on both: a `fill_id` may not be unique across orders.
 - **Rejects:** `reject`, `cancel_reject`, and `modify_reject` include a stable
   `reject_reason` code (such as `order_already_filled`, `replaced_order_gone`,
   `post_only_would_cross`, or `reverted`) alongside the venue's raw `message`.

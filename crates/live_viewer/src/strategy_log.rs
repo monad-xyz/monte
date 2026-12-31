@@ -35,6 +35,12 @@ pub(crate) struct StrategyLogEntry {
     /// A reject's reason code; bots from before it was published send none.
     #[serde(default)]
     pub(crate) reject_reason: Option<String>,
+    /// The order a modify replaces; older bots send none.
+    #[serde(default)]
+    pub(crate) replaces_order_id: Option<String>,
+    /// The fill a `fill` reports or a `warn` takes back; older bots send none.
+    #[serde(default)]
+    pub(crate) fill_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -55,6 +61,10 @@ pub(crate) struct ViewerLogLine {
     /// Carried through so the client can leave a cancel or modify refused
     /// because the order had filled out of its error count.
     pub(crate) reject_reason: Option<String>,
+    /// Carried through so the client can follow an order through its modifies.
+    pub(crate) replaces_order_id: Option<String>,
+    /// Carried through so the client can match a cancelled fill to its fill.
+    pub(crate) fill_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -101,6 +111,8 @@ impl StrategyLogs {
                 internal_order_id: None,
                 transaction_hash: None,
                 reject_reason: None,
+                replaces_order_id: None,
+                fill_id: None,
             });
         }
         for entry in batch.entries {
@@ -115,6 +127,8 @@ impl StrategyLogs {
                 internal_order_id: entry.internal_order_id,
                 transaction_hash: entry.transaction_hash,
                 reject_reason: entry.reject_reason,
+                replaces_order_id: entry.replaces_order_id,
+                fill_id: entry.fill_id,
             });
         }
 
@@ -167,6 +181,7 @@ pub(crate) fn format_entry(entry: &StrategyLogEntry) -> String {
         "cancel" => ("CXL", false),
         "modify" => ("MOD", false),
         "fill" => ("FILL", false),
+        "expired" => ("EXP", false),
         "reject" => ("SUB", true),
         "cancel_reject" => ("CXL", true),
         "modify_reject" => ("MOD", true),
@@ -263,6 +278,8 @@ mod tests {
             message: None,
             transaction_hash: None,
             reject_reason: None,
+            replaces_order_id: None,
+            fill_id: None,
         }
     }
 
@@ -300,6 +317,10 @@ mod tests {
         assert_eq!(
             format_entry(&entry("cancel_ack", "sell", 0.0345, 12.5)),
             "ACK CXL Ask 12.5 MON @ 0.0345 USDC"
+        );
+        assert_eq!(
+            format_entry(&entry("expired", "sell", 0.0345, 12.5)),
+            "EXP Ask 12.5 MON @ 0.0345 USDC"
         );
         let mut modify = entry("modify_ack", "buy", 0.0342, 100.0);
         modify.message = Some("replaces Strategy:test|Quoter:q1|buy|1".to_owned());
@@ -440,6 +461,26 @@ mod tests {
             "order_already_filled"
         );
         assert_eq!(lines[1].reject_reason, None);
+    }
+
+    /// The client draws an order's history from these; a bot that publishes
+    /// neither still parses.
+    #[test]
+    fn lines_carry_the_ids_that_link_orders_and_fills() {
+        let parse = |json| serde_json::from_value::<StrategyLogEntry>(json).unwrap();
+        let modify = parse(serde_json::json!({
+            "timestamp_ns": 1, "kind": "modify_ack", "replaces_order_id": "buy|1"
+        }));
+        let fill = parse(serde_json::json!({
+            "timestamp_ns": 1, "kind": "fill", "fill_id": "f1"
+        }));
+        let older = parse(serde_json::json!({"timestamp_ns": 1, "kind": "modify_ack"}));
+        let lines = StrategyLogs::default().apply(batch("s1", 1, vec![modify, fill, older]));
+        let json = serde_json::to_value(&lines).unwrap();
+        assert_eq!(json[0]["replaces_order_id"], "buy|1");
+        assert_eq!(json[1]["fill_id"], "f1");
+        assert!(json[2]["replaces_order_id"].is_null());
+        assert!(json[2]["fill_id"].is_null());
     }
 
     #[test]
