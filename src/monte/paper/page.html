@@ -682,7 +682,7 @@ $("save").addEventListener("click", () => {
   else askName("Save strategy as", "", editor.value);
 });
 $("new-strategy").addEventListener("click", () => {
-  const choices = [...graph.trading].map(([label, rules]) => ({ label, rules, detail: "Size step " + rules.step }));
+  const choices = strategyMarkets(graph.trading).map(([label, rules]) => ({ label, rules, detail: "Size step " + rules.step }));
   if (!choices.length) return say("Waiting for market listings. Try again after the refresh.", true);
   openPicker($("new-strategy"), choices, ({ label, rules }) => {
     askName("Quote " + label, label + " Quoter", label, rules);

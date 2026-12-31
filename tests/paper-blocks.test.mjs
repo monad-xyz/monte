@@ -247,3 +247,13 @@ test("a new strategy quotes only the chosen market and uses its default PnL mark
   ]);
   assert.equal(strategy.pnl_mark_signal, undefined);
 });
+
+test("New strategy lists MON markets first and sorts each group by full name", () => {
+  const sorted = vm.runInNewContext(read("blocks.js") + "\nstrategyMarkets");
+  const names = ["OKX.MONTRY", "KRAKEN.BTCUSD", "LIGHTER.MONUSDCP", "BYBIT.MONUSDTP",
+    "COINBASE.MONUSD", "BINANCE.ADAUSDT", "HYPERLIQUID.MONADUSDC"];
+  const markets = new Map(names.map(name => [name, {}]));
+  assert.deepEqual(Array.from(sorted(markets), ([name]) => name), ["BYBIT.MONUSDTP", "COINBASE.MONUSD",
+    "LIGHTER.MONUSDCP", "OKX.MONTRY", "BINANCE.ADAUSDT", "HYPERLIQUID.MONADUSDC", "KRAKEN.BTCUSD"]);
+  assert.deepEqual([...markets.keys()], names);
+});

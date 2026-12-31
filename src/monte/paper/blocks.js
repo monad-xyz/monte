@@ -127,6 +127,12 @@ function addReferencedFeeds(strategy, markets) {
   return added;
 }
 
+function strategyMarkets(trading) {
+  // Match the base asset, so MONAD and MONTRA stay in alphabetical order.
+  const mon = /\.MON(?:USD[CT]?|EUR|GBP|AUD|CAD|JPY|TRY|KRW|BTC|ETH|BNB|BRL|FDUSD)P?$/;
+  return [...trading].sort(([a], [b]) => Number(mon.test(b)) - Number(mon.test(a)) || a.localeCompare(b));
+}
+
 function singleMarketStrategy(starter, instrument, quantity) {
   const strategy = JSON.parse(starter);
   const valuation = "Microprice:price";
