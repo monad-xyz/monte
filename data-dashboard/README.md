@@ -59,7 +59,7 @@ length of the history. The percentages must read a day of segments, so the page
 loads them separately (`/api/instruments?coverage=1`) and shows the table first;
 until they arrive, a partial instrument shows **Yes**.
 `/api/instruments?id=…` returns one instrument's history. Responses are cached
-as [below](#availability-request-cache).
+as [below](#availability-request-cache), except that `refresh=1` has no effect.
 
 ## Availability
 

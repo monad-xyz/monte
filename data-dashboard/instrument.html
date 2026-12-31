@@ -48,9 +48,10 @@
     byId("stats").href = `/stats?instrument=${encodeURIComponent(id)}`;
     // Back keeps the table's search and scroll position when it was the last page.
     byId("back").addEventListener("click", event => {
-      if (event.metaKey || event.ctrlKey || !document.referrer) return;
-      const from = new URL(document.referrer);
-      if (from.origin === location.origin && from.pathname === "/" && history.length > 1) {
+      if (event.metaKey || event.ctrlKey || !window.navigation?.currentEntry) return;
+      // Lists only this site's entries. Without this API, the link just opens.
+      const previous = navigation.entries()[navigation.currentEntry.index - 1];
+      if (previous?.url && new URL(previous.url).pathname === "/") {
         event.preventDefault();
         history.back();
       }

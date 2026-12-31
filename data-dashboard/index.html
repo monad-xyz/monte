@@ -142,7 +142,8 @@
       const body = byId("instruments").tBodies[0];
       body.querySelector("[aria-selected]")?.removeAttribute("aria-selected");
       const row = selectedId === null ? null : body.querySelector(`[data-id="${CSS.escape(selectedId)}"]`);
-      if (!row) selectedId = null;
+      // Until the percentages load, a filter for Partial hides rows it will show.
+      if (!row && (coverage || coverageError)) selectedId = null;
       row?.setAttribute("aria-selected", "true");
       return row;
     }
@@ -216,13 +217,21 @@
     listRequest.then(payload => {
       data = payload;
       rows = buildRows(data, coverage);
-      const restoring = selectedId !== null;
+      let restoring = selectedId;
+      const restore = () => {
+        if (restoring === null || restoring !== selectedId) return;
+        const row = markSelected();
+        if (!row) return;
+        row.scrollIntoView({ block: "center" });
+        restoring = null;
+      };
       render();
-      if (restoring) markSelected()?.scrollIntoView({ block: "center" });
+      restore();
       return coverageRequest.then(payload => {
         coverage = payload.coverage;
         rows = buildRows(data, coverage);
         render();
+        restore();
       }, error => { coverageError = ` · percentages unavailable: ${error.message}`; render(); });
     }).catch(error => {
       byId("note").textContent = "error";

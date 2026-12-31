@@ -55,10 +55,7 @@ async function handleInstrumentsRequest(req, res) {
   if (params.has("id")) payload = await loadInstrument({ query, tableName, id, nowNs });
   else if (params.get("coverage") === "1") payload = await loadDayCoverage({ query, tableName, nowNs });
   else payload = await loadInstruments({ query, tableName, nowNs });
-  sendJson(res, 200, payload, {
-    "Cache-Control": params.get("refresh") === "1"
-      ? "no-store" : "s-maxage=60, stale-while-revalidate=300",
-  });
+  sendJson(res, 200, payload, { "Cache-Control": "s-maxage=60, stale-while-revalidate=300" });
 }
 
 // A segment of no length holds no recorded time. An instrument with nothing
