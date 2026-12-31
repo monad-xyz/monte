@@ -9,7 +9,8 @@ import {
   Button, EmptyState, Kbd, MenuItem, MenuLabel, Grip, IconButton, cx, PageHeader, Popover, ScrollRow, SearchField, Segmented, Stepper, useConfirm, useReorder, useToast, type Reorderable,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
-import { LEVELS, MARKET_WINDOWS, now, workspace, setWorkspace, setPref, state, strategyInstruments, useTopics, type MarketView } from "../../lib/store.ts";
+import { LEVELS, MARKET_WINDOWS, dataNow, now, tradedInstruments, workspace, setWorkspace, setPref, state, strategyInstruments, useTopics, type MarketView } from "../../lib/store.ts";
+import { telemetry } from "../../lib/health.ts";
 import { strategiesOn } from "../../lib/ownOrders.ts";
 import { LadderCard, bookDecimals, cardStrategy, toggleExpanded } from "../books/Ladder.tsx";
 import { midText } from "../books/marks.tsx";
@@ -126,6 +127,8 @@ export function MarketsPage() {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const toast = useToast();
   const panels = workspace();
+  // Where an empty view can start: each book is streamed while it is open, so only what trades now.
+  const traded = panels.length ? [] : [...new Set([...state.strategies.values()].filter(s => telemetry(s, dataNow()).state === "online").flatMap(s => tradedInstruments(s)))].sort();
 
   const reorder = useReorder<HTMLDivElement>({
     count: panels.length,
@@ -156,7 +159,7 @@ export function MarketsPage() {
     <div className="page">
       <PageHeader
         title="Instruments"
-        subtitle={`${panels.length} ${f.plural(panels.length, "instrument")}`}
+        subtitle={panels.length ? `${panels.length} ${f.plural(panels.length, "instrument")}` : undefined}
         actions={
           <>
             {panels.length > 0 && view !== "price" && <Stepper label="Levels" value={state.prefs.levels} min={LEVELS.min} max={LEVELS.max} onChange={value => setPref("levels", value)} />}
@@ -213,8 +216,9 @@ export function MarketsPage() {
           <EmptyState
             icon="markets"
             title="Build your instrument view"
+            action={traded.length ? <Button size="sm" onClick={() => addPanels(traded)}>{`Add the ${traded.length} your strategies trade`}</Button> : undefined}
           >
-            Choose Add instrument above or press <Kbd>A</Kbd> to search. Drag instrument headers to reorder them.
+            Search for one with <Kbd>A</Kbd>, or start from what is trading now.
           </EmptyState>
         </div>
       ) : (
