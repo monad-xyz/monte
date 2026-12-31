@@ -4,7 +4,7 @@
   position: sticky;
   top: 0;
   z-index: 1;
-  height: 46px;
+  height: var(--table-head);
   padding: 0 var(--space-3);
   background: var(--color-surface);
   border-bottom: 1px solid var(--color-divider);
@@ -21,20 +21,20 @@
 .ds-table__sort {
   display: inline-flex; align-items: center; gap: var(--space-1);
   /* As tall as the header cell, so sortable and plain headers share one centre line. */
-  height: 46px; vertical-align: middle;
+  height: var(--table-head); vertical-align: middle;
   padding: 0; border: 0; background: transparent;
   color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit;
 }
 .ds-table__sort:hover, .ds-table__sort--active { color: var(--color-text); }
 .ds-table__arrow { width: 10px; display: inline-flex; }
 .ds-table td {
-  height: var(--row-height, 62px);
+  height: var(--row-height, var(--table-row));
   padding: 0 var(--space-3);
   border-bottom: 1px solid var(--color-divider);
   white-space: nowrap;
 }
 .ds-table tbody tr:last-child td { border-bottom: 0; }
-.ds-table--dense td { --row-height: 46px; }
+.ds-table--dense td { --row-height: var(--table-row-dense); }
 .ds-table--interactive tbody tr { cursor: pointer; transition: background var(--duration-fast); }
 /* Inset: an outset ring would be clipped by the scroll box around the table. */
 .ds-table--interactive tbody tr:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset-inset); }
@@ -42,4 +42,4 @@
 .ds-table tbody tr[aria-selected="true"] { background: var(--color-surface-active); }
 .ds-table tbody tr[aria-selected="true"] td:first-child { box-shadow: inset 2px 0 0 var(--color-accent); }
 .ds-table-scroll--fixed { position: relative; overscroll-behavior: contain; }
-.ds-table-scroll--fixed > .ds-empty { position: absolute; inset: 46px 0 0; }
+.ds-table-scroll--fixed > .ds-empty { position: absolute; inset: var(--table-head) 0 0; }

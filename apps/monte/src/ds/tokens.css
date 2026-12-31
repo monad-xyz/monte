@@ -148,6 +148,11 @@
   --desktop-titlebar-height: 46px;
   --frame-inset: var(--space-2);
   --page-gutter: var(--space-8);
+  /* Tables: one height for headers and one for rows, two lines of text included. */
+  --table-head: 40px;
+  --table-row: 52px;
+  --table-row-dense: 40px;
+
   --control-height-sm: 34px;
   --control-height-md: 42px;
   --control-height-lg: 50px;
@@ -333,10 +338,11 @@
    Compact (Settings › Appearance) fits more on a screen: shorter table rows
    and book levels, tighter cards and page gutters. Type sizes stay. */
 [data-density="compact"] {
+  --table-head: 36px;
+  --table-row: 44px;
+  --table-row-dense: 34px;
   --page-gutter: var(--space-5);
 }
-[data-density="compact"] .ds-table td { --row-height: 46px; }
-[data-density="compact"] .ds-table--dense td { --row-height: 36px; }
 [data-density="compact"] .ds-card { --card-pad: var(--space-4); }
 [data-density="compact"] .ds-card--flush { --card-pad: 0; }
 [data-density="compact"] .ladder { --ladder-row: 20px; }

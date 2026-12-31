@@ -46,9 +46,6 @@
 .strategies-table .ds-table { table-layout: fixed; font-feature-settings: "ss01", "ss03", "tnum"; }
 .strategies-table .ds-table :is(th, td):not(:first-child) { padding-left: var(--space-2); }
 .strategies-table .ds-table :is(th, td):not(:last-child) { padding-right: var(--space-2); }
-/* Two lines a row, always: twelve strategies fit on a screen under the fleet's PnL. */
-.strategies-table .ds-table td { --row-height: 52px; }
-[data-density="compact"] .strategies-table .ds-table td { --row-height: 44px; }
 .strategies-table .ds-spark { margin-left: auto; }
 /* The last row's tint follows the card's corners. */
 .strategies-table { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
