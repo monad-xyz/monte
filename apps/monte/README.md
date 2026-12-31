@@ -144,8 +144,9 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   rests, a bar where it was canceled or moved), and our fills as arrows,
   hollow when only part of the order filled. Time ticks fall on round UTC
   times. The history is kept in the browser for 30 minutes from the
-  stream, so time before the page opened is hatched; nothing more is asked
-  of the backend.
+  stream. Prices start when the page opens; the orders and fills of a
+  strategy on one market reach further back, read from its log, and a line
+  marks where the prices begin.
 - **Navigation** down the left: the pages, every strategy by worst alert
   with its dot, and Settings. `⌘B` folds it to icons and dots.
 - **Top bar** with back and forward, search centred, fleet health counts that stay in view on every

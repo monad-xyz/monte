@@ -15,6 +15,7 @@ import { AlertClock, ackId, countsAsError, emaStep, gasBalance, gasRunwayMs, par
 import * as f from "./format.ts";
 import type { Alert, Book, ControlPayload, ControlRefusal, Feed, History, HistoryPoint, LogLine, Order, Severity, Snapshot, Strategy } from "./types.ts";
 import { MarketHistory } from "./marketHistory.ts";
+import { orderPast } from "./orderPast.ts";
 import { isSecondaryWindow, sourceKey } from "./desktop.ts";
 
 // The preferences' vocabulary, for the modules that read them through the store.
@@ -466,6 +467,25 @@ function recordMarkets() {
   }));
   // Books from a backend that lost its own feed are not the market's: their lines stop.
   state.market.record(t, dataLive() ? state.books : new Map(), contributors, (strategy, ns) => botTimeMs(strategy, ns));
+  for (const id of state.strategies.keys()) readOrdersBack(id);
+}
+
+/**
+ * Once a strategy's stored log is here, its charts reach back to what the
+ * orders did before the console was watching. A log line does not say which
+ * market it is about, so only a strategy on one market is read back.
+ */
+function readOrdersBack(id: string) {
+  const strategy = state.strategies.get(id);
+  if (!strategy || state.logStatus.get(id) !== "ready" || !state.market.needsPast(id)) return;
+  // One reading of the clock for all of them, so they keep their distances.
+  const offset = botTimeMs(strategy, strategy.timestamp_ns);
+  if (offset == null) return;
+  const published = Number(strategy.timestamp_ns) / 1e6;
+  const markets = tradedInstruments(strategy);
+  state.market.addPast(id, orderPast(id, state.logs.get(id) ?? [], markets.length === 1 ? markets[0] : null,
+    ns => Number(ns) / 1e6 - published + offset));
+  invalidate("books");
 }
 
 /**

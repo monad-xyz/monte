@@ -2,15 +2,16 @@
 // bid and ask, each strategy's fair value, our orders as lines for as long as
 // they rested (ending where they filled, were canceled or moved), and our
 // fills as arrows, partial ones hollow. The history is kept in the page, so a
-// chart reaches back as far as it goes, up to the window chosen; in its first
-// minute the time before the page opened is hatched. Beside a price grid it uses the grid's rows as its price axis, so a
+// chart reaches back as far as it goes, up to the window chosen. Our orders
+// go further back than the prices, as the log remembers them; a note says so
+// where the prices begin. Beside a price grid it uses the grid's rows as its price axis, so a
 // line on the chart sits on the row of its price.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as f from "../../lib/format.ts";
 import { priceTicks, quoteTags } from "../../lib/priceAxis.ts";
 import { timeTicks } from "../../lib/timeTicks.ts";
-import { chartStart, type InstrumentHistory, type MarketSample } from "../../lib/marketHistory.ts";
+import { chartStart, firstKnown, type InstrumentHistory, type MarketSample } from "../../lib/marketHistory.ts";
 import { lowerBound } from "../../lib/search.ts";
 
 export type ChartLayout =
@@ -80,7 +81,7 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
 
   const { entry, windowMs, nowMs } = o;
   const t1 = nowMs;
-  const t0 = chartStart(entry?.samples[0]?.t, nowMs, windowMs);
+  const t0 = chartStart(firstKnown(entry, o.strategies), nowMs, windowMs);
   const aligned = o.layout.kind === "aligned";
   const pad = aligned
     ? { top: o.layout.kind === "aligned" ? o.layout.top : 0, right: 0, bottom: 0, left: 4 }
@@ -151,36 +152,27 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
   }
   const xOf = (t: number) => pad.left + ((t - t0) / (t1 - t0)) * plotW;
 
-  // Before the first sample there is nothing to show: the page was not open.
+  // Prices are known from the first sample on; what our orders did, before it.
   const firstT = samples.length ? samples[0].t : t1;
   if (firstT > t0) {
-    const x2 = Math.min(pad.left + plotW, xOf(firstT));
-    const w = x2 - pad.left;
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(pad.left, pad.top, w, plotH);
-    ctx.clip();
-    // Faint: it marks an absence, so it should not outweigh the prices beside it.
-    ctx.strokeStyle = colors.grid;
-    ctx.globalAlpha = 0.55;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let d = -plotH; d < w; d += 8) {
-      ctx.moveTo(pad.left + d, pad.top + plotH);
-      ctx.lineTo(pad.left + d + plotH, pad.top);
-    }
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-    ctx.restore();
-    const note = samples.length ? "Before this page opened" : "Collecting since this page opened";
+    const boundary = Math.min(pad.left + plotW, xOf(firstT));
+    const w = boundary - pad.left;
+    const earlier = spans.some(span => span.start < firstT) || fills.some(fill => fill.t < firstT);
+    const note = earlier ? "Before this, orders and fills only" : "Prices start when the page opens";
     const nw = ctx.measureText(note).width;
     if (w > nw + 24) {
-      const nx = pad.left + (w - nw) / 2;
-      const ny = pad.top + plotH / 2;
-      ctx.fillStyle = colors.surface;
-      ctx.fillRect(nx - 6, ny - 10, nw + 12, 16);
       ctx.fillStyle = colors.muted;
-      ctx.fillText(note, nx, ny + 2);
+      ctx.fillText(note, earlier ? boundary - nw - 8 : pad.left + (w - nw) / 2, earlier ? pad.top + 12 : pad.top + plotH / 2);
+    }
+    if (earlier && w > 8) {
+      ctx.strokeStyle = colors.muted;
+      ctx.globalAlpha = 0.5;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(boundary) + 0.5, pad.top);
+      ctx.lineTo(Math.round(boundary) + 0.5, pad.top + plotH);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
     }
   }
 
@@ -347,7 +339,7 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
   }
 
   let tip: string[] | null = null;
-  if (o.hoverX != null && o.hoverX >= pad.left && o.hoverX <= pad.left + plotW && samples.length) {
+  if (o.hoverX != null && o.hoverX >= pad.left && o.hoverX <= pad.left + plotW) {
     const t = t0 + ((o.hoverX - pad.left) / plotW) * (t1 - t0);
     ctx.strokeStyle = colors.muted;
     ctx.lineWidth = 1;
@@ -360,10 +352,10 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
     // The state at that moment is the last sample at or before it.
     let at: MarketSample | null = null;
     for (let i = from; i < samples.length && samples[i].t <= t; i++) at = samples[i];
+    tip = [`${f.clock(t)} UTC`];
     if (at?.gap) {
-      tip = [`${f.clock(t)} UTC`, "No data: this book was not being received"];
+      tip.push("No data: this book was not being received");
     } else if (at) {
-      tip = [`${f.clock(t)} UTC`];
       if (at.ask != null) tip.push(`Ask ${o.format(at.ask)}`);
       if (at.bid != null) {
         const bps = at.ask != null ? ` · ${(((at.ask - at.bid) / ((at.ask + at.bid) / 2)) * 1e4).toFixed(1)} bps` : "";
@@ -376,6 +368,8 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
         if (fv == null) tip.push(`${label} invalid`);
         else tip.push(`${label} ${o.format(fv)}${mid ? ` · ${(((fv - mid) / mid) * 1e4 >= 0 ? "+" : "")}${(((fv - mid) / mid) * 1e4).toFixed(1)} bps` : ""}`);
       }
+    }
+    if (!at?.gap) {
       const resting = spans.filter(s => s.start <= t && (s.end ?? t1) >= t);
       if (resting.length) tip.push(`Orders ${resting.map(s => `${s.side === "buy" ? "B" : "S"} ${o.format(s.price)}`).join(", ")}`);
       const near = Math.max(1000, (t1 - t0) * 0.015);
@@ -384,6 +378,8 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
         tip.push(`Fills ${nearFills.map(fill => `${fill.side === "buy" ? "▲" : "▼"}${f.quantity(fill.quantity)}${fill.partial ? " (part)" : ""} @ ${o.format(fill.price)}`).join(", ")}`);
       }
     }
+    // Before the prices, where no order was resting either, there is nothing to say.
+    if (tip.length === 1) tip = null;
   }
   ctx.restore();
 
