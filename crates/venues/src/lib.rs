@@ -37,6 +37,11 @@ mod recovery;
 mod market_rest;
 pub mod okx;
 pub mod ondo;
+// No venue sends through it yet. The first one to must remove this `expect`.
+#[cfg_attr(not(test), expect(dead_code))]
+mod order_sender;
+#[cfg(test)]
+mod order_sender_tests;
 pub mod pendle;
 pub mod pendle_lob;
 pub mod phoenix;
