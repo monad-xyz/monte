@@ -2470,6 +2470,22 @@ fn events_before_the_reply_give_one_outcome() {
 }
 
 #[test]
+fn a_fill_naming_the_order_releases_an_earlier_one_that_did_not() {
+    let server = FakeServer::start(FakeState::default());
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    let _release = hold_reply(&server);
+    venue.submit(submit_req("ours", Side::Buy, 46700.0, 0.002, true)).unwrap();
+    let ext = placed(&server, 0);
+    push_trade(&server, trade(9001, 1, None));
+    push_trade(&server, trade(9002, 1, Some(&ext)));
+    // Both are reported without waiting for the reply.
+    let events = poll_events(&mut venue, 3);
+    let fills = events.iter().filter(|event| matches!(event, OrderEvent::Filled { .. }));
+    assert_eq!(fills.count(), 2, "{events:?}");
+    venue.check_health().unwrap();
+}
+
+#[test]
 fn a_cancel_answered_by_the_account_stream_is_not_answered_again() {
     let server = FakeServer::start(FakeState::default());
     let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
@@ -2624,6 +2640,49 @@ fn a_fatal_error_cancels_again_once_submits_in_flight_have_landed() {
     let mut timed = crate::worker::wait_for_timings(&mut venue, 2);
     timed.sort();
     assert_eq!(timed, [("late".to_owned(), false), ("late".to_owned(), true)]);
+}
+
+#[test]
+fn a_hung_cancel_does_not_hold_back_the_second_after_a_fatal_error() {
+    let hang = Duration::from_secs(4);
+    let server = FakeServer::start(FakeState { mass_cancel_delay: hang, ..Default::default() });
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    let release = hold_reply(&server);
+    venue.submit(submit_req("late", Side::Buy, 46700.0, 0.001, true)).unwrap();
+    placed(&server, 0);
+    let stopped_at = std::time::Instant::now();
+    push_liquidation(&server);
+    wait_for_fatal(&mut venue, "LIQUIDATION");
+    server.state.lock().unwrap().mass_cancel_delay = Duration::ZERO;
+    release.send(()).unwrap();
+    wait_for(&server, "the second cancel", |st| st.mass_cancel_count == 1);
+    assert!(stopped_at.elapsed() < hang, "waited for the first cancel");
+    wait_for(&server, "the first cancel", |st| st.mass_cancel_count == 2);
+}
+
+#[test]
+fn a_cancel_refused_while_its_submit_is_in_flight_is_timed_after_it() {
+    for fatal in [false, true] {
+        let server = FakeServer::start(FakeState::default());
+        let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+        let release = hold_reply(&server);
+        venue.submit(submit_req("a", Side::Buy, 46700.0, 0.001, true)).unwrap();
+        placed(&server, 0);
+        venue.cancel(cancel_req("a", Side::Buy)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        if fatal {
+            push_liquidation(&server);
+        } else {
+            server.close_ws();
+        }
+        // The cancel is refused at once, but timings are matched to an
+        // order's requests oldest first.
+        let events = poll_events(&mut venue, 1);
+        assert!(matches!(events.as_slice(), [OrderEvent::CancelRejected { .. }]), "{events:?}");
+        release.send(()).unwrap();
+        let timed = crate::worker::wait_for_timings(&mut venue, 2);
+        assert_eq!(timed, [("a".to_owned(), true), ("a".to_owned(), false)], "fatal: {fatal}");
+    }
 }
 
 #[test]

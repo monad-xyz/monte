@@ -13,6 +13,10 @@ pub(super) const MAX_ORDERS_IN_FLIGHT: usize = 8;
 /// All requests in flight at once. The difference is kept for cancels.
 pub(super) const MAX_IN_FLIGHT: usize = 12;
 
+/// Two prices this close, relative to their size, are the same tick: one tick
+/// can be computed in ways that differ in the last bits.
+const SAME_PRICE: f64 = 1e-9;
+
 /// A request not sent yet, and when the worker took it from the strategy.
 pub(super) struct Queued {
     pub(super) command: WorkerCommand,
@@ -81,8 +85,8 @@ impl<'a> Ahead<'a> {
     /// earlier request is moving out of its way.
     fn crosses(&self, side: Side, price: f64) -> bool {
         match side {
-            Side::Buy => price >= self.leaving_ask,
-            Side::Sell => price <= self.leaving_bid,
+            Side::Buy => price * (1.0 + SAME_PRICE) >= self.leaving_ask,
+            Side::Sell => price * (1.0 - SAME_PRICE) <= self.leaving_bid,
         }
     }
 
@@ -246,6 +250,9 @@ mod tests {
                 assert_eq!(sent(vec![], vec![moving(), order]), expected, "{price}");
             }
         }
+        // The same price can differ in its last bits.
+        let order = submit("b2", Side::Buy, 102.0_f64.next_down());
+        assert!(sent(vec![moving()], vec![order]).is_empty());
         // Likewise below a bid being cancelled.
         let order = modify("ask", "a2", Side::Sell, 100.0);
         assert!(sent(vec![cancel("bid", Side::Buy)], vec![order]).is_empty());

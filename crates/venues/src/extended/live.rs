@@ -22,8 +22,7 @@ use super::units::MarketUnits;
 use super::{MarketKind, USER_AGENT, instrument_id_for_market};
 use crate::live_session::{
     Interrupt, SessionEnd, disconnected, drain_commands_during_recovery, fatal,
-    reject_command_during_recovery, retry_until_or_shutdown, spawn_session_with,
-    wait_poll_commands,
+    retry_until_or_shutdown, spawn_session_with, wait_poll_commands,
 };
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
@@ -792,7 +791,10 @@ impl SessionState {
     /// Apply the trades received, except a fill that may belong to a submit
     /// still unanswered. Any other fill of an unknown order is fatal.
     fn apply_held_trades(&mut self, output: &WorkerOutput) -> Result<(), ExecutionError> {
-        for HeldTrade { trade, sent_before } in std::mem::take(&mut self.held_trades) {
+        let mut trades = std::mem::take(&mut self.held_trades);
+        // A fill that names its order also identifies any that do not.
+        trades.sort_by_key(|held| self.tracker.cannot_place(&held.trade));
+        for HeldTrade { trade, sent_before } in trades {
             let may_be_ours = self.outcome_unknown
                 || self
                     .in_flight
@@ -808,6 +810,18 @@ impl SessionState {
             }
         }
         Ok(())
+    }
+
+    /// Refuse every unsent request now, but time it only when `untimed` is
+    /// drained: timings are matched to an order's requests oldest first, and
+    /// an earlier request for the same order may still be in flight.
+    fn refuse_queue(&mut self, reason: &RejectReason, output: &WorkerOutput) {
+        for Queued { command, received } in std::mem::take(&mut self.queue) {
+            for id in command.internal_order_ids() {
+                self.untimed.take_id(id.clone(), received);
+            }
+            output.emit_all(command.rejected(now_timestamp_ns(), reason.clone()));
+        }
     }
 
     fn orders_in_flight(&self) -> bool {
@@ -1111,8 +1125,9 @@ async fn run_worker(
     }
 }
 
-/// Cancel at once, report `error` even if that hangs, then cancel again if an order could have
-/// landed after the first cancel. The switch stays armed as a backstop.
+/// Cancel at once, then again if an order could have landed after the first
+/// cancel. A first cancel that hangs delays neither `error` nor the second by
+/// more than `FATAL_CANCEL_WAIT`. The switch stays armed as a backstop.
 async fn stop_after_fatal(
     mut state: SessionState,
     mut rx: mpsc::Receiver<WorkerCommand>,
@@ -1121,20 +1136,15 @@ async fn stop_after_fatal(
 ) {
     let may_land = state.orders_in_flight()
         || state.last_order_at.is_some_and(|at| at.elapsed() < ORDER_HOLD);
-    {
-        let mut cancel = std::pin::pin!(state.mass_cancel());
-        let mut result = timeout(FATAL_CANCEL_WAIT, cancel.as_mut()).await.ok();
-        output.stop(error);
-        if result.is_none() {
-            result = Some(cancel.await);
-        }
-        if let Some(Err(err)) = result {
+    let (rest, market) = (state.rest.clone(), state.config.market_name.clone());
+    let mut first_cancel = tokio::spawn(async move {
+        if let Err(err) = rest.mass_cancel_market(&market).await {
             eprintln!("Extended cancel after a fatal error failed: {err}");
         }
-    }
-    for queued in std::mem::take(&mut state.queue) {
-        reject_after_fatal(&queued.command, &output);
-    }
+    });
+    let finished = timeout(FATAL_CANCEL_WAIT, &mut first_cancel).await.is_ok();
+    output.stop(error);
+    state.refuse_queue(&not_sent_after_fatal(), &output);
     while let Some(reply) = state.replies.join_next().await {
         if let Ok(reply) = reply {
             // The session has ended, whatever the reply says.
@@ -1147,6 +1157,9 @@ async fn stop_after_fatal(
         if let Err(err) = state.mass_cancel().await {
             eprintln!("Extended second cancel after a fatal error failed: {err}");
         }
+    }
+    if !finished {
+        let _ = first_cancel.await;
     }
     drain_after_fatal(&mut rx, &output).await;
 }
@@ -1200,10 +1213,11 @@ async fn run_session(
         let mut result = Ok(());
         let mut started = false;
         if let Some(reason) = &lost {
-            for queued in std::mem::take(&mut state.queue) {
-                reject_command_during_recovery(queued.command, output, "Extended");
-            }
+            let refusal =
+                RejectReason::Reconnecting("Extended is recovering its connection".to_owned());
+            state.refuse_queue(&refusal, output);
             if state.in_flight.is_empty() {
+                state.untimed.drain(output);
                 return if commands_open {
                     disconnected(reason.clone())
                 } else {
@@ -1304,16 +1318,13 @@ async fn handle_frame(
     }
 }
 
-fn reject_after_fatal(cmd: &WorkerCommand, output: &WorkerOutput) {
-    output.answered_locally(cmd);
-    output.emit_all(cmd.rejected(
-        now_timestamp_ns(),
-        RejectReason::NotSent("Extended venue fatal".to_owned()),
-    ));
+fn not_sent_after_fatal() -> RejectReason {
+    RejectReason::NotSent("Extended venue fatal".to_owned())
 }
 
 async fn drain_after_fatal(rx: &mut mpsc::Receiver<WorkerCommand>, output: &WorkerOutput) {
     while let Some(cmd) = rx.recv().await {
-        reject_after_fatal(&cmd, output);
+        output.answered_locally(&cmd);
+        output.emit_all(cmd.rejected(now_timestamp_ns(), not_sent_after_fatal()));
     }
 }

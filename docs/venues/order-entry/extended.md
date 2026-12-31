@@ -92,7 +92,7 @@ Extended held every order without post-only for about 100 ms, including orders t
 
 #### Rate Limit
 
-By default, Extended allows 1,000 requests per minute from one IP address. The worker counts the requests it sent in the last 60 s. Once 90% of the limit is used, it refuses new orders and modifies as `RateLimited`, without sending them, and the strategy backs off. A refused modify leaves the original order resting. The last 10% (at least 20 requests) is kept for cancels and dead-man switch refreshes, which the worker never refuses.
+By default, Extended allows 1,000 requests per minute from one IP address. The worker counts the requests it sent in the last 60 s. Once 90% of the limit is used, it refuses new orders and modifies as `RateLimited`, without sending them, and the strategy backs off for 1, 2, 4, 8, then 16 s. If orders are still refused after that, the strategy stops, as it does when Extended itself keeps refusing. Going slightly over the budget only slows the strategy down, but using it all up in under about 30 s can stop it. A refused modify leaves the original order resting. The last 10% (at least 20 requests) is kept for cancels and dead-man switch refreshes, which the worker never refuses.
 
 - **Set your limit:** it depends on the account's tier. Set `max_requests_per_minute` if yours is not 1,000.
 - **Divide it between processes:** a process counts only its own requests, not those of other strategies, recorders, or tools on the same IP address. For example, for two strategies on one host with a limit of 1,000, set `500` on each.
@@ -148,7 +148,7 @@ Shutdown:
 | **Graceful shutdown** | Finishes the requests already queued or in flight, then cancels the market's orders if any remain (`POST /api/v1/user/order/massCancel`) and waits for them to end. Clears the dead-man switch only after confirming the account has no open orders |
 | **Shutdown grace** | `shutdown_grace_secs` (default `10` s) |
 | **Dead-man switch** | Cleared on graceful shutdown, left armed on fatal |
-| **Fatal / drop sweep** | Tries to cancel the market's orders (`massCancel`). Leaves the dead-man switch armed as a backstop. If an order was in flight or had just been answered, sends a second `massCancel` 250 ms after the last reply, because the order may reach the book after the first |
+| **Fatal / drop sweep** | Tries to cancel the market's orders (`massCancel`). Leaves the dead-man switch armed as a backstop. If an order was in flight or had just been answered, sends a second `massCancel` 250 ms after the last reply, even if the first has not finished, because the order may reach the book after the first |
 
 ### Dead-man switch
 
