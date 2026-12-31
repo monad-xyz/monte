@@ -8,24 +8,26 @@ It carries the monte wordmark (the "m" alone as the tab icon) and sets type
 in the LiveViewer's own embedded faces, Inter and Roboto Mono
 (`crates/live_viewer/src/ui/fonts.css`), so the two UIs read alike.
 
-- **Overview.** Fleet totals (net PnL, strategies needing attention, valid
-  feeds, fills, volume), then alerts, then every strategy. PnL and volume
-  are added up per quote currency, never across them. The table shows the
+- **Overview.** The fleet's net PnL over time (15m, 1h, 4h or since the
+  oldest run began) and how much it moved, with volume, fees, fills and PnL
+  over volume. Each currency has its own PnL; they are never added together.
+  Under it, what needs attention and the strategies. The table shows the
   strategies reporting now (**Online**, the default), those online in
   Normal or Reduce mode, excluding pauses and off hours (**Running**),
-  or every one seen (**All**). One **Filter** control narrows it by health and by instrument;
-  it counts the filters that are on and its cross clears them.
-- **Alerts.** Every firing condition, worst and oldest first: telemetry lost
-  or delayed, an invalid feed (crossed, gapped, stale), drawdown near the
-  reduce or shutdown limit, Reduce or Stopped mode, an invalid PnL mark, and
-  a burst of log errors (five in a minute; single rejects are routine for a
-  quoting strategy and only count in the table and the log), and gas running
-  low (under two hours at the current rate of spend, critical under thirty
-  minutes or when empty). The rules are in `src/lib/health.ts`.
+  or every one seen (**All**). One **Filter** control narrows it by health
+  and by instrument; it counts the filters that are on and its cross clears
+  them.
+- **Alert rules.** Telemetry lost or delayed, an invalid feed (crossed,
+  gapped, stale), drawdown near the reduce or shutdown limit, Reduce or
+  Stopped mode, an invalid PnL mark, a burst of log errors (five in a
+  minute; single rejects are routine for a quoting strategy and only count
+  in the table and the log), and gas running low (under two hours at the
+  current rate of spend, critical under thirty minutes or when empty). They
+  are in `src/lib/health.ts`.
 - **Acknowledging** an alert (the check beside it) stops it counting toward
   "Needs attention", the fleet health counts and the tab title, until it
-  changes or clears. Acknowledged alerts fold into one line under the open
-  ones, from where they can be undone. A strategy stopped on purpose or
+  changes or clears. Acknowledged alerts leave the list; **Show acknowledged**
+  by the table's title brings them back, to be undone. A strategy stopped on purpose or
   retired is the usual case.
 - **Strategies table.** Overview pairs submits with cancels and order
   rejects with cancel rejects. Each pair sorts by the top number. Execution
@@ -39,31 +41,35 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
 - **Columns → Customize columns…** starts from the current preset. Drag
   the shown metrics into order or focus a grip, press Space, move with
   the arrows and press Space again. Escape cancels a move. Hide a pair
-  to add its counters separately. Strategy, Status and Mode stay first.
+  to add its counters separately. Strategy and Mode stay first.
   Changes save locally as **Custom**. Switch between the four presets
   and Custom without losing edits. **Restore defaults** clears Custom
   and returns to Overview. A link with `columns=custom` uses the recipient's
   own layout, falling back to Overview if they have none.
-- **Books under the table**: the selected strategy's traded books, so the
-  fleet and one strategy's market are on one screen. The strategy is chosen
-  in the card's header, or with `j` / `k` in the table; `b` folds the books
-  away. A click on a row still opens the strategy.
-- **Strategy page**, one per strategy, opened from the table, the strategy switcher
-  or the command menu. Its **books** come first: its
-  orders on each price as `remaining / filled`, fills fading out where they
-  happened, market trades, and its fair value against the midpoint. This is
-  what to read before changing anything. Every book is the same width,
-  with every column. **Chart** opens a book to the full width with its price
-  grid and chart; the book the strategy trades also lists its open orders
+- **Modes from the table.** Locked until asked for, so a stray click cannot
+  reach a strategy: **Modes locked** opens it for five minutes, or until the
+  page is left. Each change still asks to confirm.
+- **Alerts** take space only when there are any: one line per strategy. A
+  click goes to what caused it: an error burst opens the log on its
+  problems, with the burst's causes counted and its lines marked; a
+  drawdown opens the limits; low gas opens the funds.
+- **Strategy page**, one per strategy, opened from the table, the navigation
+  or the command menu. One screen says how it is: its figures (PnL, volume,
+  fees, submits and cancels, markout, position, drawdown), the market it
+  trades with its orders and fills on the price chart and the book beside
+  it, its PnL against the high water mark, a stream of its fills or its
+  orders, and its problems, each cause once with how often it happened in
+  the last hour. With controls on, the header switches its mode and holds to
+  stop, and the drawdown figure opens its limits. Under it are the tabs:
+  markouts, every order, the log and the controls.
+- **Book.** The strategy's orders on each price as `remaining / filled`,
+  market trades, and its fair value against the midpoint. **Chart** opens it
+  to the full width with its price grid and chart, and lists the open orders
   and where each stands: how far behind the touch, its edge against fair
   value, how much size can sit ahead of it at its price, and how long it has
-  rested. That is the place to work out why an order is not filling.
-  It shows the books the strategy trades; the references it values them
-  from are added from the **N of M** menu in the Books header, and any book
-  is taken off with its ✕. The choice is kept per strategy and the overview's
-  books follow it. Only books on screen are streamed: the backend sends
-  every page watching it the books any of them asks for, so a book asked
-  for and not shown costs them all.
+  rested. That is the place to work out why an order is not filling. Only the
+  markets the strategy trades are shown and streamed; any other book is on
+  the Instruments page.
 - **Price chart**: best bid and ask of a traded market, the strategy's fair
   value, its orders and its fills. Lines move only flat and straight up or
   down: a price holds from the snapshot that first carried it until the next
@@ -72,23 +78,17 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   minutes (`w`), shared with the Instruments charts.
 - **Cards move.** Any card can be dragged by its header (six dots before
   its title) within its section, or from the keyboard: focus the dots,
-  `Space`, arrows, `Space` (`Esc` puts it back). The page's sections move
-  too: Market, Books and the tabbed group. In Performance, Orders and
-  Controls the slots keep their sizes: a card dropped on another trades
-  places with it, and each takes the size of the slot it lands in (move a
-  markout chart onto PnL and it becomes the big one, PnL takes its place).
-  The order is kept between sessions, per strategy for its books.
-- Under the books: status and run time, four key figures (PnL, drawdown
-  against its limits, position, 16 s markout with fills and volume under it),
-  and sections for Performance (PnL green above zero and red below, against
-  its high water mark, with the drawdown on the same clock underneath;
-  cumulative markouts and markout by horizon in one ramp of a colour, from
-  the fill to the longest horizon, so pointing at a horizon in either
-  brings it forward in both), Orders (open
-  orders, the fills this console saw, partial ones included, actors, funds),
-  Log and Controls. The log keeps milliseconds, colours order actions by
-  side, links transactions to the explorer, and its Problems filter shows
-  errors and warnings.
+  `Space`, arrows, `Space` (`Esc` puts it back). In Markouts, Orders
+  and Controls the slots keep their sizes: a card dropped on another trades
+  places with it, and each takes the size of the slot it lands in. The order
+  is kept between sessions.
+- **Markouts**: cumulative at each horizon the bot tracks, on the clock of
+  the chosen range (15m, 1h, 4h, all), and by horizon for the run.
+  Pointing at a horizon in either chart brings it forward in both.
+- **Orders** lists the open orders, the fills this console saw (partial ones
+  included), the actors and the funds. **Log** keeps milliseconds, colours
+  order actions by side, links transactions to the explorer, and its
+  Problems filter shows errors and warnings.
 - **Instruments workspace.** Ladders chosen from a catalog, reordered by
   dragging their header (or from the keyboard: focus the grip, `Space`,
   arrows, `Space` to drop, `Esc` to undo; the figures under the title can
@@ -149,8 +149,7 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   by the worst it was (grey when healthy, hatched when nobody was looking),
   and every market data feed the strategies read with its last tick and any
   problem. The console records the hour itself, as the backend keeps no
-  such history, and keeps it between launches. A strategy's own hour is in
-  its side panel.
+  such history, and keeps it between launches.
 - **Settings** (`g` `,`): every preference in one place (theme, sounds,
   notifications, single-key shortcuts, chart ranges, book depth, card
   order), and the backend and controls this console runs with.
@@ -160,10 +159,6 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   it, moved where it would not read; bid/ask and gain/loss colours of
   their own; comfortable or compact density. Themes change the frame,
   surfaces and accent only: alert colours never change.
-- **Side panel** on a strategy page, full height, resizable by its left
-  edge and foldable to a strip of icons: alerts, risk against the limits,
-  mode, position by market and our latest fills. Resting on a folded icon
-  previews its section. With controls on, it has a hold-to-stop button.
 - **Command menu** (`⌘K` or `/`) to jump to any strategy, market, section or
   view.
 - **Funds**, per wallet: deposit value, MON for gas and how long it lasts at
@@ -191,7 +186,7 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   shown as such.
 - **Links keep the view.** The URL carries the columns, the view and the
   health and market filters of the overview (`#/overview?columns=risk&show=all&health=critical&market=OKX.BTCUSDTP`),
-  the section of a strategy page (`#/strategy/<id>?tab=log`), the cases
+  the section of a strategy page (`#/strategy/<id>?tab=log&log=errors`), the cases
   compared (`#/simulations?compare=<case>,<case>`) and a case's tab
   (`#/simulations/<case>?tab=fills`), and the
   instruments, view, chart window, orders, levels and open charts of the
@@ -234,8 +229,7 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   be treated as potentially real.
 - **The backend refuses controls** (started read-only, or it wants a
   control token the console was not given): the first refusal turns every
-  control into a note that says which, in the panel and the Controls tab
-  alike.
+  control into a note that says which, in the Controls tab.
 - **A market's feed is crossed, gapped or stale**: its ladder card says so
   in red, whatever its book claims; prices on it may not be the market's.
   On the price grid, the rows a crossed book spans are edged in red, and a
@@ -622,7 +616,7 @@ the console passes and one from any other site is still refused. `npm run build`
 
 Controls are off unless `MONTE_CONTROLS=1`. With them on, every mode
 change and limit change asks for confirmation in a dialog. Stopping from the
-side panel and resetting the high water mark are confirmed by holding the
+strategy's header and resetting the high water mark are confirmed by holding the
 button down instead (from the keyboard they open the dialog). A backend
 started with `--read-only` still refuses them all. The setting is read
 when the console is built or served.
@@ -847,31 +841,28 @@ Rules the keys keep:
 | `g` then `1`–`9` | Everywhere | Strategy 1 to 9, in the list's order |
 | `n` / `Shift`+`n` | Everywhere | Next / previous strategy needing attention, worst first |
 | `⌘[` / `⌘]` | Everywhere | Back and forward through the pages seen, as the arrows left of search do |
-| `F6` / `Shift`+`F6` | Everywhere | Move between the navigation, the top bar, the page and the side panel |
+| `F6` / `Shift`+`F6` | Everywhere | Move between the navigation, the top bar and the page |
 | `Shift`+`T` | Everywhere | Light or dark theme |
 | `j` / `k`, `↓` / `↑` | Overview | Move through strategies |
 | `Enter`, `o` | Overview | Open the selected strategy |
 | `1`–`4` | Overview | Column view |
 | `[` / `]` | Overview | Online, running or all strategies |
 | `f` | Overview | Filter by health or instrument |
-| `b` | Overview | Show or hide the selected strategy's books |
 | `e` | Overview | Acknowledge the selected strategy's alerts |
 | `Esc` | Overview | Clear filters |
 | `j` / `k` | Strategy | Next / previous strategy |
-| `1`–`4`, `[` / `]` | Strategy | Performance, Orders, Log, Controls |
+| `1`–`4`, `[` / `]` | Strategy | Markouts, Orders, Log, Controls |
 | `c` / `m` | Strategy | Controls / the mode options (still asks to confirm) |
-| `p` | Strategy | Fold or open the side panel |
 | `e` | Strategy | Acknowledge this strategy's alerts |
 | `w` | Strategy | Next price chart window |
 | `+` / `-` | Strategy, Instruments | More / fewer book levels |
-| `Esc` | Strategy | Fold the floating panel, then back to Overview |
+| `Esc` | Strategy | Back to Overview |
 | `[` / `]` | Instruments | Previous / next instrument view |
 | Arrows | Instruments | Move between cards |
 | `Alt`+arrows | Instruments | Move the focused card |
 | `x`, `Delete` | Instruments | Remove the focused card |
 | `Enter` | Instruments | Show or hide the focused card's chart (ladders view) |
 | `a` / `v` / `w` / `o` | Instruments | Add an instrument / next display mode / next window / our orders on charts |
-| `←` / `→` on the panel edge | Strategy | Resize the side panel (`Shift` for bigger steps, `Enter` resets) |
 
 `Enter`, `Space` and the arrows on a focused button, menu or set of options
 act on that control, not on the page.
@@ -940,7 +931,7 @@ where it went, that a press registered. The rules, all in `src/ds/`:
   a bare figure carries a screen-reader word too (`sr-only`), and an
   element whose tip explains more than it shows is focusable.
 - The app fills the window. The bar sits on the chrome (`--color-chrome`);
-  the page and the side panel share one framed sheet under it, bordered
+  the page sits on a framed sheet under it, bordered
   and rounded, inset by `--frame-inset`, each scrolling on its own.
 - A row of items (tags, pills, figures) stays on one line: what does not
   fit scrolls sideways, fading at a side with more to see (`ScrollRow`;
