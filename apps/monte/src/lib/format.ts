@@ -29,6 +29,13 @@ export function fixed(value: unknown, decimals: number): string {
   return number < 0 && text !== (0).toFixed(decimals) ? `${MINUS}${text}` : text;
 }
 
+/** What is left for gas: two decimals, or three digits when it is less than one, as little ETH goes a long way. */
+export function gasAmount(value: unknown): string {
+  const number = finite(value);
+  const small = number != null && number > 0 && number < 1;
+  return fixed(value, small ? Math.min(18, 2 - Math.floor(Math.log10(number))) : 2);
+}
+
 /** Signed amount: always shows its sign, so a direction reads at a glance. */
 export function signed(value: unknown, decimals = 2): string {
   const number = finite(value);

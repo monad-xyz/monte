@@ -3,7 +3,7 @@
 
 
 import { chainOf } from "./chains.ts";
-import { duration, finite } from "./format.ts";
+import { duration, finite, gasAmount } from "./format.ts";
 import type { StrategyView } from "./prefs.ts";
 import type { Alert, Feed, LogLine, Severity, Strategy, Wallet } from "./types.ts";
 
@@ -323,7 +323,7 @@ export function strategyAlerts(strategy: Strategy, nowMs: number, context: Alert
 
   const runway = context.gasRunwayMs;
   if (runway != null && context.gasBalance != null) {
-    const left = `${context.gasBalance.toFixed(2)} ${chainOf(wallets(strategy)[0]?.instrument)?.gas ?? "MON"} left`;
+    const left = `${gasAmount(context.gasBalance)} ${chainOf(wallets(strategy)[0]?.instrument)?.gas ?? "MON"} left`;
     if (runway <= 0) {
       add("gas", "critical", "Out of gas", `${left}: on-chain orders will fail`);
     } else if (runway <= GAS_CRITICAL_MS) {

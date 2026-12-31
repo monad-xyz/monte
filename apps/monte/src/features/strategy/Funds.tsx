@@ -59,7 +59,7 @@ export function FundsCard({ strategy }: { strategy: Strategy }) {
               {wallet.native_balance != null ? (
                 <div>
                   <dt>{gas} for gas</dt>
-                  <dd><Amount ws={ws}>{`${f.fixed(wallet.native_balance, 2)} ${gas}`}</Amount></dd>
+                  <dd><Amount ws={ws}>{`${f.gasAmount(wallet.native_balance)} ${gas}`}</Amount></dd>
                 </div>
               ) : null}
               <div>
