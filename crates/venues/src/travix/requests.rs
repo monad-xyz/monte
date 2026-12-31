@@ -1,0 +1,193 @@
+//! Requests the Travix worker has queued or sent.
+//!
+//! Submits and cancels go out concurrently, and neither can use up the other's
+//! limit: a stuck submit must never delay a cancel. A submit is only prepared,
+//! and so tracked, when it is sent. One still queued can be refused outright.
+
+use super::rest::{OrderAck, PlaceOrderBody, RestClient, UserTradeRecord};
+use crate::worker::{WorkerCommand, now_timestamp_ns};
+use monte_core::{InternalOrderId, Timestamp};
+use monte_execution::{CancelOrderRequest, RejectReason, SubmitOrderRequest};
+use std::collections::VecDeque;
+use std::time::Duration;
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::Instant;
+
+/// The most submits, and separately the most cancels, in flight at once.
+/// Travix does not publish its rate limits.
+pub(super) const MAX_IN_FLIGHT: usize = 8;
+/// How long REST may lag behind a reported fill before the worker recovers.
+const TRADE_LAG_LIMIT: Duration = Duration::from_secs(2);
+const FIRST_TRADE_RETRY: Duration = Duration::from_millis(50);
+const MAX_TRADE_RETRY: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteKind {
+    Submit,
+    Cancel,
+}
+
+/// The outcome of one submit or cancel.
+pub(super) struct WriteDone {
+    pub(super) kind: WriteKind,
+    pub(super) id: InternalOrderId,
+    pub(super) send_start_ts: Timestamp,
+    pub(super) send_done_ts: Timestamp,
+    pub(super) result: Result<Result<OrderAck, RejectReason>, String>,
+}
+
+#[derive(Default)]
+pub(super) struct Writes {
+    submits: VecDeque<SubmitOrderRequest>,
+    cancels: VecDeque<CancelOrderRequest>,
+    submits_sent: usize,
+    cancels_sent: usize,
+    sent: JoinSet<WriteDone>,
+}
+
+impl Writes {
+    pub(super) fn queue_submit(&mut self, request: SubmitOrderRequest) {
+        self.submits.push_back(request);
+    }
+
+    pub(super) fn queue_cancel(&mut self, request: CancelOrderRequest) {
+        self.cancels.push_back(request);
+    }
+
+    pub(super) fn next_submit(&mut self) -> Option<SubmitOrderRequest> {
+        (self.submits_sent < MAX_IN_FLIGHT).then(|| self.submits.pop_front())?
+    }
+
+    pub(super) fn next_cancel(&mut self) -> Option<CancelOrderRequest> {
+        (self.cancels_sent < MAX_IN_FLIGHT).then(|| self.cancels.pop_front())?
+    }
+
+    /// Everything queued but not sent.
+    pub(super) fn take_queued(&mut self) -> Vec<WorkerCommand> {
+        let cancels = self.cancels.drain(..).map(WorkerCommand::Cancel);
+        cancels
+            .chain(self.submits.drain(..).map(WorkerCommand::Submit))
+            .collect()
+    }
+
+    pub(super) fn send_submit(
+        &mut self,
+        rest: RestClient,
+        token: String,
+        id: InternalOrderId,
+        body: PlaceOrderBody,
+    ) {
+        self.submits_sent += 1;
+        self.sent.spawn(async move {
+            let send_start_ts = now_timestamp_ns();
+            let result = rest.place_order(&token, &body).await;
+            WriteDone {
+                kind: WriteKind::Submit,
+                id,
+                send_start_ts,
+                send_done_ts: now_timestamp_ns(),
+                result,
+            }
+        });
+    }
+
+    pub(super) fn send_cancel(
+        &mut self,
+        rest: RestClient,
+        token: String,
+        id: InternalOrderId,
+        venue_id: String,
+        pair_id: i64,
+    ) {
+        self.cancels_sent += 1;
+        self.sent.spawn(async move {
+            let send_start_ts = now_timestamp_ns();
+            let result = rest.cancel_order(&token, &venue_id, pair_id).await;
+            WriteDone {
+                kind: WriteKind::Cancel,
+                id,
+                send_start_ts,
+                send_done_ts: now_timestamp_ns(),
+                result,
+            }
+        });
+    }
+
+    /// Whether every request sent has been answered.
+    pub(super) fn all_answered(&self) -> bool {
+        self.sent.is_empty()
+    }
+
+    /// The next answer, or `None` when nothing is in flight. Cancel-safe.
+    pub(super) async fn next(&mut self) -> Option<Result<WriteDone, JoinError>> {
+        let done = self.sent.join_next().await?;
+        if let Ok(done) = &done {
+            match done.kind {
+                WriteKind::Submit => self.submits_sent -= 1,
+                WriteKind::Cancel => self.cancels_sent -= 1,
+            }
+        }
+        Some(done)
+    }
+}
+
+type TradePage = Result<Vec<UserTradeRecord>, String>;
+
+/// Reads trades after a reported fill, one read at a time. REST can lag behind
+/// the private stream, so a read that misses a trade is retried briefly.
+#[derive(Default)]
+pub(super) struct TradeReads {
+    read: JoinSet<TradePage>,
+    /// A fill was reported since the last read began.
+    wanted: bool,
+    retry_at: Option<Instant>,
+    retry_delay: Duration,
+    missing_since: Option<Instant>,
+}
+
+impl TradeReads {
+    pub(super) fn request(&mut self) {
+        self.wanted = true;
+    }
+
+    /// Start a read if one is wanted and none is running.
+    pub(super) fn start(&mut self, rest: &RestClient, token: &str, pair: &str) {
+        if !self.wanted || !self.read.is_empty() {
+            return;
+        }
+        self.wanted = false;
+        self.retry_at = None;
+        let (rest, token, pair) = (rest.clone(), token.to_owned(), pair.to_owned());
+        self.read
+            .spawn(async move { rest.recent_trades(&token, &pair, 100).await });
+    }
+
+    /// The next page, or `None` when no read is running. Cancel-safe.
+    pub(super) async fn next(&mut self) -> Option<Result<TradePage, JoinError>> {
+        self.read.join_next().await
+    }
+
+    pub(super) fn retry_at(&self) -> Option<Instant> {
+        self.retry_at
+    }
+
+    /// After a page: `missing` if a trade is still awaited, and `progress` if
+    /// the page held a new one. Returns `false` once REST has lagged too long.
+    pub(super) fn settle(&mut self, missing: bool, progress: bool) -> bool {
+        if !missing {
+            self.missing_since = None;
+            return true;
+        }
+        let now = Instant::now();
+        if progress || self.missing_since.is_none() {
+            self.missing_since = Some(now);
+            self.retry_delay = FIRST_TRADE_RETRY;
+        }
+        if self.missing_since.is_some_and(|since| now - since >= TRADE_LAG_LIMIT) {
+            return false;
+        }
+        self.retry_at = Some(now + self.retry_delay);
+        self.retry_delay = (self.retry_delay * 2).min(MAX_TRADE_RETRY);
+        true
+    }
+}
