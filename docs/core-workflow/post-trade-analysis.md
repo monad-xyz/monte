@@ -256,7 +256,7 @@ The rest mean the same everywhere:
 | --- | --- | --- | --- |
 | `send_start_ts` | Just before writing the message | Just before the request | Just before sending the transaction |
 | `send_done_ts` | The write returned. This is not the venue's answer | Empty: the HTTP client returns only with the response | Empty: the call returns only with the transaction's result |
-| `answer_observed_ts` | The worker has the reply or order update | The worker has the response, or a later order update | The worker has that result, or found a fill on the chain |
+| `answer_observed_ts` | The worker has the reply or order update | The worker has the response, or a later order update | The worker has read the transaction's block and logs, after the call returned |
 | `venue_ts` | The time in that message | The time in that update. The response itself often has none | The block's time |
 
 For example, suppose a venue takes 5 ms to reply:
@@ -298,8 +298,12 @@ websocket or from polling. The response time is then not recorded:
 
 - **Every request:** KURU2 through Relay, and Phoenix unless the node refuses
   the transaction.
+- **Every transaction:** Crystal, UNIV3, and UNIV4. The call returns with the
+  receipt, but the answer is recorded only once the worker has read the
+  transaction's block and logs. So `answer_observed_ts - send_start_ts` also
+  includes our own chain reads.
 - **On an RPC without `eth_sendRawTransactionSync`, or when that call returns
-  no receipt:** KURU2 direct, Crystal, UNIV3, and UNIV4.
+  no receipt:** KURU2 direct.
 - **Accepted requests:** every request on Extended, and cancels on Coinbase,
   EdgeX, and Travix. A refusal in the response is the answer.
 - **Successful cancel-alls:** Based, Binance USD-M, and Bybit.

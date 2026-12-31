@@ -347,8 +347,10 @@ If a send goes wrong:
   completing. Transactions signed after the failed one can still land during
   shutdown.
 
-The receipt's arrival is recorded as `answer_observed_ts`. `send_done_ts`, when the
-request was written, stays empty, because the call returns only with the receipt.
+`send_done_ts`, when the request was written, stays empty, because the call returns
+only with the receipt. On KURU2, `answer_observed_ts` is when the receipt arrived. On
+Crystal, UNIV3 and UNIV4 it is later: when the worker has also read the
+transaction's block and logs from the chain.
 For what each venue records, see
 [Latency Timestamps](../core-workflow/post-trade-analysis.md#latency-timestamps).
 
