@@ -31,7 +31,8 @@ The exchange, asset, and 24-hour status menus each accept several values, and
 their counts reflect the other filters. Filters and sorting are kept in the URL.
 
 The table works from the keyboard: Ctrl-K or ⌘K selects the search box, the up
-and down arrows choose a row, and Enter opens it.
+and down arrows choose a row, and Enter opens it. Press Escape on the
+instrument page to return to the list.
 
 With several colos, each also gets a column. Here and on the instrument page,
 colos are in alphabetical order, except that one without data from the last week
@@ -63,7 +64,8 @@ as [below](#availability-request-cache), except that `refresh=1` has no effect.
 
 ## Availability
 
-The Availability page shows one recording location (colo) at a time. Use
+The dashboard tabs are **Instruments** and **Stats**. Open `/coverage`
+directly to see Availability for one recording location (colo) at a time. Use
 the **Colo** selector to switch locations while keeping the date range and
 market filters. It lists all locations with a stream other than `funding`, including those
 without data for the selected dates. A link such as `/coverage?colo=tok` overrides
@@ -78,6 +80,35 @@ The hourly stats table is keyed by `(instrument, date, hour)` and includes trade
 counts, base/notional volume, aggressor-side buy/sell notional,
 `avg_bbo_spread_bps`, fixed-notional depth-spread bps, start/min/max trade
 price, and packet/update counts.
+
+## Find overlapping recording windows
+
+Give the agent the instrument IDs, required streams, colo, UTC date range,
+and minimum duration. For example, ask for the longest continuous window
+of at least 30 minutes with `events` for both `OKX.BTCUSDT` and
+`COINBASE.BTCUSD` in `tok` during the first hour of December 29, 2026 UTC.
+
+1. Check `/api/coverage?colos=1` for recording locations. Request full
+   coverage for one colo at a time. Repeat `exchange` for each venue.
+   Omit `summary=1` to get the periods for each stream.
+
+   ```sh
+   curl -fsS 'http://127.0.0.1:8789/api/coverage?colo=tok&exchange=OKX&exchange=COINBASE&start=2026-12-29T00:00:00Z&end=2026-12-29T01:00:00Z'
+   ```
+
+2. In `exchanges[].instruments[]`, match each `id` and required
+   `streams[].name`. Read that stream's `periods`. A missing required
+   stream means there is no shared window in that interval. Instrument
+   totals combine streams and can hide gaps.
+3. Intersect the sorted periods across all required streams. Take the
+   latest `start_ns` and earliest `end_ns`. Keep the interval if the start
+   precedes the end. Advance the stream that ends first and repeat.
+4. If a request exceeds the [API limits](#api-limits), split the UTC range
+   and retry. Join adjacent results before applying the minimum duration.
+   Report the longest qualifying windows in UTC with the colo and any gaps.
+
+The index shows recorded intervals. Check the replay for feed validity
+within each candidate window.
 
 ## Vercel
 
@@ -184,8 +215,9 @@ values for an hour. Missing prices leave gaps in the line.
 The hourly table defaults to 100 rows per page. Use Rows per page and the
 Previous/Next buttons to navigate. Charts and summary totals always use the full
 selected date range. Loading a range or changing page size returns to page one.
-The update time is shown beside the filters, and the instrument selector is
-sized to the longest available instrument name with extra space.
+Press Ctrl-K or ⌘K to focus the Stats search bar. Type parts of the
+instrument ID in any order. Use the arrow keys and Enter to select a match,
+or click it. Escape removes focus and keeps the current instrument.
 
 Use the download icon beside the pagination controls to export all hourly rows
 in the selected range as CSV, including the instrument and unformatted numeric
