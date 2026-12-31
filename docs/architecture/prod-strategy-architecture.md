@@ -347,7 +347,9 @@ If a send goes wrong:
   completing. Transactions signed after the failed one can still land during
   shutdown.
 
-`send_done_ts` is when the receipt arrived. For what each venue records, see
+The receipt's arrival is recorded as `answer_observed_ts`. `send_done_ts`, when the
+request was written, stays empty, because the call returns only with the receipt.
+For what each venue records, see
 [Latency Timestamps](../core-workflow/post-trade-analysis.md#latency-timestamps).
 
 ### Nonces

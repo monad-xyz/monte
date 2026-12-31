@@ -163,7 +163,7 @@ columns themselves.
 
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Just before and just after the `eth_sendRawTransactionSync` call, which returns the receipt (the transaction's result) |
+| `send_start_ts` / `send_done_ts` | `send_start_ts` just before the `eth_sendRawTransactionSync` call. `send_done_ts` stays empty: the call returns only with the receipt (the transaction's result) |
 | `answer_observed_ts` | When the worker had the answer: the call's return, or the log poll that found a fill |
 | `venue_ts` | The block time of what a receipt or log shows, in whole seconds. None for a refusal before the chain |
 
