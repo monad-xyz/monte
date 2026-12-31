@@ -82,7 +82,7 @@ pub fn env_var_any(keys: &[&str]) -> Option<String> {
 }
 
 /// `MARKET_DATA_ROOT` (or `DATA_DIR`), defaulting to `data`.
-pub(crate) fn market_data_root_env() -> PathBuf {
+pub fn market_data_root_env() -> PathBuf {
     env_var_any(&["MARKET_DATA_ROOT", "DATA_DIR"])
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("data"))
@@ -213,7 +213,7 @@ const DEFAULT_SEGMENT_SECONDS: u64 = 900;
 
 /// `SEGMENT_SECONDS` (or `SEGMENT_INTERVAL_SECONDS`); unset means
 /// [`DEFAULT_SEGMENT_SECONDS`].
-pub(crate) fn parse_segment_duration_env() -> Result<Option<Duration>> {
+pub fn parse_segment_duration_env() -> Result<Option<Duration>> {
     let Ok(value) = env::var("SEGMENT_SECONDS").or_else(|_| env::var("SEGMENT_INTERVAL_SECONDS"))
     else {
         return Ok(Some(Duration::from_secs(DEFAULT_SEGMENT_SECONDS)));
@@ -273,6 +273,35 @@ pub(crate) fn parse_decimal_f64(venue: &str, value: &str, field: &str) -> Result
     }
 }
 
+/// A venue-reported decimal string as a strictly positive finite `f64`.
+pub(crate) fn parse_positive_decimal_f64(venue: &str, value: &str, field: &str) -> Result<f64> {
+    let parsed = parse_decimal_f64(venue, value, field)?;
+    if parsed <= 0.0 {
+        bail!("{venue} {field} must be positive, got {parsed}");
+    }
+    Ok(parsed)
+}
+
+/// A venue-reported decimal string as a non-negative finite `f64`.
+pub(crate) fn parse_non_negative_decimal_f64(venue: &str, value: &str, field: &str) -> Result<f64> {
+    let parsed = parse_decimal_f64(venue, value, field)?;
+    if parsed < 0.0 {
+        bail!("{venue} {field} must be non-negative, got {parsed}");
+    }
+    Ok(parsed)
+}
+
+/// Parse a venue side token (`"BUY"`/`"buy"` or `"SELL"`/`"sell"`).
+pub(crate) fn parse_buy_sell_side(venue: &str, raw: &str) -> Result<Side> {
+    match raw.trim() {
+        "BUY" | "buy" => Ok(Side::Buy),
+        "SELL" | "sell" => Ok(Side::Sell),
+        other if other.eq_ignore_ascii_case("buy") => Ok(Side::Buy),
+        other if other.eq_ignore_ascii_case("sell") => Ok(Side::Sell),
+        other => bail!("unsupported {venue} side {other:?}"),
+    }
+}
+
 pub(crate) fn timestamp_ms_to_ns(venue: &str, value: i64) -> Result<i64> {
     value
         .checked_mul(1_000_000)
@@ -312,6 +341,11 @@ pub(crate) fn optional_bool_value(value: Option<bool>) -> Value {
     optional_value(value.map(Value::Boolean))
 }
 
+/// A nullable `string`, as every recording schema declares it: `["null", "string"]`.
+pub(crate) fn optional_string_value(value: Option<String>) -> Value {
+    optional_value(value.map(Value::String))
+}
+
 /// The recording schemas' side enums, whose symbols are `[Reserved0, Buy, Sell]`.
 pub(crate) fn side_avro_enum(side: Side) -> Value {
     match side {
@@ -325,7 +359,7 @@ pub(crate) fn side_avro_enum(side: Side) -> Value {
 /// straight from its text into these, rather than through a
 /// `serde_json::Value` into `String`s, spares two allocations per book level.
 #[derive(Clone)]
-pub(crate) struct WsStr<'a>(pub Cow<'a, str>);
+pub struct WsStr<'a>(pub Cow<'a, str>);
 
 impl std::ops::Deref for WsStr<'_> {
     type Target = str;
@@ -499,22 +533,34 @@ mod tests {
     /// systemd stops recorder units with SIGINT, and SIGTERM is the other
     /// usual stop. Each has to reach the recorder's loop, which then finalizes
     /// its files, rather than kill the process before it can.
-    #[tokio::test]
-    async fn a_stop_signal_reaches_the_recorder_loop_instead_of_killing_it() {
-        let mut shutdown = ShutdownSignal::new().expect("signal handlers");
-        for signal in ["-INT", "-TERM"] {
-            let status = {
-                let _guard = crate::test_env::spawning();
-                std::process::Command::new("kill")
-                    .args([signal, &std::process::id().to_string()])
-                    .status()
-                    .expect("kill")
-            };
-            assert!(status.success());
-            tokio::time::timeout(Duration::from_secs(5), shutdown.recv())
-                .await
-                .unwrap_or_else(|_| panic!("{signal} did not reach the loop"));
-        }
+    ///
+    /// The signals go to the whole test process, so they would also stop any
+    /// recorder another test is running. Recorder tests hold the environment
+    /// lock while they run; holding it here keeps the signals out of them.
+    #[test]
+    fn a_stop_signal_reaches_the_recorder_loop_instead_of_killing_it() {
+        crate::test_env::with_env(&[], || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut shutdown = ShutdownSignal::new().expect("signal handlers");
+                for signal in ["-INT", "-TERM"] {
+                    let status = {
+                        let _guard = crate::test_env::spawning();
+                        std::process::Command::new("kill")
+                            .args([signal, &std::process::id().to_string()])
+                            .status()
+                            .expect("kill")
+                    };
+                    assert!(status.success());
+                    tokio::time::timeout(Duration::from_secs(5), shutdown.recv())
+                        .await
+                        .unwrap_or_else(|_| panic!("{signal} did not reach the loop"));
+                }
+            });
+        });
     }
 
     #[test]

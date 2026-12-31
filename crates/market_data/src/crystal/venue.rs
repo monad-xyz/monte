@@ -8,7 +8,9 @@ use super::decode::address_topic;
 use super::event_book::{fill_topic, orders_topic};
 use super::normalize::{CrystalBlockContext, CrystalBookState};
 use super::order_events::decode_log;
-use super::seed::{SeedOrder, seed_orders};
+use super::seed::{
+    MAX_SEED_WALK_ORDERS, MAX_VERIFY_WALK_ORDERS, SeedOrder, WalkedBook, seed_orders,
+};
 use super::store::{
     INCREMENTAL, SNAPSHOT, StoredSide, StoredSnapshot, StoredSnapshotOrder, read_snapshot_file,
     snapshot_partition_root, to_stored_event,
@@ -19,7 +21,7 @@ use crate::evm_rpc::{EvmRpcClient, RpcLog, parse_hex_u64};
 use crate::onchain::source::{STATE_LAG_DELAYS, retry_state_lag};
 use crate::onchain::{
     BlockOutput, BlockRef, DatasetSpec, Datasets, HeldMarkets, MarketKey, OnchainVenue, Seed,
-    SeedBlock,
+    SeedBlock, block_is_recent_for_verify,
 };
 use monte_core::Side;
 use monte_engine::MarketDataUpdate;
@@ -76,19 +78,16 @@ impl CrystalVenue {
         self
     }
 
-    /// Walk one market's resting orders at block `hash`.
-    async fn walk_one(&self, market: &CrystalMarket, hash: &str) -> Result<Vec<SeedOrder>> {
-        let walk = || seed_orders(&self.rpc, &self.config, market, hash);
+    /// Walk one market's resting orders at block `hash`, capped at `max_orders`
+    /// FIFO nodes total.
+    async fn walk_one(
+        &self,
+        market: &CrystalMarket,
+        hash: &str,
+        max_orders: usize,
+    ) -> Result<WalkedBook> {
+        let walk = || seed_orders(&self.rpc, &self.config, market, hash, max_orders);
         retry_state_lag(walk, &STATE_LAG_DELAYS).await
-    }
-
-    /// Walk every market's resting orders at block `hash`.
-    async fn walk_at(&self, hash: &str) -> Result<Vec<Vec<SeedOrder>>> {
-        let mut books = Vec::with_capacity(self.config.markets.len());
-        for market in &self.config.markets {
-            books.push(self.walk_one(market, hash).await?);
-        }
-        Ok(books)
     }
 
     /// Each market's newest archived snapshot block, which is how far
@@ -145,6 +144,27 @@ fn sorted(orders: &[SeedOrder]) -> Vec<(bool, u128, u128, u128)> {
         .collect();
     keys.sort();
     keys
+}
+
+/// Filter `local` orders to the tick ranges actually scanned by a bounded
+/// `walk`: bids at or above `walk.bid_min_tick` (or all bids if the chain has
+/// none) and asks at or below `walk.ask_max_tick` (or all asks if the chain
+/// has none). Orders whose price fails `rules.tick` are kept so corrupt local
+/// prices are always flagged.
+fn orders_in_walk_range(local: &[SeedOrder], walk: &WalkedBook) -> Vec<SeedOrder> {
+    local
+        .iter()
+        .filter(|order| {
+            let Ok(tick) = walk.rules.tick(order.price_raw) else {
+                return true;
+            };
+            match order.side {
+                Side::Buy => walk.bid_min_tick.is_none_or(|min| tick >= min),
+                Side::Sell => walk.ask_max_tick.is_none_or(|max| tick <= max),
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 impl OnchainVenue for CrystalVenue {
@@ -217,8 +237,8 @@ impl OnchainVenue for CrystalVenue {
             if number > oldest {
                 ahead.push((index, number));
             }
-            let orders = self.walk_one(market, &hash).await?;
-            books.push(CrystalBookState::from_orders(market.clone(), &orders));
+            let walk = self.walk_one(market, &hash, MAX_SEED_WALK_ORDERS).await?;
+            books.push(CrystalBookState::from_orders(market.clone(), &walk.orders));
         }
         Ok(Some(Seed {
             at: SeedBlock::At(oldest),
@@ -287,6 +307,7 @@ impl OnchainVenue for CrystalVenue {
             block_number: i64::try_from(at.number)?,
             block_hash: at.hash.clone(),
             orders,
+            received_timestamp_ns: None,
         };
         apache_avro::to_value(snapshot)
             .context("failed to encode Crystal snapshot")
@@ -303,18 +324,47 @@ impl OnchainVenue for CrystalVenue {
         Some(MarketDataUpdate::crystal_order_book_snapshot(snapshot))
     }
 
-    async fn verify(&self, state: &mut CrystalState, at: &BlockRef) -> Result<()> {
-        let walks = self.walk_at(&at.hash).await?;
-        for ((market, book), walk) in self.config.markets.iter().zip(&mut state.books).zip(walks) {
-            if sorted(&book.orders()) != sorted(&walk) {
-                eprintln!(
-                    "Crystal {}: book differs from the chain after block {}; reseeding from the walk",
+    /// Compare each market's walked price range with the chain. Old blocks are
+    /// skipped, checks run concurrently across markets, and a failed check is
+    /// logged rather than stopping recording.
+    async fn verify(&self, state: &mut CrystalState, at: &BlockRef) -> Result<super::super::onchain::VerifyOutcome> {
+        if !block_is_recent_for_verify(at) {
+            return Ok(Default::default());
+        }
+        let checks = self
+            .config
+            .markets
+            .iter()
+            .map(|market| self.walk_one(market, &at.hash, MAX_VERIFY_WALK_ORDERS));
+        let results = futures_util::future::join_all(checks).await;
+        let mut outcome = super::super::onchain::VerifyOutcome::default();
+        for ((market, book), result) in self
+            .config
+            .markets
+            .iter()
+            .zip(&mut state.books)
+            .zip(results)
+        {
+            match result {
+                Ok(walk) => {
+                    let local = orders_in_walk_range(&book.orders(), &walk);
+                    if sorted(&local) != sorted(&walk.orders) {
+                        eprintln!(
+                            "Crystal {}: book differs from the chain after block {}; reseeding \
+                             from the walk",
+                            market.symbol, at.number
+                        );
+                        *book = CrystalBookState::from_orders(market.clone(), &walk.orders);
+                        outcome.state_changed = true;
+                    }
+                }
+                Err(error) => eprintln!(
+                    "Crystal {}: verify after block {} failed: {error:#}",
                     market.symbol, at.number
-                );
-                *book = CrystalBookState::from_orders(market.clone(), &walk);
+                ),
             }
         }
-        Ok(())
+        Ok(outcome)
     }
 }
 

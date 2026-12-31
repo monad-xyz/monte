@@ -1,155 +1,166 @@
 # KURU2 Order Entry
 
-- **KURU2 is Kuru's second-generation spot protocol on Monad.** Orders are
-  calls on the market contract, resting orders in a per-account set of 62
-  slots.
-- **Orders go through Kuru Relay by default** (`order_entry: relay`): a
-  trading key signs each call as an EIP-712 intent and sends it on Relay's
-  websocket, and Relay broadcasts it and pays the gas. Only login is REST. `direct` sends the strategy key's own transactions, which
-  pay their own gas.
-- **Each strategy needs its own root account, an owner key, and a separate
-  trading key.** The owner key funds the account and grants, off the trading
-  host; the trading key holds no funds and only signs intents. The keys must
-  differ, and every trading key must be onboarded before the first run.
-- **Funds live in AccountCore, deposited before the first run;** the strategy
-  process never deposits. Through Relay, `venue.account_id` must name the
-  owner's root, or startup refuses.
-- **Maker fills come from the market data, not the venue.** `feeds` must
-  include the strategy's own `KURU2` instrument, since maker fills come from
-  its live stream; validation refuses a config without it.
-- **Startup cancels every order resting in the market,** and refuses to start
-  if the signer may not trade the account, the market is not active,
-  `tick_size` is off the chain tick, or (through Relay) the trading key is not
-  delegated. A grant or revocation on the root stops a running strategy until
-  it restarts.
+Live trading on KURU2, the second version of Kuru's spot exchange. Its order book is a
+set of smart contracts on Monad (chain 143). By default we sign each request as a
+message (an **intent**), and a service called Kuru Relay puts it on chain and pays the
+gas. Orders can also go straight to the chain from our own wallet (`direct`). Answers
+come from the chain: a transaction's receipt settles our requests, and the KURU2 market
+data stream reports fills of our resting orders.
 
-Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md).
-Comparison with other venues: [Order Entry](README.md#comparison). How Relay
-order entry works inside:
-[KURU2 Order Entry Through Kuru Relay](../../architecture/kuru-relay.md).
-Market data: [KURU2 Market Data](../market-data/kuru2.md).
+| | |
+| --- | --- |
+| **Products & IDs** | Monad spot pairs (`KURU2.MONUSDC`, `market_address`) · up to 62 resting orders per account in each market |
+| **Transport** | `relay` (default): Kuru Relay's websocket, one worker per key (`kuru2-relay-<n>`) · `direct`: `eth_sendRawTransactionSync` |
+| **Auth & gas** | `relay`: intents signed by a trading key (EIP-712), Relay pays gas · `direct`: wallet transactions, wallet pays gas |
+| **Order types** | Resting orders (`replaceBySlotPacked`) and `IOC` (`batch`) (`post_only` not required) |
+| **Client order IDs** | No. A cancel needs the book's order ID, so it must wait for the ack (no pre-ack cancels) |
+| **Native modify** | Post-only Quoters only (in-place `replaceBySlotPacked`) · a modify that would cross still cancels the old order |
+| **Fills** | Maker: `KURU2` live market data stream · Taker: transaction receipt |
+| **Fees** | Reported on the stream or receipt · default simulation fees: `1` / `2` bps |
+| **Position & margin** | Spot (`target_base_quantity` required) · funds sit in Kuru's AccountCore contract (`0x2641...670e`), not the wallet |
+| **Startup** | Cancels all 62 slots in its own market · refuses an unauthorized signer or inactive market |
+| **Shutdown** | Packed cancel per order (`5` s grace) · Relay then runs a final sweep once every intent has expired |
+| **Dead-man switch** | None (relies on process liveness + alerting) |
+| **Reconnect & recovery** | A lost Relay reply is settled from the chain (~12 s) and never resent · `kuru2-reconcile` checks slots and balance during the run |
+| **Market data** | [KURU2 Market Data](../market-data/kuru2.md) (**required in `feeds`**: the source of maker fills and slot freeing) |
 
-## Contents
+::: warning Watch out
+- **Include the strategy's own `KURU2` instrument in `feeds`.** Fills of our resting orders, and the news that an order slot is free again, come only from that live stream. Validation refuses a config without it.
+- **With Relay, use two separate keys and give each strategy its own root account.** The owner key holds the funds in AccountCore and grants permission, and stays off the trading host. The trading key (`STRATEGY_PRIVATE_KEY`) holds no funds. It must be onboarded (`kuru2_onboard`), and `venue.account_id` must be the owner's root account.
+- **Do not grant or revoke a key while a strategy runs.** Any change on the root stops every strategy using it (`StaleAuthorizationEpoch`). See [Position and Margin](#position-and-margin).
+- **Set `RECONCILE_RPC_URL` to a second, independent `https://` node.** It is required by default. Monte uses it to check all 62 slots and the base balance during the run (in one Multicall3 read), and a difference that persists stops the strategy. `--disable-kuru2-reconcile` opts out.
+- **A refused modify can leave you with no quote.** If a post-only modify would cross, `replaceBySlotPacked` still deletes the old order, and nothing rests.
+:::
 
-- [Orders](#orders)
-- [Fills and Fees](#fills-and-fees)
-- [Position and Margin](#position-and-margin)
-- [Startup and Shutdown](#startup-and-shutdown)
-- [Failures and Recovery](#failures-and-recovery)
-- [Configuration](#configuration)
-  - [Order Entry Mode](#order-entry-mode)
-  - [Secrets and Environment](#secrets-and-environment)
-  - [Gas](#gas)
-  - [Keys and Accounts](#keys-and-accounts)
-  - [Onboarding](#onboarding)
-  - [Funding and Account](#funding-and-account)
-- [Implementation Notes](#implementation-notes)
+New to these terms? [Reading a venue page](README.md#reading-a-venue-page) · Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison) · Relay internals: [KURU2 Order Entry Through Kuru Relay](../../architecture/kuru-relay.md).
 
 ## Orders
 
-- **Resting orders and cancels** go out as one `replaceBySlotPacked` per
-  batch, on slots the venue picks.
-  - A replaced order's new order takes its slot in the same op.
-  - Otherwise a slot is reused only after its order has left the book and no
-    sent transaction naming it is still unsettled.
-  - An account rests at most 62 orders per market, one per slot; see
-    [Order Slots](../../architecture/kuru-relay.md#order-slots).
-- **IOC orders** use the market's native `batch` with `tif = IOC`.
-- **Modify is for post-only orders only.** A reprice of a post-only order
-  replaces it in place: one call, two orders (cancel and place). When the new
-  order would cross, the op still deletes the old order and rests nothing, so
-  a refused modify does not keep the old order. Other orders are canceled and
-  placed again.
-- **Cancels name the book's order ID**, which only the ack provides; there
-  are no client order IDs and no cancel-all.
-- **Rejected before sending**, with the reason, like any venue reject; the
-  rest of the batch is still sent:
-  - a price off the chain tick;
-  - an order worth less than the market minimum (10 USDC on every market);
-  - a placement with no free slot.
-- **A cancel of an order already off the book** is rejected with
-  `order already filled`, without a send when the venue already knows it is
-  gone.
-- **A post-only order that would cross** is rejected with
-  `post-only order would cross` rather than reverting the batch.
-- **Order caps** (`max_order_quantity`, `max_order_quote_notional`) are
-  optional; see [Configuration](#configuration).
+An account has 62 numbered **slots** in each market, and each resting order occupies one.
+Our side picks the slot for each order.
+
+| Aspect | Behavior |
+| --- | --- |
+| **Resting orders & cancels** | Each batch goes as one `replaceBySlotPacked` call. See [below](#slots) |
+| **IOC** | Market's native `batch` with `tif = IOC` |
+| **Post-only** | An order that would cross is rejected with `post-only order would cross`. The rest of the batch still goes through |
+| **Modify** | Post-only Quoters only. Other orders cancel and re-place. See [below](#modifies) |
+| **Order IDs** | Cancels name the book's order ID, known only after the ack. There are no client order IDs |
+| **Canceling an order already off the book** | Rejected with `order already filled`. If Monte already knows the order is gone, it sends nothing |
+| **Cancel-all** | None (cancels go as packed ops) |
+| **Local checks** | An order is refused before sending if it is off the chain tick, below the market minimum (10 USDC on every market), or has no free slot. The rest of the batch still sends |
+| **Order caps** | Optional `max_order_quantity` and `max_order_quote_notional` |
+
+### Slots
+
+- An order that replaces another reuses its slot in the same operation.
+- Otherwise a slot is reused only once its order is off the book and no unsettled
+  transaction names it. See [Order Slots](../../architecture/kuru-relay.md#order-slots).
+
+### Modifies
+
+A modify is one in-place `replaceBySlotPacked` call that carries two orders: a cancel and
+a placement.
+
+- **If the new order would cross,** the old one is still deleted and nothing rests.
+- **If the old order had already left the book,** its cancel is answered as already filled,
+  and it waits for that fill. The new order still rests.
 
 ## Fills and Fees
 
-- **Taker fills** come from the receipt, with the fill's share of the taker
-  fee.
-- **Maker fills** come from the `KURU2` live stream, with the maker fee. That
-  stream also frees the slots of filled orders. This is why `feeds` must
-  include the strategy's own instrument.
-- **Fill IDs** are `kuru2:<tradeId>` from either source.
-- **Default fees** for simulation are 1 bps maker and 2 bps taker
-  (`default_fee_bps` in `crates/venues/src/fees.rs`).
+- **Taker fills:** from the transaction receipt, with the fill's share of the taker fee.
+- **Maker fills:** from the `KURU2` live market data stream, with the maker fee. The same events free the slots of filled orders, which is why `feeds` must include the strategy's own instrument.
+- **Fill IDs:** `kuru2:<tradeId>` from either source.
+- **Default simulation fees:** `1` bps maker / `2` bps taker (`default_fee_bps` in `crates/venues/src/fees.rs`).
 
 ## Position and Margin
 
-- **Spot: the starting position comes from config.** `target_base_quantity`
-  is required; see
-  [Position At Startup](../../operations/live-strategies.md#position-at-startup).
-- **Funds are the AccountCore balance** of the configured account, not the
-  wallet; see [Funding and Account](#funding-and-account).
-- **Authorization epoch**: every grant or revocation on a root advances its
-  epoch, which every intent signs. A strategy whose intent reverts with
-  `StaleAuthorizationEpoch` stops with an error saying to restart; on restart
-  it reads the new epoch.
+- **Spot:** `target_base_quantity` is required; see [Position At Startup](../../operations/live-strategies.md#position-at-startup).
+- **Where the funds are:** in Kuru's AccountCore contract (`0x264123a9B96Cc1193944cC25C188f1bD3dFa670e`), not the wallet; see [Funding and Account](#funding-and-account).
+- **Changing permissions stops the strategy.** Each root account has a counter, the **authorization epoch**, that goes up with every grant or revocation. Every intent is signed for one epoch. After a change, intents fail with `StaleAuthorizationEpoch`, and the strategy stops until it is restarted.
 
 ## Startup and Shutdown
 
-- **Refuses to start** if the signer may not trade the account, the market is
-  not active, or `tick_size` is off the chain tick. First it reads the
-  market's scales and minimum notional and resolves the account.
-- **Through Relay**, it also refuses a signer that is not EIP-7702 delegated,
-  reads the wallet's last intent nonce and the account's authorization epoch,
-  and logs in.
-- **Cancels resting orders**: it reads the account's 62 order slots in the
-  market and cancels any that hold an order, in one `replaceBySlotPacked`, so
-  every slot starts free.
-- **Through Relay, that cancel fences off the last run**: its nonce is above
-  any intent an earlier run left in flight, so once it lands those revert
-  rather than place orders.
-- **Startup locks the account** as well as the key
-  (`kuru2-<chain>-account-<id>` under the wallet lock directory), so two
-  strategies cannot share one balance.
-- **Shutdown cancels** each order with a packed cancel, within a 5 s grace.
-- **Through Relay, graceful shutdown ends with a sweep**: once this run's
-  last intent has expired, it cancels every occupied slot, so an order from
-  an intent whose Relay reply was lost cannot stay resting. See
-  [Shutdown Sweep](../../architecture/kuru-relay.md#shutdown-sweep). Direct
-  order entry has no sweep: after a fatal error its orders stay resting
-  until the next start cancels them.
-- **Revoking a trading key does not cancel orders**; the shutdown and startup
-  cancels do.
+Startup, before any order:
+
+1. Reads the market's price and size scales and its minimum notional, and resolves the account. Refuses an inactive market, an unauthorized signer, or a `tick_size` off the chain tick.
+2. Locks every trading key and the account (`kuru2-<chain>-account-<id>`), so that no other strategy on the host can use them.
+3. **Relay only:** checks that the signer has delegated to Kuru's trading wallet contract (EIP-7702, which lets a contract act for a wallet). Reads the wallet's last intent nonce and the account's authorization epoch. Logs in with `account_id` as `uid`, which gives the account rate limit of 250 req/s.
+4. Reads all 62 order slots and cancels any occupied slot in one `replaceBySlotPacked`. On Relay, this call's nonce also blocks any intent still in flight from an earlier run.
+
+Shutdown:
+
+| Event | Behavior |
+| --- | --- |
+| **Graceful shutdown** | Packed cancel per order (`5` s grace). **Relay** then waits for the run's last intent to expire and sweeps all 62 slots ([Shutdown Sweep](../../architecture/kuru-relay.md#shutdown-sweep)) |
+| **Dead-man switch** | None (relies on process liveness + alerting) |
+| **Fatal error** | **Relay:** the shutdown sweep cancels orders after the last intent expires · **Direct:** no sweep, so orders can stay resting until the next start |
+| **Key revocation** | Revoking a trading key does not cancel its orders. Shutdown and startup cancels do |
 
 ## Failures and Recovery
 
-- **A Relay refusal is fatal**, as a refused direct send is. `RATE_LIMITED`
-  and other retryable refusals are retried up to 3 times first, and an
-  expired token logs in again once.
-- **A lost Relay reply is settled from the chain, never resent**, since Relay
-  does not deduplicate intents. The key sends nothing else meanwhile, usually
-  about 12 s. See [Lost Replies](../../architecture/kuru-relay.md#lost-replies)
-  and, for every case, [Failures](../../architecture/kuru-relay.md#failures).
-- **A receipt answers a call only if it shows the intent run**: the trading
-  wallet's log of the intent's nonce and `clientOrderId`. Relay names the
-  transaction, so a successful one without that log is settled from the
-  chain as a lost reply is. A failed intent leaves no log: its rejects
-  arrive at once, and the chain is checked once the intent has expired,
-  which is fatal if it ran after all. See
-  [Reading Receipts](../../architecture/kuru-relay.md#reading-receipts).
-- **A grant or revocation on the root** stops a running strategy with a
-  restart message (`StaleAuthorizationEpoch`); see
-  [Position and Margin](#position-and-margin).
-- **Rate limits**: logging in with the account as `uid` gets the account's
-  Relay rate limit (250 requests a second) instead of one a second per
-  wallet.
-- **A call that runs out of gas** (`direct`) reverts, still pays its whole
-  limit, and its orders do not happen; every order in it shows
-  `transaction reverted: out of gas in a nested call`. See [Gas](#gas).
+| Condition | Severity | Behavior |
+| --- | --- | --- |
+| **Relay refuses a request, or cannot be reached** | Retry, then reject or fatal | Some requests are signed again and resent, up to 3 times. See [below](#relay-refusals) |
+| **Direct send refused** | Fatal | Any refusal by the node stops the strategy |
+| **Lost Relay reply, or a receipt that does not show our intent** | Settled from the chain | Never resent. That key pauses for about 12 s. See [below](#lost-relay-replies) |
+| **Rate limits (Relay)** | Account limit | 250 req/s for the account, because login passes `account_id` as `uid`. Without it, 1 req/s per wallet |
+| **Out of gas (`direct`)** | Reject | The transaction reverts and still pays its full gas limit. Orders report `transaction reverted: out of gas in a nested call` (see [Gas](#gas)) |
+| **`StaleAuthorizationEpoch`** | Fatal | A key was granted or revoked on the root. Restart to read the new epoch |
+| **Reconciliation finds a difference (`kuru2-reconcile`)** | Fatal | Triggers graceful shutdown. See [below](#reconciliation-during-the-run) |
+
+### Relay refusals
+
+- **Resting orders and cancels** are signed again and resent when Relay is rate limiting
+  (`RATE_LIMITED`) or the connection could not be opened, up to 3 times. If Relay refuses
+  an expired login token when the socket opens, Monte logs in again once and resends.
+- **Each earlier attempt that Relay rate limited is checked** on chain once it expires. If
+  it ran after all, or cannot be checked, the strategy stops.
+- **IOC orders are never resent.**
+- **If Relay is still rate limiting after the retries,** the request is settled from the
+  chain, like a lost reply. If it never ran, its orders are rejected and trading continues.
+- **If the connection cannot be opened (after the retries, or at once for an IOC), or
+  Relay's refusal is permanent,** the strategy stops.
+
+### Lost Relay replies
+
+Relay does not recognize a repeated request, so sending one again could place the order
+twice. Monte asks the chain what happened instead.
+
+- The key that sent the request sends nothing else until that is settled (~12 s).
+- An intent whose receipt shows it failed is rejected at once. After it expires, Monte
+  checks that it really did not run. If it did run, that is fatal.
+
+See [Lost Replies](../../architecture/kuru-relay.md#lost-replies), [Reading Receipts](../../architecture/kuru-relay.md#reading-receipts) and [Failures](../../architecture/kuru-relay.md#failures).
+
+### Reconciliation during the run
+
+The `kuru2-reconcile` thread compares the 62 slots (`getOrderId`) and the AccountCore base
+balance with what Monte believes, using `RECONCILE_RPC_URL`. Any of these stops the
+strategy through a graceful shutdown:
+
+- the same mismatch in all 5 confirmation reads (20 s);
+- 3 failed `RECONCILE_RPC_URL` reads in a row;
+- the thread exiting.
+
+`--disable-kuru2-reconcile` turns it off.
+
+Each read records the block height it was made at (from Multicall3). If a mismatch stops
+the strategy, the reason says how many distinct heights the confirmation reads covered, and
+how many reads this run repeated or went below the highest height. That shows whether the
+reads saw a chain that was moving.
+
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Through Relay | Direct |
+| --- | --- | --- |
+| `send_start_ts` / `send_done_ts` | Just before the Relay call, after signing, and just after writing it to Relay's WebSocket. Relay's answer, which carries the transaction hash, is not recorded. A resend keeps the first start time and takes the last write's `send_done_ts`. Older files start before signing | `send_start_ts` just before the `eth_sendRawTransactionSync` call. `send_done_ts` stays empty: the call returns only with the receipt (the transaction's result) |
+| `receipt_poll_start_ts` | Every order's receipt is polled | Only when the send returns no receipt |
+| `answer_observed_ts` | When the poll found the receipt | When the call returned with the receipt, or when the poll found the receipt |
+| `venue_ts` | The receipt's block time, in whole seconds | The block time on the receipt's logs, in whole seconds |
 
 ## Configuration
 
@@ -162,7 +173,7 @@ Market data: [KURU2 Market Data](../market-data/kuru2.md).
     "tick_size": 0.000001,
     "market_address": "0xc9dE998e272d59a19CEA3783C8dd44f87A86405D",
     "order_entry": "relay",
-    "account_id": <ACCOUNT_ID>,
+    "account_id": 12345,
     "target_base_quantity": 10000,
     "max_order_quantity": 2000,
     "max_order_quote_notional": 50
@@ -170,39 +181,25 @@ Market data: [KURU2 Market Data](../market-data/kuru2.md).
 }
 ```
 
-- **`market_address`** is the market's native ID: the one its recorded
-  instruments entry and its segments' `market_definition` name. The segment
-  index and Data Dashboard list recorded markets. `symbol` is not needed.
-- **`order_entry`**: `relay` (the default) or `direct`; see
-  [Order Entry Mode](#order-entry-mode).
-- **`account_id`**: the AccountCore account to trade: your owner key's root
-  account ID, a number.
-  - Required for `relay`, whose trading key owns no account; validation
-    refuses a Relay config without it.
-  - With `direct` it defaults to the signer's own root account.
-- **`target_base_quantity`**: required; see
-  [Position At Startup](../../operations/live-strategies.md#position-at-startup).
-- **Order caps** are optional. Unknown fields are rejected, so a misspelt cap
-  fails validation rather than disabling the limit.
-- **`tick_size`** must be a whole multiple of the chain tick, such as
-  `0.000001` on MON/USDC.
-- **`feeds` must include the strategy's own `KURU2` instrument**, since maker
-  fills come from it; validation refuses a config without it.
+### Config fields
+
+| Field | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `market_address` | Yes | — | Market's OrderBook proxy address (matches recorded instruments; `symbol` not needed) |
+| `tick_size` | Yes | — | Whole multiple of chain tick (e.g. `0.000001` on MON/USDC) |
+| `order_entry` | No | `"relay"` | `"relay"` or `"direct"`; old `KURU2_ORDER_ENTRY` env var fails startup |
+| `account_id` | Relay | Signer's root (`direct`) | Owner key's AccountCore root account ID (number); refused if missing on Relay |
+| `target_base_quantity` | Yes | — | Base balance held when flat |
+| `gas` | No | See [Gas](#gas) | `direct` only (`packed_base`, `packed_per_op`, `ioc`; refused with `relay`) |
+| `max_fee_per_gas_gwei` | No | `eth_gasPrice` + 25% (≤ 500) | `direct` only (refused with `relay`) |
+| `max_priority_fee_per_gas_gwei` | No | `2` | `direct` only (refused with `relay`) |
+| `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
+| `max_order_quote_notional` | No | *(none)* | Optional per-order quote notional cap; unknown fields rejected |
 
 ### Order Entry Mode
 
-Set by `venue.order_entry`. The strategy process refuses to start while the
-old `KURU2_ORDER_ENTRY` environment variable is still set.
-
-- **`relay`** (default): each call is an EIP-712 intent a trading key signs as
-  a `KuruTradingWallet`, submitted to Kuru Relay, which pays the gas.
-  - Each `BROADCAST` transaction's receipt is polled from `RPC_URL`, as a
-    direct send's is, and answers the call only if it shows the intent run
-    or its failure.
-  - Each trading key keeps one call in flight, since Relay does not keep one
-    wallet's transactions in order. More keys allow more calls in flight.
-- **`direct`**: the strategy key sends its own transactions to the market and
-  pays its own gas, as before Relay.
+- **`relay` (default):** EIP-712 intents signed by a `KuruTradingWallet` trading key; Kuru Relay broadcasts and pays gas. Receipts are polled from `RPC_URL`. Each trading key keeps 1 call in flight, so add keys in `KURU2_ADDITIONAL_TRADING_KEYS` to send more at once.
+- **`direct`:** strategy key sends its own transactions and pays gas.
 
 ### Secrets and Environment
 
@@ -210,21 +207,24 @@ In `secrets.env`:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `KURU2_ADDITIONAL_TRADING_KEYS` | none | `relay` only. Extra trading keys for the same account, comma-separated, each onboarded like the first. Each adds one call in flight; useful up to about the number of order groups the strategy updates independently. |
-| `KURU_RELAY_URL` | By chain | Relay's base URL: mainnet for chain 143, testnet for 10143. The websocket is the same host over `wss`. |
-| `KURU_RELAY_DEADLINE_SECS` | 10 | How long a signed intent stays valid. |
-| `KURU_CHAIN_ID` | From the RPC (`eth_chainId`) | Chain to sign for; also picks the Relay URL and Kuru deployment. |
-| `KURU_RECEIPT_POLL_LIMIT` | 256 | Most pending receipts polled per round. |
-| `KURU2_PACKED_BASE_GAS` | 420,000 | `direct` only. Overrides `venue.gas.packed_base`. |
-| `KURU2_PACKED_OP_GAS` | 100,000 | `direct` only. Overrides `venue.gas.packed_per_op`. |
-| `KURU2_IOC_GAS` | 600,000 | `direct` only. Overrides `venue.gas.ioc`. |
-| `MAX_FEE_PER_GAS_WEI`, `MAX_PRIORITY_FEE_PER_GAS_WEI` | network gas price | `direct` only. Override `venue.max_fee_per_gas_gwei` / `venue.max_priority_fee_per_gas_gwei`. |
+| `STRATEGY_PRIVATE_KEY` | Required | Trading key ([which key](#funding-and-account)). Override with `private_key_env` |
+| `RPC_URL` | Required | Primary `https://` Monad JSON-RPC endpoint (non-`https://` refused) |
+| `RECONCILE_RPC_URL` | Required (unless `--disable-kuru2-reconcile`) | Independent second `https://` Monad JSON-RPC host for Multicall3 slot + balance reconciliation |
+| `KURU2_RECONCILE_INTERVAL_SECS` | `30` | Reconciliation interval in seconds (`1`–`300`) |
+| `KURU2_ADDITIONAL_TRADING_KEYS` | *(none)* | `relay` only; comma-separated extra onboarded trading keys (1 in-flight call each) |
+| `KURU_RELAY_URL` | By chain | Relay base URL (mainnet 143 / testnet 10143; WS is same host over `wss`) |
+| `KURU_RELAY_DEADLINE_SECS` | `10` | Signed intent validity window |
+| `KURU_CHAIN_ID` | From `eth_chainId` | Chain to sign for; selects Relay URL and deployment |
+| `KURU_RECEIPT_POLL_LIMIT` | `256` | Max pending receipts polled per round |
+| `KURU2_PACKED_BASE_GAS` | `420000` | `direct` only; overrides `venue.gas.packed_base` |
+| `KURU2_PACKED_OP_GAS` | `100000` | `direct` only; overrides `venue.gas.packed_per_op` |
+| `KURU2_IOC_GAS` | `600000` | `direct` only; overrides `venue.gas.ioc` |
+| `MAX_FEE_PER_GAS_WEI` | `500` gwei cap | `direct` only; overrides `venue.max_fee_per_gas_gwei` |
+| `MAX_PRIORITY_FEE_PER_GAS_WEI` | `2` gwei tip | `direct` only; overrides `venue.max_priority_fee_per_gas_gwei` |
 
 ### Gas
 
-With `direct`, Monad charges the gas limit, not gas used, so the limits are
-the cost. Set them in the venue config; each environment variable above,
-when set, still wins.
+With `direct`, our wallet pays for gas, and Monad charges for the gas limit we set, not the gas used. Configure in `venue` (env vars above override when set); refused with `relay`:
 
 ```json
 "venue": {
@@ -237,105 +237,62 @@ when set, still wins.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `gas.packed_base` | 420,000 | Gas limit of a packed call (`replaceBySlotPacked`) before its orders. |
-| `gas.packed_per_op` | 100,000 | Added per order in a packed call. A reprice of a post-only order replaces it in place: one call, two orders (cancel and place). |
-| `gas.ioc` | 600,000 | Gas limit of an IOC. |
-| `max_fee_per_gas_gwei` | network gas price | Cap on the total gas price. |
-| `max_priority_fee_per_gas_gwei` | network gas price | The tip: where in the block the transaction lands. |
+| `gas.packed_base` | `420,000` | Base gas limit for `replaceBySlotPacked` before its orders |
+| `gas.packed_per_op` | `100,000` | Added per order (a post-only reprice = 1 call, 2 orders) |
+| `gas.ioc` | `600,000` | Gas limit for an IOC |
+| `max_fee_per_gas_gwei` | `eth_gasPrice` + 25% (≤ 500 gwei) | Total gas price cap |
+| `max_priority_fee_per_gas_gwei` | `2` gwei (≤ `max_fee_per_gas`) | Tip; cannot exceed `max_fee_per_gas_gwei` (or 500 gwei default) |
 
-- **Running out costs the whole limit.** A call that runs out of gas reverts
-  and still pays its whole limit, and its orders do not happen.
-- **Lower the limits only as far as measured gas allows**: `eth_estimateGas`
-  on recent calls of the same shape, plus headroom. Placing at a price level
-  with no orders yet costs more than at one that has them. A crossing order
-  that matches many small resting orders can need well over
-  `packed_per_op`.
-- **The fields are refused with `relay`**, where Kuru pays the gas.
+- A transaction that runs out of gas places no orders and still pays the whole limit. Lower the limits only as far as `eth_estimateGas` plus headroom allows. Orders that open a new price level, or that cross several makers, cost more.
 
 ### Keys and Accounts
 
-Through Relay, each strategy has two keys and its own root account. Why the
-keys and epochs work this way:
-[Keys And Accounts](../../architecture/kuru-relay.md#keys-and-accounts).
+See [Keys And Accounts](../../architecture/kuru-relay.md#keys-and-accounts) for internals:
 
-- **Owner key**: owns the AccountCore root account that holds the strategy's
-  funds. It alone deposits, withdraws, and grants. It stays off the trading
-  host and pays gas only for deposits and withdrawals.
-- **Trading key** (`STRATEGY_PRIVATE_KEY`, plus any in
-  `KURU2_ADDITIONAL_TRADING_KEYS`): a separate EOA delegated to
-  `KuruTradingWallet`, with `TRADE` on that account. It signs order intents
-  only and holds no funds and no MON.
-- **The keys must differ**: AccountCore will not grant an owner on its own
-  account.
-- **One root per strategy** (its own owner key), not a subaccount of a shared
-  one. Grants cover a root and all its subaccounts, so on a shared root every
-  strategy's key could trade every other's funds, and any grant or revocation
-  would stop every strategy on it. Its own root also gives each strategy its
-  own Relay rate limit.
-- **`venue.account_id` is the owner's root**; startup refuses Relay without
-  it. The strategy process logs in with it as `uid`, which gets the account's
-  rate limit (250 requests a second) instead of one a second per wallet.
+- **Owner key:** owns the AccountCore root account; deposits, withdraws, and grants off-host.
+- **Trading key** (`STRATEGY_PRIVATE_KEY` + `KURU2_ADDITIONAL_TRADING_KEYS`): a separate wallet (EOA) that has delegated to Kuru's `KuruTradingWallet` contract and has `TRADE` permission on the account. It holds no funds or MON. Must differ from the owner key.
+- **One root per strategy:** do not share a root via subaccounts. A grant covers all of them, they share rate limits, and any grant or revocation stops every strategy on the root.
 
 ### Onboarding
 
-Once per trading key, run by whoever holds the owner key, not on the trading
-host:
+Run once per trading key off the trading host. Use a hardware wallet for the owner.
 
-1. Deposit into AccountCore with the owner key; the first deposit creates its
-   root account.
-2. Put `RPC_URL`, `KURU2_OWNER_PRIVATE_KEY`, and the new
-   `STRATEGY_PRIVATE_KEY` in an env file, then check the plan:
-   `kuru2_onboard --secrets-env onboard.env`.
-3. Run it with `--submit`. One Relay request carries the owner's `TRADE`
-   grant (no expiry) and, for a fresh key, its EIP-7702 delegation; Relay
-   pays the gas. The command waits for the receipt, reads back the delegation
-   and the permission, and prints the `account_id` to configure.
+1. Deposit into AccountCore with the owner key (first deposit creates the root account).
+2. On a trusted administration host, set `umask 077` and create a private directory outside all checkouts. Put `RPC_URL`, `KURU2_OWNER_ADDRESS`, and `STRATEGY_PRIVATE_KEY` in `$HOME/.config/monte/onboard.env`. Preview with the reviewed binary using `kuru2_onboard --secrets-env "$HOME/.config/monte/onboard.env"`.
+3. Stop strategies using this root. For each new signer, choose a positive grant
+   lifetime under your account policy. Run the same command with
+   `--submit --expiry-days "$DAYS"`. The tool prints EIP-712 typed data.
+4. Use the owner's hardware wallet to review the chain ID, verified AccountCore
+   contract, owner, signer, TRADE permission, nonce, expiry and five-minute
+   signature deadline. Compare them against independently approved values.
+   Reject blind signing. Paste the 65-byte signature as hex at the prompt.
+   The tool checks the signer and sends the grant and any required delegation
+   through Relay. A signature is usable until its deadline. Keep it private.
+5. Check the receipt and permissions. Record the account ID, public signer,
+   expiry and renewal date in the private control repo. Remove the temporary
+   file after verification. Expiry does not cancel resting orders. Schedule
+   rotation and a restart before expiry.
 
-- **A key already delegated to another contract is refused**: use a fresh
-  one.
-- **Optional overrides**: `KURU_RELAY_URL`, `KURU_ACCOUNT_CORE`, and
-  `KURU_TRADING_WALLET_DELEGATE` (required on a chain other than Monad mainnet
-  or testnet).
-- **Rotating a trading key**: stop the strategy, onboard the new key, revoke
-  the old one with the owner key, and restart. Revoking does not cancel
-  orders; the shutdown and startup cancels do.
-- **Retiring a strategy**: stop it, revoke its key, and withdraw with the
-  owner key.
+Existing grants are unchanged. Running the tool for an already authorized and
+delegated key does not renew its expiry. Revoke old grants through the reviewed account
+owner interface and verify the signer can no longer trade. Do not export an
+owner key for onboarding. Review previously exported keys with the account
+owner and migrate custody before reuse.
+
+- Use fresh trading keys for rotation. Delegations to another contract are refused. Optional overrides: `KURU_RELAY_URL`, `KURU_ACCOUNT_CORE`, `KURU_TRADING_WALLET_DELEGATE`.
+- **Rotating:** stop strategy → onboard new key → revoke old key with owner → restart. **Retiring:** stop → revoke → withdraw with owner.
 
 ### Funding and Account
 
-- **Funds live in AccountCore**
-  (`0x264123a9B96Cc1193944cC25C188f1bD3dFa670e`), not the wallet.
-- **Deposit before the first run**; the strategy process never deposits.
-- **The signer must be authorized to trade the account**: AccountCore's
-  `isAuthorizedAccountSignerById` with the trade permission.
+- Deposit into AccountCore (`0x264123a9B96Cc1193944cC25C188f1bD3dFa670e`) before the first run. The strategy never deposits.
+- The signer must be allowed to trade the account (`isAuthorizedAccountSignerById` with `TRADE`).
 
 ## Implementation Notes
 
-- **Code**: the adapter is `crates/venues/src/kuru/mod.rs` (the venue, its
-  receipt poller, and direct sends, one `eth_sendRawTransactionSync` call per
-  transaction, as on Crystal) and `crates/venues/src/kuru/v2/` (the file map
-  is in [Code Map](../../architecture/kuru-relay.md#code-map)). The packed
-  codec it shares with the recorder is `crates/venues/src/kuru2/packed.rs`;
-  the runtime wiring is `crates/runtime/src/bot/kuru_live.rs`;
-  the onboarding command is `kuru2_onboard`
-  (`crates/runtime/src/bin/kuru2_onboard.rs`).
-- **Threads**: through Relay, one `kuru2-relay-<n>` worker per trading key,
-  each with one intent in flight; see
-  [Intent Nonces And Ordering](../../architecture/kuru-relay.md#intent-nonces-and-ordering)
-  and [Several Trading Keys](../../architecture/kuru-relay.md#several-trading-keys).
-- **Intent kinds**: `wallet.execute_replace_by_slot_packed` for resting
-  orders and cancels, `wallet.execute_batch` for IOCs; see
-  [Overview](../../architecture/kuru-relay.md#overview).
-- **Receipts** are read into each leg's events as described in
-  [Reading Receipts](../../architecture/kuru-relay.md#reading-receipts).
-- **Out-of-gas tracing**: Monad's tracer reports an out-of-gas revert only in
-  the nested call that ran out, and every enclosing call as a bare revert
-  (with gas used always equal to the limit), so the venue traces a bare
-  revert's whole call tree to find it.
-- **Capabilities** (`monte_core::venue_capabilities`): no client order IDs,
-  modify for post-only orders only, and a refused modify does not keep the
-  old order (pinned by the adapter's
-  `an_in_place_post_only_that_would_cross_still_cancels_the_old_order`). No
-  cancel-all: Relay's `wallet.execute_cancel_all` is opt-in per deployment
-  and answers only `BROADCAST`, so cancels go as packed ops.
+| Component | Path / Value |
+| --- | --- |
+| Code | `crates/venues/src/kuru/mod.rs` (direct `eth_sendRawTransactionSync`, poller), `crates/venues/src/kuru/v2/` ([Code Map](../../architecture/kuru-relay.md#code-map)), `crates/venues/src/kuru2/packed.rs`, `crates/runtime/src/bot/kuru_live.rs`, `crates/runtime/src/bot/kuru_reconcile.rs`, `crates/runtime/src/bin/kuru2_onboard.rs` |
+| Threads | `kuru2-relay-<n>` (1/trading key, 1 intent in flight) + `kuru2-reconcile` ([Intent Nonces](../../architecture/kuru-relay.md#intent-nonces-and-ordering), [Several Trading Keys](../../architecture/kuru-relay.md#several-trading-keys)) |
+| Intent kinds | `wallet.execute_replace_by_slot_packed` (resting/cancels), `wallet.execute_batch` (IOCs) |
+| Out-of-gas tracing | Monad reports OOG only in the nested call and bare reverts above; adapter traces the call tree on bare reverts |
+| Capabilities (`KURU2`) | `client_order_ids: false`, post-only modify only (`rejected_modify_keeps_parent: false`), `cancel_all: false` (Relay `wallet.execute_cancel_all` is opt-in and only answers `BROADCAST`) |

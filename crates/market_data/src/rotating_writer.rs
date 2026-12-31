@@ -31,7 +31,7 @@ pub(crate) fn market_window_dir(base_dir: &Path, market: &str, timestamp_ns: i64
 }
 
 /// What a venue has to say to open its own files.
-pub(crate) struct RotatingWriterSpec {
+pub struct RotatingWriterSpec {
     pub schema: &'static Schema,
     pub codec: Codec,
     /// Directory holding this market's dated window directories.
@@ -46,10 +46,12 @@ pub(crate) struct RotatingWriterSpec {
     pub label: &'static str,
 }
 
-pub(crate) struct RotatingAvroWriter {
+pub struct RotatingAvroWriter {
     spec: RotatingWriterSpec,
     segment_duration_ns: Option<i64>,
     current: Option<OpenAvroFile>,
+    last_finalized_end_ns: Option<i64>,
+    deterministic_marker: bool,
 }
 
 struct OpenAvroFile {
@@ -60,7 +62,7 @@ struct OpenAvroFile {
 }
 
 impl RotatingAvroWriter {
-    pub(crate) fn new(spec: RotatingWriterSpec) -> Self {
+    pub fn new(spec: RotatingWriterSpec) -> Self {
         recover_unfinalized_files(&spec);
         let segment_duration_ns = spec
             .segment_duration
@@ -69,6 +71,31 @@ impl RotatingAvroWriter {
             spec,
             segment_duration_ns,
             current: None,
+            last_finalized_end_ns: None,
+            deterministic_marker: false,
+        }
+    }
+
+    /// Derive each segment's 16-byte Avro sync marker deterministically from
+    /// its market directory and window bounds so repeated backfills produce
+    /// byte-for-byte identical files.
+    pub fn with_deterministic_marker(mut self) -> Self {
+        self.deterministic_marker = true;
+        self
+    }
+
+    /// Lower bound on timestamps that can be appended without reopening an
+    /// already-finalized segment or closing the open segment with an inverted
+    /// `(start > stop)` filename.
+    pub(crate) fn monotonic_cutoff_ns(&self) -> Option<i64> {
+        match (
+            self.last_finalized_end_ns,
+            self.current.as_ref().map(|c| c.segment_start_ns),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
     }
 
@@ -81,7 +108,7 @@ impl RotatingAvroWriter {
         BackgroundAvroWriter::spawn(label, thread_name, Self::new(spec))
     }
 
-    pub(crate) fn append(&mut self, timestamp_ns: i64, value: Value) -> Result<()> {
+    pub fn append(&mut self, timestamp_ns: i64, value: Value) -> Result<()> {
         let segment_start_ns = self.segment_start_for(timestamp_ns);
         self.ensure_open(segment_start_ns, timestamp_ns)?;
         self.current
@@ -101,11 +128,11 @@ impl RotatingAvroWriter {
     /// Close at a stop the caller knows, for a run that ends somewhere other
     /// than wall clock. A backfill of a historical range stops at its
     /// configured end, not at the time the process happens to run.
-    pub(crate) fn close_at(&mut self, stop_ns: i64) -> Result<()> {
+    pub fn close_at(&mut self, stop_ns: i64) -> Result<()> {
         self.close_current(stop_ns)
     }
 
-    pub(crate) fn close_expired(&mut self, now_ns: i64) -> Result<()> {
+    pub fn close_expired(&mut self, now_ns: i64) -> Result<()> {
         if self
             .current
             .as_ref()
@@ -143,6 +170,10 @@ impl RotatingAvroWriter {
         drop(current.writer);
         let stop_ns = current.segment_end_ns.min(now_ns);
         finalize_avro_file_at(&current.path, current.segment_start_ns, stop_ns)?;
+        self.last_finalized_end_ns = Some(
+            self.last_finalized_end_ns
+                .map_or(stop_ns, |prev| prev.max(stop_ns)),
+        );
         Ok(())
     }
 
@@ -158,12 +189,17 @@ impl RotatingAvroWriter {
             .write(true)
             .open(&path)
             .with_context(|| format!("failed to create {}", path.display()))?;
+        let marker = if self.deterministic_marker {
+            deterministic_sync_marker(&self.spec.market_dir, segment_start_ns, segment_end_ns)
+        } else {
+            rand::random()
+        };
         let mut writer = Writer::builder()
             .schema(self.spec.schema)
             .writer(BufWriter::new(file))
             .codec(self.spec.codec)
             .block_size(crate::avro_files::AVRO_BLOCK_SIZE)
-            .marker(rand::random())
+            .marker(marker)
             .build();
         let window = [
             ("window_start_ns".to_string(), segment_start_ns.to_string()),
@@ -199,12 +235,28 @@ impl RotatingAvroWriter {
         {
             return current.segment_start_ns;
         }
-        live_segment_start_for(
+        let start_ns = live_segment_start_for(
             timestamp_ns,
             self.spec.recording_start_ns,
             self.segment_duration_ns,
-        )
+        );
+        // A finalized segment cannot be reopened, so a late row goes in the next.
+        self.last_finalized_end_ns
+            .map_or(start_ns, |end_ns| start_ns.max(end_ns))
     }
+}
+
+fn deterministic_sync_marker(market_dir: &str, start_ns: i64, end_ns: i64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (chunk_idx, chunk) in out.chunks_exact_mut(4).enumerate() {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&(chunk_idx as u32).to_le_bytes());
+        hasher.update(market_dir.as_bytes());
+        hasher.update(&start_ns.to_le_bytes());
+        hasher.update(&end_ns.to_le_bytes());
+        chunk.copy_from_slice(&hasher.finalize().to_le_bytes());
+    }
+    out
 }
 
 /// Finalize files an earlier run of this market left named only for their
@@ -215,7 +267,17 @@ impl RotatingAvroWriter {
 /// comes first, and `finalize_market_data_files --unfinalized-only` can finish
 /// the job.
 fn recover_unfinalized_files(spec: &RotatingWriterSpec) {
-    let mut dirs = vec![spec.dataset_dir.join(&spec.market_dir)];
+    recover_unfinalized_files_under(
+        &spec.dataset_dir.join(&spec.market_dir),
+        spec.codec,
+        spec.label,
+    );
+}
+
+/// Walk `root` and finalize any unfinalized `<start_ns>.avro` segments left
+/// open by an earlier crashed run.
+pub(crate) fn recover_unfinalized_files_under(root: &Path, codec: Codec, label: &str) {
+    let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -228,20 +290,17 @@ fn recover_unfinalized_files(spec: &RotatingWriterSpec) {
             let Some(start_ns) = unfinalized_start_ns(&path) else {
                 continue;
             };
-            match recover_unfinalized_avro_file(&path, start_ns, spec.codec) {
+            match recover_unfinalized_avro_file(&path, start_ns, codec) {
                 Ok(Some(finalized)) => eprintln!(
-                    "{}: finalized {} left open by an earlier run",
-                    spec.label,
+                    "{label}: finalized {} left open by an earlier run",
                     finalized.display()
                 ),
                 Ok(None) => eprintln!(
-                    "{}: removed {}, left open by an earlier run with no readable rows",
-                    spec.label,
+                    "{label}: removed {}, left open by an earlier run with no readable rows",
                     path.display()
                 ),
                 Err(error) => eprintln!(
-                    "{}: could not recover {}: {error:#}",
-                    spec.label,
+                    "{label}: could not recover {}: {error:#}",
                     path.display()
                 ),
             }

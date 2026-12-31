@@ -20,7 +20,7 @@ use monte_market_data::process_lock::{self, LockError};
 use std::{
     collections::BTreeSet,
     env, fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -31,7 +31,7 @@ static HELD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Overrides where wallet locks live.
 pub const WALLET_LOCK_DIR_ENV: &str = "MONTE_WALLET_LOCK_DIR";
-const DEFAULT_WALLET_LOCK_DIR: &str = "/run/lock/monte-wallets";
+const DEFAULT_WALLET_LOCK_DIR: &str = "/run/monte-wallets";
 
 /// Claim `address` for this process until it exits. A second claim from this
 /// process succeeds: config and startup checks decide which of a strategy's
@@ -42,6 +42,19 @@ pub fn claim(address: &str) -> Result<(), RuntimeBuildError> {
         format!(
             "wallet {address} is already trading under {holder}. Each strategy needs its own \
              STRATEGY_PRIVATE_KEY; give this one a separate wallet or stop the other first."
+        )
+    })
+}
+
+/// Claim the Solana wallet `pubkey` (base58) for this process until it
+/// exits. Base58 is case-sensitive, so the address is kept as it is: two
+/// wallets differing only in case are two wallets.
+pub fn claim_solana_wallet(pubkey: &str) -> Result<(), RuntimeBuildError> {
+    let pubkey = pubkey.trim();
+    claim_named(&format!("solana-{pubkey}"), |holder| {
+        format!(
+            "Solana wallet {pubkey} is already trading under {holder}. Each strategy needs its \
+             own wallet; give this one a separate key or stop the other first."
         )
     })
 }
@@ -66,6 +79,85 @@ pub fn claim_hyperliquid_account(account: &str) -> Result<(), RuntimeBuildError>
         format!(
             "Hyperliquid account {account} is already trading under {holder}. Each strategy \
              needs its own account; give this one a separate account or stop the other first."
+        )
+    })
+}
+
+/// Claim Travix wallet `account` for this process until it exits.
+pub fn claim_travix_account(account: &str) -> Result<(), RuntimeBuildError> {
+    let account = account.to_ascii_lowercase();
+    claim_named(&format!("travix-{account}"), |holder| {
+        format!(
+            "Travix account {account} is already trading under {holder}. Each strategy \
+             needs its own account; give this one a separate account or stop the other first."
+        )
+    })
+}
+
+/// Claim nonce channel `channel` of ATLAS instruction key `key` for this
+/// process until it exits: a channel's nonces are one writer's.
+pub fn claim_atlas_key_channel(key: &str, channel: u8) -> Result<(), RuntimeBuildError> {
+    let key = key.to_ascii_lowercase();
+    claim_named(&format!("atlas-{key}-channel-{channel}"), |holder| {
+        format!(
+            "ATLAS key {key} channel {channel} is already trading under {holder}. Each \
+             strategy on one key needs its own nonce_channel."
+        )
+    })
+}
+
+/// Claim market `market_id` of ATLAS account `account` for this process
+/// until it exits: the position there is one strategy's.
+pub fn claim_atlas_account_market(account: &str, market_id: u64) -> Result<(), RuntimeBuildError> {
+    let account = account.to_ascii_lowercase();
+    claim_named(&format!("atlas-{account}-market-{market_id}"), |holder| {
+        format!(
+            "ATLAS account {account} already trades market {market_id} under {holder}. Each \
+             strategy needs its own account or market."
+        )
+    })
+}
+
+/// Claim QFEX API key fingerprint `key_fp` for this process until it exits.
+pub fn claim_qfex_key(key_fp: &str) -> Result<(), RuntimeBuildError> {
+    let key_fp = key_fp.to_ascii_lowercase();
+    claim_named(&format!("qfex-key-{key_fp}"), |holder| {
+        format!(
+            "QFEX API key {key_fp} is already trading under {holder}. Each strategy \
+             needs its own API key; give this one a separate key or stop the other first."
+        )
+    })
+}
+
+/// Claim QFEX subaccount `account_id` for this process until it exits.
+pub fn claim_qfex_account(account_id: &str) -> Result<(), RuntimeBuildError> {
+    let account_id = account_id.to_ascii_lowercase();
+    claim_named(&format!("qfex-account-{account_id}"), |holder| {
+        format!(
+            "QFEX subaccount {account_id} is already trading under {holder}. Each strategy \
+             needs its own subaccount; give this one a separate subaccount or stop the other first."
+        )
+    })
+}
+
+/// Claim Kalshi API key fingerprint `key_fp` for this process until it exits.
+pub fn claim_kalshi_key(key_fp: &str) -> Result<(), RuntimeBuildError> {
+    let key_fp = key_fp.to_ascii_lowercase();
+    claim_named(&format!("kalshi-key-{key_fp}"), |holder| {
+        format!(
+            "Kalshi API key {key_fp} is already trading under {holder}. Each strategy \
+             needs its own API key; give this one a separate key or stop the other first."
+        )
+    })
+}
+
+/// Claim Kalshi subaccount `label` for this process until it exits.
+pub fn claim_kalshi_subaccount(label: &str) -> Result<(), RuntimeBuildError> {
+    let label = label.to_ascii_lowercase();
+    claim_named(&format!("kalshi-subaccount-{label}"), |holder| {
+        format!(
+            "Kalshi subaccount {label} is already trading under {holder}. Each strategy \
+             needs its own subaccount; give this one a separate subaccount or stop the other first."
         )
     })
 }
@@ -100,6 +192,55 @@ pub fn claim_lighter_account(account_index: i64) -> Result<(), RuntimeBuildError
     })
 }
 
+/// Claim Extended API key fingerprint `key_fp` for this process until it exits.
+pub fn claim_extended_key(key_fp: &str) -> Result<(), RuntimeBuildError> {
+    claim_named(&format!("extended-key-{key_fp}"), |holder| {
+        format!(
+            "Extended API key {key_fp} is already trading under {holder}. Each strategy \
+             needs its own sub-account and API key; give this one a separate sub-account or stop the other first."
+        )
+    })
+}
+
+/// Claim Extended Starknet account public key fingerprint for this process until it exits.
+/// An Extended sub-account can hold multiple API keys, so locking the Stark account key
+/// prevents two API keys on the same sub-account from trading concurrently.
+pub fn claim_extended_account(pub_fp: &str) -> Result<(), RuntimeBuildError> {
+    claim_named(&format!("extended-account-{pub_fp}"), |holder| {
+        format!(
+            "Extended Stark account {pub_fp} is already trading under {holder}. Each strategy \
+             needs its own sub-account; stop the other first."
+        )
+    })
+}
+
+/// Claim Extended `l2Vault` ID for this process until it exits.
+pub fn claim_extended_vault(l2_vault: u32) -> Result<(), RuntimeBuildError> {
+    claim_named(&format!("extended-vault-{l2_vault}"), |holder| {
+        format!(
+            "Extended vault {l2_vault} is already trading under {holder}. Each strategy \
+             needs its own sub-account; stop the other first."
+        )
+    })
+}
+
+/// Claim Polymarket API key fingerprint `key_fp` for this process until it exits.
+pub fn claim_polymarket_key(key_fp: &str) -> Result<(), RuntimeBuildError> {
+    claim_api_key("Polymarket", "polymarket-key", key_fp)
+}
+
+/// Claim Polymarket funder account address for this process until it exits when
+/// it differs from the EOA signing key (Proxy, Gnosis Safe, or Deposit Wallet).
+pub fn claim_polymarket_account(account: &str) -> Result<(), RuntimeBuildError> {
+    let lower = account.trim().to_ascii_lowercase();
+    claim_named(&format!("polymarket-account-{lower}"), |holder| {
+        format!(
+            "Polymarket funder account {lower} is already trading under {holder}. Each strategy \
+             needs its own account; stop the other first."
+        )
+    })
+}
+
 fn claim_api_key(
     venue: &str,
     lock_prefix: &str,
@@ -118,6 +259,14 @@ fn claim_api_key(
 /// strategy.
 pub fn claim_kraken_api_key(fingerprint: &str) -> Result<(), RuntimeBuildError> {
     claim_api_key("Kraken", "kraken-key", fingerprint)
+}
+
+/// Unlike a signing key, this account can never be shared even by two
+/// workers in the same process. Each startup sweeps all orders on its product.
+pub fn claim_kraken_futures_account(fingerprint: &str) -> Result<(), RuntimeBuildError> {
+    claim_exclusive(&format!("kraken-futures-account-{fingerprint}"), |holder| {
+        format!("Kraken Futures account {fingerprint} is already trading under {holder}")
+    })
 }
 
 /// Claim OKX API key `api_key` for this process until it exits so two
@@ -150,6 +299,13 @@ pub fn claim_okx_account(uid: &str) -> Result<(), RuntimeBuildError> {
     })
 }
 
+/// Claim a Based API key (by its non-secret SHA-256 fingerprint) for this
+/// process until it exits so two live strategies cannot share one key.
+pub fn claim_based_api_key(api_key: &str) -> Result<(), RuntimeBuildError> {
+    let fp = monte_venues::strategy_key::api_key_fingerprint(api_key);
+    claim_api_key("Based", "based-key", &fp)
+}
+
 /// Claim a Binance API key (by its non-secret SHA-256 fingerprint) for this
 /// process until it exits so two live strategies cannot share one key.
 pub fn claim_binance_api_key(api_key: &str) -> Result<(), RuntimeBuildError> {
@@ -169,8 +325,31 @@ pub fn claim_binance_account(category: &str, uid: u64) -> Result<(), RuntimeBuil
     })
 }
 
+/// Claim a Bitget API key (by its non-secret SHA-256 fingerprint) for this
+/// process until it exits so two live strategies cannot share one key.
+pub fn claim_bitget_api_key(api_key: &str) -> Result<(), RuntimeBuildError> {
+    let fp = monte_venues::bitget::api_key_fingerprint(api_key);
+    claim_api_key("Bitget", "bitget-key", &fp)
+}
+
+/// Claim Bitget account `uid` too: one account can hold many API keys. Two
+/// venues of one strategy on it are refused by `refuse_shared_signers`.
+pub fn claim_bitget_account(uid: &str) -> Result<(), RuntimeBuildError> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    if uid.is_empty() || !uid.bytes().all(plain) {
+        let message = format!("wallet lock: invalid Bitget account uid {uid:?}");
+        return Err(RuntimeBuildError::Venue(message));
+    }
+    claim_named(&format!("bitget-uid-{uid}"), |holder| {
+        format!(
+            "Bitget account {uid} is already trading under {holder}. Give each strategy its own \
+             account or sub-account, or stop the other first."
+        )
+    })
+}
+
 /// Claim a Bybit API key for this process until it exits. Uses a SHA-256
-/// fingerprint so the raw API key is never written to `/run/lock`.
+/// fingerprint so the raw API key is never written to the lock directory.
 pub fn claim_bybit_api_key(api_key: &str) -> Result<(), RuntimeBuildError> {
     let fp = monte_venues::strategy_key::api_key_fingerprint(api_key);
     claim_api_key("Bybit", "bybit-key", &fp)
@@ -199,7 +378,7 @@ pub fn claim_bybit_account(uid: &str) -> Result<(), RuntimeBuildError> {
 
 /// Claim Coinbase CDP API key `api_key_name` for this process until it exits.
 /// Uses a SHA-256 fingerprint for the lock filename so raw key names are not
-/// written to world-readable lock dirs.
+/// written to the lock directory.
 pub fn claim_coinbase_api_key(api_key_name: &str) -> Result<(), RuntimeBuildError> {
     let fp = monte_venues::strategy_key::api_key_fingerprint(api_key_name);
     claim_api_key("Coinbase", "coinbase-key", &fp)
@@ -221,17 +400,38 @@ pub fn claim_coinbase_portfolio(portfolio_id: &str) -> Result<(), RuntimeBuildEr
 }
 
 fn claim_named(name: &str, held: impl Fn(&str) -> String) -> Result<(), RuntimeBuildError> {
+    validate_lock_name(name)?;
     let mut held_here = HELD.lock().unwrap_or_else(|error| error.into_inner());
     if held_here.contains(name) {
         return Ok(());
     }
+    claim_exclusive(name, held)?;
+    held_here.insert(name.to_owned());
+    Ok(())
+}
+
+fn claim_exclusive(name: &str, held: impl Fn(&str) -> String) -> Result<(), RuntimeBuildError> {
     let dir = env::var_os(WALLET_LOCK_DIR_ENV)
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_WALLET_LOCK_DIR));
     let file = acquire(&dir, name, held)?;
     process_lock::hold_for_process(file)
         .map_err(|error| RuntimeBuildError::Venue(format!("wallet lock: {error:#}")))?;
-    held_here.insert(name.to_owned());
+    Ok(())
+}
+
+fn validate_lock_name(name: &str) -> Result<(), RuntimeBuildError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\0')
+    {
+        return Err(RuntimeBuildError::Venue(format!(
+            "wallet lock: invalid lock name {name:?}"
+        )));
+    }
     Ok(())
 }
 
@@ -240,17 +440,15 @@ fn acquire(
     name: &str,
     held: impl Fn(&str) -> String,
 ) -> Result<fs::File, RuntimeBuildError> {
-    if !dir.exists() {
-        fs::create_dir_all(dir).map_err(|error| {
-            RuntimeBuildError::Venue(format!(
-                "wallet lock: failed to create {}: {error}",
-                dir.display()
-            ))
-        })?;
-        // Strategy services run as different users; let each create its own
-        // lock files, as /run/lock itself does.
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o1777));
-    }
+    validate_lock_name(name)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(dir).map_err(|error| {
+        RuntimeBuildError::Venue(format!(
+            "wallet lock: failed to create {}: {error}",
+            dir.display()
+        ))
+    })?;
     match process_lock::try_exclusive(&dir.join(format!("{name}.lock"))) {
         Ok(file) => Ok(file),
         Err(LockError::Other(error)) => {
@@ -266,8 +464,13 @@ mod tests {
 
     #[test]
     fn an_account_held_by_another_claim_is_refused_with_its_holder() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = std::env::temp_dir().join(format!("monte-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let _first = acquire(&dir, "kuru2-143-account-12", |_| unreachable!()).unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "newly created wallet lock dir must be 0700");
         let error = acquire(&dir, "kuru2-143-account-12", |holder| {
             format!("held by {holder}")
         })
@@ -279,15 +482,59 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn refuses_world_writable_wallet_lock_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("monte-unsafe-lock-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        let error = acquire(&dir, "0xwallet", |_| unreachable!())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unsafe mode"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_invalid_lock_names() {
+        let dir = std::env::temp_dir().join(format!("monte-invalid-name-{}", std::process::id()));
+        for bad in ["", ".", "..", "../escape", "a/b", "bad\0name"] {
+            let error = acquire(&dir, bad, |_| unreachable!())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid lock name"), "name={bad:?}: {error}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A Bitget uid names a lock file, so only plain ids are claimed.
+    #[test]
+    fn a_bitget_uid_must_be_a_plain_id() {
+        for bad in ["", "../uid", "uid 1", "uid\0"] {
+            let error = claim_bitget_account(bad).unwrap_err().to_string();
+            assert!(error.contains("invalid Bitget account uid"), "{error}");
+        }
+    }
+
     /// Two venues of one strategy signing with one key both claim it.
     #[test]
     fn a_process_claims_a_name_it_already_holds() {
         let dir = std::env::temp_dir().join(format!("monte-reclaim-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         // SAFETY: only this test sets the variable.
         unsafe { env::set_var(WALLET_LOCK_DIR_ENV, &dir) };
         let name = "0xreclaim-test-wallet";
         claim_named(name, |_| unreachable!()).unwrap();
         claim_named(name, |holder| format!("held by {holder}")).unwrap();
+        // Two different keys can trade one Kraken Futures account. Even in
+        // this process the second worker must stop before its startup sweep.
+        claim_kraken_api_key("first-key").unwrap();
+        claim_kraken_futures_account("shared").unwrap();
+        claim_kraken_api_key("second-key").unwrap();
+        assert!(claim_kraken_futures_account("shared").is_err());
+        claim_kraken_futures_account("different").unwrap();
         // Another process would still find it held.
         let error = acquire(&dir, name, |holder| format!("held by {holder}"))
             .unwrap_err()

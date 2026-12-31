@@ -337,7 +337,7 @@ mod spool_tests {
         let _ = std::fs::remove_dir_all(&dir);
         write_diagnostic_event(
             dir.to_str().unwrap(),
-            "PERPL",
+            "CRYSTAL",
             "unconfigured_market",
             &summary(),
         )
@@ -349,7 +349,7 @@ mod spool_tests {
             .expect("published event");
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(value["exchange"], "PERPL");
+        assert_eq!(value["exchange"], "CRYSTAL");
         assert_eq!(value["kind"], "unconfigured_market");
         assert_eq!(value["total_count"], 300);
         assert_eq!(value["keys"][0]["detail_key"], "31");

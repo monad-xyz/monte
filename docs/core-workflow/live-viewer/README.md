@@ -78,11 +78,12 @@ Then open `http://127.0.0.1:8787/`.
   cargo run -p monte-live-viewer --bin live_viewer -- \
     --nats-url nats://127.0.0.1:4222 \
     --subject 'md.*.*.*' \
-    --bind 0.0.0.0:8787
+    --bind 127.0.0.1:8787
   ```
 
   Put an authenticating reverse proxy in front of the HTTP port before
-  exposing it outside the host.
+  exposing it outside the host, and pass the proxy's origin with
+  `--allowed-origin` so non-loopback `Host` and `Origin` headers are accepted.
 - Backend changes, such as new strategy status fields or the `instruments`
   `/events` parameter, need the strategy processes and viewer backend rebuilt and
   restarted, then open tabs refreshed. A browser refresh alone is not enough.
@@ -96,7 +97,7 @@ day-to-day operations:
   should be **Online**, the mode should be `Normal` (not `Stopped`), and the
   **Errors** count should be zero.
 - **Is it making money or getting picked off?** Check **PnL**, click **Chart**
-  to plot PnL over time, and look at **MO fill** through **MO 16s** (positive
+  to plot PnL over time, and look at **MO fill** through **MO 256s** (positive
   markouts mean fills are profitable after the market moves; negative markouts
   mean faster traders are picking off stale quotes).
 - **How do I pause or stop it safely?** Use the row's **mode control** to switch
@@ -179,25 +180,22 @@ In the strategy table:
 - **MO fill** marks each fill immediately against the market price in effect
   when the strategy process applied it: how much edge we captured (or gave up)
   at the moment of execution, before the market moved.
-- **MO 1s** through **MO 16s** are cumulative markouts at 1, 2, 4, 8, and 16
-  seconds after each fill, summed since the strategy process started:
+- **MO 1s** through **MO 256s** are cumulative markouts at 1, 2, 4, 8, 16, 32,
+  64, 128, and 256 seconds after each fill, summed since the strategy process
+  started:
   `signed quantity × (mark − fill price)` in the quote currency, **net of fees**.
 - A fill counts toward a horizon only once that much time has passed, so a fill
   3 seconds old is included in **MO 1s** and **MO 2s** but not yet in **MO 4s**.
 
 #### Markout Scoring Details
 
-- **Why `Microprice` (not midpoint) is used as the mark:** every markout uses
-  the instrument's `Microprice` (a size-weighted midpoint) with
-  `exclude_own_orders: true`, regardless of the strategy's `pnl_mark_signal`. A
-  plain midpoint reads a fill on the book's thin side as a loss before the
-  market moves, and leaving our own resting orders in the book skews the mark
-  toward whichever side was just filled. The strategy config does not need to
-  declare it: for each instrument its Actors trade, a configured `Microprice` on
-  that instrument with `exclude_own_orders: true` is used; otherwise the
-  strategy process adds `Microprice:markout_mark_<instrument>` (replacing `.`
-  with `_`). A configured signal with that id that is anything else stops the
-  strategy at startup.
+- **What fills are marked to:** the strategy's PnL mark. That is its
+  `pnl_mark_signal`, or when unset, each traded instrument's own `Microprice`
+  (a size-weighted midpoint) with `exclude_own_orders: true`. The **Chart**
+  panel names the Signal beside the markout chart. Only compare markouts that
+  use the same mark. See
+  [Fill Edge vs. Markouts](../post-trade-analysis.md#fill-edge-vs-markouts)
+  for how the choice changes the numbers.
 - **Scoring timer and outages:** a timer scores pending fills every 100 ms on
   the wall clock, running only when no market-data packet is waiting so packets
   never pay for scoring and a quiet feed does not hold it up. Each fill is
@@ -216,7 +214,8 @@ In the strategy table:
   to the markout. A horizon includes a fill's fee only when it marks that fill,
   keeping fees aligned with the counted fills. Gas is not included in either.
   Older strategy builds without `fee_quote` show markouts before fees, and
-  builds predating **MO fill** leave that column blank.
+  builds predating **MO fill** or **MO 32s** through **MO 256s** leave those
+  columns blank.
 
 ### Charts
 
@@ -234,13 +233,14 @@ cumulative markout at each horizon over the current run. Press it again, or
 - History begins when the viewer server first sees the run, so a viewer restart
   loses the earlier part of an ongoing run. The strategy process keeps no chart
   history of its own.
-- Hover to inspect every value at a timestamp. Each horizon keeps its colour,
-  and the legend prints each line's current value.
+- Hover to inspect every value at a timestamp. Each horizon keeps its line
+  style, with 32s through 256s dashed, and the legend prints each line's
+  current value.
 
 ### Risk and balances
 
 **Risk** shows the strategy's safety controls, per-actor fair values, and
-account balances on each venue (with a Monadscan link for on-chain wallets):
+account balances on each venue (with a block explorer link for on-chain wallets):
 
 - **Drawdown limits & high-water mark reset:** a drawdown limit is a loss
   circuit breaker that switches the strategy to `Stopped` mode if PnL drops more
@@ -256,16 +256,15 @@ account balances on each venue (with a Monadscan link for on-chain wallets):
 | Venue | Balance shown |
 | --- | --- |
 | KURU2 | Deposits including funds reserved for orders. |
-| Crystal | Deposits or wallet balances, as the strategy config selects. No total deposit value for wallet balances. |
-| Perpl | Deposited collateral, including margin held in open positions, and the signed base-asset position. |
 | HelloTrade | Deposited collateral, excluding unrealized PnL, and the signed base-asset position. |
-| Hyperliquid | Deposited collateral (account value less unrealized PnL) and the signed base-asset position. |
-| Lighter | USDC collateral and the signed base-asset position. |
-| Kraken | Spot account base and quote balances. |
-| OKX | Trading account base/quote balances (spot) or settlement collateral and signed base-asset position (perpetual). |
+| Crystal | Deposits or wallet balances, as the strategy config selects. No total deposit value for wallet balances. |
 | Binance | Spot wallet base/quote balances or USD-M Futures margin balance and signed base-asset position. |
 | Bybit | Unified Trading Account base/quote balances (spot) or collateral and signed base-asset position (linear perpetual). |
 | Coinbase | Portfolio spot base and quote balances. |
+| Hyperliquid | Deposited collateral (account value less unrealized PnL) and the signed base-asset position. |
+| Kraken | Spot account base and quote balances. |
+| Lighter | USDC collateral and the signed base-asset position. |
+| OKX | Trading account base/quote balances (spot) or settlement collateral and signed base-asset position (perpetual). |
 
 - **Deposit value** (spot): base deposits times the instrument's current
   `pnl_mark_signal`, plus quote deposits. The label names the quote currency;
@@ -275,11 +274,12 @@ account balances on each venue (with a Monadscan link for on-chain wallets):
   notional (the total market value of open contracts) or unrealized PnL.
 - The value is unavailable when the mark or feed is invalid, or the balance
   read is stale or failed.
-- **MON balance (gas):** the native MON held directly by the strategy wallet,
-  read with `eth_getBalance` alongside the funding balances, so you can see
-  when it needs topping up for on-chain gas. It is not part of the deposit
-  value. Off-chain/API venues (HelloTrade, Hyperliquid, Lighter, Kraken, OKX,
-  Binance, Bybit, and Coinbase) send no on-chain transactions and do not show it.
+- **MON balance (gas):** the native token held directly by the strategy wallet
+  (MON on Monad, ETH on Base), read with `eth_getBalance` alongside the funding
+  balances, so you can see when it needs topping up for on-chain gas. It is not
+  part of the deposit value. Off-chain/API venues (HelloTrade, Hyperliquid,
+  Lighter, Kraken, OKX, Binance, Bybit, and Coinbase) send no on-chain
+  transactions and do not show it.
 - The strategy process reads balances in a separate thread, pausing 30 seconds
   between reads. The view shows the last update time; failed reads and samples
   older than 90 seconds show as unavailable.
@@ -302,20 +302,31 @@ account balances on each venue (with a Monadscan link for on-chain wallets):
   ```
 
   Common tags: `SUB` (submit order), `CXL` (cancel order), `MOD` (modify
-  order), `ACK` (venue accepted request), `REJ` (venue rejected request), and
-  `FILL` (order executed).
-- Submit, cancel, and modify acks take the ladder's side colours (bid blue,
+  order), `ACK` (venue accepted request), `REJ` (venue rejected request),
+  `FILL` (order executed), and `EXP` (order expired with some or all of it
+  unfilled, such as what is left of an immediate-or-cancel order).
+- Submit, cancel, and modify acks and expiries take the ladder's side colours (bid blue,
   ask red); anything at error level is orange. The text names the action
   either way, so colour is only a scanning aid.
+- A feed that becomes unusable or usable again also has a `feed_status` line.
+  The log shows it only when the feed lost its book (`unseeded`) or got one:
+  other feed problems already have a line that says more. Clients receive
+  every one.
 - **Errors badge and expected race conditions:** the strategy table's **Errors**
   column counts error-level lines that arrived while another log was showing,
   until that strategy's log is opened. It excludes a cancel or modify refused
   because the order had already filled (`cancel_reject` or `modify_reject` with
   `reject_reason` of `order_already_filled` or `replaced_order_gone`). In a
   quoting strategy, sending a cancel at the same moment the venue matches the
-  order is a routine race condition ("racing its own fills"), not a fault. Every
-  other reject counts, and these benign rejects still appear at error level in
-  the log and under **Errors only**.
+  order is a routine race condition ("racing its own fills"), not a fault. It
+  also excludes a post-only submit or modify refused because it would have
+  traded at once (`reject` or `modify_reject` with `reject_reason` of
+  `post_only_would_cross`). When such a modify leaves the old order resting, the
+  old order's own line (`cancel_reject` with `batch_rolled_back`) is excluded
+  too. If the rollback arrives first in a separate update, the count rises
+  briefly and drops when the matching modify reject arrives. Every other
+  reject counts, and these benign rejects still appear at error level in the
+  log and under **Errors only**.
 - Kuru rejects carry the decoded revert: the venue traces reverted
   transactions with `debug_traceTransaction` and names the
   OrderBook/MarginAccount custom error, `Error(string)` message, panic code,
@@ -326,9 +337,17 @@ account balances on each venue (with a Monadscan link for on-chain wallets):
   [strategy log file](../../operations/live-strategies.md#strategy-log-file) is
   the complete record of a run.
 - `GET /strategy-log?strategy_id=...` returns the stored lines; the
-  `strategy_log` server-sent event streams new ones.
+  `strategy_log` server-sent event streams new ones. A line about an
+  order has the order's fields, such as `kind`, `internal_order_id`,
+  `instrument`, `price`, and `replaces_order_id`, and a blank `text`: the page
+  builds the wording above from the fields. Mode changes and feed statuses
+  have both their fields and `text`. Errors, warnings, and notes have only
+  `text`. See
+  [strategy log file](../../operations/live-strategies.md#strategy-log-file)
+  for what they mean. Fields a strategy did not send are `null`.
 - The viewer notes skipped batch sequence numbers and strategy process restarts
-  in the log.
+  in the log. A restart's line has the `kind` `new_session` and the new
+  `session_id`; order IDs from before it belong to the earlier run.
 
 ## Market Ladders
 
@@ -428,7 +447,7 @@ Hover a total for its trade count.
   the same row. The row is always there, empty when nothing has traded inside
   the spread, so the ladder does not shift.
 - A trade past the worst bid or ask the ladder shows does not display.
-- Fills that carry their maker's book change (on-chain venues, Perpl) show at
+- Fills that carry their maker's book change (on-chain venues) show at
   the maker's resting price (the price row they traded against) rather than the
   reported trade print price.
 - The viewer server keeps the totals, so every tab shows the same ones and a
@@ -487,11 +506,12 @@ flowchart LR
 | `--subject SUBJECT` (repeatable) | `LIVE_VIEWER_SUBJECTS`, comma-separated | Core NATS subjects ladders may request. |
 | `--clear-subjects` | | Remove the default `md.*.*.*` before adding explicit subjects. |
 | `--book-depth N` | `LIVE_VIEWER_BOOK_DEPTH` | Levels sent to the browser. Default 50. |
-| `--bind HOST:PORT` | `LIVE_VIEWER_BIND` | HTTP/SSE frontend address. Default `127.0.0.1:8787`. |
+| `--bind HOST:PORT` | `LIVE_VIEWER_BIND` | HTTP/SSE frontend address. Default `127.0.0.1:8787`. Non-loopback binds are refused unless `--read-only` / `LIVE_VIEWER_READ_ONLY` or `--control-token` / `LIVE_VIEWER_CONTROL_TOKEN` is set. |
 | `--strategy-subject SUBJECT`, `--clear-strategy-subjects` | `LIVE_VIEWER_STRATEGY_SUBJECTS`, comma-separated | Strategy subjects. Default `strategy.*.status,strategy.*.log`; keep the log subject if you override it. |
-| `--allowed-origin ORIGIN` (repeatable) | `LIVE_VIEWER_ALLOWED_ORIGINS`, comma-separated | Browser origins allowed to call `/events`, `/state.json`, `/strategy-log`, and `/strategy-control` with credentials. |
+| `--allowed-origin ORIGIN` (repeatable) | `LIVE_VIEWER_ALLOWED_ORIGINS`, comma-separated | Browser origins allowed to call `/events`, `/state.json`, `/strategy-log`, `/strategy-history`, and `/strategy-control` with credentials; also allowlists each origin's hostname for `Host` header validation. |
 | `--ui-from-source` | | Serve the page from the source tree; see [Develop the UI Against Live Data](development.md#develop-the-ui-against-live-data). |
-| `--read-only` | | Refuse strategy control requests. |
+| `--read-only` | `LIVE_VIEWER_READ_ONLY` | Refuse strategy control requests (`true`/`1`/`yes`). |
+| `--control-token TOKEN` | `LIVE_VIEWER_CONTROL_TOKEN` | Shared secret required in the `X-Control-Token` header on `POST /strategy-control`. Prefer the variable, since a flag shows in `ps`. When unset on a loopback non-read-only launch, the viewer generates a per-launch token and embeds it in the served page for same-origin browser use (only for loopback or `--allowed-origin` `Host` headers). An explicit token is never embedded in the page, so browser controls require an authenticating reverse proxy injecting `X-Control-Token` (or direct HTTP clients passing the header). |
 | `--default-query QUERY` | `LIVE_VIEWER_DEFAULT_QUERY` | Redirect bare `/` requests to `/?QUERY`, for example to pre-open ladders and charts in a local sandbox. |
 
 For example, `--clear-subjects --subject 'md.kuru.*.*'` allows only Kuru

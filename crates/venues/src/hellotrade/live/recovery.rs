@@ -16,8 +16,12 @@
 //!
 //! A placement still queued when the connection dropped never went out, so it
 //! is rejected at once. One sent but never acknowledged may or may not have
-//! arrived; if the history never shows it, it is rejected, and the position
-//! check covers the case where it filled after all.
+//! arrived, and the history lags, so not finding it there proves nothing.
+//! Recovery sends another cancel-all, signed with the placement's own nonce,
+//! which HelloTrade accepts only once per wallet. If it accepts the
+//! cancel-all, it never accepted the placement and never can, so the
+//! placement is rejected. If it refuses, only the history can resolve the
+//! placement, and if it never does, the worker stops.
 //!
 //! The order history has lagged the venue by up to about 6 s, which the
 //! settle window ([`RecoveryLimits::settle`]) allows for.
@@ -32,15 +36,20 @@ use crate::hellotrade::orders::{CancelAction, HelloTradeOrders};
 #[cfg(doc)]
 use crate::live_session::RecoveryLimits;
 use crate::live_session::{
-    Interrupt, SessionEnd, Socket, fatal, position_confirmed, post_json, read_frame, retry_until,
+    Interrupt, SessionEnd, Socket, fatal, next_json, next_recovery_command, post_json, retry_until,
+    send_text,
 };
+use crate::recovery::native::{Book, Recovery};
 use crate::worker::{WorkerCommand, now_timestamp_ns};
 use monte_execution::{ExecutionError, RejectReason};
-use futures_util::StreamExt;
 use serde_json::Value;
-use std::collections::HashSet;
+
 use std::time::Duration;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
+
+/// How long to wait for the reply to a cancel-all that reuses a placement's
+/// nonce.
+const NONCE_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// HelloTrade's REST API for one wallet: public reads, and the signed leverage
 /// update.
@@ -176,14 +185,14 @@ impl Session {
             }
         }
         let started = Instant::now();
-        loop {
+        let recovery = loop {
             self.reconnect(started + self.limits.reconnect).await?;
             // Each attempt settles over a window of its own: the cancel-all
             // it just sent takes as long to reach the order history as the
             // first one did.
             let deadline = Instant::now() + self.limits.settle;
             let interrupt = match self.settle(deadline).await {
-                Ok(()) => break,
+                Ok(recovery) => break recovery,
                 Err(interrupt) => interrupt,
             };
             match interrupt {
@@ -193,12 +202,13 @@ impl Session {
                     eprintln!("HelloTrade connection lost again ({reason}); reconnecting");
                 }
             }
-        }
+        };
         // Refuse what queued while reconnecting, as settling refused the rest.
         while let Ok(command) = self.commands.try_recv() {
             self.output.answered_locally(&command);
             self.on_recovery_command(command);
         }
+        recovery.drained().map_err(fatal)?;
         self.last_frame = Instant::now();
         eprintln!(
             "HelloTrade reconnected after {:.1}s; position {}",
@@ -232,87 +242,131 @@ impl Session {
 
     /// Settle the open orders from the order history, then confirm the
     /// position, reading again each poll until `deadline`.
-    async fn settle(&mut self, deadline: Instant) -> Result<(), Interrupt> {
-        // Orders the history has shown: they reached the venue.
-        let mut shown = HashSet::new();
-        while self.orders.has_open_orders() {
-            for id in self.orders.open_orders() {
-                let record = match self.rest.order(id).await {
-                    Ok(Some(record)) => {
-                        shown.insert(id);
-                        record
-                    }
-                    Ok(None) => continue,
-                    Err(error) => {
-                        eprintln!("HelloTrade order history read failed: {error}");
+    async fn settle(&mut self, deadline: Instant) -> Result<Recovery, Interrupt> {
+        let mut recovery = Recovery::new(VENUE, deadline, false).map_err(Interrupt::Failed)?;
+        recovery
+            .run(
+                self,
+                |s| &s.orders.ledger,
+                Self::read_orders,
+                Self::read_account,
+                async |s| s.idle(s.limits.poll).await,
+                Interrupt::Failed,
+            )
+            .await?;
+        Ok(recovery)
+    }
+    async fn read_orders(&mut self) -> Result<(), Interrupt> {
+        // One nonce a pass: a pass blocks for at most one reply, and many lost
+        // placements stay under the venue's rate limit.
+        let mut tried_nonce = false;
+        for id in self.orders.open_orders() {
+            let record = match self.rest.order(id).await {
+                Ok(Some(record)) => record,
+                Ok(None) => {
+                    if tried_nonce {
                         continue;
                     }
-                };
-                match self.orders.settle(id, &record, now_timestamp_ns()) {
-                    Ok(Some(events)) => self.output.emit_all(events),
-                    Ok(None) => {}
-                    Err(error) => return Err(Interrupt::Failed(error)),
+                    let Some(cancel_all) = self
+                        .orders
+                        .nonce_cancel_all(id, now_timestamp_ns())
+                        .map_err(|error| Interrupt::Failed(ExecutionError::new(error)))?
+                    else {
+                        continue;
+                    };
+                    tried_nonce = true;
+                    if self.never_arrived(id, cancel_all).await? {
+                        let rejected = self
+                            .orders
+                            .lose(id, now_timestamp_ns())
+                            .map_err(Interrupt::Failed)?;
+                        self.output.emit(rejected);
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("HelloTrade order history read failed: {error}");
+                    continue;
+                }
+            };
+            match self.orders.settle(id, &record, now_timestamp_ns()) {
+                Ok(Some(events)) => self.output.emit_all(events),
+                Ok(None) => {}
+                Err(error) => return Err(Interrupt::Failed(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether HelloTrade accepts `cancel_all`, signed with the nonce of a
+    /// placement the history does not show, which proves the placement can
+    /// never be accepted. If the connection drops first, the nonce is kept to
+    /// try on the next one.
+    async fn never_arrived(
+        &mut self,
+        trader_order_id: u64,
+        cancel_all: String,
+    ) -> Result<bool, Interrupt> {
+        send_text(&mut self.socket, cancel_all)
+            .await
+            .map_err(Interrupt::Lost)?;
+        // Neither reply names the nonce. Nothing else is outstanding on this
+        // connection, so the first one answers this request.
+        let reply = timeout(NONCE_REPLY_TIMEOUT, async {
+            loop {
+                let message = next_json(&mut self.socket, VENUE).await?;
+                if matches!(message["type"].as_str(), Some("massCanceled" | "error")) {
+                    return Ok(message);
                 }
             }
-            if !self.orders.has_open_orders() {
-                break;
+        })
+        .await;
+        match reply {
+            Ok(Ok(message)) if message["type"] == "massCanceled" => Ok(true),
+            Ok(Ok(error)) => {
+                self.orders.spend_nonce(trader_order_id);
+                eprintln!(
+                    "HelloTrade order {trader_order_id} is not in the order history, and may have arrived: {error}"
+                );
+                Ok(false)
             }
-            if Instant::now() >= deadline {
-                for id in self.orders.open_orders() {
-                    if shown.contains(&id) {
-                        return Err(Interrupt::Failed(ExecutionError::new(format!(
-                            "HelloTrade order history still shows trader order ID {id} live \
-                             after the cancel-all"
-                        ))));
-                    }
-                    match self.orders.lose(id, now_timestamp_ns()) {
-                        Ok(rejected) => self.output.emit(rejected),
-                        Err(error) => return Err(Interrupt::Failed(error)),
-                    }
-                }
-                break;
+            Ok(Err(reason)) => Err(Interrupt::Lost(reason)),
+            // A late reply would be taken for the next request's, so start
+            // over on a new connection.
+            Err(_) => {
+                self.orders.spend_nonce(trader_order_id);
+                Err(Interrupt::Lost(format!(
+                    "no reply to the cancel-all for order {trader_order_id}"
+                )))
             }
-            self.idle(self.limits.poll).await?;
         }
-        let expected = self.orders.position();
-        loop {
-            let read = self.rest.position(&self.orders).await;
-            let past_deadline = Instant::now() >= deadline;
-            let text = |position| self.orders.position_text(position);
-            if position_confirmed(VENUE, read, expected, past_deadline, text)
-                .map_err(Interrupt::Failed)?
-            {
-                return Ok(());
-            }
-            self.idle(self.limits.poll).await?;
-        }
+    }
+
+    async fn read_account(&mut self, recovery: &mut Recovery) -> Result<bool, Interrupt> {
+        let read = self.rest.position(&self.orders).await;
+        recovery
+            .position(
+                Book::swept(self.orders.has_open_orders()),
+                read,
+                self.orders.position(),
+                Instant::now() >= recovery.deadline(),
+                |position| self.orders.position_text(position),
+            )
+            .map_err(Interrupt::Failed)
     }
 
     /// Wait `duration`, answering pings and the strategy's requests.
     async fn idle(&mut self, duration: Duration) -> Result<(), Interrupt> {
         let until = sleep(duration);
         tokio::pin!(until);
-        loop {
-            tokio::select! {
-                _ = &mut until => return Ok(()),
-                // Reports for orders being settled are dropped: the order
-                // history and the position check account for them.
-                frame = self.socket.next() => {
-                    read_frame(&mut self.socket, frame, VENUE)
-                        .await
-                        .map_err(Interrupt::Lost)?;
-                }
-                command = self.commands.recv() => match command {
-                    Some(command) => {
-                        // Nothing is sent for it: the cancel-all covers a
-                        // cancel, and a placement is refused.
-                        self.output.answered_locally(&command);
-                        self.on_recovery_command(command);
-                    }
-                    None => return Err(Interrupt::Shutdown),
-                },
-            }
+        while let Some(command) =
+            next_recovery_command(&mut self.socket, &mut self.commands, VENUE, until.as_mut())
+                .await?
+        {
+            self.output.answered_locally(&command);
+            self.on_recovery_command(command);
         }
+        Ok(())
     }
 
     fn on_recovery_command(&mut self, command: WorkerCommand) {
@@ -332,7 +386,7 @@ impl Session {
             WorkerCommand::Submit(_) | WorkerCommand::Replace(_) => {
                 self.output.emit_all(command.rejected(
                     now,
-                    RejectReason::NotSent("HelloTrade is reconnecting".to_owned()),
+                    RejectReason::Reconnecting("HelloTrade is reconnecting".to_owned()),
                 ));
             }
         }

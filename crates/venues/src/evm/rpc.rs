@@ -9,14 +9,16 @@ use std::time::Duration;
 
 /// A failed JSON-RPC call. `may_be_live` is set when the request may have
 /// reached the node without a usable answer, so a sent transaction must still
-/// be polled. `code` is the JSON-RPC error code when the node answered with an
-/// error, and `data` its error data, such as a revert's.
+/// be polled. `transient` is set when the request failed in transit or the
+/// endpoint was unavailable (HTTP 5xx) or rate limiting (429), so repeating a
+/// read may succeed. `code` is the JSON-RPC error code when the node answered
+/// with an error.
 #[derive(Debug)]
 pub(crate) struct RpcCallError {
     pub(crate) message: String,
     pub(crate) may_be_live: bool,
+    pub(crate) transient: bool,
     pub(crate) code: Option<i64>,
-    pub(crate) data: Option<Value>,
 }
 
 impl From<RpcCallError> for EvmError {
@@ -41,8 +43,6 @@ struct Envelope<T> {
 struct NodeError {
     code: i64,
     message: String,
-    #[serde(default)]
-    data: Option<Value>,
 }
 
 /// One JSON-RPC call; `Ok(None)` when the node answers with a null result.
@@ -63,11 +63,11 @@ pub(crate) fn post_json_rpc_with_timeout<T: for<'de> Deserialize<'de>>(
     params: Value,
     timeout: Option<Duration>,
 ) -> Result<Option<T>, RpcCallError> {
-    let error = |message: String, may_be_live: bool| RpcCallError {
+    let error = |message: String, may_be_live: bool, transient: bool| RpcCallError {
         message,
         may_be_live,
+        transient,
         code: None,
-        data: None,
     };
     let payload = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     let mut request = http.post(url).json(&payload);
@@ -79,6 +79,7 @@ pub(crate) fn post_json_rpc_with_timeout<T: for<'de> Deserialize<'de>>(
         error(
             format!("rpc {method} send failed: {}", e.without_url()),
             may_be_live,
+            true,
         )
     })?;
     let status = response.status();
@@ -86,16 +87,18 @@ pub(crate) fn post_json_rpc_with_timeout<T: for<'de> Deserialize<'de>>(
         error(
             format!("rpc {method} body read failed: {}", e.without_url()),
             true,
+            true,
         )
     })?;
     if !status.is_success() {
         return Err(error(
             format!("rpc {method} failed with HTTP {status}: {body}"),
             status.is_server_error(),
+            status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS,
         ));
     }
     let envelope: Envelope<T> = serde_json::from_str(&body)
-        .map_err(|e| error(format!("rpc {method} decode failed: {e}: {body}"), true))?;
+        .map_err(|e| error(format!("rpc {method} decode failed: {e}: {body}"), true, false))?;
     if let Some(node_error) = envelope.error {
         return Err(RpcCallError {
             message: format!(
@@ -103,8 +106,8 @@ pub(crate) fn post_json_rpc_with_timeout<T: for<'de> Deserialize<'de>>(
                 node_error.code, node_error.message
             ),
             may_be_live: false,
+            transient: false,
             code: Some(node_error.code),
-            data: node_error.data,
         });
     }
     Ok(envelope.result)
@@ -123,7 +126,9 @@ const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 impl JsonRpc {
     pub(crate) fn new(url: impl Into<String>, timeout: Option<Duration>) -> Result<Self, EvmError> {
-        let mut builder = reqwest::blocking::Client::builder().tcp_keepalive(TCP_KEEPALIVE);
+        let mut builder = reqwest::blocking::Client::builder()
+            .tcp_keepalive(TCP_KEEPALIVE)
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
@@ -165,6 +170,21 @@ impl JsonRpc {
         parse_hex_u64(&self.call::<String>(method, params)?)
     }
 
+    /// Verify that the endpoint serves `expected_chain_id` via `eth_chainId`.
+    pub(crate) fn ensure_chain_id(
+        &self,
+        venue: &str,
+        expected_chain_id: u64,
+    ) -> Result<(), EvmError> {
+        let actual = self.hex_u64("eth_chainId", json!([]))?;
+        if actual != expected_chain_id {
+            return Err(EvmError::new(format!(
+                "{venue} RPC is not chain {expected_chain_id} (got {actual})"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn hex_u128(&self, method: &str, params: Value) -> Result<u128, EvmError> {
         parse_hex_u128(&self.call::<String>(method, params)?)
     }
@@ -188,23 +208,30 @@ impl JsonRpc {
         )?;
         decode_hex_data(&result)
     }
+}
 
-    /// [`Self::eth_call`], with a revert that carries data, such as a custom
-    /// error, as `Ok(Err(data))`.
-    pub(crate) fn try_eth_call(
-        &self,
-        to: &str,
-        data: &[u8],
-    ) -> Result<Result<Vec<u8>, Vec<u8>>, EvmError> {
-        let params = json!([{"to": to, "data": hex_data(data)}, "latest"]);
-        match self.nullable::<String>("eth_call", params) {
-            Ok(Some(result)) => Ok(Ok(decode_hex_data(&result)?)),
-            Ok(None) => Err(EvmError::new("rpc eth_call returned no result")),
-            Err(RpcCallError {
-                data: Some(Value::String(revert)),
-                ..
-            }) => Ok(Err(decode_hex_data(&revert)?)),
-            Err(error) => Err(error.into()),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn json_rpc_does_not_follow_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let response = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let rpc = JsonRpc::new(format!("http://{addr}"), Some(Duration::from_secs(2))).unwrap();
+        let err = rpc.hex_u64("eth_blockNumber", json!([])).unwrap_err();
+        assert!(err.to_string().contains("307"), "unexpected error: {err}");
+        server.join().unwrap();
     }
 }

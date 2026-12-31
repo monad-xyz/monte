@@ -1,241 +1,148 @@
 # KURU2 Market Data
 
-- **KURU2 is Kuru's second-generation spot protocol on Monad mainnet**
-  (chain 143), with contracts, events, and an archive separate from
-  [Kuru](kuru.md)'s. Everything we record comes from the chain's event logs.
-- **Order by order, plus passive bands.** The recorder keeps a per-order book
-  with raw on-chain sizes plus passive-band depth, which feeds both the
-  archive and the live stream.
-- **Two streams per market**: an event stream (`incremental`, one row per
-  decoded record) and a snapshot stream (`snapshot`, the full book every
-  minute).
-- **Only finalized blocks are recorded**, so the archive and the `default`
-  live stream are never reorganized away. A `proposed` channel publishes
-  about 0.55 s sooner from proposed blocks.
-- **The book cannot be read from the chain.** The contract has no per-order
-  book view, so the recorder rebuilds the book from events alone, and a fresh
-  archive must start at the markets' deployment. It checks the result
-  against `getL2Book` once per window but cannot repair a difference.
-- **`minSizeAfterBlock` stale-size caps are not modeled**, so an order using
-  one can overstate depth.
+On-chain order-by-order spot feed for Kuru's second-generation protocol on Monad mainnet (chain 143), rebuilt from event logs with separate contracts and archives from [legacy Kuru](kuru.md).
 
-Shared on-chain recording behavior (modes, windows, snapshots, resume,
-finalized blocks, the proposed channel):
-[On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md).
-Order entry: [KURU2 Order Entry](../order-entry/kuru2.md).
+| | |
+| --- | --- |
+| **Products & IDs** | Monad spot pairs (`KURU2.MONUSDC`, `KURU2.XAUT0USDC`) |
+| **Chain & finality** | Monad mainnet (chain 143) · `default` records **finalized** blocks (~2 s lag); `proposed` publishes ~0.55 s sooner |
+| **Book** | Full **order-by-order** book plus synthetic passive-band depth; two streams (`incremental` events + 1-minute `snapshot`s); not depth-capped |
+| **Trades vs. book** | **Atomic** — active trades and their depth reduction arrive in the same `TradeOrderUpdate::Kuru2` update. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none. Every fill comes from the on-chain book |
+| **Per-event updates** | Yes — each record inside `BookUpdatesPacked`, `TradesPacked`, and `PassiveBandUpdated` emits an update (except silent `minSizeAfterBlock` stale-size caps, which emit no log). |
+| **Same-event correlation** | Yes — `(blockNumber, transactionIndex)` / `transactionHash` (and `logIndex`, `recordIndex`, `operationIndex` in Avro) group records from one transaction/operation; normalized active book/trade updates carry `BlockchainAttrs` (passive fills do not). |
+| **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
+| **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
+| **Seeding & backfill** | Seeds from 1-minute `snapshot`s (fresh archive must start at/before deployment); **backfillable** from RPC or ClickHouse |
+| **Simulation & trading** | Order-by-order queue model (no book lead) · [KURU2 Order Entry](../order-entry/kuru2.md) (maker fills come from this live stream) |
+| **Units** | Base units (no `instrument-metadata.json` entry needed) |
+| **Config hot-reload** | No — restart `monte-recorder-kuru2` after editing `instruments` |
 
-## Contents
+::: warning Watch out
+- **Book cannot be read from chain state:** the contract has no per-order book view. The recorder rebuilds the book from events alone, checks the top 10 levels against `getL2Book` once per window, and logs any discrepancy — it **cannot repair** drift, and a drifted live book stays valid unless it crosses.
+- **`minSizeAfterBlock` stale-size caps are not modeled:** this optional order field automatically caps a resting order's fillable size after a target block height if unrefreshed, without emitting an on-chain event, so an order using one can overstate resting depth (the first such order per market is logged).
+- **The exchange simulator misplaces passive bands:** it queues a band by when it was posted, or behind the orders already resting when it loads a snapshot, but on the venue the band always trades first. Where a band is present, simulated orders at its price can fill too early.
+- **Fresh archives must start at or before deployment:** starting an unseeded archive after deployment (blocks 113639072–113639202) is refused unless `ALLOW_EMPTY_BOOK_START=true`. Adding a market deployed later (like `ANTx` at block 123023539) requires backfilling it from its own deployment first.
+:::
 
-- [Instruments](#instruments)
-- [Book and Trades](#book-and-trades)
-  - [Events](#events)
-  - [What Replay and Live Build](#what-replay-and-live-build)
-  - [Clock](#clock)
-- [Gaps and Validity](#gaps-and-validity)
-  - [Seeding](#seeding)
-  - [Verification Against the Chain](#verification-against-the-chain)
-- [Recording and Development](#recording-and-development)
-  - [Segments](#segments)
-  - [Configuration](#configuration)
+Shared on-chain recording behavior (modes, windows, snapshots, resume, finalized blocks, proposed channel): [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md).
 
-## Instruments
+## How the Feed Works
 
-- **Native ID**: the market's OrderBook proxy address. Recorded instruments
-  list OrderBook addresses,
-  `{"instruments": [{"market_address": "0xc9dE..."}]}`.
-- **Naming**: each market is resolved from its views (`getMarketParams`,
-  `baseSizeMultiplier`, `passiveSpreadTicks`, `baseToken`, `quoteToken`, and
-  the tokens' `symbol()` and `decimals()`) and named by the rule in
-  `crates/venues/src/kuru2/definition.rs`: base token symbol, quote token
-  symbol, with the zero base token named `MON` (`KURU2.MONUSDC`,
-  `KURU2.XAUT0USDC`).
-- **Scales come from the chain at startup**, not a config:
-  `getMarketParams`, `baseSizeMultiplier`, `passiveSpreadTicks`, and the
-  tokens' `decimals()`, checked against `quoteTokenDecimals`.
-- **A wrong scale is refused.** A market whose `baseSizeMultiplier` and
-  `size_precision` do not make one base unit would archive every price and
-  size wrongly with no other symptom. `size_precision` is a decimal string in
-  the definition, since it is a `uint96`.
-- **Market definition**: every segment's header carries the definition under
-  `market_definition`, including the tick size and passive spread replay
-  needs for passive bands.
-- **Quantities are in base units**, so KURU2 needs no
-  `instrument-metadata.json` entry.
-- **Older segments**: the ten USDC markets recorded before the header existed
-  (MON, WETH, cbBTC, XAUt0, NVDAx, SPYx, QQQx, TSLAx, EWYx, ANTx) name theirs,
-  with the units replay needs, through the market directory's
-  `legacy-market.json` sidecar (see
-  [market definitions](../../architecture/market-definitions.md#older-segments-sidecars)),
-  which replay and the segment catalog read after the header.
+### Instruments
 
-## Book and Trades
+- **Native ID:** the market's OrderBook proxy address (`{"market_address": "0xc9dE...", "comment": "KURU2.MONUSDC"}`).
+- **Instrument ID:** `<BASE><QUOTE>` resolved on-chain at startup from `getMarketParams`, `baseSizeMultiplier`, `passiveSpreadTicks`, `baseToken`, `quoteToken`, and each token's `symbol()` / `decimals()`, with the zero base token named `MON` (`KURU2.MONUSDC`, `KURU2.XAUT0USDC`). Defined in `crates/venues/src/kuru2/definition.rs`.
+- **Scale validation:** scales come from chain views (never from a static config) and are checked against `quoteTokenDecimals`. A market whose `baseSizeMultiplier` and `size_precision` do not equal one base unit is refused at startup rather than archiving mis-scaled prices and sizes (`size_precision` is stored as a decimal string because it is a `uint96`).
+- **Market definitions:** every segment header embeds `market_definition` (including tick size and passive spread needed to reconstruct passive bands). Older segments for the initial 10 USDC markets (`MON`, `WETH`, `cbBTC`, `XAUt0`, `NVDAx`, `SPYx`, `QQQx`, `TSLAx`, `EWYx`, `ANTx`) resolve via their market directory's `legacy-market.json` sidecar; see [Market Definitions](../../architecture/market-definitions.md#older-segments-sidecars).
 
-### Events
+### Book
 
-The recorder fetches logs for each market address and decodes three events:
+The recorder fetches logs for each market address and decodes three events in chain order (`block_number`, `transaction_index`, `log_index`, `record_index`):
 
-- **`BookUpdatesPacked`:** one record per order that rests (`BookLive`) or
-  leaves the book without trading (`BookDelete`: cancel, replace, self-match
-  cleanup), plus `OperationSentinel` records that only report an operation's
-  outcome.
-- **`TradesPacked`:** one record per maker fill, with the maker order's
-  remaining size. An active record is the only record of a fill's depth
-  change; a passive record is a fill against a passive band.
-- **`PassiveBandUpdated`:** a passive band's new inventory. Its displayed bid
-  at `lowPrice` and ask `passiveSpreadTicks * tickSize` above it are
-  recomputed as the contract does.
+- **`BookUpdatesPacked`:** one record per resting order (`BookLive` → order add) or non-trade removal (`BookDelete` for cancel, replace, or self-match cleanup → order remove), plus `OperationSentinel` outcome records.
+- **`TradesPacked`:** one record per maker fill with the maker order's remaining size. Active fills are the sole source of a fill's depth reduction; passive fills hit a passive band.
+- **`PassiveBandUpdated`:** a passive band is an on-chain mini-AMM embedded directly inside KURU2's order book that posts synthetic two-sided depth at a fixed spread (`passiveSpreadTicks * tickSize`), shifting its quotes as fills change its inventory. At an equal price a band trades **before** resting orders, whenever it was posted ([Kuru's matching rules](https://docs.kuru.io/matching-engine/overview)). On each `PassiveBandUpdated` event, the band's displayed bid at `lowPrice` and ask `passiveSpreadTicks * tickSize` above it are recomputed exactly as the contract does.
 
-Records apply in chain order: block number, transaction index, log index,
-then the record's index within its log.
+What replay and live consumers receive (`SourceExchange::Kuru2`):
 
-### What Replay and Live Build
+- **Active orders:** generic `OrderBookUpdate` adds/removals (same model as [Crystal](crystal.md)).
+- **Passive depth:** represented as synthetic orders `passive-bid-<lowPrice>` and `passive-ask-<lowPrice>`, listed after active orders at their price level in snapshots. That is only the listing order: the band trades first.
+- **Live stream subjects:** publishes on `md.kuru2.<symbol>.default` (e.g. `md.kuru2.monusdc.default`) and `.proposed`.
 
-- **KURU2 replays as `SourceExchange::Kuru2`.**
-- **Book records:** a live one becomes an order add and a non-live one an
-  order removal (generic `OrderBookUpdate`, as for Crystal).
-- **Active trade records** become a combined trade-and-order update
-  (`TradeOrderUpdate::Kuru2`) with the trade id, maker and taker account ids,
-  and the maker fee. A zero remainder removes the whole order, including any
-  dust the fill did not cover. So a trade and the depth it removed arrive
-  together, in the same update.
-- **Passive trade records** are a public trade only, since the band update
-  already moved the book.
-- **Passive depth** appears as synthetic orders `passive-bid-<lowPrice>` and
-  `passive-ask-<lowPrice>`, listed after the active orders at their level in
-  a snapshot.
-- **On the live stream** the combined update is a `Kuru2TradeOrder`, with raw
-  sizes as decimal strings because a `uint96` can exceed what a JSON number
-  holds exactly. The live stream publishes on `md.kuru2.<symbol>.default`,
-  for example `md.kuru2.monusdc.default`, and on `.proposed`.
-- **Maker fills for order entry** come from this live stream; see
-  [KURU2 Order Entry](../order-entry/kuru2.md#fills-and-fees).
+### Trades and book alignment
 
-### Clock
+- **Active trades are atomic with book updates:** each active `TradesPacked` record becomes a combined `TradeOrderUpdate::Kuru2` (live wire type `Kuru2TradeOrder`, with raw `uint96` sizes serialized as decimal strings to avoid JSON precision loss) carrying the trade ID, maker/taker account IDs, and maker fee. A zero remainder removes the entire order, including any uncovered dust.
+- **Passive trades** emit a public trade only, because `PassiveBandUpdated` already updated the band's depth.
+- **Order entry fills:** KURU2 live order entry reads maker fills directly from this live stream; see [KURU2 Order Entry — Fills and Fees](../order-entry/kuru2.md#fills-and-fees).
 
-- **Packets run on receive time**: a following recorder stamps each block
-  when it receives it and archives that as `receivedTimestampNs`; backfilled
-  rows have none and replay on block time (`timestampNs`). Snapshots are
-  stamped on the minute of block time. See
-  [Timestamp Basis](../../reference/market-data-spec/README.md#timestamp-basis).
-- **A block arrives about 2 s after its whole-second block time** on the
-  `default` channel, since only finalized blocks are recorded.
+### Clock and latency
+
+- **Following vs. backfill timestamps:** a following recorder stamps each block on receipt as `receivedTimestampNs`; backfilled rows have no receive time and replay on whole-second block time (`timestampNs`). Snapshots are stamped on the minute of block time, and also carry a [receive time](../../reference/market-data-spec/onchain-engine.md#snapshots). See [Timestamp Basis](../../reference/market-data-spec/README.md#timestamp-basis).
+- **Finality lag:** on the `default` channel, finalized blocks arrive ~2 s after their whole-second block time. The `proposed` channel publishes ~0.55 s sooner from proposed blocks (and resyncs if a proposal is abandoned).
 
 ## Gaps and Validity
 
-- **Nothing is lost to a restart or disconnect.** The recorder re-fetches
-  from its newest archived book snapshot and resumes into the same segment;
-  the window boundaries do not move. See
-  [Resume](../../reference/market-data-spec/onchain-engine.md#resume).
-- **Any past range can be backfilled** by running the recorder with
-  `END_BLOCK`, provided it can seed (below).
-- **A quiet market sends nothing for minutes**: the recorder publishes only
-  blocks that touch the market, plus a book snapshot every minute, so a live
-  feed is stale only after 90 s without an envelope. See
-  [Feed Validity](../../architecture/feed-validity.md).
-- **No automatic reorg detection or rewind** is needed on the `default`
-  channel, since only finalized blocks are recorded; the proposed channel
-  resyncs on an abandoned proposal.
+- **No data loss on restarts:** on restart or disconnect, the recorder re-fetches from its newest archived snapshot and resumes into the same 15-minute window without splitting segments; see [Resume](../../reference/market-data-spec/onchain-engine.md#resume).
+- **Backfillable:** any historical range can be backfilled by running `kuru2_recorder` with `END_BLOCK` (using `CLICKHOUSE_URL` when set to avoid `eth_getLogs` range limits).
+- **Quiet-market staleness:** the recorder only publishes blocks that touch a market plus 1-minute snapshots, so a live feed goes stale after **90 s** without an envelope; see [Feed Validity](../../architecture/feed-validity.md).
+- **No reorg rewind on `default`:** only finalized blocks are recorded; `proposed` handles abandoned proposals by resyncing.
 
 ### Seeding
 
-- **A fresh archive must start at or before the markets' deployment**, where
-  an empty book is correct. The markets were created at blocks
-  113639072–113639202 on 15 October 2026; the production service uses
-  `START_BLOCK` 113639000.
-- **ANTx came later**, at block 123023539 on 17 November 2026. An archive
-  started before then has no ANTx snapshot, so backfill that market from its
-  deployment before recording it live.
-- **Every later run** seeds from the newest archived snapshot (for a bounded
-  backfill, the newest at or before `START_BLOCK`) and replays the blocks
-  after it.
-- **A market with no snapshot** in an otherwise seeded archive starts empty,
-  with a warning.
-- **With no snapshot at all**, the recorder refuses a `START_BLOCK` after
-  deployment (or none, which means the head), since an empty book there would
-  miss every resting order. `ALLOW_EMPTY_BOOK_START=true` starts empty on
-  purpose.
-- **That deployment block is mainnet's.** The recorder reads the chain ID; on
-  any other chain (testnet's block numbers are all below it) no
-  `START_BLOCK` counts as before deployment, so an unseeded archive needs
-  `ALLOW_EMPTY_BOOK_START=true`.
-- **Replay** seeds from the latest snapshot at or before the requested start,
-  then applies records after that snapshot's block, reading each
-  `(block_number, transaction_index, log_index)` log from only the first file
-  that contains it.
+- **Fresh archive:** must start at or before market deployment (blocks `113639072–113639202` on 2026-10-15; production uses `START_BLOCK=113639000`). With no snapshots present, the recorder refuses a `START_BLOCK` after deployment (or unset/head) unless `ALLOW_EMPTY_BOOK_START=true`.
+- **Non-mainnet chains:** the deployment block check is mainnet-only (checked via `eth_chainId`), so unseeded archives on testnet or other chains require `ALLOW_EMPTY_BOOK_START=true`.
+- **Later-deployed markets:** `ANTx` deployed at block `123023539` (2026-11-17). Backfill newly deployed markets from their deployment block before enabling live recording if the archive predates them; a market missing a snapshot in an otherwise seeded archive starts empty with a warning.
+- **Replay:** seeds from the latest snapshot at or before the requested start time and replays events after that snapshot's block, deduplicating `(block_number, transaction_index, log_index)` across files.
 
-### Verification Against the Chain
+### Verification against the chain
 
-- **Checked against the chain:** a replay of every event from deployment has
-  matched `getL2Book`'s top five levels exactly on MON, XAUt0, and EWYx.
-- **Once per window**, for blocks under ten minutes old, the top ten levels
-  per side are compared with `getL2Book` at that block. A difference is
-  logged but cannot be repaired from an aggregate view; a failed check never
-  stops recording. A live feed on such a book is fresh and wrong, and is
-  caught only if it crosses.
-- **`minSizeAfterBlock` stale-size caps are not modeled.** The contract
-  applies them without an event, so an order using one can overstate depth.
-  The first such order in each market is logged.
+- Full event replay from deployment has matched `getL2Book`'s top 5 levels exactly on `MON`, `XAUt0`, and `EWYx`.
+- Once per window (for blocks < 10 minutes old), the recorder compares its top 10 levels per side against `getL2Book`. Mismatches are logged without stopping recording and cannot be repaired from the aggregate view.
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock for
+backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The [`OrderByOrder` queue model](../../concepts/simulator-fill-model/README.md#queue-model) needs no book
+lead. A resting order joins behind the last named order at its price. Book updates
+maintain that FIFO queue. A maker fill walks the queue up to the named order,
+filling simulated orders it reaches along the way.
+
+Active fills include the maker’s remaining size. A silent `minSizeAfterBlock` cap
+can leave too much size ahead until a later update corrects the book.
 
 ## Recording and Development
 
-Shared on-chain recorder settings, recorded-instruments lookup, and
-environment: [On-chain Venue Recording](../../operations/recorder-setup/onchain.md).
-The engine: [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md).
-
-- **Binary**: `kuru2_recorder` (package `monte-market-data-recorder`), run
-  as `monte-recorder-kuru2.service` from the `recorders` entry in the
-  production services config.
-- **Code**: the recorder's venue, book, passive bands, archive, and replay
-  parser are in `crates/market_data/src/kuru2/`; events are decoded with the
-  packed codec in `monte_venues::kuru2::packed`
-  (`crates/venues/src/kuru2/packed.rs`), which order entry also uses.
-- **Backfill**: run the recorder with `END_BLOCK`. A bounded backfill reads
-  logs from the ClickHouse mirror when `CLICKHOUSE_URL` is set, which has no
-  `eth_getLogs` range cap.
-
-### Segments
-
-```text
-data/
-  kuru2/
-    incremental/
-      <market_address>/
-        YYYY/MM/DD/
-          <segment_start_ns>_<segment_end_ns>.avro
-    snapshot/
-      <market_address>/
-        YYYY/MM/DD/
-          <segment_start_ns>_<segment_end_ns>.avro
-```
-
-- **`<market_address>`** is the lowercase hex OrderBook proxy address.
-- **Incremental rows** are one decoded record each, sentinels included, with
-  its `recordIndex` within the log. Values are raw contract units, so a row
-  round-trips to the record exactly.
-- **Snapshots** hold every resting order, by side, price, and queue position,
-  and every passive band.
-- **Schemas:**
-  [kuru2_market_event.avsc](../../../crates/market_data/schemas/kuru2_market_event.avsc)
-  and
-  [kuru2_orderbook_snapshot.avsc](../../../crates/market_data/schemas/kuru2_orderbook_snapshot.avsc).
+Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/recorder-setup/onchain.md) and [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md).
 
 ### Configuration
 
-- **Backfills resolve markets as of `START_BLOCK`**, or as of `END_BLOCK` for
-  a market deployed after `START_BLOCK`, which is how a fresh archive starting
-  before deployment resolves its markets.
-- **Data** is stored under `MARKET_DATA_ROOT/kuru2`.
-- **Engine settings** apply: `START_BLOCK`, `END_BLOCK`, `FOLLOW`,
-  `SEGMENT_SECONDS`, `BATCH_BLOCKS`, `AVRO_CODEC`, `AVRO_ZSTD_LEVEL`,
-  `MARKET_DATA_SEGMENT_SPOOL` (required; `none` to run unregistered on
-  purpose), `MARKET_DATA_RECORDED_INSTRUMENTS` (required; the path of a JSON
-  file listing market addresses), and `NATS_URL`.
-- **Keep `BATCH_BLOCKS` at or below 4096**, the engine's block-header cache;
-  a larger batch skips the header prefetch. 2000 suits a backfill; production
-  follows with 100.
+- **Binary & code:** `kuru2_recorder` (`monte-market-data-recorder`), run as `monte-recorder-kuru2.service`. Recorder, book, passive bands, archive, and replay parser live in `crates/market_data/src/kuru2/`; packed event codec is shared with order entry in `crates/venues/src/kuru2/packed.rs`.
+- **`production-services.json` recorder entry:**
 
-| Variable | Effect |
-| --- | --- |
-| `KURU2_RPC_HTTP_URL` / `RPC_URL` | HTTP JSON-RPC endpoint; defaults to `https://rpc.monad.xyz`. |
-| `KURU2_RPC_WS_URL` / `RPC_WEBSOCKET_URL` | Websocket endpoint for `monadNewHeads`; defaults to `wss://rpc.monad.xyz`. |
-| `CLICKHOUSE_URL` | Optional log source for bounded backfills; empty opts out. |
+  ```json
+  {
+    "name": "kuru2",
+    "binary": "kuru2_recorder",
+    "extra_env": {
+      "START_BLOCK": "113639000",
+      "BATCH_BLOCKS": "100"
+    },
+    "instruments": [
+      {
+        "market_address": "0xc9dE...",
+        "comment": "KURU2.MONUSDC"
+      }
+    ]
+  }
+  ```
+
+  `"comment"` is optional and ignored by the recorder. For manual runs or backfills, pass the same `{"instruments": [...]}` object via `MARKET_DATA_RECORDED_INSTRUMENTS`. Restart `monte-recorder-kuru2` after changing `instruments`.
+
+- **Environment variables:**
+  - Shared engine settings apply: `START_BLOCK`, `END_BLOCK`, `FOLLOW`, `SEGMENT_SECONDS`, `BATCH_BLOCKS`, `AVRO_CODEC`, `AVRO_ZSTD_LEVEL`, `MARKET_DATA_SEGMENT_SPOOL` (required; `none` for unregistered runs), `MARKET_DATA_RECORDED_INSTRUMENTS` (required), and `NATS_URL`.
+  - Keep `BATCH_BLOCKS` ≤ `4096` (the engine's block-header cache size): `100` for production following, `2000` for backfills.
+  - Backfills resolve markets as of `START_BLOCK`, or `END_BLOCK` if a market deployed after `START_BLOCK`.
+
+  | Variable | Effect |
+  | --- | --- |
+  | `KURU2_RPC_HTTP_URL` / `RPC_URL` | HTTP JSON-RPC endpoint (default `https://rpc.monad.xyz`) |
+  | `KURU2_RPC_WS_URL` / `RPC_WEBSOCKET_URL` | WebSocket endpoint for `monadNewHeads` (default `wss://rpc.monad.xyz`) |
+  | `CLICKHOUSE_URL` | Optional log source for bounded backfills (empty opts out; avoids `eth_getLogs` range limits) |
+  | `ALLOW_EMPTY_BOOK_START` | Set `true` to intentionally start an unseeded archive after deployment or on non-mainnet chains |
+
+### Output
+
+```text
+MARKET_DATA_ROOT/
+  kuru2/
+    incremental/<market_address>/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro
+    snapshot/<market_address>/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro
+```
+
+- `<market_address>` is the lowercase hex OrderBook proxy address.
+- **Incremental rows:** one decoded record per row (sentinels included) with `recordIndex` and raw contract units for exact round-tripping.
+- **Snapshots:** all resting orders (by side, price, and queue position) plus all passive bands.
+- **Schemas:** [kuru2_market_event.avsc](../../../crates/market_data/schemas/kuru2_market_event.avsc) and [kuru2_orderbook_snapshot.avsc](../../../crates/market_data/schemas/kuru2_orderbook_snapshot.avsc).

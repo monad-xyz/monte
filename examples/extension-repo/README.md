@@ -10,11 +10,15 @@ for the full guide, including local research runs and production deployment.
 ## Layout
 
 - `Cargo.toml` — standalone Cargo workspace depending on `monte`'s crates by path.
-- `src/lib.rs` — implements `SpreadBps` and builds a `SignalRegistry` with
-  `SignalRegistry::with_builtins()` plus your private Signals.
+- `build.rs` — stamps `EXTENSION_GIT_COMMIT` so the binaries log both Monte's
+  commit and this extension repo's commit at startup.
+- `src/lib.rs` — implements `SpreadBps`, exports `EXTENSION_BUILD_INFO`, and
+  builds a `SignalRegistry` with `SignalRegistry::with_builtins()` plus your
+  private Signals.
 - `src/bin/signal_sampling.rs`, `src/bin/strategy_simulation.rs`,
-  `src/bin/monte_bot.rs` — thin wrappers calling Monte's library entrypoints
-  with your `SignalRegistry`.
+  `src/bin/monte_bot.rs` — thin wrappers calling Monte's
+  `run_cli_with_extension` entrypoints with your `SignalRegistry` and
+  `EXTENSION_BUILD_INFO`.
 - `python/my_signals.py` — registers `SpreadBps` with `@register_signal_type`
   so Python specs can build and deserialize it.
 

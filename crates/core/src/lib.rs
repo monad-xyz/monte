@@ -1,7 +1,11 @@
 pub mod build_info;
 pub mod clock;
+pub mod endpoint_url;
 pub mod fees;
+pub mod nats_auth;
+pub mod signal_envelope;
 pub mod strategy_subjects;
+pub mod strategy_telemetry;
 pub mod venue_capabilities;
 
 use serde::{Deserialize, Serialize};
@@ -45,12 +49,53 @@ const SPOT_QUOTES_ENDING_IN_P: &[&str] = &["GBP"];
 /// (`BTCUSDTP` in `BINANCE.BTCUSDTP`), names a perp. Naming rules end a
 /// perp's symbol in `P`, but on a venue that names spot by the raw pair
 /// (Binance, Bybit) a spot pair quoted in a currency ending in `P` does too;
-/// those are spot.
+/// those are spot. `PENDLE.`, `PENDLELOB.`, and `POLYMARKET.` instruments and `OUTCOME.`
+/// symbols/instruments (such as Hyperliquid HIP-4 outcomes) always return
+/// `false`.
+/// Kalshi uses the `PERP.` namespace for perps, even when an event ticker ends in `P`.
 pub fn is_perp_symbol(symbol: &str) -> bool {
+    if let Some((first, tail)) = symbol.split_once('.') {
+        if first.eq_ignore_ascii_case("POLYMARKET")
+            || first.eq_ignore_ascii_case("PENDLE")
+            || first.eq_ignore_ascii_case("PENDLELOB")
+            || first.eq_ignore_ascii_case("OUTCOME")
+            || tail
+                .split_once('.')
+                .is_some_and(|(ns, _)| ns.eq_ignore_ascii_case("OUTCOME"))
+        {
+            return false;
+        }
+        if first.eq_ignore_ascii_case("KALSHI") {
+            return tail.starts_with("PERP.");
+        }
+    }
+    if symbol.starts_with("PERP.") {
+        return true;
+    }
     symbol.ends_with('P')
         && !SPOT_QUOTES_ENDING_IN_P
             .iter()
             .any(|quote| symbol.ends_with(quote))
+}
+
+/// Whether a full `EXCHANGE.SYMBOL` instrument ID names a perpetual swap.
+/// Venues that never list perpetuals (such as `PENDLE`, `PENDLELOB`, and `POLYMARKET`)
+/// always return `false` regardless of the symbol suffix.
+/// Kalshi perpetuals use the `KALSHI.PERP.` namespace.
+pub fn is_perp_instrument(instrument: &str) -> bool {
+    let Some((venue, symbol)) = instrument.split_once('.') else {
+        return is_perp_symbol(instrument);
+    };
+    if venue.eq_ignore_ascii_case("POLYMARKET")
+        || venue.eq_ignore_ascii_case("PENDLE")
+        || venue.eq_ignore_ascii_case("PENDLELOB")
+    {
+        return false;
+    }
+    if venue.eq_ignore_ascii_case("KALSHI") {
+        return symbol.starts_with("PERP.");
+    }
+    is_perp_symbol(symbol)
 }
 
 fn keep_id(value: &str) -> std::borrow::Cow<'_, str> {
@@ -175,11 +220,36 @@ id_type!(SignalId, interned_id);
 id_type!(ActorId, interned_id);
 id_type!(StrategyId, interned_id);
 id_type!(OrderId, allocated_id);
-id_type!(InternalOrderId, allocated_id);
+mod internal_order_id;
+pub use internal_order_id::{InternalOrderId, OrderIdBuffer};
 id_type!(VenueOrderId, allocated_id);
 
 /// Event timestamp in nanoseconds since the Unix epoch.
 pub type Timestamp = u64;
+
+/// One completed interval. Prices are in quote per base and volume is in base.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candle {
+    pub start_ns: Timestamp,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
+
+/// Identity of the packet driving an action, to the extent recorded by the feed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MarketDataTrigger {
+    pub exchange: String,
+    pub instrument: InstrumentId,
+    #[serde(default)]
+    pub channel: Option<String>,
+    pub publisher_session_id: Option<String>,
+    pub publisher_sequence: Option<u64>,
+    pub source_sequence: Option<u64>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionLifecycleTimestamps {
@@ -188,13 +258,19 @@ pub struct ActionLifecycleTimestamps {
     pub packet_publish_ts: Option<Timestamp>,
     pub packet_receive_ts: Option<Timestamp>,
     pub decision_ts: Option<Timestamp>,
-    pub action_enqueue_ts: Option<Timestamp>,
+    /// The request leaves the queue between the strategy and the venue
+    /// client's worker, which has not signed or batched it yet. It entered
+    /// just after `decision_ts`. Empty where nothing was sent.
+    pub worker_receive_ts: Option<Timestamp>,
     /// The send to the venue starts, after signing. Post-trade files written
     /// before the rename call it `rpc_submit_start_ts`.
     #[serde(alias = "rpc_submit_start_ts")]
     pub send_start_ts: Option<Timestamp>,
-    /// The send returns: the venue's reply over REST or RPC, the write on a
-    /// websocket. Formerly `rpc_submit_done_ts`.
+    /// We finished writing the request. Empty where nothing measures that,
+    /// such as an HTTP or gRPC call that returns only with the response, so
+    /// `send_start_ts` alone says a request was sent. In older files, REST
+    /// and RPC sends recorded the response's time here. Formerly
+    /// `rpc_submit_done_ts`.
     #[serde(alias = "rpc_submit_done_ts")]
     pub send_done_ts: Option<Timestamp>,
     pub receipt_poll_start_ts: Option<Timestamp>,
@@ -300,6 +376,9 @@ pub struct BookEvent {
     pub instrument: InstrumentId,
     pub bids: Arc<Vec<BookLevel>>,
     pub asks: Arc<Vec<BookLevel>>,
+    /// Timestamp (nanoseconds since the Unix epoch) of the most recent book
+    /// update applied to this book, or `None` when none has been recorded.
+    pub timestamp: Option<Timestamp>,
 }
 
 impl BookEvent {
@@ -321,7 +400,13 @@ impl BookEvent {
             instrument: instrument.into(),
             bids,
             asks,
+            timestamp: None,
         }
+    }
+
+    pub fn with_timestamp(mut self, timestamp: Option<Timestamp>) -> Self {
+        self.timestamp = timestamp;
+        self
     }
 
     pub fn best_bid(&self) -> Option<BookLevel> {
@@ -360,7 +445,7 @@ impl TradeEvent {
 
 #[cfg(test)]
 mod is_perp_symbol_tests {
-    use super::is_perp_symbol;
+    use super::{is_perp_instrument, is_perp_symbol};
 
     #[test]
     fn a_trailing_p_names_a_perp_unless_it_ends_a_spot_quote() {
@@ -372,8 +457,45 @@ mod is_perp_symbol_tests {
             ("BTCUSDT", false),
             ("HYPEUSDC", false),
             ("BTCGBP", false),
+            ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP", false),
+            ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172", false),
+            ("KALSHI.KXTRUMP", false),
+            ("KALSHI.PERP.BTCUSDP", true),
+            ("PERP.BTCUSDP", true),
+            ("KALSHI.PERP.USDJPYP", true),
+            ("KALSHI.PERP.BRENTUSDP", true),
+            ("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", false),
+            ("PENDLE.143.YT_SUSDE_28JAN2027_9BF15P", false),
+            ("PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C", false),
+            ("PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15P", false),
+            ("OUTCOME.53892_YES", false),
+            ("OUTCOME.70373_NOP", false),
+            ("HYPERLIQUID.OUTCOME.70373_NOP", false),
         ] {
             assert_eq!(is_perp_symbol(symbol), perp, "{symbol}");
+        }
+    }
+
+    #[test]
+    fn polymarket_and_pendle_instruments_are_never_perps() {
+        for (instrument, perp) in [
+            ("BINANCE.BTCUSDTP", true),
+            ("BINANCE.BTCGBP", false),
+            ("HYPERLIQUID.XYZ.TSLAUSDCP", true),
+            ("HYPERLIQUID.OUTCOME.53892_YES", false),
+            ("HYPERLIQUID.OUTCOME.70373_NOP", false),
+            ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP", false),
+            ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172", false),
+            ("KALSHI.KXBTC-26DEC31-T100000", false),
+            ("KALSHI.KXTRUMP", false),
+            ("KALSHI.PERP.BTCUSDP", true),
+            ("KALSHI.PERP.XRPUSDP", true),
+            ("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", false),
+            ("PENDLE.143.YT_SUSDE_28JAN2027_9BF15P", false),
+            ("PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C", false),
+            ("PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15P", false),
+        ] {
+            assert_eq!(is_perp_instrument(instrument), perp, "{instrument}");
         }
     }
 }
@@ -447,9 +569,9 @@ mod id_tests {
 
     #[test]
     fn equal_instrument_ids_share_one_allocation_however_they_are_made() {
-        let parsed: InstrumentId = serde_json::from_str("\"PERPL.BTCAUSDP\"").unwrap();
-        let from_string = InstrumentId::from(String::from("PERPL.BTCAUSDP"));
-        let from_str = InstrumentId::from("PERPL.BTCAUSDP");
+        let parsed: InstrumentId = serde_json::from_str("\"KURU2.MONUSDC\"").unwrap();
+        let from_string = InstrumentId::from(String::from("KURU2.MONUSDC"));
+        let from_str = InstrumentId::from("KURU2.MONUSDC");
         assert!(Arc::ptr_eq(&parsed.0, &from_string.0));
         assert!(Arc::ptr_eq(&parsed.0, &from_str.0));
         // A renamed venue's old name lands on the current name's allocation.

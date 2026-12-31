@@ -6,7 +6,10 @@
 //!
 //! The queue and fill rules are in `docs/concepts/simulator-fill-model/README.md`.
 
+pub mod candles;
 mod config;
+mod filled_orders;
+mod latency_trace;
 mod multi;
 mod orders;
 mod records;
@@ -16,17 +19,22 @@ mod util;
 mod venue_time;
 
 pub use config::{
-    DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT, OrderBookExchangeSimulatorConfig,
-    OrderBookExchangeSimulatorConfigError, SimulatorClock, SimulatorTimeline,
+    DEFAULT_CANCEL_AHEAD_EXPONENT, KrakenFuturesRules, LatencyModel, LevelQueueModel,
+    LighterAccountType, MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS, OrderBookExchangeSimulatorConfig,
+    OrderBookExchangeSimulatorConfigError, RequestLatency, SimulatorClock, SimulatorTimeline,
 };
+pub use latency_trace::{LatencyLeg, LatencySample, LatencyTrace, LatencyTraceError};
 pub use multi::{GasLimits, MultiInstrumentOrderBookExchangeSimulator, SimulatedGas};
 pub use orders::{
     SimulatedCancelRequest, SimulatedExchangeOrder, SimulatedOrder, SimulatedReplaceRequest,
 };
 pub use records::{SimulatedFillLogRecord, SimulatedOrderLogRecord};
 pub use reject_reason::RejectReason;
-pub use simulator::OrderBookExchangeSimulator;
-pub use venue_time::{supports_venue_time, venue_time_packets};
+pub use simulator::level_queue_probe::LevelQueueEstimate;
+pub use simulator::{
+    BookCrossFills, OrderBookExchangeSimulator, QualifyingOrders, RewardRanges, RewardSample,
+};
+pub use venue_time::{VenueTimeClock, supports_venue_time, venue_time_packets};
 
 #[cfg(test)]
 mod tests;

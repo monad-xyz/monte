@@ -8,60 +8,8 @@
 //! order is refused locally with a specific [`RejectReason`].
 
 use super::{Category, LeverageFilter, MarketDefinition};
-use crate::units::{decimal_text, to_raw};
+use crate::units::DecimalStep;
 use monte_execution::RejectReason;
-
-/// One decimal grid step (`step_raw * 10^-decimals`).
-#[derive(Clone, Copy, Debug)]
-struct GridStep {
-    decimals: u32,
-    step_raw: u128,
-}
-
-impl GridStep {
-    fn parse(text: &str, label: &str) -> Result<Self, String> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed.starts_with('-') {
-            return Err(format!("invalid Bybit {label} {text:?}"));
-        }
-        let (whole, frac) = match trimmed.split_once('.') {
-            Some((w, f)) => (w, f.trim_end_matches('0')),
-            None => (trimmed, ""),
-        };
-        if whole.is_empty()
-            || !whole.bytes().all(|b| b.is_ascii_digit())
-            || !frac.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(format!("invalid Bybit {label} {text:?}"));
-        }
-        let decimals = u32::try_from(frac.len())
-            .map_err(|_| format!("Bybit {label} {text:?} has too many decimals"))?;
-        let combined = format!("{whole}{frac}");
-        let step_raw = combined
-            .parse::<u128>()
-            .map_err(|_| format!("Bybit {label} {text:?} overflows"))?;
-        if step_raw == 0 {
-            return Err(format!("Bybit {label} {text:?} must be positive"));
-        }
-        Ok(Self { decimals, step_raw })
-    }
-
-    /// Format `value` on this grid, refusing anything off-grid or non-positive.
-    fn format_positive(&self, value: f64, label: &str) -> Result<String, String> {
-        if !value.is_finite() || value <= 0.0 {
-            return Err(format!("{label} must be finite and positive"));
-        }
-        let raw = to_raw(value, self.decimals).map_err(|error| format!("{label} {error}"))?;
-        if raw == 0 || !raw.is_multiple_of(self.step_raw) {
-            return Err(format!("{label} {value} is not on the venue's grid"));
-        }
-        Ok(decimal_text(raw, self.decimals))
-    }
-
-    fn as_f64(&self) -> f64 {
-        self.step_raw as f64 / 10f64.powi(self.decimals as i32)
-    }
-}
 
 /// The venue rules for one Bybit spot or linear perpetual market.
 #[derive(Clone, Debug)]
@@ -70,16 +18,16 @@ pub(crate) struct OrderUnits {
     pub(crate) symbol: String,
     pub(crate) base: String,
     pub(crate) quote: String,
-    price_step: GridStep,
-    qty_step: GridStep,
+    price_step: DecimalStep,
+    pub(super) qty_step: DecimalStep,
     min_qty: f64,
     min_notional: f64,
 }
 
 impl OrderUnits {
     pub(crate) fn from_definition(definition: &MarketDefinition) -> Result<Self, String> {
-        let price_step = GridStep::parse(&definition.tick_size, "tickSize")?;
-        let qty_step = GridStep::parse(&definition.qty_step, "qtyStep")?;
+        let price_step = DecimalStep::parse(&definition.tick_size, "Bybit", "tickSize")?;
+        let qty_step = DecimalStep::parse(&definition.qty_step, "Bybit", "qtyStep")?;
         let min_qty = parse_optional_nonneg(definition.min_order_qty.as_deref(), "minOrderQty")?;
         let min_notional = parse_optional_nonneg(definition.min_notional.as_deref(), "minNotional")?;
         Ok(Self {
@@ -103,7 +51,7 @@ impl OrderUnits {
                 format!(
                     "configured tick_size {tick_size} does not match Bybit {} tickSize {}: {error}",
                     self.symbol,
-                    self.price_step.as_f64()
+                    self.price_step.value()
                 )
             })
     }
@@ -114,14 +62,14 @@ impl OrderUnits {
         &self,
         price: f64,
         quantity: f64,
-    ) -> Result<(String, String), RejectReason> {
+    ) -> Result<(String, String, u64), RejectReason> {
         let price_str = self
             .price_step
             .format_positive(price, "price")
             .map_err(RejectReason::InvalidPrice)?;
-        let qty_str = self
+        let (steps, qty_str) = self
             .qty_step
-            .format_positive(quantity, "quantity")
+            .quantize_positive(quantity, "quantity")
             .map_err(RejectReason::InvalidSize)?;
         if self.min_qty > 0.0 && quantity + 1e-12 < self.min_qty {
             return Err(RejectReason::InvalidSize(format!(
@@ -136,7 +84,7 @@ impl OrderUnits {
                 self.quote, self.symbol, self.min_notional
             )));
         }
-        Ok((price_str, qty_str))
+        Ok((price_str, qty_str, steps))
     }
 
     /// Check that a linear perpetual's configured leverage fits Bybit's
@@ -158,7 +106,7 @@ impl OrderUnits {
         };
         let min = parse_positive_f64(&filter.min_leverage, "minLeverage")?;
         let max = parse_positive_f64(&filter.max_leverage, "maxLeverage")?;
-        let step = GridStep::parse(&filter.leverage_step, "leverageStep")?;
+        let step = DecimalStep::parse(&filter.leverage_step, "Bybit", "leverageStep")?;
         if leverage + 1e-9 < min || leverage - 1e-9 > max {
             return Err(format!(
                 "leverage {leverage} is outside Bybit {} range [{min}, {max}]",
@@ -239,7 +187,7 @@ mod tests {
         assert!(units.check_tick_size(0.5).is_ok());
         assert!(units.check_tick_size(0.05).is_err());
 
-        let (price, qty) = units.format_order(80_000.1, 0.002).unwrap();
+        let (price, qty, _) = units.format_order(80_000.1, 0.002).unwrap();
         assert_eq!(price, "80000.1");
         assert_eq!(qty, "0.002");
     }

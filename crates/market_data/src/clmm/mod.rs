@@ -7,6 +7,7 @@
 //! [`PoolChange`]s, archiving them, reading its own state from the chain, and
 //! naming its own pools.
 pub(crate) mod abi;
+pub(crate) mod address_pool;
 pub(crate) mod book;
 pub(crate) mod math;
 pub(crate) mod pool;
@@ -24,6 +25,10 @@ pub(crate) struct ClmmMarket {
     pub base_decimals: u32,
     pub quote_decimals: u32,
     pub fees: Fees,
+    pub tick_spacing: i32,
+    /// The pool's price is `currency1` per `currency0`. The book inverts it
+    /// so the named base is `currency1`.
+    pub inverted: bool,
 }
 
 /// How a pool's swaps pay fees, in pips (millionths of the input).
@@ -35,18 +40,30 @@ pub(crate) enum Fees {
     /// Uniswap v3: the pool's fee. The protocol takes its cut out of that
     /// fee, so a swapper pays the same whatever the cut is.
     Univ3 { fee: u32 },
+    /// Aero Slipstream: dynamic swap fee read from `pool.fee()` at snapshot/verify
+    /// time, carried in [`pool::PoolState::dynamic_fee_pips`] and falling back
+    /// to `default_fee`.
+    Slipstream { default_fee: u32 },
 }
 
 impl Fees {
     /// What selling `currency0` (zero for one) and buying it (one for zero)
-    /// pay, given the pool's protocol fee as its state holds it.
-    pub(crate) fn swap_fees(&self, protocol_fee: u32) -> (u32, u32) {
+    /// pay, given the pool's protocol fee and optional dynamic swap fee.
+    pub(crate) fn swap_fees(
+        &self,
+        protocol_fee: u32,
+        dynamic_fee_pips: Option<u32>,
+    ) -> (u32, u32) {
         match *self {
             Self::Univ4 { lp_fee } => (
                 monte_venues::univ4::zero_for_one_fee(protocol_fee, lp_fee),
                 monte_venues::univ4::one_for_zero_fee(protocol_fee, lp_fee),
             ),
             Self::Univ3 { fee } => (fee, fee),
+            Self::Slipstream { default_fee } => {
+                let fee = dynamic_fee_pips.unwrap_or(default_fee);
+                (fee, fee)
+            }
         }
     }
 }
@@ -57,6 +74,8 @@ pub(crate) enum PoolChange {
     /// A swap, from the swapper's side: positive amounts are what the
     /// swapper got. Then the pool's state after it.
     Swap {
+        /// PoolManager's actual combined directional fee on v4.
+        fee_pips: Option<u32>,
         amount0: i128,
         amount1: i128,
         sqrt_price_x96: BigUint,

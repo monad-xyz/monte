@@ -30,7 +30,7 @@ use crate::live_session::{
     SessionEnd, Socket, connect, disconnected, next_json, read_frame, send_json, send_text,
     spawn_session_with, within,
 };
-use crate::resting_at_startup::{RestingAtStartup, cancel_resting_at_startup};
+use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
@@ -215,7 +215,9 @@ impl Session {
                 // Graceful shutdown sent a `cancelAll`; this catches any order
                 // still open when its grace ran out.
                 if self.orders.has_open_orders() {
-                    let _ = self.cancel_all_on_socket().await;
+                    if let Err(error) = self.cancel_all_on_socket().await {
+                        eprintln!("HelloTrade shutdown cancelAll failed: {error}");
+                    }
                 }
                 let _ = self.socket.close(None).await;
             }
@@ -254,15 +256,20 @@ impl Session {
                 orders.cancel_waits(internal_order_id)
             });
             tokio::select! {
+                biased;
+                command = self.commands.recv() => match command {
+                    Some(command) => {
+                        if let Err(end) = self.on_command(command).await {
+                            return end;
+                        }
+                    }
+                    None => return SessionEnd::Shutdown,
+                },
                 frame = self.socket.next() => {
                     if let Err(end) = self.on_frame(frame).await {
                         return end;
                     }
                 }
-                command = self.commands.recv() => match command {
-                    Some(command) => self.on_command(command),
-                    None => return SessionEnd::Shutdown,
-                },
                 _ = heartbeat.tick() => {
                     if self.last_frame.elapsed() > SILENCE_LIMIT {
                         return disconnected(format!(
@@ -278,9 +285,33 @@ impl Session {
         }
     }
 
-    fn on_command(&mut self, command: WorkerCommand) {
+    async fn on_command(&mut self, command: WorkerCommand) -> Result<(), SessionEnd> {
         self.untimed.take(&command);
-        self.apply(command);
+        match command {
+            WorkerCommand::Replace(request) => {
+                // Flush the signed cancel onto the socket before spending
+                // ~25 us signing the replacement submit, so cancels hit the
+                // exchange immediately.
+                self.apply(WorkerCommand::Cancel(request.cancel));
+                if let Err(end) = self.flush().await {
+                    let now = now_timestamp_ns();
+                    let submit = WorkerCommand::Submit(request.submit);
+                    self.output.emit_all(submit.rejected(
+                        now,
+                        monte_execution::RejectReason::NotSent(
+                            "HelloTrade connection lost".to_owned(),
+                        ),
+                    ));
+                    let orders = &self.orders;
+                    self.untimed
+                        .settle(&self.output, |internal_order_id| orders.cancel_waits(internal_order_id));
+                    return Err(end);
+                }
+                self.apply(WorkerCommand::Submit(request.submit));
+            }
+            other => self.apply(other),
+        }
+        Ok(())
     }
 
     fn apply(&mut self, command: WorkerCommand) {
@@ -311,12 +342,8 @@ impl Session {
             }
             WorkerCommand::CancelAll(requests) => {
                 let (message, rejected) = self.orders.cancel_all_of(requests, now);
-                if let Some(message) = message {
-                    let covered = requests
-                        .iter()
-                        .map(|request| request.internal_order_id.clone())
-                        .collect();
-                    self.outbox.push_back((message, None, covered));
+                if let Some(batch) = message {
+                    self.outbox.push_back((batch.message, None, batch.covered));
                 }
                 self.output.emit_all(rejected);
             }
@@ -457,7 +484,7 @@ pub(super) struct RestingHelloTradeOrder(Value);
 /// The account's orders at startup: listed by the REST `open_orders`, and
 /// cancelled with one signed `cancelAll` for the instrument over a session of
 /// their own, before the worker opens its own. An order on another instrument
-/// stops startup instead.
+/// is reported so startup still refuses after cancelling this instrument.
 pub(super) struct RestingHelloTradeOrders<'a> {
     pub(super) config: &'a HelloTradeLiveConfig,
     pub(super) signer: &'a HelloTradeSigner,
@@ -466,7 +493,7 @@ pub(super) struct RestingHelloTradeOrders<'a> {
 impl RestingAtStartup for RestingHelloTradeOrders<'_> {
     type Order = RestingHelloTradeOrder;
 
-    fn resting_orders(&mut self) -> Result<Vec<RestingHelloTradeOrder>, ExecutionError> {
+    fn resting_orders(&mut self) -> Result<RestingOrders<RestingHelloTradeOrder>, ExecutionError> {
         let account = self.signer.account_hex().to_ascii_lowercase();
         let url = format!(
             "{}/open_orders?wallet={account}",
@@ -485,14 +512,22 @@ impl RestingAtStartup for RestingHelloTradeOrders<'_> {
             ))
         })?;
         let native_id = self.config.native_id.as_str();
-        if let Some(other) = orders.iter().find(|order| order["instrument"] != native_id) {
-            return Err(ExecutionError::new(format!(
-                "account {account} rests a HelloTrade {} order, not this strategy's {native_id}; \
-                 one wallet trades one strategy",
-                other["instrument"]
-            )));
+        let mut own = Vec::new();
+        let mut other_market = None;
+        for order in orders {
+            if order["instrument"] != native_id {
+                if other_market.is_none() {
+                    other_market = Some(ExecutionError::new(format!(
+                        "account {account} rests a HelloTrade {} order, not this strategy's \
+                         {native_id}; one wallet trades one strategy",
+                        order["instrument"]
+                    )));
+                }
+                continue;
+            }
+            own.push(RestingHelloTradeOrder(order.clone()));
         }
-        Ok(orders.iter().cloned().map(RestingHelloTradeOrder).collect())
+        Ok(RestingOrders::with_other_market(own, other_market))
     }
 
     fn cancel(&mut self, _orders: &[RestingHelloTradeOrder]) -> Result<(), ExecutionError> {
@@ -512,7 +547,7 @@ impl RestingAtStartup for RestingHelloTradeOrders<'_> {
                     config.instrument.clone(),
                     OrderUnits::new(&config.native_id, &instrument)?,
                     signer,
-                    config.fees.clone(),
+                    config.fees,
                     now_timestamp_ns(),
                 );
                 cancel_all_on_new_session(&config.trading_url, &mut orders).await

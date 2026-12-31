@@ -12,11 +12,7 @@ pub(crate) fn scale_packet(packet: MarketDataPacket, multiplier: f64) -> MarketD
     if multiplier == 1.0 {
         return packet;
     }
-    let mut updates = packet.into_updates();
-    for update in &mut updates {
-        scale_update(update, multiplier);
-    }
-    MarketDataPacket::new(updates)
+    packet.map_updates(|update| scale_update(update, multiplier))
 }
 
 fn scale_book(update: &mut BookUpdate, multiplier: f64) {
@@ -59,6 +55,21 @@ pub(crate) fn scale_update(update: &mut MarketDataUpdate, multiplier: f64) {
             scale_order(&mut update.order_book_update, multiplier);
             update.size *= multiplier;
         }
+        MarketDataUpdatePayload::Order(OrderUpdate::Cancel(CancelOrderUpdate::AftermathPerps(
+            update,
+        ))) => {
+            scale_order(&mut update.order_book_update, multiplier);
+            update.removed_size *= multiplier;
+            update.remaining_size *= multiplier;
+        }
+        MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::AftermathPerps(update)) => {
+            scale_order(&mut update.order_book_update, multiplier);
+            update.trade_update.size *= multiplier;
+            update.filled_size *= multiplier;
+            update.remaining_size *= multiplier;
+            update.notional *= multiplier;
+            update.maker_fee_quote *= multiplier;
+        }
         MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru(update)) => {
             scale_order(&mut update.order_book_update, multiplier);
             update.trade_update.size *= multiplier;
@@ -74,14 +85,6 @@ pub(crate) fn scale_update(update: &mut MarketDataUpdate, multiplier: f64) {
             update.notional *= multiplier;
             update.maker_fee_quote *= multiplier;
         }
-        MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Perpl(update)) => {
-            scale_order(&mut update.order_book_update, multiplier);
-            update.trade_update.size *= multiplier;
-            update.filled_lot *= multiplier;
-            if let Some(size) = &mut update.remaining_lot {
-                *size *= multiplier;
-            }
-        }
         MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Crystal(update)) => {
             scale_order(&mut update.order_book_update, multiplier);
             update.trade_update.size *= multiplier;
@@ -94,8 +97,29 @@ pub(crate) fn scale_update(update: &mut MarketDataUpdate, multiplier: f64) {
                 *fee_quote *= multiplier;
             }
         }
-        MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(update))
-        | MarketDataUpdatePayload::AccountTrade(AccountTradeUpdate::TradeUpdate(update)) => {
+        MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::AftermathPerps(update)) => {
+            update.trade_update.size *= multiplier;
+            update.filled_size *= multiplier;
+            update.notional *= multiplier;
+            update.maker_fee_quote *= multiplier;
+        }
+        MarketDataUpdatePayload::Scalar(_) => {}
+        MarketDataUpdatePayload::PublicTrade(
+            trade @ (PublicTradeUpdate::TradeUpdate(_)
+            | PublicTradeUpdate::KalshiBlock(_)
+            | PublicTradeUpdate::Rpi(_)
+            | PublicTradeUpdate::Binance(_)
+            | PublicTradeUpdate::Bybit(_)
+            | PublicTradeUpdate::Okx(_)
+            | PublicTradeUpdate::Coinbase(_)
+            | PublicTradeUpdate::Hyperliquid(_)
+            | PublicTradeUpdate::Gum(_)
+            | PublicTradeUpdate::Bulk(_)
+            | PublicTradeUpdate::Lighter(_)),
+        ) => {
+            trade.trade_update_mut().size *= multiplier;
+        }
+        MarketDataUpdatePayload::AccountTrade(AccountTradeUpdate::TradeUpdate(update)) => {
             update.size *= multiplier
         }
         MarketDataUpdatePayload::OrderLifecycle(update) => match *update {},

@@ -45,9 +45,10 @@ async fn seed_walk_reconstructs_book_from_chain() {
 
     let config = test_config();
     let market = test_market();
-    let orders = seed_orders(&rpc, &config, &market, &hash)
+    let orders = seed_orders(&rpc, &config, &market, &hash, MAX_SEED_WALK_ORDERS)
         .await
-        .expect("seed walk (also validates per-level sums)");
+        .expect("seed walk (also validates per-level sums)")
+        .orders;
     assert!(!orders.is_empty(), "expected some resting orders on chain");
 
     let snapshot = seed_snapshot(&market, 0, &orders);
@@ -128,7 +129,16 @@ async fn recording_then_replay_matches_chain() {
     let source = replay::CrystalHistoricalSource;
     let instrument = InstrumentId::from("CRYSTAL.MONUSDC");
     let packets = source
-        .load_packets(&root, &instrument, start_ts, end_ts + 1, false, None)
+        .load_packets(
+            &root,
+            &instrument,
+            start_ts,
+            end_ts + 1,
+            false,
+            None,
+            #[cfg(feature = "profiling")]
+            None,
+        )
         .unwrap();
 
     let mut feed = Feed::new("CRYSTAL.MONUSDC");
@@ -196,4 +206,102 @@ impl crate::onchain::live::LiveSink for NoLive {
         _: Vec<monte_engine::MarketDataUpdate>,
     ) {
     }
+}
+
+#[tokio::test]
+async fn seed_orders_enforces_total_order_cap_across_levels() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let sel_market_type = selector("marketType()");
+    let sel_tick_size = selector("tickSize()");
+    let sel_max_price = selector("maxPrice()");
+    let sel_snapshot = selector("getPriceLevelsFromMid(address,uint256,uint256,uint256)");
+    let sel_levels = selector("getPriceLevels(address,bool,uint256,uint256,uint256,uint256)");
+    let sel_level = selector("getPriceLevel(address,uint256)");
+    let sel_order = selector("getOrder(address,uint256,uint256)");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = stream.read(&mut buf).await else {
+                break;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            let req_json: Value = serde_json::from_str(body_str).unwrap_or_default();
+            let id = req_json["id"].clone();
+            let data = req_json["params"][0]["data"].as_str().unwrap_or("");
+
+            // Two bid levels: price 100 (2 orders: id 1 -> 2, size 10 each) and
+            // price 99 (2 orders: id 3 -> 4, size 10 each); no asks.
+            let result_hex = if data.starts_with(&sel_market_type) {
+                format!("0x{:064x}", 0u128)
+            } else if data.starts_with(&sel_tick_size) {
+                format!("0x{:064x}", 1u128)
+            } else if data.starts_with(&sel_max_price) {
+                format!("0x{:064x}", 1_000u128)
+            } else if data.starts_with(&sel_snapshot) {
+                format!("0x{:064x}{:064x}", 100u128, 0u128)
+            } else if data.starts_with(&sel_levels) {
+                format!(
+                    "0x{:064x}{:064x}{:032x}{:032x}{:032x}{:032x}",
+                    32u128, 64u128, 100u128, 20u128, 99u128, 20u128
+                )
+            } else if data.starts_with(&sel_level) {
+                let price = u128::from_str_radix(&data[10 + 64..10 + 128], 16).unwrap();
+                let head = if price == 100 { 1u128 } else { 3u128 };
+                format!("0x{:064x}{:064x}{:064x}{:064x}", 0u128, 0u128, 0u128, head)
+            } else if data.starts_with(&sel_order) {
+                let ptr = u128::from_str_radix(&data[10 + 128..10 + 192], 16).unwrap();
+                let next = match ptr {
+                    1 => 2u128,
+                    3 => 4u128,
+                    _ => 0u128,
+                };
+                format!(
+                    "0x{:064x}{:064x}{:064x}{:064x}{:064x}{:064x}{:064x}{:064x}",
+                    1u128, 0u128, 0u128, 10u128, 0u128, 0u128, 0u128, next
+                )
+            } else {
+                "0x".to_owned()
+            };
+
+            let resp_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result_hex,
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let rpc = EvmRpcClient::new(format!("http://{addr}"), None, 2).unwrap();
+    let config = test_config();
+    let market = test_market();
+    let hash = format!("0x{:064x}", 1);
+
+    let err = seed_orders(&rpc, &config, &market, &hash, 3)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeded 3 orders"),
+        "unexpected error: {err:#}"
+    );
+
+    let walked = seed_orders(&rpc, &config, &market, &hash, 4).await.unwrap();
+    assert_eq!(walked.orders.len(), 4);
+    assert_eq!(walked.bid_min_tick, Some(1));
+    assert_eq!(walked.ask_max_tick, None);
+    server.abort();
 }

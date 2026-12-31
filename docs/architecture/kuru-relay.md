@@ -33,6 +33,7 @@ Running a strategy (onboarding, config, env vars):
 - [Failures](#failures)
 - [Lost Replies](#lost-replies)
 - [Shutdown Sweep](#shutdown-sweep)
+- [Optional Maker Fees](#optional-maker-fees)
 - [Configuration](#configuration)
 - [Code Map](#code-map)
 
@@ -53,10 +54,10 @@ Running a strategy (onboarding, config, env vars):
   the same socket. The venue logs each one but `CONFIRMED` (`REVERTED`,
   `REPLACED`, `UNKNOWN`) and acts on none of them: the receipt poller
   answers every call, as for a direct send.
-- The socket is opened at startup, so a refusal stops the start. While a
-  key is idle, every 5 s it renews a token that is due, opens a new socket
-  on the new token, and pings a socket quiet for 15 s, replacing one that
-  does not answer within 10 s. Relay does not document heartbeats, or what
+- The socket is opened at startup, so a refusal stops the start. Every
+  5 s, while a key is idle or between two calls, it renews a token within
+  2 min of expiring, opens a new socket on the new token, and pings a socket
+  quiet for 15 s, replacing one that does not answer within 10 s. Relay does not document heartbeats, or what
   an open socket does once its token expires, hence both. A socket Relay
   closed between intents is replaced before the next one is sent.
 - Relay answers `BROADCAST` with a transaction hash. That only means the
@@ -65,7 +66,9 @@ Running a strategy (onboarding, config, env vars):
 - Two intent kinds are used:
   - `wallet.execute_replace_by_slot_packed`: resting orders and cancels, one
     32-byte op per slot ([Order Slots](#order-slots)).
-  - `wallet.execute_batch`: IOC orders, as a native order with `tif = IOC`.
+  - `wallet.execute_batch`: IOC (Immediate-or-Cancel) orders, as a native order
+    with `tif = IOC` (time-in-force: match immediately and cancel any unfilled
+    remainder).
 - `"order_entry": "direct"` in the venue config sends the same calls as the
   signer's own transactions instead. Nothing below about nonces, keys, or Relay applies
   to it; slots and receipts work the same.
@@ -87,7 +90,8 @@ Running a strategy (onboarding, config, env vars):
     intent reverts with `StaleAuthorizationEpoch` stops and must restart.
 - The venue locks the account and every trading key at startup, so two
   strategies cannot share either.
-- `kuru2_onboard` grants a key and installs its delegation in one Relay
+- `kuru2_onboard` verifies the external owner signature on a time-limited
+  TRADE grant, grants a key and installs its delegation in one Relay
   message, on a socket for the account the grant is for. The key cannot
   trade the account yet, so it logs in wallet-only (no `uid`).
 
@@ -110,7 +114,8 @@ Running a strategy (onboarding, config, env vars):
   30 s without one, the chain has settled whether its intent ran) before it
   takes another call.
 - With one key, that bounds the update rate at one call per Relay round trip
-  plus inclusion. One call can still carry a whole ladder: up to 62 slot ops.
+  plus inclusion. One call can still carry a whole ladder (multi-level stack of
+  resting orders): up to 62 slot ops.
 
 ## Several Trading Keys
 
@@ -148,9 +153,11 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
   post-only), price, size.
   - Price and size set: place an order in the slot. If the slot holds an
     order, that order is cancelled first, in the same op (**in-place
-    replace**). The new order loses the old one's queue priority.
+    replace**). The new order loses the old one's queue priority (its FIFO
+    matching position among resting orders at that price).
   - Price and size zero: cancel what the slot holds. An empty slot is a no-op.
-  - A post-only order that would cross is skipped, not reverted. In an
+  - A post-only order (a maker-only limit order that must rest rather than
+    match immediately) that would cross is skipped, not reverted. In an
     in-place replace, the old order is still cancelled.
 - **The client picks slots**, not the contract. The venue keeps one slot map
   per market for all its keys: the order each slot holds, and how many
@@ -249,12 +256,13 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
 
 | Case | What the venue does |
 | --- | --- |
-| Relay refuses with `RATE_LIMITED` or another retryable code | Signs the intent again under a new nonce (Relay refuses a nonce on a socket that is not above the last) and resends it, up to 3 times, within the first intent's deadline |
-| The socket could not be opened or was found closed before the intent was written (`CONNECT`: TCP, TLS, or the upgrade failed, so Relay saw nothing) | Signs it again and resends after 100 ms, up to 3 times, within the first intent's deadline |
-| Relay says the token is invalid, in a reply or by refusing the upgrade (HTTP 401) | Logs in again once, opens a socket on the new token, and resends |
+| Relay refuses a `Replace` intent with `RATE_LIMITED` (`retryable: true`) | Signs the intent again under a new nonce (Relay refuses a nonce on a socket that is not above the last) and resends it, up to 3 times, within the first intent's deadline. Each superseded header is kept and checked on chain after its deadline; if any ran (or cannot be checked), that is fatal. If retries are exhausted, the last attempt goes to lost-reply settlement. `Batch` (IOC) intents are never resent and go straight to lost-reply settlement |
+| The socket could not be opened or was found closed before the intent was written (`CONNECT`: TCP, TLS, or the upgrade failed, so Relay saw nothing) | For `Replace` intents, signs it again and resends after 100 ms, up to 3 times, within the first intent's deadline (no superseded-header check, since nothing was written). `Batch` (IOC) intents are not resent and fail fatally |
+| Relay refuses the `/relay/ws` upgrade with HTTP 401 (`AUTHENTICATION_FAILED` before anything was written) | Drops the session; for `Replace` intents, logs in again once, opens a socket on the new token, and resends (no superseded-header check, since nothing was written). `Batch` (IOC) intents are not resent and fail fatally |
+| Relay replies `REJECTED` with `AUTHENTICATION_FAILED` on the websocket, any non-allowlisted `REJECTED` code (or `RATE_LIMITED` with `retryable: false`), or any `UNKNOWN` reply other than `BROADCAST_RESULT_UNKNOWN` with a valid candidate hash | Never resends (drops the session on `AUTHENTICATION_FAILED` so later calls log in fresh); settles the signed intent from the chain as a [lost reply](#lost-replies). If it ran, its receipt answers the call; if it never ran, permanent `REJECTED` refusals (`retryable: false`, non-auth) stay fatal while `UNKNOWN`, `AUTHENTICATION_FAILED`, and `retryable: true` replies reject the order |
 | Relay cannot tell whether it broadcast (`BROADCAST_RESULT_UNKNOWN`) | Polls the candidate transaction; as a lost reply without a well-formed candidate |
 | No reply after the intent may have been sent (`TRANSPORT`: no reply within 5 s, or the socket closed or failed first) | The key's worker waits out the intent's deadline and reads from the chain whether it ran ([Lost Replies](#lost-replies)): if so, the call is answered from that transaction's receipt; if not, every leg is rejected. Fatal only if the chain cannot tell |
-| Any other refusal | Fatal for the strategy; the worker keeps running so shutdown cancels still go out |
+| Any other failure before signing or an unsettled refusal | Fatal for the strategy; the worker keeps running so shutdown cancels still go out |
 | No receipt within 30 s | Relay scheduled the transaction, but it was dropped or replaced, or has yet to land. The key's worker reads from the chain whether the intent ran, as for a lost reply: if it ran (in that transaction or another), that receipt answers the call; if it never ran, every leg is rejected and trading goes on. Fatal if the chain cannot tell, or if the transaction the chain showed it ran in still has no readable receipt |
 | A failed receipt that does not show the intent | Answered at once; checked on the chain once the intent has expired, fatal if it ran after all, a warning if three reads fail ([Reading Receipts](#reading-receipts)) |
 | A successful receipt that does not show the intent run | Settled from the chain once the intent has expired; fatal if the intent never ran |
@@ -265,10 +273,10 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
 
 ## Lost Replies
 
-- A send with no reply from Relay once the request may have reached it is
-  ambiguous: Relay may have broadcast the intent. Resending could land it
-  twice (see below), so the key's worker settles it from the chain instead
-  (`lost_intent.rs`).
+- A send with no reply from Relay once the request may have reached it — or a
+  non-resent `REJECTED` or `UNKNOWN` submission reply — is ambiguous: Relay
+  may have broadcast the intent. Resending could land it twice (see below), so
+  the key's worker settles it from the chain instead (`lost_intent.rs`).
 - It waits until the intent's deadline plus 2 s for block time has passed on
   this host's clock. The other keys keep sending.
 - That clock is not proof. A node behind the chain may not yet have the block
@@ -279,18 +287,27 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
   load-balanced node that lacks it errors rather than answering from an
   older view.
 - It reads the trading wallet's `lastSeenOrderNonce` at that block:
-  - Below the intent's nonce: it never ran. Every leg is rejected with
-    `Relay reply lost; the intent expired without running`, and its slots
-    settle as before. An intent that ran and failed rolls its nonce back with
-    it, so it reads the same, which is right: it changed nothing.
+  - Below the intent's nonce: it never ran. For a lost reply, `UNKNOWN`,
+    `AUTHENTICATION_FAILED`, or `retryable: true` refusal, every leg is
+    rejected with `Relay reply lost; the intent expired without running`, and
+    its slots settle as before. For a permanent `REJECTED` refusal
+    (`retryable: false`, non-auth), confirming it never ran stays fatal so the
+    strategy halts instead of retrying a permanent refusal. An intent that ran
+    and failed rolls its nonce back with it, so it reads the same, which is
+    right: it changed nothing.
   - Otherwise: the wallet logs each intent it runs, with
     `(market, clientOrderId, nonce)` as data (topic `0xb297136c…`, read from
     mainnet receipts). The worker finds the log with the intent's nonce and
     `clientOrderId` in the 300 blocks up to that block and polls that
     transaction's receipt, which answers the call as usual.
+- A read that fails in transit (no connection, a timeout, or HTTP 5xx or 429)
+  is repeated every 0.5 s within the same 10 s. Repeating a read is safe,
+  since it sends no order. Startup and the shutdown sweep repeat failed reads
+  of the finalized block the same way.
 - If none of that settles it (no finalized block past the deadline within
-  10 s, a used nonce with no such log, or a failed read), it is fatal, as
-  before, and the [shutdown sweep](#shutdown-sweep) cleans up.
+  10 s, a used nonce with no such log, a read the node refuses, or one that
+  still fails after 10 s), it is fatal, as before, and the
+  [shutdown sweep](#shutdown-sweep) cleans up.
 - The key sends nothing else meanwhile, so its next intent cannot land
   first. That is usually about 12 s. On a lagging or slow node it can reach
   about 22 s plus the reads, each capped at 5 s.
@@ -313,7 +330,9 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
      block until one is stamped strictly after that deadline (up to 10 s
      more), as in [Lost Replies](#lost-replies). After that block, no intent
      of this run can still land.
-  3. Read every slot pinned to that finalized block, cancel every occupied
+  3. Read the authorization epoch again, since a grant or revocation may be
+     what stopped the run.
+  4. Read every slot pinned to that finalized block, cancel every occupied
      slot with the first key, and read the slots again pinned to the cancel's
      receipt block, as startup does (up to three rounds). Logs read `resting
      at shutdown`. A cancel Relay's wrapper caught fails the sweep (and
@@ -325,6 +344,34 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
 - A process killed without a graceful shutdown skips the sweep; the next
   startup's cancels are the backstop, as before.
 - Direct order entry has no sweep.
+
+## Optional Maker Fees
+
+For an account with a Relay maker grant, use a nonblocking callback to read
+the strategy's current fees. This keeps Kuru-specific fees out of Monte's
+generic execution interface.
+
+```rust
+use monte_venues::kuru::KuruRelayFees;
+use std::num::NonZeroU128;
+
+let client = client.with_relay_fee_provider(|_cancels, _submits| KuruRelayFees {
+    prio_fee_wei: NonZeroU128::new(45_000_000_000),
+    fastlane_bid_wei: NonZeroU128::new(50_000_000_000_000_000),
+});
+```
+
+For dynamic fees, the callback can read from a shared struct. Update it on
+the strategy thread so another thread can't change fees between decision
+and submission. Monte reads fees synchronously before queuing each cancel-only
+or all-post-only packed call. Retries reuse those fees.
+
+IOC, taking-capable calls, onboarding and the shutdown sweep skip the callback.
+The optional fields are positive decimal strings at the top level of the
+WebSocket request, not part of the signed payload. Relay checks both supplied
+values against its limits, then uses `prioFeeWei` on ordinary routes or
+`fastlaneBidWei` on FastLane routes. Omit either with `None` to keep its
+default. Without a callback, the request is unchanged.
 
 ## Configuration
 

@@ -221,7 +221,7 @@ def _arg_parser() -> argparse.ArgumentParser:
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--exchange", choices=("kuru", "perpl"), required=True)
+    parser.add_argument("--exchange", choices=("kuru",), required=True)
     parser.add_argument("--start", required=True, help="requested fixture start, RFC3339 or ns")
     parser.add_argument("--end", required=True, help="requested fixture end, RFC3339 or ns")
     parser.add_argument("--market-data-root", required=True)

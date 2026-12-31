@@ -12,7 +12,9 @@
 //! Requests are batched up to 20 per WebSocket message (`batch-cancel-orders`,
 //! `batch-amend-orders`, `batch-orders`), with `send_start_ts` / `send_done_ts`
 //! recorded around each socket write and [`UntimedRequests`] ensuring every
-//! request is timed whether sent or refused locally.
+//! request is timed whether sent or refused locally. Startup also arms OKX's
+//! `cancel-all-after` dead-man switch, refreshes it on the heartbeat loop, and
+//! disarms it only after a clean sweep.
 
 mod recovery;
 
@@ -25,7 +27,7 @@ use crate::live_session::{
     SessionEnd, Socket, connect, disconnected, fatal as session_fatal, next_json, read_frame,
     send_json, send_text, spawn_session_with, within,
 };
-use crate::resting_at_startup::{RestingAtStartup, cancel_resting_at_startup};
+use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
@@ -34,9 +36,11 @@ use monte_execution::{ExecutionError, OrderEvent};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, MissedTickBehavior, sleep};
 
 const VENUE: &str = "OKX";
 
@@ -44,10 +48,19 @@ const VENUE: &str = "OKX";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Total startup budget.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
-/// OKX closes a silent WebSocket after 30 s; send `"ping"` every 20 s.
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+/// OKX closes a silent WebSocket after 30 s, and the dead-man switch fires
+/// after `DEAD_MAN_SWITCH_TIMEOUT_SECS`; ping and refresh well inside both.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+/// Venue-side `cancel-all-after` dead-man switch horizon in seconds (OKX
+/// accepts `0` to disable or `[10, 120]`). Refreshed every `HEARTBEAT_INTERVAL`.
+pub(super) const DEAD_MAN_SWITCH_TIMEOUT_SECS: u64 = 30;
+/// Bounds each periodic dead-man switch refresh so a hung HTTP call surfaces
+/// well before `DEAD_MAN_SWITCH_TIMEOUT_SECS` fires on the exchange.
+const DEAD_MAN_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 /// No frame (including `"pong"`) for this long means the connection is dead.
 const SILENCE_LIMIT: Duration = Duration::from_secs(50);
+
+type DeadManRefreshFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// Everything the worker needs to trade one OKX spot pair or perpetual swap.
 #[derive(Clone, Debug)]
@@ -97,12 +110,21 @@ pub fn fetch_okx_account_uid(
 pub fn connect_okx_live_venue(
     config: OkxLiveConfig,
 ) -> Result<(WorkerVenue, OkxStartupInfo), ExecutionError> {
-    spawn_live_venue_with(config, RecoveryLimits::default())
+    spawn_live_venue_with_heartbeat(config, RecoveryLimits::default(), HEARTBEAT_INTERVAL)
 }
 
+#[cfg(test)]
 pub(crate) fn spawn_live_venue_with(
     config: OkxLiveConfig,
     limits: RecoveryLimits,
+) -> Result<(WorkerVenue, OkxStartupInfo), ExecutionError> {
+    spawn_live_venue_with_heartbeat(config, limits, HEARTBEAT_INTERVAL)
+}
+
+pub(crate) fn spawn_live_venue_with_heartbeat(
+    config: OkxLiveConfig,
+    limits: RecoveryLimits,
+    heartbeat_interval: Duration,
 ) -> Result<(WorkerVenue, OkxStartupInfo), ExecutionError> {
     let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
     spawn_session_with(
@@ -111,9 +133,15 @@ pub(crate) fn spawn_live_venue_with(
         commands,
         STARTUP_TIMEOUT,
         move |runtime, output| {
-            start(runtime, config, limits, command_rx, output).map(|(info, session)| {
-                (info, session.run())
-            })
+            start(
+                runtime,
+                config,
+                limits,
+                heartbeat_interval,
+                command_rx,
+                output,
+            )
+            .map(|(info, session)| (info, session.run()))
         },
     )
 }
@@ -122,6 +150,7 @@ fn start(
     runtime: &tokio::runtime::Runtime,
     config: OkxLiveConfig,
     limits: RecoveryLimits,
+    heartbeat_interval: Duration,
     commands: mpsc::Receiver<WorkerCommand>,
     output: WorkerOutput,
 ) -> Result<(OkxStartupInfo, Session), String> {
@@ -179,13 +208,17 @@ fn start(
             let base_bal = rest.base_balance(orders.units().base()).await?;
             orders.set_base_balance(base_bal);
         }
-        open_session(
+        let socket = open_session(
             &config.websocket_url,
             &config.credentials,
             kind,
             &config.inst_id,
         )
-        .await
+        .await?;
+        rest.cancel_all_after(DEAD_MAN_SWITCH_TIMEOUT_SECS)
+            .await
+            .map_err(|error| format!("cannot arm OKX dead-man switch: {error}"))?;
+        Ok::<Socket, String>(socket)
     })?;
 
     let info = OkxStartupInfo {
@@ -199,6 +232,8 @@ fn start(
         credentials: config.credentials,
         rest,
         limits,
+        heartbeat_interval,
+        dms_refresh: None,
         orders,
         socket,
         commands,
@@ -214,6 +249,8 @@ struct Session {
     credentials: OkxCredentials,
     rest: OkxRestClient,
     limits: RecoveryLimits,
+    heartbeat_interval: Duration,
+    dms_refresh: Option<DeadManRefreshFuture>,
     orders: OkxOrders,
     socket: Socket,
     commands: mpsc::Receiver<WorkerCommand>,
@@ -234,8 +271,13 @@ impl Session {
         match end {
             SessionEnd::Disconnected(_) => unreachable!("recovered above"),
             SessionEnd::Shutdown => {
-                if self.orders.has_open_orders() {
-                    self.cancel_everything(true).await;
+                let clean = if self.orders.has_open_orders() {
+                    self.cancel_everything(true).await
+                } else {
+                    true
+                };
+                if clean {
+                    self.disarm_dead_man_switch().await;
                 }
                 let _ = self.socket.close(None).await;
             }
@@ -243,7 +285,10 @@ impl Session {
                 eprintln!("OKX venue stopping: {error}");
                 self.output.stop(error);
                 self.untimed.drain(&self.output);
-                self.cancel_everything(connected).await;
+                let clean = self.cancel_everything(connected).await;
+                if clean {
+                    self.disarm_dead_man_switch().await;
+                }
                 crate::live_session::drain_commands_after_fatal(&mut self.commands, &self.output)
                     .await;
             }
@@ -251,8 +296,11 @@ impl Session {
     }
 
     async fn trade(&mut self) -> SessionEnd {
-        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut heartbeat = tokio::time::interval_at(
+            Instant::now() + self.heartbeat_interval,
+            self.heartbeat_interval,
+        );
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             if let Err(end) = self.flush().await {
                 return end;
@@ -312,10 +360,35 @@ impl Session {
                         self.handle_command(more);
                     }
                 }
+                result = async { self.dms_refresh.as_mut().unwrap().await }, if self.dms_refresh.is_some() => {
+                    self.dms_refresh = None;
+                    if let Err(error) = result {
+                        return disconnected(format!(
+                            "OKX dead-man switch refresh failed: {error}"
+                        ));
+                    }
+                }
                 _ = heartbeat.tick() => {
                     if let Err(error) = send_text(&mut self.socket, "ping").await {
                         return disconnected(format!("OKX ping failed: {error}"));
                     }
+                    if self.dms_refresh.is_some() {
+                        return disconnected(
+                            "OKX dead-man switch refresh did not finish before next heartbeat"
+                                .to_owned(),
+                        );
+                    }
+                    let rest = self.rest.clone();
+                    self.dms_refresh = Some(Box::pin(async move {
+                        within(
+                            DEAD_MAN_REFRESH_TIMEOUT,
+                            "OKX dead-man switch refresh",
+                            async move {
+                                rest.cancel_all_after(DEAD_MAN_SWITCH_TIMEOUT_SECS).await
+                            },
+                        )
+                        .await
+                    }));
                 }
                 _ = sleep(silence_deadline.saturating_duration_since(Instant::now())) => {
                     return disconnected(format!(
@@ -405,7 +478,9 @@ impl Session {
         Ok(())
     }
 
-    async fn cancel_everything(&mut self, connected: bool) {
+    /// Cancel open orders on the socket and sweep pending orders over REST.
+    /// Returns `true` when the REST sweep confirmed no orders remain resting.
+    async fn cancel_everything(&mut self, connected: bool) -> bool {
         if connected {
             for post in self.orders.cancel_all_posts() {
                 if let Err(error) = send_text(&mut self.socket, post).await {
@@ -418,12 +493,32 @@ impl Session {
             Ok(pending) if !pending.is_empty() => {
                 if let Err(error) = self.rest.cancel_batch_by_ord_id(&inst_id, &pending).await {
                     eprintln!("{VENUE} cancel_everything REST sweep failed: {error}");
+                    return false;
                 }
+                true
             }
-            Ok(_) => {}
+            Ok(_) => true,
             Err(error) => {
                 eprintln!("{VENUE} cancel_everything pending orders read failed: {error}");
+                false
             }
+        }
+    }
+
+    /// Drain any in-flight refresh future (bounded by `DEAD_MAN_REFRESH_TIMEOUT`)
+    /// so it cannot race with a subsequent disarm or re-arm.
+    pub(super) async fn drain_dead_man_refresh(&mut self) {
+        if let Some(refresh) = self.dms_refresh.take() {
+            let _ = refresh.await;
+        }
+    }
+
+    /// Disarm OKX's `cancel-all-after` dead-man switch (`timeOut: "0"`) after
+    /// a clean sweep.
+    async fn disarm_dead_man_switch(&mut self) {
+        self.drain_dead_man_refresh().await;
+        if let Err(error) = self.rest.cancel_all_after(0).await {
+            eprintln!("{VENUE} could not disarm dead-man switch: {error}");
         }
     }
 }
@@ -475,6 +570,7 @@ pub(super) async fn open_session(
 }
 
 /// Authenticated OKX v5 REST client for startup, recovery, and shutdown sweeps.
+#[derive(Clone)]
 pub(crate) struct OkxRestClient {
     http: reqwest::Client,
     base_url: String,
@@ -629,6 +725,21 @@ impl OkxRestClient {
         Ok(())
     }
 
+    /// Arm (`10..=120`) or disarm (`0`) OKX's `cancel-all-after` dead-man
+    /// switch.
+    pub(super) async fn cancel_all_after(&self, timeout_secs: u64) -> Result<(), String> {
+        let body = json!({
+            "timeOut": timeout_secs.to_string(),
+        });
+        self.post_private(
+            "/api/v5/trade/cancel-all-after",
+            &body,
+            "OKX cancel-all-after",
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Paginate an OKX list endpoint (`orders-pending`, `trade/fills`) using
     /// its `after` cursor (100 items per page, bounded to 50 pages).
     async fn get_paginated(
@@ -687,10 +798,15 @@ impl OkxRestClient {
         let rows = self
             .get_paginated(&path, "ordId", "OKX pending orders")
             .await?;
-        Ok(rows
-            .iter()
-            .filter_map(|row| row["ordId"].as_str().map(str::to_owned))
-            .collect())
+        rows.iter()
+            .map(|row| {
+                row["ordId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| "OKX pending order missing ordId".to_owned())
+            })
+            .collect()
     }
 
     /// Cancel orders by `ordId` in chunks of 20. Tolerates OKX `code: "1"`
@@ -848,23 +964,27 @@ struct RestingOkxOrders<'a> {
 impl RestingAtStartup for RestingOkxOrders<'_> {
     type Order = String;
 
-    fn resting_orders(&mut self) -> Result<Vec<String>, ExecutionError> {
+    fn resting_orders(&mut self) -> Result<RestingOrders<String>, ExecutionError> {
         let all = self
             .runtime
             .block_on(self.rest.all_pending_orders())
             .map_err(ExecutionError::new)?;
         let mut own = Vec::new();
+        let mut other_market = None;
         for (inst_id, ord_id) in all {
             if inst_id != self.inst_id {
-                return Err(ExecutionError::new(format!(
-                    "OKX account has resting order {ord_id} on another instrument {inst_id} \
-                     (configured {})",
-                    self.inst_id
-                )));
+                if other_market.is_none() {
+                    other_market = Some(ExecutionError::new(format!(
+                        "OKX account has resting order {ord_id} on another instrument {inst_id} \
+                         (configured {})",
+                        self.inst_id
+                    )));
+                }
+                continue;
             }
             own.push(ord_id);
         }
-        Ok(own)
+        Ok(RestingOrders::with_other_market(own, other_market))
     }
 
     fn cancel(&mut self, orders: &[String]) -> Result<(), ExecutionError> {

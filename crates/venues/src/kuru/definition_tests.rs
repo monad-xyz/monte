@@ -44,7 +44,7 @@ fn params_result(
 /// An ABI `string` return.
 fn string_result(text: &str) -> String {
     let mut padded = hex::encode(text);
-    while padded.len() % 64 != 0 {
+    while !padded.len().is_multiple_of(64) {
         padded.push('0');
     }
     format!("0x{}{}{padded}", word(32), word(text.len() as u128))

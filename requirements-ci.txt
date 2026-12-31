@@ -1,0 +1,6 @@
+# Pinned Python dependencies for CI test runs (.github/workflows/tests.yml).
+# Keep pinned so cache keys and test outputs stay reproducible across runs.
+pandas==2.2.3
+pytest==8.3.5
+pytest-xdist==3.6.1
+ruff==0.17.5

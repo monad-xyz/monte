@@ -7,6 +7,25 @@ use super::*;
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
 
+#[path = "backlog_recovery.rs"]
+mod backlog_recovery;
+use backlog_recovery::BacklogRecovery;
+#[path = "direct_loss.rs"]
+mod direct_loss;
+
+/// Maximum delay before a due timed event preempts pending feed packets on
+/// venues that opt in (such as `--live-sim`).
+pub(super) const OVERDUE_TIMER_PREEMPT_NS: u64 = 100_000_000;
+
+pub(super) fn overdue_timer_preempts_feed(
+    prioritizes_overdue_timers: bool,
+    next_event_ns: Option<u64>,
+    now_ns: u64,
+) -> bool {
+    prioritizes_overdue_timers
+        && next_event_ns.is_some_and(|next| now_ns.saturating_sub(next) >= OVERDUE_TIMER_PREEMPT_NS)
+}
+
 /// What the live loop needs from a venue beyond [`ExecutionVenue`].
 pub(super) trait LiveVenue: ExecutionVenue + Sized {
     /// Names the venue in startup logs, e.g. `kuru`.
@@ -24,19 +43,51 @@ pub(super) trait LiveVenue: ExecutionVenue + Sized {
         packet: &MarketDataPacket,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError>;
 
-    /// Called as graceful shutdown starts, before its cancels.
-    fn begin_shutdown(&mut self) {}
+    /// Inspect the applied book before another envelope or timer changes feed validity.
+    #[cfg(test)]
+    fn after_market_data_packet(&self, _engine: &StrategyEngine) {}
 
-    /// Added to the shutdown line when shutdown left something undone, such
-    /// as a venue that failed while its cancels went out.
-    fn shutdown_summary(&self) -> Option<String> {
+    /// Publish strategy positions and open orders to venues with background reconciliation.
+    fn sync_positions(&mut self, _engine: &StrategyEngine) {}
+
+    /// Earliest timestamp (ns) of a scheduled internal venue event, if any.
+    fn next_event_ns(&self) -> Option<u64> {
         None
     }
 
+    /// Whether due timed events preempt pending feed packets once overdue by
+    /// [`OVERDUE_TIMER_PREEMPT_NS`], preventing starvation under continuously
+    /// busy public feeds.
+    fn prioritizes_overdue_timers(&self) -> bool {
+        false
+    }
+
+    /// Maximum NATS delivery age (seconds) before draining stale backlog and
+    /// requiring fresh full snapshots to resume. `None` disables backlog recovery.
+    fn backlog_max_feed_age_seconds(&self) -> Option<f64> {
+        None
+    }
+
+    /// Whether live telemetry should start wallet monitors for configured venues.
+    fn starts_wallet_monitors(&self) -> bool {
+        true
+    }
+
+    /// Called as graceful shutdown starts, before its cancels.
+    fn begin_shutdown(&mut self) {}
+    /// Added to the shutdown line when shutdown left something undone, such
+    /// as a venue that failed while its cancels went out.
+    fn shutdown_summary(&self) -> Option<String> { None }
     /// The venue's last step of a graceful shutdown, after the strategy's own
     /// cancels: cancel whatever the account still rests that the strategy
-    /// does not know of. Returns a summary for the shutdown line, if it ran.
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
+    /// does not know of. `unresolved` lists instruments that still have open
+    /// orders (`None` when shutdown cancels were skipped or panicked and every
+    /// venue with a sweep should run it). Returns a summary for the shutdown
+    /// line, if it ran.
+    fn sweep_after_shutdown(
+        &mut self,
+        _unresolved: Option<&BTreeSet<InstrumentId>>,
+    ) -> Result<Option<String>, CliError> {
         Ok(None)
     }
 }
@@ -46,15 +97,16 @@ pub(super) trait LiveVenue: ExecutionVenue + Sized {
 /// `build` assembles the venue-specific runtime from the post-trade sink.
 pub(super) fn run_live<V: LiveVenue>(
     config: &RuntimeConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
     prod_strategy_id: u64,
     settings: ShadowLiveSettings,
     output: RunOutput,
+    extension: Option<monte_core::build_info::ExtensionBuildInfo<'_>>,
     build: impl FnOnce(RuntimePostTradeSink) -> Result<LiveRuntime<V>, CliError>,
 ) -> Result<String, CliError> {
     install_shutdown_signal_handlers();
     let sink = open_post_trade_sink(config, &output)?;
-    let subjects = shadow_subjects(config, &settings.subjects)?;
+    let subjects = live_subjects(config, &settings.subjects)?;
     let mut runtime = build(sink)?;
     runtime.apply_initial_mode(settings.initial_strategy_mode);
 
@@ -63,20 +115,26 @@ pub(super) fn run_live<V: LiveVenue>(
             "live runtime assembled: {} venue={} subjects={}",
             config_path.to_string_lossy(),
             runtime.runner.venue.venue_label(),
-            subjects.join(",")
+            subjects.describe()
         ));
     }
 
-    let startup_line =
-        monte_core::build_info::startup_line("monte_bot", env!("MONTE_GIT_COMMIT"));
+    let startup_line = monte_core::build_info::startup_line_with_extension(
+        "monte_bot",
+        env!("MONTE_GIT_COMMIT"),
+        extension,
+    );
     println!("{startup_line}");
     println!(
         "live venue={} connecting to {} subscribed to {}",
         runtime.runner.venue.venue_label(),
         settings.nats_label,
-        subjects.join(",")
+        subjects.describe()
     );
-    let mut client = NatsClient::connect(&settings.nats_addr, "monte-live-bot", &subjects)
+    // With every feed read from its recorder there is nothing to subscribe to.
+    let mut client = (!subjects.nats.is_empty())
+        .then(|| NatsClient::connect(&settings.nats_addr, "monte-live-bot", &subjects.nats))
+        .transpose()
         .map_err(|error| CliError::Live(format!("{error:#}")))?;
     // Venue threads wake the loop when they queue an ack, fill, or failure, so
     // it need not wait for the next market data message to take it.
@@ -86,11 +144,28 @@ pub(super) fn run_live<V: LiveVenue>(
              loop's wake ({error})"
         );
     }
-    let comms = start_strategy_comms(config, prod_strategy_id, &settings, &output)?;
-    drive_live(&mut runtime, &mut client, &comms, &settings, &startup_line)
+    let comms = start_strategy_comms(
+        config,
+        prod_strategy_id,
+        &settings,
+        &output,
+        runtime.runner.venue.starts_wallet_monitors(),
+    )?;
+    if let (Some(client), true) = (&mut client, subjects.direct.is_empty()) {
+        return drive_live(&mut runtime, client, &comms, &settings, &startup_line);
+    }
+    let reader_name = strategy_control::strategy_name(&strategy_id_for_config(config)?);
+    let mut feed = DirectFeed::start(client, subjects.direct, &reader_name)
+        .map_err(|error| CliError::Live(format!("{error:#}")))?;
+    drive_live(&mut runtime, &mut feed, &comms, &settings, &startup_line)
 }
 
 pub(super) trait LiveFeed {
+    #[cfg(test)]
+    fn simulation_complete(&self) -> bool {
+        false
+    }
+
     fn has_pending_data(&mut self) -> anyhow::Result<bool>;
 
     fn next_message(&mut self, timeout: Duration, busy_poll: bool) -> anyhow::Result<LiveRead>;
@@ -167,6 +242,9 @@ fn live_loop<V: LiveVenue>(
     stats: &mut ShadowLiveStats,
     settings: &ShadowLiveSettings,
 ) -> Result<String, CliError> {
+    const MAX_CONSECUTIVE_BAD_ENVELOPES: u64 = 50;
+    let mut consecutive_bad_envelopes: u64 = 0;
+    let mut parser = monte_market_data::live_consume::MarketDataParser::default();
     loop {
         if shutdown_requested() {
             return graceful_shutdown(runtime, stats, "signal");
@@ -175,16 +253,24 @@ fn live_loop<V: LiveVenue>(
             return Ok(summary);
         }
 
-        // A timed event that has come due runs only once no packet is
-        // waiting: packets always go first.
+        // A timed event that has come due runs once no packet is waiting. On
+        // venues that opt in (e.g. `--live-sim`), overdue strategy clock/markout
+        // timers and engine deadlines preempt pending feed packets without
+        // running feed-silence checks while packets are waiting on the socket.
         let now = now_timestamp_ns();
-        let event_runs = live_event_due(runtime.next_timed_event_ns(), now)
-            && match feed.has_pending_data() {
-                Ok(waiting) => !waiting,
-                Err(error) => return Err(stop_after_feed_error(runtime, stats, error)),
-            };
+        let preempted = overdue_timer_preempts_feed(
+            runtime.runner.venue.prioritizes_overdue_timers(),
+            runtime.next_preemptible_timer_ns(),
+            now,
+        );
+        let event_runs = preempted
+            || (live_event_due(runtime.next_timed_event_ns(), now)
+                && match feed.has_pending_data() {
+                    Ok(waiting) => !waiting,
+                    Err(error) => return Err(stop_after_feed_error(runtime, stats, error)),
+                });
         if event_runs {
-            let cycles = match runtime.on_timed_event(now) {
+            let cycles = match runtime.on_timed_event_with_silence_check(now, !preempted) {
                 Ok(cycles) => cycles,
                 Err(error) => {
                     return Err(stop_after_error(runtime, stats, "time_clock_error", error));
@@ -197,10 +283,32 @@ fn live_loop<V: LiveVenue>(
             continue;
         }
 
+        #[cfg(test)]
+        if feed.simulation_complete() {
+            return graceful_shutdown(runtime, stats, "simulation end");
+        }
         let timeout = live_poll_timeout(runtime.next_wakeup_ns(), now);
         stats.busy.finish(&mut stats.busy_timings);
-        let message = match feed.next_message(timeout, settings.busy_poll) {
-            Ok(LiveRead::Message(message)) => message,
+        let (message, direct) = match feed.next_message(timeout, settings.busy_poll) {
+            Ok(LiveRead::Message(message)) => (message, false),
+            Ok(LiveRead::DirectMessage(message)) => (message, true),
+            Ok(LiveRead::Direct(event)) => {
+                stats.busy.begin(
+                    Instant::now(),
+                    envelope_timing::BusyCause::DirectConnection,
+                    &mut stats.busy_timings,
+                );
+                let cycles = match runtime.on_direct_event(event, now_timestamp_ns()) {
+                    Ok(cycles) => cycles,
+                    Err(error) => {
+                        return Err(stop_after_error(runtime, stats, "market_data_error", error));
+                    }
+                };
+                if let Some(summary) = after_strategy_cycles(runtime, comms, stats, &cycles)? {
+                    return Ok(summary);
+                }
+                continue;
+            }
             Ok(LiveRead::VenueWoke) => {
                 stats.busy.begin(
                     Instant::now(),
@@ -231,44 +339,92 @@ fn live_loop<V: LiveVenue>(
         );
         stats.messages += 1;
 
-        match parse_market_data_envelope(&message.payload) {
+        let preview = monte_market_data::live_consume::recorder_image_preview(&message.payload);
+        let deferred = preview.as_ref().map(|_| message.payload.as_slice());
+        match preview.map_or_else(
+            || parser.parse(&message.payload),
+            |e| Ok(Some(e)),
+        ) {
             Ok(Some(envelope)) => {
-                stats.record_meta(&envelope.meta);
-                stats
-                    .delivery_timings
-                    .record_delivery(envelope.meta.published_ts_ns, packet_receive_ts);
-                stats.packets += u64::from(envelope.packet.is_some());
                 let instrument = envelope.meta.instrument.clone();
-                // Every envelope goes to the runtime, with or without a
-                // packet: one that normalizes to nothing still accounts for
-                // its publisher sequence, and the cancels a gap forces have
-                // to reach the venue like any others.
-                let cycles = match runtime.on_envelope(envelope, packet_receive_ts) {
-                    Ok(cycles) => cycles,
+                let recovery = match runtime.backlog_delivery_gate(&envelope, packet_receive_ts) {
+                    Ok(recovery) => recovery,
                     Err(error) => {
-                        return Err(stop_after_error(runtime, stats, "market_data_error", error));
+                        return Err(stop_after_error(
+                            runtime,
+                            stats,
+                            "backlog_recovery_error",
+                            error,
+                        ));
                     }
                 };
-                if let Some(summary) = after_strategy_cycles(runtime, comms, stats, &cycles)? {
-                    return Ok(summary);
+                if let Some(cycles) = recovery {
+                    if let Some(summary) = after_strategy_cycles(runtime, comms, stats, &cycles)? {
+                        return Ok(summary);
+                    }
+                    stats
+                        .busy
+                        .set_cause(envelope_timing::BusyCause::Envelope(instrument));
+                    consecutive_bad_envelopes = 0;
+                } else {
+                    stats.record_meta(&envelope.meta);
+                    if direct {
+                        &mut stats.direct_delivery_timings
+                    } else {
+                        &mut stats.delivery_timings
+                    }
+                    .record_delivery(envelope.meta.published_ts_ns, packet_receive_ts);
+                    stats.packets += u64::from(envelope.packet.is_some());
+                    // Every envelope goes to the runtime, with or without a
+                    // packet: one that normalizes to nothing still accounts for
+                    // its publisher sequence, and the cancels a gap forces have
+                    // to reach the venue like any others.
+                    let cycles =
+                        match runtime.process_envelope(envelope, packet_receive_ts, deferred) {
+                            Ok(cycles) => cycles,
+                            Err(error) => {
+                                return Err(stop_after_error(
+                                    runtime,
+                                    stats,
+                                    "market_data_error",
+                                    error,
+                                ));
+                            }
+                        };
+                    if let Some(summary) = after_strategy_cycles(runtime, comms, stats, &cycles)? {
+                        return Ok(summary);
+                    }
+                    stats
+                        .envelope_timings
+                        .record(received_at.elapsed(), instrument.as_str());
+                    stats
+                        .busy
+                        .set_cause(envelope_timing::BusyCause::Envelope(instrument));
+                    consecutive_bad_envelopes = 0;
                 }
-                stats
-                    .envelope_timings
-                    .record(received_at.elapsed(), instrument.as_str());
-                stats
-                    .busy
-                    .set_cause(envelope_timing::BusyCause::Envelope(instrument));
             }
             Ok(None) => {
                 stats.heartbeats += 1;
                 stats.busy.set_cause(envelope_timing::BusyCause::Heartbeat);
+                consecutive_bad_envelopes = 0;
             }
             Err(error) => {
                 stats.bad_envelopes += 1;
+                consecutive_bad_envelopes += 1;
                 eprintln!(
                     "failed to parse market data envelope on {}: {error:#}",
                     message.subject
                 );
+                if consecutive_bad_envelopes >= MAX_CONSECUTIVE_BAD_ENVELOPES {
+                    return Err(stop_after_feed_error(
+                        runtime,
+                        stats,
+                        anyhow::anyhow!(
+                            "{consecutive_bad_envelopes} consecutive malformed market data envelopes on {}: {error:#}",
+                            message.subject
+                        ),
+                    ));
+                }
             }
         }
 
@@ -308,13 +464,17 @@ fn after_strategy_cycles<V: LiveVenue>(
     cycles: &[StrategyEngineCycle],
 ) -> Result<Option<String>, CliError> {
     stats.record_market_cycles(cycles);
+    let packet_order_events = runtime.take_packet_order_event_cycles();
+    if !packet_order_events.is_empty() {
+        stats.record_order_event_cycles(&packet_order_events);
+    }
     if let Err(error) = drain_venue(runtime, stats) {
         return Err(stop_after_error(runtime, stats, "venue_error", error));
     }
     if let Some(summary) = maybe_handle_cancel_reject_policy(runtime, stats)? {
         return Ok(Some(summary));
     }
-    runtime.log_mode_changes(now_timestamp_ns());
+    runtime.log_mode_and_feed_changes(now_timestamp_ns());
     runtime.publish_status_if_due(comms, now_timestamp_ns());
     Ok(None)
 }
@@ -343,7 +503,7 @@ pub(super) fn between_messages<V: LiveVenue>(
     if runtime.release_expired_feed_holds(now_timestamp_ns()) {
         runtime.publish_status_if_due(comms, now_timestamp_ns());
     }
-    runtime.log_mode_changes(now_timestamp_ns());
+    runtime.log_mode_and_feed_changes(now_timestamp_ns());
     Ok(None)
 }
 
@@ -391,7 +551,7 @@ pub(super) fn live_error_after_shutdown_result(
 
 /// Every live exit runs through here, so this is the one place that has to get
 /// the shutdown's own log entries out before the process goes away.
-fn graceful_shutdown<V: LiveVenue>(
+pub(super) fn graceful_shutdown<V: LiveVenue>(
     runtime: &mut LiveRuntime<V>,
     stats: &mut ShadowLiveStats,
     reason: &str,
@@ -399,14 +559,32 @@ fn graceful_shutdown<V: LiveVenue>(
     runtime.runner.venue.begin_shutdown();
     // A panic in the cancels, such as from state a panic in the loop left
     // half-updated, must still reach the sweep.
-    let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        cancel_open_orders_for_shutdown(runtime, stats, reason)
-    }))
-    .unwrap_or_else(|payload| {
-        Err(CliError::Live(format!(
-            "shutdown cancels panicked: {}",
-            panic_message(payload.as_ref())
-        )))
+    let (result, unresolved) = match panic::catch_unwind(AssertUnwindSafe(|| {
+        let result = cancel_open_orders_for_shutdown(runtime, stats, reason);
+        let open_instruments = runtime.open_order_instruments();
+        (result, open_instruments)
+    })) {
+        Ok((result, open_instruments)) => (result, (reason != "panic").then_some(open_instruments)),
+        Err(payload) => (
+            Err(CliError::Live(format!(
+                "shutdown cancels panicked: {}",
+                panic_message(payload.as_ref())
+            ))),
+            None,
+        ),
+    };
+    // Include terminal events delivered by the sweep in the final counters.
+    let sweep = finish_shutdown(runtime, stats, unresolved.as_ref());
+    let result = result.and_then(|failure| {
+        let summary = format!(
+            "live graceful shutdown reason={reason} open_orders={} {}",
+            runtime.open_order_count(),
+            stats.status_line(runtime.post_trade_metrics())
+        );
+        match failure {
+            None => Ok(summary),
+            Some(error) => Err(CliError::Live(format!("{error}; {summary}"))),
+        }
     });
     // A venue that failed during the cancels fails the shutdown, though the
     // others' cancels went out.
@@ -415,9 +593,6 @@ fn graceful_shutdown<V: LiveVenue>(
         (Err(error), Some(undone)) => Err(CliError::Live(format!("{error} {undone}"))),
         (result, None) => result,
     };
-    // Runs even when the cancels failed: it is the backstop for what they
-    // left resting.
-    let sweep = runtime.runner.venue.sweep_after_shutdown();
     if let Err(error) = &sweep {
         runtime
             .strategy_log
@@ -425,7 +600,7 @@ fn graceful_shutdown<V: LiveVenue>(
     }
     // Includes the shutdown's own change to `Stopped`, and any change the
     // last cycle made before the exit that brought us here.
-    runtime.log_mode_changes(now_timestamp_ns());
+    runtime.log_mode_and_feed_changes(now_timestamp_ns());
     runtime.strategy_log.flush();
     shutdown_outcome(result, sweep)
 }
@@ -460,7 +635,7 @@ fn cancel_open_orders_for_shutdown<V: LiveVenue>(
     runtime: &mut LiveRuntime<V>,
     stats: &mut ShadowLiveStats,
     reason: &str,
-) -> Result<String, CliError> {
+) -> Result<Option<String>, CliError> {
     let grace = runtime.shutdown_grace();
     eprintln!(
         "live graceful shutdown requested ({reason}); canceling open orders for up to {}s",
@@ -496,14 +671,7 @@ fn cancel_open_orders_for_shutdown<V: LiveVenue>(
 
         let open_orders = runtime.open_order_count();
         if open_orders == 0 || venue_down || instant_now() >= deadline {
-            let summary = format!(
-                "live graceful shutdown reason={reason} open_orders={open_orders} {}",
-                stats.status_line(runtime.post_trade_metrics())
-            );
-            return match first_error {
-                None => Ok(summary),
-                Some(error) => Err(CliError::Live(format!("{error}; {summary}"))),
-            };
+            return Ok(first_error);
         }
 
         monte_core::clock::sleep(SHUTDOWN_POLL_INTERVAL);
@@ -515,10 +683,48 @@ fn shutdown_cancel_round<V: LiveVenue>(
     runtime: &mut LiveRuntime<V>,
     stats: &mut ShadowLiveStats,
 ) -> Result<(), CliError> {
-    let cycle = runtime.request_shutdown_cancels(now_timestamp_ns())?;
-    stats.record_market_cycles(std::slice::from_ref(&cycle));
-    drain_venue(runtime, stats)?;
+    let cancel_result = runtime.request_shutdown_cancels(now_timestamp_ns());
+    if let Ok(cycle) = &cancel_result {
+        stats.record_market_cycles(std::slice::from_ref(cycle));
+    }
+    let drain_result = account_shutdown_events(runtime, stats);
+    runtime
+        .runner
+        .venue
+        .check_health()
+        .map_err(|error| CliError::Live(error.to_string()))?;
+    cancel_result?;
+    drain_result?;
     Ok(())
+}
+
+fn account_shutdown_events<V: LiveVenue>(
+    runtime: &mut LiveRuntime<V>,
+    stats: &mut ShadowLiveStats,
+) -> Result<(), CliError> {
+    let cycles = runtime
+        .runner
+        .drain_for_shutdown()
+        .map_err(|error| CliError::Live(format!("{error:?}")))?;
+    runtime.record_order_event_cycles(&cycles);
+    stats.record_order_event_cycles(&cycles);
+    runtime.runner.venue.sync_positions(&runtime.runner.engine);
+    Ok(())
+}
+
+fn finish_shutdown<V: LiveVenue>(
+    runtime: &mut LiveRuntime<V>,
+    stats: &mut ShadowLiveStats,
+    unresolved: Option<&BTreeSet<InstrumentId>>,
+) -> Result<Option<String>, CliError> {
+    let sweep = runtime.runner.venue.sweep_after_shutdown(unresolved);
+    // Workers may have enqueued fills between the last poll and termination.
+    let accounting = account_shutdown_events(runtime, stats);
+    match (sweep, accounting) {
+        (Err(sweep), Err(accounting)) => Err(CliError::Live(format!("{sweep}, {accounting}"))),
+        (sweep, Ok(())) => sweep,
+        (_, Err(error)) => Err(error),
+    }
 }
 
 fn maybe_handle_cancel_reject_policy<V: LiveVenue>(
@@ -529,9 +735,15 @@ fn maybe_handle_cancel_reject_policy<V: LiveVenue>(
         runtime
             .strategy_log
             .error(now_timestamp_ns(), format!("stopping: {reason}"));
-        runtime.log_mode_changes(now_timestamp_ns());
+        let sweep = finish_shutdown(runtime, stats, None);
+        if let Err(error) = &sweep {
+            runtime
+                .strategy_log
+                .error(now_timestamp_ns(), format!("shutdown sweep: {error}"));
+        }
+        runtime.log_mode_and_feed_changes(now_timestamp_ns());
         runtime.strategy_log.flush();
-        return Err(CliError::Live(reason));
+        return shutdown_outcome(Err(CliError::Live(reason)), sweep).map(Some);
     }
     if let Some(reason) = runtime.take_cancel_reject_shutdown_reason() {
         runtime
@@ -558,6 +770,7 @@ fn drain_venue<V: LiveVenue>(
             .poll_venue()
             .map_err(|error| CliError::Live(format!("{error:?}")))?;
         if cycles.is_empty() {
+            runtime.runner.venue.sync_positions(&runtime.runner.engine);
             return Ok(took_events);
         }
         took_events = true;
@@ -594,141 +807,16 @@ fn drain_controls<V: LiveVenue>(
     }
 }
 
-/// How long an order may wait in `PendingFill` before its fill is treated as
-/// missed. A picked-off order's fill arrives once market data catches up;
-/// KURU2's feed has lagged receipts by 16 s.
-const FILL_UNCONFIRMED_SHUTDOWN: Duration = Duration::from_secs(60);
-
-/// Escalate an order whose cancel keeps being rejected: graceful shutdown at 3
-/// rejects, an immediate stop at 6. Batch rollbacks do not count, and neither
-/// do rejects because the order already filled: it was picked off, waits in
-/// `PendingFill`, and its fill is on the way. If it is still waiting 60 s
-/// after that reject, the fill was missed and the position is wrong: graceful
-/// shutdown. A venue's rate limit does not count either: the strategy's
-/// rate-limit backoff delays the venue's cancels and stops the strategy if
-/// the venue keeps refusing them.
-#[derive(Default)]
-pub(super) struct CancelRejectPolicy {
-    pub(super) counts: BTreeMap<InternalOrderId, usize>,
-    /// When each order was refused as already filled, until it leaves
-    /// `PendingFill`.
-    filled_unconfirmed_since: BTreeMap<InternalOrderId, Instant>,
-    shutdown_reason: Option<String>,
-    stop_internal_order_id: Option<InternalOrderId>,
-}
-
-impl CancelRejectPolicy {
-    pub(super) fn record_cycles(&mut self, cycles: &[StrategyEngineOrderEventCycle]) {
-        for cycle in cycles {
-            if let Some(event) = cycle.applied_order_event.as_ref() {
-                self.record_applied_order_event(event);
-            }
-        }
-    }
-
-    pub(super) fn record_applied_order_event(&mut self, event: &OrderEvent) {
-        match event {
-            OrderEvent::CancelRejected {
-                reason: RejectReason::BatchRolledBack | RejectReason::RateLimited(_),
-                ..
-            } => {}
-            OrderEvent::CancelRejected {
-                internal_order_id,
-                reason: RejectReason::OrderAlreadyFilled,
-                ..
-            } => {
-                self.filled_unconfirmed_since
-                    .entry(internal_order_id.clone())
-                    .or_insert_with(instant_now);
-            }
-            OrderEvent::CancelRejected {
-                internal_order_id, ..
-            } => {
-                let count = self.counts.entry(internal_order_id.clone()).or_default();
-                *count += 1;
-                if *count == 3 && self.shutdown_reason.is_none() {
-                    eprintln!(
-                        "live cancel rejected 3 times for {internal_order_id}; requesting graceful shutdown"
-                    );
-                    self.shutdown_reason = Some(format!(
-                        "cancel_rejected_threshold internal_order_id={internal_order_id} rejects=3"
-                    ));
-                }
-                if *count >= 6 && self.stop_internal_order_id.is_none() {
-                    eprintln!(
-                        "live cancel rejected 6 times for {internal_order_id}; stopping immediately"
-                    );
-                    self.stop_internal_order_id = Some(internal_order_id.clone());
-                }
-            }
-            OrderEvent::CancelAccepted {
-                internal_order_id, ..
-            }
-            | OrderEvent::Expired {
-                internal_order_id, ..
-            }
-            | OrderEvent::Rejected {
-                internal_order_id, ..
-            } => {
-                self.counts.remove(internal_order_id);
-            }
-            _ => {}
-        }
-    }
-
-    /// Request a graceful shutdown if an order refused as already filled has
-    /// waited `FILL_UNCONFIRMED_SHUTDOWN` without its fill. `pending_fill`
-    /// says whether an order is still waiting; one that is not, filled or
-    /// otherwise, is forgotten. Run on every loop pass, since a missed fill
-    /// sends nothing that would wake the policy.
-    pub(super) fn check_filled_unconfirmed(
-        &mut self,
-        now: Instant,
-        pending_fill: impl Fn(&InternalOrderId) -> bool,
-    ) {
-        self.filled_unconfirmed_since
-            .retain(|internal_order_id, _| pending_fill(internal_order_id));
-        if self.shutdown_reason.is_some() {
-            return;
-        }
-        let Some(internal_order_id) = self
-            .filled_unconfirmed_since
-            .iter()
-            .find(|(_, since)| now.saturating_duration_since(**since) >= FILL_UNCONFIRMED_SHUTDOWN)
-            .map(|(internal_order_id, _)| internal_order_id.clone())
-        else {
-            return;
-        };
-        eprintln!(
-            "live cancel of {internal_order_id} refused as already filled 60s ago and its fill has not arrived; requesting graceful shutdown"
-        );
-        self.shutdown_reason = Some(format!(
-            "fill_unconfirmed internal_order_id={internal_order_id} seconds=60"
-        ));
-    }
-
-    pub(super) fn take_shutdown_reason(&mut self) -> Option<String> {
-        self.shutdown_reason.take()
-    }
-
-    pub(super) fn stop_reason(&self) -> Option<String> {
-        self.stop_internal_order_id
-            .as_ref()
-            .map(|internal_order_id| {
-                format!(
-                    "cancel_rejected_limit internal_order_id={} rejects=6",
-                    internal_order_id
-                )
-            })
-    }
-}
+#[path = "cancel_reject_policy.rs"]
+mod cancel_reject_policy;
+pub(super) use cancel_reject_policy::CancelRejectPolicy;
 
 pub(super) type LiveRunner<V> = StrategyRunner<V, RuntimePostTradeSink>;
 
 /// The strategy runner plus what the live loop tracks around it: the clock-
 /// driven event loop, status publishing, and the cancel-reject policy.
 pub(super) struct LiveRuntime<V: LiveVenue> {
-    runner: LiveRunner<V>,
+    pub(super) runner: LiveRunner<V>,
     event_loop: VenueEventLoop,
     last_metrics: Option<StrategyMetrics>,
     status_sequence: u64,
@@ -741,8 +829,11 @@ pub(super) struct LiveRuntime<V: LiveVenue> {
     /// Validity as of the last packet, so the seeded transition is logged once.
     feeds_valid: bool,
     pub(super) strategy_log: strategy_control::StrategyLog,
+    feed_log: strategy_control::FeedLog,
     feed_sequences: FeedSequences,
     feed_silence: FeedSilence,
+    packet_order_event_cycles: Vec<StrategyEngineOrderEventCycle>,
+    pub(super) backlog_recovery: BacklogRecovery,
 }
 
 impl<V: LiveVenue> LiveRuntime<V> {
@@ -755,6 +846,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         config: &RuntimeConfig,
         shutdown_grace: Duration,
     ) -> Result<Self, CliError> {
+        crate::configure_signal_graph(&mut runner.engine);
         runner.enable_wall_clock_lifecycle_timestamps();
         runner.engine.market_data.record_stale_order_removals();
         let clock_config = EventLoopClockConfig::from_signal_configs(&config.strategy.signals)
@@ -766,6 +858,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 )
             })
             .map_err(RuntimeBuildError::from)?;
+        let fill_markouts = strategy_control::FillMarkouts::for_engine(&runner.engine);
         Ok(Self {
             runner,
             event_loop: VenueEventLoop::live(clock_config),
@@ -774,19 +867,20 @@ impl<V: LiveVenue> LiveRuntime<V> {
             last_status_publish: None,
             status_dirty: false,
             action_diagnostics: strategy_control::StrategyActionDiagnostics::default(),
-            fill_markouts: strategy_control::FillMarkouts::for_strategy(&config.strategy)?,
+            fill_markouts,
             cancel_reject_policy: CancelRejectPolicy::default(),
             shutdown_grace,
             feeds_valid: false,
             strategy_log: strategy_control::StrategyLog::disabled(),
+            feed_log: strategy_control::FeedLog::default(),
             feed_sequences: FeedSequences::default(),
             feed_silence: FeedSilence::from_config(config),
+            packet_order_event_cycles: Vec::new(),
+            backlog_recovery: BacklogRecovery::default(),
         })
     }
 
-    /// Report the feeds still waiting for their first snapshot, and the point
-    /// at which the last one arrives. The strategy quotes nothing until then,
-    /// so an operator watching a silent bot can see what is holding it.
+    /// Report when the strategy first meets its feed requirements.
     fn report_feed_validity(&mut self) {
         if self.feeds_valid {
             return;
@@ -794,12 +888,12 @@ impl<V: LiveVenue> LiveRuntime<V> {
         if self.runner.engine.feeds_valid() {
             self.feeds_valid = true;
             self.status_dirty = true;
-            println!("live feeds seeded: every feed has applied a snapshot");
+            println!("live feed requirements met");
         }
     }
 
     /// Appended to the periodic status line while the strategy is held back,
-    /// and empty once every feed is seeded.
+    /// and empty while all feed requirements are met.
     fn waiting_for_feeds_suffix(&self) -> String {
         let waiting = self
             .runner
@@ -836,6 +930,16 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 "live",
                 &mut self.strategy_log,
                 &mut self.status_dirty,
+                now_ns,
+            );
+        }
+        for instrument in self.feed_sequences.overdue_restarts(now_ns) {
+            self.report_direct_problem(
+                format!(
+                    "feed {instrument} has been receiving for two minutes since its recorder \
+                     was lost, without its whole book or a new value; holding until then. If \
+                     its market is empty, restart the strategy"
+                ),
                 now_ns,
             );
         }
@@ -878,10 +982,20 @@ impl<V: LiveVenue> LiveRuntime<V> {
     /// than to the packet, and an envelope whose updates normalize to nothing
     /// carries no packet while still having consumed one, so the loop hands
     /// every envelope here and nothing else reads the sequence.
+    #[cfg(test)]
     pub(super) fn on_envelope(
         &mut self,
         envelope: ParsedEnvelope,
         packet_receive_ts: u64,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        self.process_envelope(envelope, packet_receive_ts, None)
+    }
+
+    fn process_envelope(
+        &mut self,
+        envelope: ParsedEnvelope,
+        packet_receive_ts: u64,
+        deferred: Option<&[u8]>,
     ) -> Result<Vec<StrategyEngineCycle>, CliError> {
         let mut cycles = Vec::new();
         // Everything this envelope sets off runs on the one time this process
@@ -904,50 +1018,92 @@ impl<V: LiveVenue> LiveRuntime<V> {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        Some(envelope.meta.market_data_trigger())
+                    })
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
             self.record_market_cycles(&cycles);
         }
-        self.feed_silence.heard(
+        self.feed_silence.heard_envelope(
             &self.runner.engine.market_data,
-            &envelope.meta.instrument,
+            &envelope,
             now,
         );
         let Some(packet) = envelope.packet else {
             return Ok(cycles);
         };
-        cycles.extend(self.on_market_data_packet(
+        cycles.extend(self.process_market_data_packet(
             packet,
             now,
             action_lifecycle_from_envelope(&envelope.meta, packet_receive_ts),
             Some(&envelope.meta),
+            deferred,
         )?);
         Ok(cycles)
     }
 
-    fn on_market_data_packet(
+    #[cfg(test)]
+    pub(super) fn on_market_data_packet(
         &mut self,
         packet: MarketDataPacket,
         received_ns: u64,
         action_lifecycle_timestamps: ActionLifecycleTimestamps,
         envelope: Option<&EnvelopeMeta>,
     ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        self.process_market_data_packet(
+            packet,
+            received_ns,
+            action_lifecycle_timestamps,
+            envelope,
+            None,
+        )
+    }
+
+    fn process_market_data_packet(
+        &mut self,
+        packet: MarketDataPacket,
+        received_ns: u64,
+        action_lifecycle_timestamps: ActionLifecycleTimestamps,
+        envelope: Option<&EnvelopeMeta>,
+        deferred: Option<&[u8]>,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
         let mut cycles = Vec::new();
         // The packet's `now_ns`, cycles, feed checks and logs all read this
         // one time, not the recorder's clock the packet carries.
         let now = self.runner.engine.market_data.set_live_now_ns(received_ns);
+        let crossed_before = self.runner.engine.crossed_feeds().clone();
+        let instrument = packet.instrument().clone();
+        let gapped_before = self.runner.engine.market_data.feed_is_gapped(&instrument);
         // Marked before the packet is applied, so data the strategy cannot
         // trust never prices an order, and recovering releases the hold in the
-        // same cycle.
-        // A snapshot the filter below drops as not from its recorder says
-        // nothing true about the feed's age, so it is left out.
-        let age_change = match is_unexpected_snapshot(&packet, &self.runner.engine.market_data) {
-            true => None,
-            false => update_feed_age(&mut self.runner.engine.market_data, &packet, envelope, now),
+        // same cycle. Strictly older out-of-order off-chain packets are dropped
+        // before mutating the book, while repeated timestamps (minute images)
+        // and unexpected venue snapshots skip feed-age checks.
+        let (packet, age_change, unexpected_snapshots) = match self.feed_sequences.prepare_packet(
+            &mut self.runner.engine.market_data,
+            packet,
+            envelope,
+            now,
+            &mut self.feed_silence,
+        ) {
+            crate::live_feed_health::PreparePacketOutcome::DroppedOutOfOrder(report) => {
+                if let Some(drop) = report {
+                    let message = out_of_order_drop_message(&drop);
+                    println!("live {message}");
+                    self.strategy_log.warn(now, message);
+                }
+                return Ok(cycles);
+            }
+            crate::live_feed_health::PreparePacketOutcome::Processed {
+                packet,
+                age_change,
+                unexpected_snapshots,
+            } => (packet, age_change, unexpected_snapshots),
         };
-        let fresh_again = age_change.as_ref().is_some_and(|hold| !hold.holds);
-        if let Some(hold) = age_change
+        let age_hold = age_change.map(feed_age_change_to_hold);
+        let fresh_again = age_hold.as_ref().is_some_and(|hold| !hold.holds);
+        if let Some(hold) = age_hold
             && let Some(trigger) = report_feed_hold(
                 &hold,
                 "live",
@@ -958,19 +1114,35 @@ impl<V: LiveVenue> LiveRuntime<V> {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
         }
-        let crossed_before = self.runner.engine.crossed_feeds().clone();
-        let packet = without_seeded_recorder_snapshots(
-            packet,
+        if let Some(hold) = self.feed_sequences.restarted_feed_change(
             &self.runner.engine.market_data,
-            &mut self.feed_sequences,
-        );
-        if !self.feed_sequences.errors.is_empty() {
-            report_snapshot_errors(
-                &mut self.feed_sequences,
+            &instrument,
+            gapped_before,
+        ) && let Some(trigger) = report_feed_hold(
+            &hold,
+            "live",
+            &mut self.strategy_log,
+            &mut self.status_dirty,
+            now,
+        ) && cycles.is_empty()
+        {
+            cycles.push(
+                self.runner
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
+                    .map_err(|error| CliError::Live(format!("{error:?}")))?,
+            );
+        }
+        if !unexpected_snapshots.is_empty() {
+            report_snapshot_drops(
+                &unexpected_snapshots,
                 "live",
                 &mut self.strategy_log,
                 &mut self.status_dirty,
@@ -978,10 +1150,24 @@ impl<V: LiveVenue> LiveRuntime<V> {
             );
         }
         if let Some(packet) = packet {
+            let instrument = packet.instrument().clone();
+            let recovered =
+                (self.feed_sequences).recover_from(&mut self.runner.engine.market_data, &packet);
+            // Health checks may retain a recorder image after a gap, a
+            // restart or an age change. Never apply the preview to the book.
+            let packet = if let Some(payload) = deferred {
+                monte_market_data::live_consume::parse_market_data_envelope(payload)
+                    .map_err(|error| CliError::Live(error.to_string()))?
+                    .and_then(|full| full.packet)
+                    .ok_or_else(|| CliError::Live("missing deferred recorder image".into()))?
+            } else {
+                packet
+            };
             let mut handler = LiveRuntimeLoopHandler {
                 runner: &mut self.runner,
                 fill_markouts: &mut self.fill_markouts,
                 action_lifecycle_timestamps,
+                envelope,
                 cycles: Vec::new(),
                 order_event_cycles: Vec::new(),
             };
@@ -991,6 +1177,20 @@ impl<V: LiveVenue> LiveRuntime<V> {
             let order_event_cycles = handler.order_event_cycles;
             cycles.extend(handler.cycles);
             self.record_order_event_cycles(&order_event_cycles);
+            self.packet_order_event_cycles.extend(order_event_cycles);
+            let recovered = recovered.or_else(|| {
+                (self.feed_sequences)
+                    .recover_seeded(&mut self.runner.engine.market_data, &instrument)
+            });
+            if let Some(hold) = recovered {
+                report_feed_hold(
+                    &hold,
+                    "live",
+                    &mut self.strategy_log,
+                    &mut self.status_dirty,
+                    now,
+                );
+            }
         } else if fresh_again {
             // The recorder snapshot that made its feed fresh again is not
             // applied, so no cycle priced against the feed: owe one, as a
@@ -1023,23 +1223,47 @@ impl<V: LiveVenue> LiveRuntime<V> {
         ])
     }
 
+    /// Subset of timed events allowed to preempt pending feed packets when
+    /// overdue on venues that opt in (`prioritizes_overdue_timers()`).
+    /// Excludes `feed_silence` (must not judge a feed silent while its packets
+    /// are waiting on the socket) and `release_cycle_due` (`Some(0)` sentinel).
+    pub(super) fn next_preemptible_timer_ns(&self) -> Option<u64> {
+        earliest_ns([
+            self.event_loop.next_live_clock_ns(),
+            self.runner.engine.next_deadline_ns(),
+        ])
+    }
+
     /// When the loop has to wake even with no message: its next timed event,
-    /// or a feed hold running out, which the next pass releases.
+    /// a feed hold running out, or a scheduled venue event coming due.
     fn next_wakeup_ns(&self) -> Option<u64> {
         earliest_ns([
             self.next_timed_event_ns(),
             self.feed_sequences.next_hold_expiry_ns(),
+            self.runner.venue.next_event_ns(),
         ])
     }
 
     /// Run the timed event due by `now`, the wall clock: holding any feed gone
-    /// silent, then a clock event, whose cycle may also do what the others are
+    /// silent (when `check_silence` is true, i.e., no packet is waiting on the
+    /// feed), then a clock event, whose cycle may also do what the others are
     /// for, then the cycle a released feed hold is owed, then a PnL-mark
-    /// resume or trading hours boundary. The loop calls this only when no
-    /// packet is waiting, so a packet already here counts before its feed is
-    /// judged silent.
-    fn on_timed_event(&mut self, now: u64) -> Result<Vec<StrategyEngineCycle>, CliError> {
-        let mut cycles = self.hold_silent_feeds(now)?;
+    /// resume or trading hours boundary.
+    #[cfg(test)]
+    pub(super) fn on_timed_event(&mut self, now: u64) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        self.on_timed_event_with_silence_check(now, true)
+    }
+
+    fn on_timed_event_with_silence_check(
+        &mut self,
+        now: u64,
+        check_silence: bool,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        let mut cycles = if check_silence {
+            self.hold_silent_feeds(now)?
+        } else {
+            Vec::new()
+        };
         if live_event_due(self.event_loop.next_live_clock_ns(), now) {
             let clock_cycles = self.on_live_clock(now)?;
             // Only a tick that ran a cycle has done what the events below are
@@ -1050,7 +1274,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 return Ok(cycles);
             }
         }
-        let trigger = if std::mem::take(&mut self.feed_sequences.release_cycle_due) {
+        let trigger = if check_silence
+            && std::mem::take(&mut self.feed_sequences.release_cycle_due)
+        {
             ActionTriggerType::FeedHoldReleased
         } else if live_event_due(self.runner.engine.next_deadline_ns(), now) {
             self.runner.engine.deadline_trigger_at(now)
@@ -1075,6 +1301,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             runner: &mut self.runner,
             fill_markouts: &mut self.fill_markouts,
             action_lifecycle_timestamps: ActionLifecycleTimestamps::default(),
+            envelope: None,
             cycles: Vec::new(),
             order_event_cycles: Vec::new(),
         };
@@ -1086,14 +1313,33 @@ impl<V: LiveVenue> LiveRuntime<V> {
         Ok(cycles)
     }
 
+    pub(super) fn take_packet_order_event_cycles(&mut self) -> Vec<StrategyEngineOrderEventCycle> {
+        std::mem::take(&mut self.packet_order_event_cycles)
+    }
+
     fn poll_venue(&mut self) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError> {
-        self.runner
-            .poll_venue()
-            .map(|cycles| {
-                self.record_order_event_cycles(&cycles);
-                cycles
-            })
-            .map_err(|error| CliError::Live(format!("{error:?}")))
+        // A worker failure can coincide with late fills for pruned orders.
+        // Their reconciliation details are only available in this poll.
+        let poll = self.runner.poll_venue_all();
+        for payment in &poll.funding {
+            let action = if payment.quote < 0.0 { "paid" } else { "received" };
+            self.strategy_log.info(
+                payment.timestamp,
+                format!(
+                    "{action} {} funding on {}",
+                    payment.quote.abs(),
+                    payment.instrument
+                ),
+            );
+        }
+        match poll.errors.as_slice() {
+            [] => {
+                self.record_order_event_cycles(&poll.cycles);
+                Ok(poll.cycles)
+            }
+            [error] => Err(CliError::Live(format!("{error:?}"))),
+            errors => Err(CliError::Live(format!("{errors:?}"))),
+        }
     }
 
     fn request_shutdown_cancels(
@@ -1102,9 +1348,8 @@ impl<V: LiveVenue> LiveRuntime<V> {
     ) -> Result<StrategyEngineCycle, CliError> {
         self.runner
             .request_shutdown_cancels(timestamp)
-            .map(|cycle| {
-                self.record_market_cycles(std::slice::from_ref(&cycle));
-                cycle
+            .inspect(|cycle| {
+                self.record_market_cycles(std::slice::from_ref(cycle));
             })
             .map_err(|error| CliError::Live(format!("{error:?}")))
     }
@@ -1113,31 +1358,46 @@ impl<V: LiveVenue> LiveRuntime<V> {
         self.runner
             .engine
             .order_manager
-            .orders()
-            .values()
+            .unordered_values()
             .filter(|order| order.is_open())
             .count()
+    }
+
+    fn open_order_instruments(&self) -> BTreeSet<InstrumentId> {
+        self.runner
+            .engine
+            .order_manager
+            .unordered_values()
+            .filter(|order| order.is_open())
+            .map(|order| order.instrument.clone())
+            .collect()
     }
 
     fn post_trade_metrics(&self) -> monte_post_trade::AsyncPostTradeMetrics {
         self.runner.post_trade_sink.metrics()
     }
 
-    fn apply_initial_mode(&mut self, mode: Option<StrategyMode>) {
+    pub(super) fn apply_initial_mode(&mut self, mode: Option<StrategyMode>) {
         if let Some(mode) = mode {
             self.runner
                 .engine
                 .strategy
                 .state
-                .set_mode(mode, "initial mode at startup");
+                .set_mode(
+                    mode,
+                    monte_strategy::ModeChangeCause::Startup,
+                    "initial mode at startup",
+                );
         }
     }
 
-    /// See [`log_mode_changes`].
-    fn log_mode_changes(&mut self, now: u64) {
+    /// See [`log_mode_changes`] and [`strategy_control::FeedLog`].
+    fn log_mode_and_feed_changes(&mut self, now: u64) {
         if log_mode_changes(&mut self.runner.engine, &mut self.strategy_log, "live", now) {
             self.status_dirty = true;
         }
+        self.feed_log
+            .log_changes(&self.runner.engine.market_data, &mut self.strategy_log, now);
     }
 
     /// The counts kept here, with the gas the venue has spent as of now.
@@ -1265,6 +1525,7 @@ struct LiveRuntimeLoopHandler<'a, V: LiveVenue> {
     runner: &'a mut LiveRunner<V>,
     fill_markouts: &'a mut strategy_control::FillMarkouts,
     action_lifecycle_timestamps: ActionLifecycleTimestamps,
+    envelope: Option<&'a EnvelopeMeta>,
     cycles: Vec<StrategyEngineCycle>,
     order_event_cycles: Vec<StrategyEngineOrderEventCycle>,
 }
@@ -1295,62 +1556,24 @@ impl<V: LiveVenue> EventLoopHandler for LiveRuntimeLoopHandler<'_, V> {
             .extend(V::on_market_data_packet(self.runner, &packet)?);
         self.cycles.push(
             self.runner
-                .on_market_data_packet_with_action_lifecycle(
+                .on_market_data_packet_with_trigger(
                     packet,
                     self.action_lifecycle_timestamps,
+                    || self.envelope.map(EnvelopeMeta::market_data_trigger),
                 )
                 .map_err(|error| CliError::Live(format!("{error:?}")))?,
         );
+        #[cfg(test)]
+        self.runner
+            .venue
+            .after_market_data_packet(&self.runner.engine);
         Ok(())
     }
 }
 
-/// A runtime on `venue` for the strategy in `config_json`, trading in
-/// `Normal`, after a two-sided book has seeded each of `seeded` feeds: by then
-/// the strategy has sent its first quotes, not yet acknowledged.
-#[cfg(test)]
-pub(super) fn quoting_strategy_runtime<V: LiveVenue>(
-    config_json: &str,
-    venue: V,
-    seeded: &[&str],
-) -> LiveRuntime<V> {
-    use monte_engine::MarketDataUpdate;
-    let mut config = RuntimeConfig::from_json(config_json).unwrap();
-    config
-        .strategy
-        .pnl_monitor_params
-        .pnl_mark_resume_delay_seconds = Some(0.0);
-    let engine =
-        build_strategy_engine_with_prod_strategy_id(&config, &SignalRegistry::with_builtins(), 0)
-            .unwrap();
-    let sink = open_post_trade_sink(&config, &super::tests::test_output()).unwrap();
-    let runner = StrategyRunner::new(engine, venue, sink);
-    let mut runtime = LiveRuntime::new(runner, &config, Duration::ZERO).unwrap();
-    runtime.apply_initial_mode(Some(StrategyMode::Normal));
-    for instrument in seeded {
-        let snapshot = MarketDataPacket::single(MarketDataUpdate::book_snapshot(
-            monte_engine::BookSnapshot::new(
-                now_timestamp_ns(),
-                *instrument,
-                vec![monte_feed::FeedBookLevel::aggregate(2400.0, 1.0)],
-                vec![monte_feed::FeedBookLevel::aggregate(2401.0, 1.0)],
-            ),
-        ));
-        runtime
-            .on_market_data_packet(
-                snapshot,
-                now_timestamp_ns(),
-                ActionLifecycleTimestamps::default(),
-                None,
-            )
-            .unwrap();
-    }
-    runtime
-}
-
 #[cfg(test)]
 #[path = "live_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 #[path = "feed_silence_tests.rs"]

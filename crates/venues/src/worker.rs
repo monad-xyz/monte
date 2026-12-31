@@ -20,13 +20,13 @@ use monte_core::{
     ActionLifecycleTimestamps, InternalOrderId, ResponseLifecycleTimestamps, Timestamp,
 };
 use monte_execution::{
-    BatchSendError, CancelOrderRequest, ExecutionError, ExecutionVenue, OrderEvent, RejectReason,
-    ReplaceOrderRequest, SubmitOrderRequest, TimedActionLifecycle, TimedOrderEvent, VenueTime,
-    live_wake,
+    BatchSendError, CancelOrderRequest, ExecutionError, ExecutionVenue, FundingPayment, OrderEvent,
+    RejectReason, ReplaceOrderRequest, SubmitOrderRequest, TimedActionLifecycle, TimedOrderEvent,
+    VenueTime, live_wake,
 };
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Requests queued ahead of the worker; a full queue is an error, never a block.
 pub(crate) const COMMAND_CAPACITY: usize = 1024;
@@ -87,6 +87,32 @@ impl WorkerCommand {
                     transaction_hash: None,
                 })
                 .collect(),
+        }
+    }
+}
+
+/// The events the order manager expects when a venue refuses a flattened
+/// [`monte_execution::OrderRequest`] before sending it.
+pub(crate) fn reject_order_request(
+    request: &monte_execution::OrderRequest,
+    timestamp: Timestamp,
+    reason: RejectReason,
+) -> Vec<OrderEvent> {
+    match request {
+        monte_execution::OrderRequest::Submit(req) => vec![OrderEvent::Rejected {
+            timestamp,
+            internal_order_id: req.internal_order_id.clone(),
+            reason,
+            transaction_hash: None,
+        }],
+        monte_execution::OrderRequest::Cancel(req) => vec![OrderEvent::CancelRejected {
+            timestamp,
+            internal_order_id: req.internal_order_id.clone(),
+            reason,
+            transaction_hash: None,
+        }],
+        monte_execution::OrderRequest::Replace(req) => {
+            req.replacement().rejected(timestamp, reason, None).into()
         }
     }
 }
@@ -213,14 +239,31 @@ impl Stamp {
 
 /// What a worker reports back to the strategy thread.
 pub(crate) struct WorkerOutput {
+    pub(crate) recovery: crate::recovery::Observer,
     events: Sender<TimedOrderEvent>,
     timings: Sender<TimedActionLifecycle>,
     venue_times: Sender<VenueTime>,
+    funding: Sender<FundingPayment>,
     fatal: Sender<ExecutionError>,
     stopped: bool,
 }
 
 impl WorkerOutput {
+    #[cfg(test)]
+    pub(crate) fn capture_events() -> (Self, Receiver<TimedOrderEvent>) {
+        let (events, rx) = mpsc::channel();
+        let output = Self {
+            recovery: Default::default(),
+            events,
+            timings: mpsc::channel().0,
+            venue_times: mpsc::channel().0,
+            funding: mpsc::channel().0,
+            fatal: mpsc::channel().0,
+            stopped: false,
+        };
+        (output, rx)
+    }
+
     /// Report `event`, stamped with now as the moment the venue's answer was
     /// seen: a sync send's return, a log poll's find, an API reply. A plain
     /// `OrderEvent` carries no venue time; see [`VenueEvent`].
@@ -238,7 +281,16 @@ impl WorkerOutput {
         live_wake::wake();
     }
 
+    /// Report a batch whose events may have been observed on different reads.
+    pub(crate) fn emit_observed(&self, events: impl IntoIterator<Item = (VenueEvent, Timestamp)>) {
+        for (event, observed) in events {
+            self.send_event(event, observed);
+        }
+        live_wake::wake();
+    }
+
     fn send_event(&self, event: VenueEvent, observed: Timestamp) {
+        self.recovery.record(&event.event);
         let timing = ResponseLifecycleTimestamps {
             answer_observed_ts: Some(observed),
             venue_ts: event.venue_ts,
@@ -263,6 +315,12 @@ impl WorkerOutput {
             internal_order_id,
             venue_ts,
         });
+        live_wake::wake();
+    }
+
+    /// Report funding the venue settled, each payment once.
+    pub(crate) fn funding(&self, payment: FundingPayment) {
+        let _ = self.funding.send(payment);
         live_wake::wake();
     }
 
@@ -300,6 +358,15 @@ impl WorkerOutput {
         }
     }
 
+    // Cleanup can fail independently after the session has already stopped.
+    pub(crate) fn cleanup_failed(&mut self, error: ExecutionError) {
+        if self.stopped {
+            let _ = self.fatal.send(error);
+        } else {
+            self.stop(error);
+        }
+    }
+
     /// Set once a fatal is reported; the worker then only drains commands.
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped
@@ -307,32 +374,54 @@ impl WorkerOutput {
 }
 
 /// The requests a worker has taken but not timed, one entry each, oldest
-/// first: those it has queued to send. Each is timed when it goes out, or
-/// with default timing as soon as nothing will be sent for it.
+/// first: those it has queued to send, and when it took each. Each is timed
+/// when it goes out, or with default timing as soon as nothing will be sent
+/// for it.
 #[derive(Default)]
 pub(crate) struct UntimedRequests {
-    untimed: Vec<InternalOrderId>,
+    untimed: Vec<(InternalOrderId, Timestamp)>,
 }
 
 impl UntimedRequests {
-    /// Account for `command`'s requests, taken from the strategy.
+    /// Account for `command`'s requests, taken from the strategy now. Call it
+    /// before any work on them, which belongs after their `worker_receive_ts`.
     pub(crate) fn take(&mut self, command: &WorkerCommand) {
-        self.untimed
-            .extend(command.internal_order_ids().into_iter().cloned());
+        let received = now_timestamp_ns();
+        for internal_order_id in command.internal_order_ids() {
+            self.take_id(internal_order_id.clone(), received);
+        }
     }
 
-    /// Account for a single request ID taken from the strategy.
-    pub(crate) fn take_id(&mut self, internal_order_id: InternalOrderId) {
-        self.untimed.push(internal_order_id);
+    /// Account for a single request ID taken from the strategy at `received`.
+    pub(crate) fn take_id(&mut self, internal_order_id: InternalOrderId, received: Timestamp) {
+        self.untimed.push((internal_order_id, received));
+    }
+
+    /// When the oldest request for `internal_order_id` was taken, no longer
+    /// accounting for it. `None` for one not taken.
+    fn remove(&mut self, internal_order_id: &InternalOrderId) -> Option<Timestamp> {
+        let at = self
+            .untimed
+            .iter()
+            .position(|(id, _)| id == internal_order_id)?;
+        Some(self.untimed.remove(at).1)
+    }
+
+    /// Report a send its venue timed, adding when the request was taken.
+    pub(crate) fn timed(&mut self, output: &WorkerOutput, sent: TimedActionLifecycle) {
+        let timing = ActionLifecycleTimestamps {
+            worker_receive_ts: self.remove(&sent.internal_order_id),
+            ..sent.timing
+        };
+        output.time(sent.internal_order_id, timing);
     }
 
     /// Time a single previously taken request with default timing when nothing
     /// was sent for it (e.g. signing failed before the network write).
     pub(crate) fn not_sent(&mut self, output: &WorkerOutput, internal_order_id: &InternalOrderId) {
-        let Some(at) = self.untimed.iter().position(|id| id == internal_order_id) else {
+        if self.remove(internal_order_id).is_none() {
             return;
-        };
-        self.untimed.remove(at);
+        }
         output.time(
             internal_order_id.clone(),
             ActionLifecycleTimestamps::default(),
@@ -340,8 +429,11 @@ impl UntimedRequests {
     }
 
     /// Time the requests a send carried, oldest first: it started at
-    /// `started` and returned at `done`, `None` when it failed. An ID not
-    /// taken, such as a replace's cancel of its old order, is skipped.
+    /// `started`, and we finished writing it at `done`. `done` is `None` when
+    /// the write failed, or when nothing measures it, as with an HTTP client
+    /// that returns only with the response; never pass the response's time.
+    /// An ID not taken, such as a replace's cancel of its old order, is
+    /// skipped.
     pub(crate) fn sent<'a>(
         &mut self,
         output: &WorkerOutput,
@@ -350,13 +442,13 @@ impl UntimedRequests {
         done: Option<Timestamp>,
     ) {
         for internal_order_id in requests {
-            let Some(at) = self.untimed.iter().position(|id| id == internal_order_id) else {
+            let Some(received) = self.remove(internal_order_id) else {
                 continue;
             };
-            self.untimed.remove(at);
             output.time(
                 internal_order_id.clone(),
                 ActionLifecycleTimestamps {
+                    worker_receive_ts: Some(received),
                     send_start_ts: Some(started),
                     send_done_ts: done,
                     ..ActionLifecycleTimestamps::default()
@@ -378,9 +470,9 @@ impl UntimedRequests {
         }
         let (queued, unsent): (Vec<_>, Vec<_>) = std::mem::take(&mut self.untimed)
             .into_iter()
-            .partition(|internal_order_id| is_queued(internal_order_id));
+            .partition(|(internal_order_id, _)| is_queued(internal_order_id));
         self.untimed = queued;
-        for internal_order_id in unsent {
+        for (internal_order_id, _) in unsent {
             output.time(internal_order_id, ActionLifecycleTimestamps::default());
         }
     }
@@ -392,16 +484,25 @@ impl UntimedRequests {
     }
 }
 
+pub(crate) type SweepResult = Result<Option<usize>, ExecutionError>;
+
 /// A venue whose client runs on its own thread. See the module docs.
 pub struct WorkerVenue {
     name: &'static str,
-    /// `None` only while dropping, so the worker sees the queue close.
+    /// Closed on drop or when requesting the final sweep.
     commands: Option<Box<dyn CommandQueue>>,
+    /// Post-shutdown sweep hook, run once if shutdown leaves orders unresolved.
+    shutdown_sweep: Option<Sender<Sender<SweepResult>>>,
+    // Local refusals share the worker's queues so both poll methods see them in order.
+    local_events: Sender<TimedOrderEvent>,
+    local_timings: Sender<TimedActionLifecycle>,
     events: Receiver<TimedOrderEvent>,
     timings: Receiver<TimedActionLifecycle>,
     venue_times: Receiver<VenueTime>,
+    funding: Receiver<FundingPayment>,
     fatal: Receiver<ExecutionError>,
     health: Option<ExecutionError>,
+    verify_shutdown: bool,
     /// What the worker's sends have spent on gas; zero on a venue without gas.
     gas_spent: GasSpent,
     worker: Option<JoinHandle<()>>,
@@ -419,11 +520,14 @@ impl WorkerVenue {
         let (event_tx, events) = mpsc::channel();
         let (timing_tx, timings) = mpsc::channel();
         let (venue_time_tx, venue_times) = mpsc::channel();
+        let (funding_tx, funding) = mpsc::channel();
         let (fatal_tx, fatal) = mpsc::channel();
         let output = WorkerOutput {
-            events: event_tx,
-            timings: timing_tx,
+            recovery: Default::default(),
+            events: event_tx.clone(),
+            timings: timing_tx.clone(),
             venue_times: venue_time_tx,
+            funding: funding_tx,
             fatal: fatal_tx,
             stopped: false,
         };
@@ -434,20 +538,92 @@ impl WorkerVenue {
         Ok(Self {
             name,
             commands: Some(Box::new(commands)),
+            shutdown_sweep: None,
+            local_events: event_tx,
+            local_timings: timing_tx,
             events,
             timings,
             venue_times,
+            funding,
             fatal,
             health: None,
+            verify_shutdown: false,
             gas_spent: GasSpent::default(),
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn with_verified_shutdown(mut self) -> Self {
+        self.verify_shutdown = true;
+        self
+    }
+
+    /// Start the final sweep for workers that report cleanup results.
+    /// Multi-venue shutdown signals every such worker before joining any.
+    pub fn request_verified_shutdown(&mut self) {
+        if self.verify_shutdown {
+            self.commands = None;
+        }
+    }
+
+    /// Stop accepting commands and wait for the session's final account sweep.
+    pub fn verify_shutdown(&mut self) -> Result<(), ExecutionError> {
+        if !self.verify_shutdown {
+            return Ok(());
+        }
+        self.request_verified_shutdown();
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| ExecutionError::new("venue worker panicked during shutdown"))?;
+        }
+        // The session fault may already have been observed by check_health.
+        // Joining guarantees any subsequent sweep failure is available too.
+        for error in self.fatal.try_iter() {
+            self.health = Some(match self.health.take() {
+                Some(initial) => ExecutionError::new(format!("{initial}; {error}")),
+                None => error,
+            });
+        }
+        self.check_health()
     }
 
     /// Report `gas_spent`, which the worker's sends add to.
     pub(crate) fn with_gas_spent(mut self, gas_spent: GasSpent) -> Self {
         self.gas_spent = gas_spent;
         self
+    }
+
+    pub(crate) fn with_shutdown_sweep(mut self, sweep: Sender<Sender<SweepResult>>) -> Self {
+        self.shutdown_sweep = Some(sweep);
+        self
+    }
+
+    /// Request the final sweep once. Bound the wait before other venues get
+    /// their turn. Drop still joins the worker while it may be signing.
+    pub fn sweep_after_shutdown(&mut self) -> SweepResult {
+        self.request_sweep(Duration::from_secs(60))
+    }
+
+    fn request_sweep(&mut self, timeout: Duration) -> SweepResult {
+        let Some(sweep) = self.shutdown_sweep.take() else {
+            return Ok(None);
+        };
+        // Publish the request separately before closing the command queue.
+        // Even a full queue can then drain in order before the worker sweeps.
+        let (reply, result) = mpsc::channel();
+        sweep
+            .send(reply)
+            .map_err(|_| self.error("worker stopped before shutdown sweep"))?;
+        self.commands = None;
+        result.recv_timeout(timeout).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => self.error(&format!(
+                "worker shutdown sweep timed out after {timeout:?}"
+            )),
+            mpsc::RecvTimeoutError::Disconnected => {
+                self.error("worker exited during shutdown sweep")
+            }
+        })?
     }
 
     /// What the worker's sends have spent on gas so far.
@@ -465,6 +641,34 @@ impl WorkerVenue {
         let Some(commands) = &self.commands else {
             return Err(self.error("venue thread has stopped"));
         };
+        let submit = match &command {
+            WorkerCommand::Submit(request) => Some(request),
+            WorkerCommand::Replace(request) => Some(&request.submit),
+            WorkerCommand::Cancel(_) | WorkerCommand::CancelAll(_) => None,
+        };
+        if let Some(request) = submit
+            && let Err(error) = request.validate_post_only()
+        {
+            // Report a local refusal just like the worker, including the unsent
+            // action timing and the parent's rollback for a replacement.
+            let now = now_timestamp_ns();
+            let _ = self.local_timings.send(TimedActionLifecycle::new(
+                request.internal_order_id.clone(),
+                ActionLifecycleTimestamps::default(),
+            ));
+            let reason = RejectReason::InvalidOrder(error.message().to_owned());
+            for event in command.rejected(now, reason) {
+                let _ = self.local_events.send(TimedOrderEvent::new(
+                    event,
+                    ResponseLifecycleTimestamps {
+                        answer_observed_ts: Some(now),
+                        ..ResponseLifecycleTimestamps::default()
+                    },
+                ));
+            }
+            live_wake::wake();
+            return Ok(());
+        }
         commands.try_push(command).map_err(|error| match error {
             QueueError::Full => self.error("request queue is full"),
             QueueError::Disconnected => self.error("venue thread has stopped"),
@@ -519,9 +723,21 @@ impl ExecutionVenue for WorkerVenue {
         self.venue_times.try_iter().collect()
     }
 
+    fn poll_funding(&mut self) -> Vec<FundingPayment> {
+        self.funding.try_iter().collect()
+    }
+
     fn check_health(&mut self) -> Result<(), ExecutionError> {
         if self.health.is_none() {
-            self.health = self.fatal.try_recv().ok();
+            self.health = match self.fatal.try_recv() {
+                Ok(error) => Some(error),
+                // A worker reports why it stops. Without a report, a thread
+                // gone while it can still be sent requests has panicked.
+                Err(mpsc::TryRecvError::Disconnected) if self.commands.is_some() => {
+                    Some(self.error("venue thread exited unexpectedly"))
+                }
+                Err(_) => None,
+            };
         }
         self.health.clone().map_or(Ok(()), Err)
     }
@@ -544,13 +760,53 @@ pub(crate) fn now_timestamp_ns() -> Timestamp {
         .min(u128::from(u64::MAX)) as u64
 }
 
-/// Wait for `count` action timings from `venue`, and say for each whose it
-/// is and whether it was sent: with a start and a later answer, or with
-/// neither. Half a send fails the test.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn wait_for_events(
+    venue: &mut impl ExecutionVenue,
+    mut done: impl FnMut(&[OrderEvent]) -> bool,
+) -> Vec<OrderEvent> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while std::time::Instant::now() < deadline {
+        events.extend(venue.poll());
+        if done(&events) {
+            return events;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    panic!("timed out; events so far: {events:?}");
+}
+
+/// Whether a venue measures when it finished writing a request.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteTime {
+    /// A websocket write returns once it is done.
+    Measured,
+    /// An HTTP or gRPC client returns only with the response.
+    Unmeasured,
+}
+
+/// Wait for `count` action timings from a venue that sends over a websocket,
+/// and say for each whose it is and whether it was sent: with when the worker
+/// took it, a later start and a later end of the write, or with none of them.
+/// Part of a send fails the test.
 #[cfg(test)]
 pub(crate) fn wait_for_timings(
     venue: &mut impl ExecutionVenue,
     count: usize,
+) -> Vec<(String, bool)> {
+    wait_for_send_timings(venue, count, WriteTime::Measured)
+}
+
+/// [`wait_for_timings`], for a venue whose sends have the given `write` time.
+/// An unmeasured one must be left empty.
+#[cfg(test)]
+pub(crate) fn wait_for_send_timings(
+    venue: &mut impl ExecutionVenue,
+    count: usize,
+    write: WriteTime,
 ) -> Vec<(String, bool)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut timings = Vec::new();
@@ -566,17 +822,128 @@ pub(crate) fn wait_for_timings(
         .iter()
         .map(|timed| {
             let timing = &timed.timing;
-            let sent = match (timing.send_start_ts, timing.send_done_ts) {
-                (Some(start), Some(done)) => {
-                    assert!(start <= done, "{timing:?}");
+            let sent = match (
+                timing.worker_receive_ts,
+                timing.send_start_ts,
+                timing.send_done_ts,
+            ) {
+                (Some(received), Some(start), done) => {
+                    assert_eq!(done.is_some(), write == WriteTime::Measured, "{timing:?}");
+                    assert!(received <= start, "{timing:?}");
+                    assert!(done.is_none_or(|done| start <= done), "{timing:?}");
                     true
                 }
-                (None, None) => false,
-                _ => panic!("half a send: {timing:?}"),
+                (None, None, None) => false,
+                _ => panic!("part of a send: {timing:?}"),
             };
             (timed.internal_order_id.as_str().to_owned(), sent)
         })
         .collect()
+}
+
+/// Wait until `venue` has sent a request for `id` and had its answer. The
+/// answer must be seen after the send started, and after the write where that
+/// is measured. An answer the venue gave no time for must be stamped between
+/// the two, never with zero.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_sent_and_answered(
+    venue: &mut impl ExecutionVenue,
+    id: &str,
+    write: WriteTime,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let (mut sent, mut answer) = (None, None);
+    let (sent, answer) = loop {
+        sent = sent.or_else(|| {
+            venue
+                .poll_action_lifecycle_timestamps()
+                .into_iter()
+                .find(|timed| {
+                    timed.internal_order_id.as_str() == id && timed.timing.send_start_ts.is_some()
+                })
+        });
+        answer = answer.or_else(|| {
+            venue
+                .poll_with_timing()
+                .into_iter()
+                .find(|timed| timed.event.internal_order_id().as_str() == id)
+        });
+        if let (Some(sent), Some(answer)) = (&sent, &answer) {
+            break (sent.timing, answer.clone());
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out; sent {sent:?}, answer {answer:?}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    let start = sent.send_start_ts.unwrap();
+    assert_eq!(
+        sent.send_done_ts.is_some(),
+        write == WriteTime::Measured,
+        "{sent:?}"
+    );
+    let observed = answer.timing.answer_observed_ts.unwrap();
+    assert!(start <= sent.send_done_ts.unwrap_or(start), "{sent:?}");
+    assert!(
+        sent.send_done_ts.unwrap_or(start) <= observed && observed <= now_timestamp_ns(),
+        "{sent:?} {answer:?}"
+    );
+    if answer.timing.venue_ts.is_none() {
+        let stamped = answer.event.timestamp();
+        assert!(start <= stamped && stamped <= observed, "{sent:?} {answer:?}");
+    }
+}
+
+/// Each request produces one timing, including locally rejected requests.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_timings<const N: usize>(
+    venue: &mut impl ExecutionVenue,
+    expected: [(&str, bool); N],
+) {
+    assert_send_timings(venue, WriteTime::Measured, expected);
+}
+
+/// [`assert_timings`], for a venue whose sends have the given `write` time.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_send_timings<const N: usize>(
+    venue: &mut impl ExecutionVenue,
+    write: WriteTime,
+    expected: [(&str, bool); N],
+) {
+    assert_eq!(
+        wait_for_send_timings(venue, N, write),
+        expected.map(|(id, sent)| (id.to_owned(), sent))
+    );
+}
+
+/// Independent requests may finish out of order. Keep duplicate IDs so that
+/// submitting and cancelling the same order still requires two timings.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_timings_unordered<const N: usize>(
+    venue: &mut impl ExecutionVenue,
+    expected: [(&str, bool); N],
+) {
+    assert_send_timings_unordered(venue, WriteTime::Measured, expected);
+}
+
+/// [`assert_timings_unordered`], for a venue whose sends have the given
+/// `write` time.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_send_timings_unordered<const N: usize>(
+    venue: &mut impl ExecutionVenue,
+    write: WriteTime,
+    mut expected: [(&str, bool); N],
+) {
+    let mut actual = wait_for_send_timings(venue, N, write);
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected.map(|(id, sent)| (id.to_owned(), sent)));
 }
 
 #[cfg(test)]
@@ -596,7 +963,158 @@ mod tests {
             price: 1.0,
             quantity: 1.0,
             post_only: true,
+            reference_price: None,
         }
+    }
+
+    #[test]
+    fn post_only_ioc_is_refused_without_forwarding_submit_or_replace() {
+        let (commands, rx) = mpsc::sync_channel(4);
+        let (stop, stopped) = mpsc::channel::<()>();
+        let mut venue = WorkerVenue::spawn("Test", "test-local-reject", commands, move |_output| {
+            let _ = stopped.recv_timeout(Duration::from_secs(5));
+        })
+        .unwrap();
+
+        let mut invalid = submit("ioc");
+        invalid.time_in_force = TimeInForce::Ioc;
+        venue.submit(invalid.clone()).unwrap();
+        let events = venue.poll_with_timing();
+        assert!(matches!(
+            &events[0].event,
+            OrderEvent::Rejected { internal_order_id, reason: RejectReason::InvalidOrder(_), .. }
+                if internal_order_id.as_str() == "ioc"
+        ));
+        assert!(events[0].timing.answer_observed_ts.is_some());
+        assert_eq!(events[0].timing.venue_ts, None);
+
+        let parent = submit("parent");
+        venue.submit(parent.clone()).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::Submit(order)) if order == parent));
+        venue
+            .replace(ReplaceOrderRequest {
+                cancel: CancelOrderRequest {
+                    timestamp: parent.timestamp,
+                    internal_order_id: parent.internal_order_id,
+                    venue_order_id: Some("resting".into()),
+                    actor_id: parent.actor_id,
+                    instrument: parent.instrument,
+                    side: parent.side,
+                },
+                submit: SubmitOrderRequest {
+                    internal_order_id: InternalOrderId::from("child"),
+                    order_type: OrderType::Ioc,
+                    ..invalid
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            venue.poll().as_slice(),
+            [
+                OrderEvent::CancelRejected { internal_order_id: parent, reason: RejectReason::BatchRolledBack, .. },
+                OrderEvent::Rejected { internal_order_id: child, reason: RejectReason::InvalidOrder(_), .. }
+            ] if parent.as_str() == "parent" && child.as_str() == "child"
+        ));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(
+            wait_for_timings(&mut venue, 2),
+            [("ioc".to_owned(), false), ("child".to_owned(), false)]
+        );
+        venue.check_health().unwrap();
+        drop(stop);
+    }
+
+    #[test]
+    fn check_health_fails_after_the_worker_panics() {
+        let (commands, _rx) = mpsc::sync_channel(1);
+        let mut venue = WorkerVenue::spawn("Test", "test-panic", commands, |_output| {
+            panic!("worker bug");
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !venue.worker.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < deadline, "worker still running");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let error = venue.check_health().unwrap_err();
+        assert_eq!(error.message(), "Test venue thread exited unexpectedly");
+        // The error stays, so every later check fails too.
+        venue.check_health().unwrap_err();
+    }
+
+    #[test]
+    fn check_health_passes_after_a_requested_shutdown() {
+        let (commands, rx) = mpsc::sync_channel::<WorkerCommand>(1);
+        let mut venue = WorkerVenue::spawn("Test", "test-shutdown", commands, move |_output| {
+            while rx.recv().is_ok() {}
+        })
+        .unwrap()
+        .with_verified_shutdown();
+        venue.verify_shutdown().unwrap();
+        venue.check_health().unwrap();
+    }
+
+    #[test]
+    fn verified_shutdown_can_signal_all_workers_before_joining() {
+        let (ready, wait) = mpsc::channel();
+        let mut workers: Vec<_> = (0..2)
+            .map(|_| {
+                let (commands, rx) = mpsc::sync_channel(1);
+                let ready = ready.clone();
+                WorkerVenue::spawn("Test", "test-sweep", commands, move |_| {
+                    assert!(rx.recv().is_err());
+                    ready.send(()).unwrap();
+                })
+                .unwrap()
+                .with_verified_shutdown()
+            })
+            .collect();
+        for worker in &mut workers {
+            worker.request_verified_shutdown();
+        }
+        for worker in &mut workers {
+            wait.recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            worker.verify_shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn verified_shutdown_preserves_both_session_and_cleanup_errors() {
+        let (commands, _rx) = mpsc::sync_channel(1);
+        let mut venue = WorkerVenue::spawn("Test", "test-cleanup", commands, |mut output| {
+            output.stop(ExecutionError::new("session lost"));
+            output.cleanup_failed(ExecutionError::new("sweep failed"));
+        })
+        .unwrap()
+        .with_verified_shutdown();
+        let error = venue.verify_shutdown().unwrap_err();
+        assert!(error.message().contains("session lost"), "{error}");
+        assert!(error.message().contains("sweep failed"), "{error}");
+    }
+
+    #[test]
+    fn full_command_queue_does_not_block_the_shutdown_sweep_deadline() {
+        let (commands, command_rx) = mpsc::sync_channel(1);
+        let (sweep, requests) = mpsc::channel::<Sender<SweepResult>>();
+        let (release, blocked) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        let mut venue = WorkerVenue::spawn("Test", "test-full-queue", commands, move |_| {
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(command_rx.recv().is_ok());
+            assert!(command_rx.recv().is_err());
+            let reply = requests.try_recv().unwrap();
+            assert!(reply.send(Ok(Some(1))).is_err());
+            done.send(()).unwrap();
+        })
+        .unwrap()
+        .with_shutdown_sweep(sweep);
+        venue.submit(submit("a")).unwrap();
+        assert!(venue.submit(submit("b")).is_err());
+        let error = venue.request_sweep(Duration::ZERO).unwrap_err();
+        assert!(error.message().contains("timed out"), "{error}");
+        release.send(()).unwrap();
+        completed.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     /// The worker times each request it handles; the strategy side reports
@@ -662,5 +1180,55 @@ mod tests {
         };
         let observed = events[0].timing.answer_observed_ts.expect("observed");
         assert!(observed >= before && observed <= now_timestamp_ns());
+    }
+
+    /// A sent request carries when the worker took it, whether the worker or
+    /// its venue timed the send. An order and its cancel share an ID, and the
+    /// first sent is the first taken.
+    #[test]
+    fn a_send_carries_when_the_worker_took_the_request() {
+        let (output, _events) = WorkerOutput::capture_events();
+        let (timings, sent) = mpsc::channel();
+        let output = WorkerOutput { timings, ..output };
+        let (order, other) = (InternalOrderId::from("a"), InternalOrderId::from("b"));
+        let mut untimed = UntimedRequests::default();
+        untimed.take_id(order.clone(), 1);
+        untimed.take_id(order.clone(), 2);
+        untimed.take_id(other.clone(), 3);
+
+        untimed.sent(&output, [&order], 10, Some(11));
+        let timing = ActionLifecycleTimestamps {
+            send_start_ts: Some(12),
+            ..ActionLifecycleTimestamps::default()
+        };
+        untimed.timed(&output, TimedActionLifecycle::new(order, timing));
+        untimed.not_sent(&output, &other);
+        // Never taken from the strategy, such as a sweep's cancel.
+        untimed.timed(&output, TimedActionLifecycle::new(other, timing));
+
+        let sent: Vec<_> = sent
+            .try_iter()
+            .map(|sent| (sent.timing.worker_receive_ts, sent.timing.send_start_ts))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (Some(1), Some(10)),
+                (Some(2), Some(12)),
+                (None, None),
+                (None, Some(12)),
+            ]
+        );
+        assert!(untimed.untimed.is_empty());
+    }
+
+    /// Taking a command stamps its requests with that moment.
+    #[test]
+    fn taking_a_command_stamps_its_requests() {
+        let mut untimed = UntimedRequests::default();
+        let before = now_timestamp_ns();
+        untimed.take(&WorkerCommand::Submit(submit("a")));
+        let received = untimed.remove(&InternalOrderId::from("a")).unwrap();
+        assert!(received >= before && received <= now_timestamp_ns());
     }
 }

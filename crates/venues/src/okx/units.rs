@@ -15,158 +15,18 @@
 //! quantities add up with no floating-point drift.
 
 use super::{Instrument, MarketDefinition, MarketKind};
+use crate::units::DecimalStep;
 use monte_execution::RejectReason;
 
 /// How close a floating-point price or size must be to a whole multiple of
 /// `tickSz` / `lotSz` to count as on-grid.
 const GRID_TOLERANCE: f64 = 1e-6;
 
-/// Exact decimal step (`step_units * 10^-decimals`), so formatting never
-/// produces scientific notation or floating-point noise.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct DecimalStep {
-    /// Step as a floating-point number, e.g. `0.01`.
-    value: f64,
-    /// Decimal places of `value`, e.g. `2` for `0.01`, `0` for `10`.
-    decimals: u32,
-    /// `value * 10^decimals` as a positive integer, e.g. `1` for `0.01`, `5` for `0.5`, `10` for `10`.
-    scaled: u128,
-}
-
-impl DecimalStep {
-    fn parse(text: &str, name: &str) -> Result<Self, String> {
-        let trimmed = text.trim();
-        let value = trimmed
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or_else(|| format!("invalid OKX {name} {text:?}"))?;
-        let (int_part, frac_part) = match trimmed.split_once('.') {
-            Some((i, f)) => (i, f.trim_end_matches('0')),
-            None => (trimmed, ""),
-        };
-        let decimals = u32::try_from(frac_part.len())
-            .map_err(|_| format!("OKX {name} {text:?} has too many decimals"))?;
-        let digits = format!("{int_part}{frac_part}");
-        let scaled = digits
-            .parse::<u128>()
-            .ok()
-            .filter(|&v| v > 0)
-            .ok_or_else(|| format!("invalid OKX {name} {text:?}"))?;
-        Ok(Self {
-            value,
-            decimals,
-            scaled,
-        })
-    }
-
-    /// Format `count` multiples of this step without trailing zeros or
-    /// scientific notation.
-    fn format_units(&self, count: u64) -> String {
-        let raw = u128::from(count) * self.scaled;
-        format_scaled(raw, self.decimals)
-    }
-
-    /// Parse a wire decimal string into `(numerator, denominator)` where the
-    /// exact count of this step is `numerator / denominator`.
-    fn parse_ratio(&self, text: &str) -> Result<(u128, u128), String> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Ok((0, 1));
-        }
-        let (int_part, frac_part) = match trimmed.split_once('.') {
-            Some((i, f)) => (i, f.trim_end_matches('0')),
-            None => (trimmed, ""),
-        };
-        let frac_len = u32::try_from(frac_part.len())
-            .map_err(|_| format!("too many decimals in {text:?}"))?;
-        let digits = format!("{int_part}{frac_part}");
-        let raw = digits
-            .parse::<u128>()
-            .map_err(|_| format!("not a non-negative decimal: {text:?}"))?;
-        if frac_len <= self.decimals {
-            let factor = 10u128
-                .checked_pow(self.decimals - frac_len)
-                .ok_or("decimal overflow")?;
-            Ok((
-                raw.checked_mul(factor).ok_or("decimal overflow")?,
-                self.scaled,
-            ))
-        } else {
-            let factor = 10u128
-                .checked_pow(frac_len - self.decimals)
-                .ok_or("decimal overflow")?;
-            Ok((
-                raw,
-                self.scaled.checked_mul(factor).ok_or("decimal overflow")?,
-            ))
-        }
-    }
-
-    /// Parse a wire decimal string reported by OKX into an exact count of this
-    /// step (for sizes/fills).
-    fn parse_units(&self, text: &str) -> Result<u64, String> {
-        let (lhs, rhs) = self.parse_ratio(text)?;
-        if lhs % rhs != 0 {
-            return Err(format!("{text:?} is not a multiple of step {}", self.value));
-        }
-        u64::try_from(lhs / rhs).map_err(|_| format!("{text:?} overflows u64 lots"))
-    }
-
-    /// Parse a wire decimal string into `ceil(value / step)` using exact
-    /// integer arithmetic (avoids `f64` rounding `0.00001 / 1e-8 = 1000.0000000000001`
-    /// up to `1001`).
-    fn parse_units_ceil(&self, text: &str) -> Result<u64, String> {
-        let (lhs, rhs) = self.parse_ratio(text)?;
-        if lhs == 0 {
-            return Ok(0);
-        }
-        let quot = lhs / rhs;
-        let ceil = if lhs % rhs == 0 {
-            quot
-        } else {
-            quot.checked_add(1).ok_or("decimal overflow")?
-        };
-        u64::try_from(ceil).map_err(|_| format!("{text:?} overflows u64 lots"))
-    }
-
-    /// Parse a signed wire decimal string (such as a swap position `pos`) into
-    /// signed lots.
-    fn parse_signed_units(&self, text: &str) -> Result<i128, String> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed == "0" {
-            return Ok(0);
-        }
-        if let Some(rest) = trimmed.strip_prefix('-') {
-            let mag = self.parse_units(rest)?;
-            Ok(-i128::from(mag))
-        } else {
-            let mag = self.parse_units(trimmed.trim_start_matches('+'))?;
-            Ok(i128::from(mag))
-        }
-    }
-}
-
-/// Format `raw * 10^-decimals` with no trailing fractional zeros.
-fn format_scaled(raw: u128, decimals: u32) -> String {
-    if decimals == 0 {
-        return raw.to_string();
-    }
-    let scale = 10u128.pow(decimals);
-    let whole = raw / scale;
-    let frac = raw % scale;
-    if frac == 0 {
-        return whole.to_string();
-    }
-    let frac_str = format!("{frac:0width$}", width = decimals as usize);
-    let trimmed = frac_str.trim_end_matches('0');
-    format!("{whole}.{trimmed}")
-}
-
 /// Price and size rules for one OKX instrument.
 #[derive(Clone, Debug)]
 pub struct OrderUnits {
     inst_id: String,
+    inst_id_code: u64,
     kind: MarketKind,
     base: String,
     quote: String,
@@ -185,9 +45,12 @@ impl OrderUnits {
         definition: &MarketDefinition,
         instrument: &Instrument,
     ) -> Result<Self, String> {
-        let tick = DecimalStep::parse(&definition.tick_size, "tickSz")?;
-        let lot = DecimalStep::parse(&definition.lot_size, "lotSz")?;
+        let tick = DecimalStep::parse(&definition.tick_size, "OKX", "tickSz")?;
+        let lot = DecimalStep::parse(&definition.lot_size, "OKX", "lotSz")?;
         let contract_value = definition.quantity_multiplier()?;
+        let inst_id_code = instrument
+            .inst_id_code
+            .ok_or_else(|| format!("OKX {} has no instIdCode", definition.inst_id))?;
         let min_lots = if instrument.min_sz.trim().is_empty() {
             1
         } else {
@@ -216,6 +79,7 @@ impl OrderUnits {
         };
         Ok(Self {
             inst_id: definition.inst_id.clone(),
+            inst_id_code,
             kind: definition.kind,
             base: definition.base.clone(),
             quote: definition.quote.clone(),
@@ -229,6 +93,10 @@ impl OrderUnits {
 
     pub fn inst_id(&self) -> &str {
         &self.inst_id
+    }
+
+    pub fn inst_id_code(&self) -> u64 {
+        self.inst_id_code
     }
 
     pub fn kind(&self) -> MarketKind {
@@ -249,7 +117,7 @@ impl OrderUnits {
 
     /// Base units per single lot (`lotSz * ctVal`).
     pub fn base_lot_step(&self) -> f64 {
-        self.lot.value * self.contract_value
+        self.lot.value() * self.contract_value
     }
 
     /// Minimum order quantity in base units (`min_lots * lotSz * ctVal`).
@@ -263,10 +131,11 @@ impl OrderUnits {
         if !tick_size.is_finite() || tick_size <= 0.0 {
             return Err(format!("tick_size {tick_size} must be positive"));
         }
-        grid_count(tick_size, self.tick.value).ok_or_else(|| {
+        grid_count(tick_size, self.tick.value()).ok_or_else(|| {
             format!(
                 "configured tick_size {tick_size} is not a multiple of OKX {} tickSz {}",
-                self.inst_id, self.tick.value
+                self.inst_id,
+                self.tick.value()
             )
         })?;
         Ok(())
@@ -279,10 +148,11 @@ impl OrderUnits {
                 "price {price} must be positive"
             )));
         }
-        let ticks = grid_count(price, self.tick.value).ok_or_else(|| {
+        let ticks = grid_count(price, self.tick.value()).ok_or_else(|| {
             RejectReason::InvalidPrice(format!(
                 "price {price} is not a multiple of OKX {} tickSz {}",
-                self.inst_id, self.tick.value
+                self.inst_id,
+                self.tick.value()
             ))
         })?;
         Ok(self.tick.format_units(ticks))
@@ -361,7 +231,7 @@ mod tests {
     fn sample_units(inst_id: &str) -> OrderUnits {
         let swap = |id: &str, ct_val: &str, ccy: &str, tick: &str, lot: &str, min: &str| {
             serde_json::from_value::<Instrument>(json!({
-                "instType": "SWAP", "instId": id, "ctType": "linear",
+                "instType": "SWAP", "instId": id, "instIdCode": 1, "ctType": "linear",
                 "ctVal": ct_val, "ctMult": "1", "ctValCcy": ccy, "settleCcy": "USDT",
                 "tickSz": tick, "lotSz": lot, "minSz": min, "lever": "50"
             }))
@@ -369,7 +239,7 @@ mod tests {
         };
         let spot = |id: &str, base: &str, tick: &str, lot: &str, min: &str| {
             serde_json::from_value::<Instrument>(json!({
-                "instType": "SPOT", "instId": id, "baseCcy": base, "quoteCcy": "USDT",
+                "instType": "SPOT", "instId": id, "instIdCode": 1, "baseCcy": base, "quoteCcy": "USDT",
                 "tickSz": tick, "lotSz": lot, "minSz": min
             }))
             .unwrap()

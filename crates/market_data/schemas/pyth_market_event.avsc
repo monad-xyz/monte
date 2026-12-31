@@ -1,0 +1,101 @@
+{
+  "type": "record",
+  "name": "MarketEvent",
+  "namespace": "network.pyth.pro.marketdata.v1",
+  "doc": "One Pyth Pro feed's quote at one channel tick, from the live stream (streamUpdated) or REST history (price/range), stored in an Avro Object Container File. Every tick is archived as published, including ticks that carry a price forward. Prices are raw integer mantissas: value = mantissa x 10^exponent.",
+  "fields": [
+    {
+      "name": "eventType",
+      "type": {
+        "type": "enum",
+        "name": "EventType",
+        "symbols": ["Reserved0", "Quote"]
+      },
+      "doc": "Valid binary enum code is Quote=1. Reserved0 is invalid."
+    },
+    {
+      "name": "sequenceNumber",
+      "type": "long",
+      "doc": "The publisher_sequence of the live envelope that carried the row; in a backfill, a writer-local counter. Monotonic within a run; breaks ties in tsUpdateNs."
+    },
+    {
+      "name": "tsUpdateNs",
+      "type": "long",
+      "doc": "The channel tick the quote was published at, as Unix epoch nanoseconds: the stream's timestampUs, or REST publish_time. The replay clock, and the clock that segments files; identical in recording and backfill."
+    },
+    {
+      "name": "tsFeedNs",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "When the feed's price was last generated (feedUpdateTimestamp / feed_update_timestamp), as Unix epoch nanoseconds; earlier than tsUpdateNs when the price is carried forward. Exposed as venue_timestamp_ns. Null where Pyth reported none (older history)."
+    },
+    {
+      "name": "tsLocalRecvNs",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "When the recorder's socket read that completed the message returned, as Unix epoch nanoseconds. Null on backfilled rows. Replay ignores it; it is for latency analysis."
+    },
+    {
+      "name": "priceFeedId",
+      "type": "int",
+      "doc": "The feed's pyth_lazer_id."
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "The feed's Pyth symbol when recorded, for example Metal.XAU/USD."
+    },
+    {
+      "name": "channel",
+      "type": "string",
+      "doc": "The channel the tick was published on, for example fixed_rate@200ms."
+    },
+    {
+      "name": "exponent",
+      "type": "int",
+      "doc": "The decimal exponent of every price in the row, as the message carried it."
+    },
+    {
+      "name": "price",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Median of the publishers' prices (mantissa). Pyth's quality-assured price."
+    },
+    {
+      "name": "bestBidPrice",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Highest publisher bid such that it is below the best ask (mantissa). Experimental in Pyth Pro. No size is published."
+    },
+    {
+      "name": "bestAskPrice",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Lowest publisher ask such that it is above the best bid (mantissa). Experimental in Pyth Pro. No size is published."
+    },
+    {
+      "name": "confidence",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Confidence interval around price (mantissa). Experimental in Pyth Pro."
+    },
+    {
+      "name": "publisherCount",
+      "type": ["null", "int"],
+      "default": null,
+      "doc": "Publishers that contributed to the aggregate."
+    },
+    {
+      "name": "marketSession",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "The feed's market session at the tick: regular, preMarket, postMarket, overNight, or closed."
+    },
+    {
+      "name": "updateMarketSession",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "The session the price was generated in; differs from marketSession only while the price is carried forward. Null where Pyth reported none."
+    }
+  ]
+}

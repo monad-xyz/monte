@@ -58,8 +58,8 @@ cat /sys/fs/cgroup/user.slice/cpu.weight
 
 ## CPU isolation
 
-A busy-polling thread — a recorder's feed thread or a strategy's live loop —
-spins on its core continuously and gains nothing if anything else runs there.
+A busy-polling thread — a recorder's feed thread, a strategy's live loop, or
+the [direct waker](recorder-setup/README.md#direct-waker) — spins on its core continuously and gains nothing if anything else runs there.
 `cpu_isolation` reserves dedicated cores for those threads (one thread per core)
 and keeps everything else off them. Without it, nothing is isolated and no
 recorder busy polls.
@@ -93,6 +93,7 @@ entry (other keys omitted):
 | `cpu_count` | `cpu_isolation` | The host's CPUs, as `nproc --all` prints them. The install stops if the host has a different count. |
 | `isolated_cpus` | `cpu_isolation` | Cores nothing else runs on. Each has at most one owner below; an unowned core sits idle. At least one core must stay shared. |
 | `strategies` | `cpu_isolation`, optional | Maps each busy-polling strategy unit name to its core: `{"monte-strategy-<id>.service": 6}`. |
+| `direct_waker` | top level, optional | `{"cpu": 7}`: the isolated core the [direct waker](recorder-setup/README.md#direct-waker) spins on. |
 | `busy_poll_cpu` | recorder entry, optional | Isolated core that recorder busy polls on. Only websocket recorders support busy polling. |
 
 ### Configuring recorders and strategies
@@ -119,6 +120,9 @@ entry (other keys omitted):
   share a physical core, and a spinning thread slows its sibling. Check
   `/sys/devices/system/cpu/cpu7/topology/thread_siblings_list` and isolate the
   sibling with no owner so it stays idle.
+
+- **Direct waker:** `direct_waker.cpu` names its core and sets everything else.
+  One serves every recorder and strategy on the host.
 
 ### Applying, checking, and turning off
 
@@ -187,8 +191,21 @@ low-priority background service:
 - **Rows are untouched:** each Avro block is decompressed and recompressed, and
   the header keeps its schema and metadata plus `archive_zstd_level`. A segment
   already at that level is forwarded without being rewritten.
-- **Unreadable segments** stay in the compaction spool and are retried on each
-  pass with an error in the journal; other segments proceed.
+- **Corrupt off-chain segments**, such as one left damaged by a full disk, are
+  renamed to `<start>_<end>.avro.corrupt` and logged as `CORRUPT segment set aside`. The
+  rows before the damage are saved as `<start>_<last row>.avro` and registered
+  under that name, so the lost time shows as a gap. If no row is readable,
+  nothing is registered. Nothing uploads the `.corrupt` file: delete
+  it once you have looked at it.
+- **Corrupt on-chain segments** (from venues whose events come from a
+  blockchain, such as KURU2) keep their name and stay in the compaction spool,
+  retried on each pass with an error in the journal. An on-chain recorder will
+  not restart from a segment that ends partway through a window, and replay
+  does not notice a missing one, so it would build a wrong book. Leaving the
+  damaged file in place makes replay fail instead.
+- **Other failures**, such as a full disk, leave the event in the compaction
+  spool to be retried on each pass, with an error in the journal. Other
+  segments proceed.
 - **Level 9 vs. 19:** on the busiest 15-minute window measured (118 segments,
   402 MB at level 3), two workers took 57 seconds (99 CPU seconds) to reach
   level 9 (370 MB), and 405 seconds (702 CPU seconds) to reach level 19 (325 MB).
@@ -196,6 +213,9 @@ low-priority background service:
   duration.
 - **Install ordering:** the host installer starts the compactor before
   restarting recorders into its spool.
+- **Existing hosts:** `/etc/monte/monte.env` overrides the units, so the
+  installer refuses to continue while it sets `MARKET_DATA_SEGMENT_SPOOL` or
+  `AVRO_ZSTD_LEVEL`. Remove those lines first.
 - **Turning it off:** points recorders back at the segment spool. Let the
   compactor drain `/data/monte-compaction-spool` first (or forward remaining
   events by hand), because events left there are never ingested.

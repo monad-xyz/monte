@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: User Discussion (Telegram)
+    url: https://t.me/monte_users
+    about: Ask questions and discuss monte with other users in the Telegram group.
   - name: Security Vulnerability
-    url: https://github.com/monad-crypto/monte/security/advisories/new
+    url: https://github.com/monad-xyz/monte/security/advisories/new
     about: Please report security vulnerabilities privately rather than in public issues.

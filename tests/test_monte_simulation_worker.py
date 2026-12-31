@@ -14,8 +14,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from monte.strategy import (
-    SimulationCase, SimulationOutput, SimulatorConfig, StrategySimulation, StrategySimulationBatch,
+    ConstantReceive, SimulationCase, SimulationOutput, SimulatorConfig, StrategySimulation,
+    StrategySimulationBatch,
 )
+
+LATENCY = ConstantReceive(alo_submit_ms=0, non_alo_submit_ms=0, cancel_ms=0)
 
 SCRIPT = Path(__file__).resolve().parents[1] / "apps/monte/scripts/simulation-worker.py"
 SPEC = importlib.util.spec_from_file_location("monte_simulation_worker", SCRIPT)
@@ -92,7 +95,7 @@ class SimulationWorkerTests(unittest.TestCase):
 
     def test_prepare_plan_round_trips_single_and_batch_without_writing_outputs(self) -> None:
         settings = dict(market_data_root=self.root, start_ns=10, end_ns=20,
-                        instruments=["X.AUSDC"], simulator=SimulatorConfig("X.AUSDC"))
+                        instruments=["X.AUSDC"], simulator=SimulatorConfig("X.AUSDC", LATENCY))
         output = SimulationOutput(self.root / ".unused")
         strategy = Mock()
         strategy.to_json.return_value = '{"private":true}'
@@ -125,7 +128,7 @@ class SimulationWorkerTests(unittest.TestCase):
 
     def test_prepare_plan_rejects_empty_batches_and_findings_before_writing(self) -> None:
         batch = StrategySimulationBatch(cases=[], market_data_root=self.root, start_ns=10,
-                                        end_ns=20, simulator=SimulatorConfig("X.AUSDC"))
+                                        end_ns=20, simulator=SimulatorConfig("X.AUSDC", LATENCY))
         directory = self.root / "empty"
         for findings, message in [(None, "at least one"), ("old", "findings")]:
             with self.assertRaisesRegex(ValueError, message):

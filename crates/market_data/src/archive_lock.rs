@@ -14,11 +14,20 @@
 use crate::process_lock::{self, LockError};
 use anyhow::{Context, Result, bail};
 use std::{
-    fs::{self, File},
+    fs::{self, DirBuilder, File},
+    os::unix::fs::DirBuilderExt,
     path::Path,
 };
 
 const LOCK_FILE: &str = ".writer.lock";
+
+fn ensure_dir(dir: &Path) -> Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true).mode(0o755);
+    builder
+        .create(dir)
+        .with_context(|| format!("failed to create {}", dir.display()))
+}
 
 /// Claim `dir` for this process, failing if another writer already holds it.
 ///
@@ -45,7 +54,7 @@ pub fn claim_category(venue_dir: &Path, category: &str) -> Result<()> {
 }
 
 fn acquire_shared(dir: &Path) -> Result<File> {
-    fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    ensure_dir(dir)?;
     match process_lock::try_shared(&dir.join(LOCK_FILE)) {
         Ok(file) => Ok(file),
         Err(LockError::Other(error)) => Err(error),
@@ -60,7 +69,7 @@ fn acquire_shared(dir: &Path) -> Result<File> {
 /// Take the lock and return the open file. The caller decides how long it
 /// lives; [`claim`] keeps it for the process.
 fn acquire(dir: &Path) -> Result<File> {
-    fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    ensure_dir(dir)?;
     match process_lock::try_exclusive(&dir.join(LOCK_FILE)) {
         Ok(file) => Ok(file),
         Err(LockError::Other(error)) => Err(error),

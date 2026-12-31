@@ -1,6 +1,6 @@
 # monte Docs & Interactive Demo Site
 
-VitePress site built directly from `docs/` and bundling the static Signal Viewer replay (`demo/` at `/demo/`) and LiveViewer replay (`demo/live-viewer/` at `/demo/live-viewer/`).
+VitePress site built directly from `docs/` and bundling the static Signal Viewer replay (`demo/signal-viewer/` at `/demo/signal-viewer/`) and LiveViewer replay (`demo/live-viewer/` at `/demo/live-viewer/`).
 
 ## Local Preview
 
@@ -20,7 +20,7 @@ Do not run `vitepress dev` directly — `vitepress-plugin-mermaid`'s CommonJS `f
 
 ## Deploying on Vercel
 
-Create a Vercel project linked to `monad-crypto/monte` with:
+Create a Vercel project linked to `monad-xyz/monte` with:
 
 - **Root Directory:** `apps/docs`
 - **Build Command:** `npm run build`
@@ -31,3 +31,11 @@ Create a Vercel project linked to `monad-crypto/monte` with:
 ## OpenGraph Images
 
 `npm run build` automatically generates a `1200×630` PNG OpenGraph image for every docs page under `dist/og/` and injects `og:*` and `twitter:*` meta tags into each page's `<head>`. Image URLs default to `https://monte.trade` (or `SITE_URL` when set, and `VERCEL_URL` on Vercel preview deployments).
+
+## LLM-Friendly Docs (`llms.txt`)
+
+`npm run build` also emits:
+
+- `dist/llms.txt` — structured [llmstxt.org](https://llmstxt.org/) index of all documentation pages grouped by section.
+- `dist/llms-full.txt` — single-file Markdown concatenation of the full documentation corpus.
+- Raw `.md` files alongside each HTML route so every link in `llms.txt` serves plain Markdown directly.

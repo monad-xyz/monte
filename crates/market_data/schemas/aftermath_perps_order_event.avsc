@@ -1,0 +1,232 @@
+{
+  "type": "record",
+  "name": "AftermathPerpsOrderEvent",
+  "namespace": "io.aftermath.perps.marketdata.v1",
+  "doc": "One Aftermath Perpetuals order book event from a finalized Sui checkpoint (PostedOrder, CanceledOrder, or one entry of FilledMakerOrders).",
+  "fields": [
+    {
+      "name": "eventType",
+      "type": {
+        "type": "enum",
+        "name": "AftermathPerpsEventType",
+        "symbols": [
+          "PostedOrder",
+          "CanceledOrder",
+          "FilledMakerOrder"
+        ]
+      }
+    },
+    {
+      "name": "marketId",
+      "type": "string",
+      "doc": "Clearing house object ID (0x-prefixed, 64 lowercase hex digits)."
+    },
+    {
+      "name": "transactionDigest",
+      "type": "string"
+    },
+    {
+      "name": "transactionIndex",
+      "type": "long"
+    },
+    {
+      "name": "timestampNs",
+      "type": "long",
+      "doc": "Checkpoint timestamp in Unix nanoseconds."
+    },
+    {
+      "name": "orderId",
+      "type": "string",
+      "doc": "Decimal u128 order ID encoding side, raw price, and queue counter."
+    },
+    {
+      "name": "accountId",
+      "type": "long",
+      "doc": "Order owner account ID (maker account ID for FilledMakerOrder)."
+    },
+    {
+      "name": "takerAccountId",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null
+    },
+    {
+      "name": "clientOrderId",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Optional caller-chosen u64 client order ID as decimal text."
+    },
+    {
+      "name": "side",
+      "type": {
+        "type": "enum",
+        "name": "AftermathPerpsSide",
+        "symbols": [
+          "Buy",
+          "Sell"
+        ]
+      },
+      "doc": "Resting (maker) order side decoded from orderId."
+    },
+    {
+      "name": "priceRaw",
+      "type": "long",
+      "doc": "Raw 9-decimal limit price decoded from orderId."
+    },
+    {
+      "name": "sizeRaw",
+      "type": "long",
+      "doc": "Raw 9-decimal size: order_size for PostedOrder, size for CanceledOrder, filled_size for FilledMakerOrder."
+    },
+    {
+      "name": "remainingSizeRaw",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "Raw 9-decimal remaining resting size after the event."
+    },
+    {
+      "name": "canceledSizeRaw",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "Raw 9-decimal size removed without trading."
+    },
+    {
+      "name": "levelBeforeRaw",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Decimal u128 raw price-level total before the event; null when the book did not change."
+    },
+    {
+      "name": "levelAfterRaw",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Decimal u128 raw price-level total after the event; null when the book did not change."
+    },
+    {
+      "name": "makerFees",
+      "type": [
+        "null",
+        {
+          "type": "fixed",
+          "name": "IFixed32",
+          "size": 32
+        }
+      ],
+      "default": null,
+      "doc": "Raw 32-byte little-endian signed 18-decimal IFixed maker fee (negative is a rebate)."
+    },
+    {
+      "name": "pnl",
+      "type": [
+        "null",
+        "IFixed32"
+      ],
+      "default": null
+    },
+    {
+      "name": "markPrice",
+      "type": [
+        "null",
+        "IFixed32"
+      ],
+      "default": null
+    },
+    {
+      "name": "integratorFeePaidUsd",
+      "type": [
+        "null",
+        "IFixed32"
+      ],
+      "default": null
+    },
+    {
+      "name": "cancelationReason",
+      "type": [
+        "null",
+        "int"
+      ],
+      "default": null
+    },
+    {
+      "name": "reduceOnly",
+      "type": [
+        "null",
+        "boolean"
+      ],
+      "default": null
+    },
+    {
+      "name": "expirationTimestampMs",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null
+    },
+    {
+      "name": "integratorId",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null
+    },
+    {
+      "name": "integratorFeeRate",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null
+    },
+    {
+      "name": "bookPriceRaw",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null
+    },
+    {
+      "name": "checkpoint",
+      "type": "long",
+      "doc": "Finalized Sui checkpoint sequence number (stamped by sui_onchain)."
+    },
+    {
+      "name": "eventIndex",
+      "type": "long",
+      "doc": "Event index across all transactions in the checkpoint (stamped by sui_onchain)."
+    },
+    {
+      "name": "eventSubIndex",
+      "type": "long",
+      "doc": "Position of this row within its Move event, from 0 (fill index for FilledMakerOrders; stamped by sui_onchain)."
+    },
+    {
+      "name": "receivedTimestampNs",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "Recorder receive time in Unix nanoseconds for live checkpoints; null for backfill or catch-up."
+    }
+  ]
+}

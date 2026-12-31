@@ -1,13 +1,16 @@
 use super::{
+    event_groups::{OriginalIds, original_id},
+    holder_rewards::HolderRewards,
+    order_instruments::OrderInstruments,
     records::SimulationResponseRecord,
     spec::OutputSpec,
     summary::{SimulationSummary, SimulationSummaryBuilder},
 };
-use monte_core::{BookEvent, InstrumentId};
+use monte_core::{BookEvent, InstrumentId, SignalId};
 use monte_execution::OrderEvent;
 use monte_post_trade::{
-    ActionRecord, ActionType, BboRecord, FillRecord, PostTradeRecord, PostTradeResponseRecord,
-    PostTradeSink, SimulationCsvWriter,
+    ActionRecord, BboRecord, FillRecord, PostTradeRecord, PostTradeResponseRecord,
+    PostTradeSink, SignalRecord, SimulationCsvWriter,
 };
 use monte_strategy::StrategyEngine;
 use anyhow::{Context, Result};
@@ -31,11 +34,19 @@ pub(crate) struct SimulationPostTradeSink {
     writer: SimulationCsvWriter<BufWriter<File>>,
     summary: SimulationSummaryBuilder,
     counts: SimulationOutputCounts,
-    instruments_by_internal_order_id: BTreeMap<String, InstrumentId>,
+    pub(crate) holder_rewards: Option<HolderRewards>,
+    order_instruments: OrderInstruments,
+    original_ids: OriginalIds,
 }
 
 impl SimulationPostTradeSink {
-    pub(crate) fn create(output: &OutputSpec, engine: &StrategyEngine) -> io::Result<Self> {
+    /// `original_ids` gives the strategy's own ID for each signal the run
+    /// renamed.
+    pub(crate) fn create(
+        output: &OutputSpec,
+        engine: &StrategyEngine,
+        original_ids: OriginalIds,
+    ) -> io::Result<Self> {
         Ok(Self {
             writer: SimulationCsvWriter::create(
                 output.actions_csv.as_deref(),
@@ -44,7 +55,9 @@ impl SimulationPostTradeSink {
             )?,
             summary: SimulationSummaryBuilder::from_engine(engine),
             counts: SimulationOutputCounts::default(),
-            instruments_by_internal_order_id: BTreeMap::new(),
+            holder_rewards: None,
+            order_instruments: OrderInstruments::default(),
+            original_ids,
         })
     }
 
@@ -58,19 +71,34 @@ impl SimulationPostTradeSink {
         let Some(event) = event else {
             return Ok(());
         };
+        let renamed = fill_record
+            .filter(|_| !self.original_ids.is_empty())
+            .map(|record| {
+                let mut record = record.clone();
+                self.restore_ids(&mut record.fair_value_signal_id, &mut record.top_level_signals);
+                record
+            });
+        let fill_record = renamed.as_ref().or(fill_record);
+        let instrument = self.order_instruments.get(event.internal_order_id());
+        let bbo = instrument
+            .and_then(|instrument| books.get(instrument))
+            .map(BboRecord::from_book);
         let Some(record) = PostTradeResponseRecord::from_order_event_with_bbo(
             event,
             fill_record,
             prod_strategy_id,
-            self.response_bbo(event, books),
+            bbo,
         ) else {
             return Ok(());
         };
         self.writer
             .write_response(&record)
             .context("failed to write simulation response row")?;
-        self.record_response(&record)?;
-        Ok(())
+        self.counts.responses += 1;
+        if matches!(record, SimulationResponseRecord::Fill(_)) {
+            self.counts.response_fills += 1;
+        }
+        self.summary.record_response(&record, instrument)
     }
 
     pub(crate) fn flush(&mut self) -> io::Result<()> {
@@ -86,22 +114,26 @@ impl SimulationPostTradeSink {
         engine: &StrategyEngine,
         ending_mark_prices: &BTreeMap<InstrumentId, f64>,
     ) -> Result<SimulationSummary> {
-        self.summary.clone().finish(engine, ending_mark_prices)
+        self.summary
+            .clone()
+            .finish(engine, self.counts.actions, ending_mark_prices)
+    }
+
+    fn restore_ids(&self, fair_value: &mut SignalId, top_level: &mut [SignalRecord]) {
+        original_id(&self.original_ids, fair_value);
+        for signal in top_level {
+            original_id(&self.original_ids, &mut signal.signal_id);
+        }
     }
 
     fn record_action(&mut self, record: &ActionRecord) {
         self.counts.actions += 1;
-        match record.action_type {
-            ActionType::Submit | ActionType::IocSubmit => self.counts.action_submits += 1,
-            ActionType::Cancel => self.counts.action_cancels += 1,
-            ActionType::Modify => {
-                self.counts.action_submits += 1;
-                self.counts.action_cancels += 1;
-            }
-        }
+        let (submits, cancels) = record.action_type.submit_and_cancel_counts();
+        self.counts.action_submits += submits;
+        self.counts.action_cancels += cancels;
         if let Some(internal_order_id) = record.internal_order_id.as_ref() {
-            self.instruments_by_internal_order_id
-                .insert(internal_order_id.to_string(), record.instrument.clone());
+            self.order_instruments
+                .insert(internal_order_id, &record.instrument);
         }
         self.summary.record_action(record);
     }
@@ -109,27 +141,9 @@ impl SimulationPostTradeSink {
     fn record_fill(&mut self, record: &FillRecord) {
         self.counts.post_trade_fills += 1;
         self.summary.record_fill(record);
-    }
-
-    fn record_response(&mut self, record: &SimulationResponseRecord) -> Result<()> {
-        self.counts.responses += 1;
-        if matches!(record, SimulationResponseRecord::Fill(_)) {
-            self.counts.response_fills += 1;
+        if let Some(rewards) = &mut self.holder_rewards {
+            rewards.record_fill(record);
         }
-        self.summary.record_response(record)?;
-        Ok(())
-    }
-
-    fn response_bbo(
-        &self,
-        event: &OrderEvent,
-        books: &BTreeMap<InstrumentId, BookEvent>,
-    ) -> Option<BboRecord> {
-        let internal_order_id = event.internal_order_id();
-        let instrument = self
-            .instruments_by_internal_order_id
-            .get(internal_order_id.as_str())?;
-        books.get(instrument).map(BboRecord::from_book)
     }
 }
 
@@ -138,7 +152,8 @@ impl PostTradeSink for SimulationPostTradeSink {
 
     fn write_record(&mut self, record: PostTradeRecord) -> Result<(), Self::Error> {
         match record {
-            PostTradeRecord::Action(record) => {
+            PostTradeRecord::Action(mut record) => {
+                self.restore_ids(&mut record.fair_value_signal_id, &mut record.top_level_signals);
                 self.record_action(&record);
                 self.writer.write_action(&record)?;
             }

@@ -20,8 +20,6 @@ use monte_venues::okx::{
 use monte_venues::strategy_key;
 use std::time::Duration;
 
-const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
-
 pub fn okx_venue_config(venue: &VenueConfig) -> Result<&OkxVenueConfig, RuntimeBuildError> {
     match venue {
         VenueConfig::Okx(venue) => Ok(venue),
@@ -32,9 +30,7 @@ pub fn okx_venue_config(venue: &VenueConfig) -> Result<&OkxVenueConfig, RuntimeB
 }
 
 pub fn okx_shutdown_grace(venue: &OkxVenueConfig) -> Duration {
-    venue
-        .shutdown_grace_secs
-        .map_or(DEFAULT_SHUTDOWN_GRACE, Duration::from_secs)
+    crate::worker_venue::offchain_shutdown_grace(venue.shutdown_grace_secs)
 }
 
 pub fn okx_network(venue: &OkxVenueConfig) -> OkxNetwork {
@@ -66,13 +62,7 @@ pub fn build_okx_live_venue(
     venue_config: &VenueConfig,
 ) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
     let venue = okx_venue_config(venue_config)?;
-    let instrument = venue
-        .instrument
-        .clone()
-        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-    let tick_size = venue
-        .tick_size
-        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    let (instrument, tick_size) = crate::instrument_and_tick_size(venue_config)?;
     let inst_id = venue
         .native_id
         .clone()

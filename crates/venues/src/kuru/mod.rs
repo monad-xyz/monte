@@ -78,6 +78,8 @@ pub struct KuruLimitOrderRequest {
     pub price: f64,
     pub size: f64,
     pub post_only: bool,
+    #[serde(default)]
+    pub reference_price: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,6 +92,8 @@ pub struct KuruIocOrderRequest {
     pub is_buy: bool,
     pub limit_price: f64,
     pub base_quantity: f64,
+    #[serde(default)]
+    pub reference_price: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +287,7 @@ pub enum KuruRequestError {
         expected: InstrumentId,
         actual: InstrumentId,
     },
+    PostOnlyIoc,
     UnsupportedSubmitShape {
         order_type: OrderType,
         time_in_force: TimeInForce,
@@ -305,6 +310,7 @@ impl fmt::Display for KuruRequestError {
                     "request instrument {actual} does not match Kuru market instrument {expected}"
                 )
             }
+            Self::PostOnlyIoc => write!(f, "IOC order cannot be post_only"),
             Self::UnsupportedSubmitShape {
                 order_type,
                 time_in_force,
@@ -481,9 +487,17 @@ impl<C> GuardedKuruExecutionClient<C> {
         internal_order_id: &InternalOrderId,
         price: f64,
         base_quantity: f64,
+        reference_price: Option<f64>,
     ) -> Result<(), KuruClientError> {
         self.limits
-            .check("Kuru", action, internal_order_id, price, base_quantity)
+            .check(
+                "Kuru",
+                action,
+                internal_order_id,
+                price,
+                base_quantity,
+                reference_price,
+            )
             .map_err(KuruClientError::new)
     }
 }
@@ -495,6 +509,7 @@ impl<C: KuruExecutionClient> KuruExecutionClient for GuardedKuruExecutionClient<
             &request.internal_order_id,
             request.price,
             request.size,
+            request.reference_price,
         )?;
         self.inner.submit_limit(request)
     }
@@ -505,6 +520,7 @@ impl<C: KuruExecutionClient> KuruExecutionClient for GuardedKuruExecutionClient<
             &request.internal_order_id,
             request.limit_price,
             request.base_quantity,
+            request.reference_price,
         )?;
         self.inner.submit_ioc(request)
     }
@@ -524,6 +540,7 @@ impl<C: KuruExecutionClient> KuruExecutionClient for GuardedKuruExecutionClient<
                 &submit.internal_order_id,
                 submit.price,
                 submit.size,
+                submit.reference_price,
             )?;
         }
         self.inner.batch_update(cancels, submits)
@@ -703,6 +720,7 @@ struct PendingKuruTransactionRequest {
     /// A KURU2 call as a trading-wallet intent and its `clientOrderId`, for
     /// sending through Kuru Relay instead of as `request`'s calldata.
     kuru2_intent: Option<(v2::WalletIntent, [u8; 32])>,
+    relay_fees: KuruRelayFees,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -825,7 +843,19 @@ enum KuruAsyncSendCommand {
     Shutdown,
 }
 
+/// Optional sponsor fees in wei, outside the signed KURU2 wallet intent.
+/// None leaves the corresponding route at Relay's default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KuruRelayFees {
+    pub prio_fee_wei: Option<std::num::NonZeroU128>,
+    pub fastlane_bid_wei: Option<std::num::NonZeroU128>,
+}
+
+type RelayFeeProvider =
+    Box<dyn Fn(&[KuruCancelOrderRequest], &[KuruLimitOrderRequest]) -> KuruRelayFees + Send + Sync>;
+
 pub struct KuruAsyncExecutionClient {
+    relay_fee_provider: Option<RelayFeeProvider>,
     params: KuruOrderBookParams,
     /// Events answered without a send, such as a KURU2 cancel of an order
     /// that has already left the book.
@@ -892,6 +922,7 @@ impl KuruAsyncExecutionClient {
             .expect("failed to spawn Kuru receipt poll worker");
 
         Self {
+            relay_fee_provider: None,
             params,
             local_events: VecDeque::new(),
             local_action_timings: VecDeque::new(),
@@ -904,6 +935,26 @@ impl KuruAsyncExecutionClient {
             _send_handle: send_handle,
             _receipt_handle: receipt_handle,
         }
+    }
+
+    /// Sample fees once before queuing a cancel-only or fully post-only Relay
+    /// submission. The callback sees the original batch (including any locally
+    /// rejected legs), runs on the strategy thread and should not block.
+    pub fn with_relay_fee_provider(
+        mut self,
+        provider: impl Fn(&[KuruCancelOrderRequest], &[KuruLimitOrderRequest]) -> KuruRelayFees
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        if self.kuru2_sweep.is_some() {
+            self.relay_fee_provider = Some(Box::new(provider));
+        }
+        self
+    }
+
+    pub fn params(&self) -> &KuruOrderBookParams {
+        &self.params
     }
 
     fn enqueue(&self, request: PendingKuruTransactionRequest) -> Result<(), KuruClientError> {
@@ -923,7 +974,13 @@ impl KuruAsyncExecutionClient {
 
 impl Drop for KuruAsyncExecutionClient {
     fn drop(&mut self) {
-        let _ = self.command_tx.try_send(KuruAsyncSendCommand::Shutdown);
+        if let Err(mpsc::TrySendError::Full(_)) =
+            self.command_tx.try_send(KuruAsyncSendCommand::Shutdown)
+        {
+            eprintln!(
+                "Kuru async execution command queue full during Drop; shutdown signal not queued"
+            );
+        }
     }
 }
 
@@ -971,7 +1028,14 @@ impl KuruAsyncExecutionClient {
             self.answer_locally(event);
         }
         match request {
-            Some(request) => self.enqueue(request),
+            Some(mut request) => {
+                if let Some(provider) = &self.relay_fee_provider
+                    && submits.iter().all(|order| order.post_only)
+                {
+                    request.relay_fees = provider(cancels, submits);
+                }
+                self.enqueue(request)
+            }
             None => Ok(()),
         }
     }
@@ -1447,12 +1511,21 @@ impl KuruRpcTransactionClientConfig {
 
     /// [`Self::from_env`], with the signing key read from `key_env`.
     pub fn from_env_with_key(key_env: &str) -> Result<Self, KuruClientError> {
+        Self::from_env_with_key_over_fees(key_env, FeeCaps::default())
+    }
+
+    /// [`Self::from_env_with_key`], with any fee cap the environment leaves
+    /// unset taken from `default_fees` before validating the merged caps.
+    pub fn from_env_with_key_over_fees(
+        key_env: &str,
+        default_fees: FeeCaps,
+    ) -> Result<Self, KuruClientError> {
         let rpc_url = fees::rpc_url_from_env()?;
         let private_key_hex =
             crate::strategy_key::from_env_named(key_env).map_err(KuruClientError::new)?;
         let mut config = Self::new(rpc_url, private_key_hex);
         config.chain_id = optional_env_u64("KURU_CHAIN_ID")?;
-        config.fees = FeeCaps::from_env()?;
+        config.fees = FeeCaps::from_env_over(default_fees)?;
         if let Some(poll_limit) = optional_env_usize("KURU_RECEIPT_POLL_LIMIT")? {
             config.poll_limit = poll_limit;
         }
@@ -1969,6 +2042,10 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruExecutionVenue<C> {
     /// Kuru has no modify: a replace goes out as its cancel and its submit,
     /// batched into one packed call when both can be.
     fn send_batch(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
+        // Validate before splitting a replace so its parent stays live on error.
+        for request in requests {
+            request.validate_post_only()?;
+        }
         let mut sent_internal_order_ids = Vec::new();
         let result = (|| {
             for call in batch::plan_calls(requests) {
@@ -2058,6 +2135,7 @@ pub fn to_kuru_limit_order(
         price: request.price,
         size: request.quantity,
         post_only: request.post_only,
+        reference_price: request.reference_price,
     })
 }
 
@@ -2069,6 +2147,9 @@ pub fn to_kuru_ioc_order(
     ensure_positive("limit_price", request.price)?;
     ensure_positive("base_quantity", request.quantity)?;
 
+    request
+        .validate_post_only()
+        .map_err(|_| KuruRequestError::PostOnlyIoc)?;
     if request.order_type != OrderType::Ioc || request.time_in_force != TimeInForce::Ioc {
         return Err(KuruRequestError::UnsupportedSubmitShape {
             order_type: request.order_type,
@@ -2085,6 +2166,7 @@ pub fn to_kuru_ioc_order(
         is_buy: side_to_is_buy(request.side),
         limit_price: request.price,
         base_quantity: request.quantity,
+        reference_price: request.reference_price,
     })
 }
 
@@ -2450,6 +2532,7 @@ mod tests {
                     price: 99.5,
                     size: 10.0,
                     post_only,
+                    reference_price: None,
                 })]
             );
         }
@@ -2470,6 +2553,7 @@ mod tests {
                 price: 100.0,
                 quantity: 2.5,
                 post_only: false,
+                reference_price: None,
             };
 
             let kuru = to_kuru_ioc_order(&request, &market).unwrap();
@@ -2679,6 +2763,26 @@ mod tests {
     }
 
     #[test]
+    fn post_only_ioc_replace_does_not_cancel_the_parent() {
+        let mut venue = KuruExecutionVenue::new(FakeKuruClient::default(), market());
+        let OrderRequest::Replace(mut replacement) = replace(Side::Sell, true) else {
+            unreachable!()
+        };
+        replacement.submit.order_type = OrderType::Ioc;
+        replacement.submit.time_in_force = TimeInForce::Ioc;
+
+        assert!(matches!(
+            to_kuru_ioc_order(&replacement.submit, &market()),
+            Err(KuruRequestError::PostOnlyIoc)
+        ));
+        let error = venue
+            .send_batch(&[OrderRequest::Replace(replacement)])
+            .unwrap_err();
+        assert!(error.sent_internal_order_ids.is_empty());
+        assert!(venue.client().calls.is_empty());
+    }
+
+    #[test]
     fn venue_sends_a_post_only_replace_as_one_batch_update() {
         let mut venue = KuruExecutionVenue::new(FakeKuruClient::default(), market());
 
@@ -2806,6 +2910,7 @@ mod tests {
             price: 500.0,
             quantity: 3.0,
             post_only: false,
+            reference_price: None,
         };
         let request = to_kuru_ioc_order(&request, &market).unwrap();
         let mut client = GuardedKuruExecutionClient::new(
@@ -2819,6 +2924,54 @@ mod tests {
         let error = client.submit_ioc(request).unwrap_err();
 
         assert!(error.message().contains("exceeds max_quote_notional"));
+        assert!(client.inner().calls.is_empty());
+    }
+
+    #[test]
+    fn guarded_client_rejects_low_priced_sell_using_reference_price() {
+        let market = market();
+        let ioc_request = SubmitOrderRequest {
+            timestamp: 100,
+            internal_order_id: InternalOrderId::from("Strategy:s|Aggressor:a|sell|1"),
+            actor_id: monte_core::ActorId::from("Aggressor:a"),
+            instrument: InstrumentId::from("KURU2.MONUSDC"),
+            side: Side::Sell,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.01,
+            quantity: 20.0,
+            post_only: false,
+            reference_price: Some(100.0),
+        };
+        let ioc_request = to_kuru_ioc_order(&ioc_request, &market).unwrap();
+        let limit_request = SubmitOrderRequest {
+            timestamp: 101,
+            internal_order_id: InternalOrderId::from("Strategy:s|Quoter:q|sell|1"),
+            actor_id: monte_core::ActorId::from("Quoter:q"),
+            instrument: InstrumentId::from("KURU2.MONUSDC"),
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: 0.01,
+            quantity: 20.0,
+            post_only: false,
+            reference_price: Some(100.0),
+        };
+        let limit_request = to_kuru_limit_order(&limit_request, &market).unwrap();
+        let mut client = GuardedKuruExecutionClient::new(
+            FakeKuruClient::default(),
+            KuruExecutionLimits {
+                max_base_quantity: None,
+                max_quote_notional: Some(1_000.0),
+            },
+        );
+
+        let err = client.submit_ioc(ioc_request).unwrap_err();
+        assert!(err.message().contains("exceeds max_quote_notional"));
+        let err = client.submit_limit(limit_request.clone()).unwrap_err();
+        assert!(err.message().contains("exceeds max_quote_notional"));
+        let err = client.batch_update(Vec::new(), vec![limit_request]).unwrap_err();
+        assert!(err.error.message().contains("exceeds max_quote_notional"));
         assert!(client.inner().calls.is_empty());
     }
 
@@ -2876,6 +3029,7 @@ mod tests {
             price: 99.5,
             quantity: 10.0,
             post_only: false,
+            reference_price: None,
         }
     }
 

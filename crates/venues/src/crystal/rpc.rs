@@ -3,12 +3,12 @@
 use super::abi::{address, call, read_uint, signature, uint};
 use super::definition::get_market;
 use super::events::{FILL, ORDERS, TRADE};
-use super::{CrystalCall, CrystalMarketParams, MONAD_CHAIN_ID, Result, error};
+use super::{CrystalCall, CrystalMarketParams, Result, error};
 use crate::evm::fees::FeeCaps;
 use crate::evm::transport::{
     JsonRpc, LogTopics, RPC_TIMEOUT, RpcTransport, RpcTransportConfig, address_topic,
 };
-use crate::resting_at_startup::RestingAtStartup;
+use crate::resting_at_startup::{RestingAtStartup, RestingOrders};
 use monte_core::InstrumentId;
 use std::time::Duration;
 
@@ -20,6 +20,9 @@ pub struct CrystalRpcConfig {
     pub rpc_url: String,
     pub private_key_hex: String,
     pub router_address: String,
+    /// The chain the router is deployed on; startup refuses an RPC serving
+    /// another.
+    pub chain_id: u64,
     pub fees: FeeCaps,
     pub pending_timeout: Duration,
 }
@@ -74,15 +77,19 @@ impl ChainMarket {
 
 impl CrystalMarketParams {
     /// Read a market's parameters from the router, so configuration cannot
-    /// disagree with the chain. Read-only; needs no signing key.
+    /// disagree with the chain. Read-only; needs no signing key. Checks
+    /// `eth_chainId` against `chain_id` first so a mismatched RPC fails cleanly
+    /// before any contract call.
     pub fn fetch(
         rpc_url: &str,
+        chain_id: u64,
         router_address: &str,
         market_address: &str,
         instrument: InstrumentId,
     ) -> Result<Self> {
         address(router_address)?;
         let rpc = JsonRpc::new(rpc_url, Some(RPC_TIMEOUT))?;
+        rpc.ensure_chain_id("Crystal", chain_id)?;
         let market = ChainMarket::read(&rpc, router_address, market_address)?;
         let params = Self {
             instrument,
@@ -114,13 +121,14 @@ pub(super) fn connect(
         rpc_url,
         private_key_hex,
         router_address,
+        chain_id,
         fees,
         pending_timeout,
     } = config;
     let market = params.market_address.clone();
     let transport = RpcTransport::connect(
         "Crystal",
-        MONAD_CHAIN_ID,
+        chain_id,
         RpcTransportConfig {
             rpc_url,
             private_key_hex,
@@ -151,44 +159,41 @@ pub(super) struct RestingCloid {
     size: u128,
 }
 
-/// The account's orders on the router at startup, cancelled by cloid in the
-/// strategy's market. The router lists cloid orders across every market, so
-/// one elsewhere stops startup instead.
+/// The account's orders on the router at startup or during a fatal sweep,
+/// cancelled by cloid in the strategy's market. When `strict_other_markets` is
+/// true (at startup), an order in another market is reported so startup still
+/// refuses after cancelling this market; when false (fatal sweep), orders in
+/// other markets are ignored so the sweep never aborts before cancelling our own.
 pub(super) struct RestingCloids<'a> {
     pub(super) transport: &'a mut RpcTransport,
     pub(super) market: &'a str,
     pub(super) deposited_balances: bool,
     pub(super) sweep: bool,
+    pub(super) strict_other_markets: bool,
 }
 
 impl RestingAtStartup for RestingCloids<'_> {
     type Order = RestingCloid;
 
-    fn resting_orders(&mut self) -> Result<Vec<RestingCloid>> {
+    fn resting_orders(&mut self) -> Result<RestingOrders<RestingCloid>> {
         let owner = self.transport.address();
         let user = self
             .transport
             .eth_call(&call("addressToUserId(address)", &[address(&owner)?]))?;
         if read_uint(&user)? == 0 {
             // No router user yet, so no order either.
-            return Ok(Vec::new());
+            return Ok(RestingOrders::own_only(Vec::new()));
         }
         let data = self.transport.eth_call(&call(
             "getAllOrdersByCloid(address,uint256)",
             &[address(&owner)?, uint(1024)],
         ))?;
         let orders = decode_cloid_orders(&data)?;
-        if let Some((cloid, market, _)) = orders
-            .iter()
-            .find(|(_, market, _)| !market.eq_ignore_ascii_case(self.market))
-        {
-            return Err(error(format!(
-                "Crystal account rests cloid {cloid} in market {market}, not this strategy's \
-                 {}; one wallet trades one strategy",
-                self.market
-            )));
-        }
-        Ok(orders.into_iter().map(|(_, _, order)| order).collect())
+        Ok(partition_cloid_orders(
+            orders,
+            self.market,
+            self.strict_other_markets,
+        ))
     }
 
     fn cancel(&mut self, orders: &[RestingCloid]) -> Result<()> {
@@ -208,6 +213,28 @@ impl RestingAtStartup for RestingCloids<'_> {
             self.transport.send_and_await_receipts(calls)
         }
     }
+}
+
+fn partition_cloid_orders(
+    orders: Vec<(u16, String, RestingCloid)>,
+    own_market: &str,
+    strict_other_markets: bool,
+) -> RestingOrders<RestingCloid> {
+    let mut own = Vec::new();
+    let mut other_market = None;
+    for (cloid, market, order) in orders {
+        if !market.eq_ignore_ascii_case(own_market) {
+            if strict_other_markets && other_market.is_none() {
+                other_market = Some(error(format!(
+                    "Crystal account rests cloid {cloid} in market {market}, not this strategy's \
+                     {own_market}; one wallet trades one strategy"
+                )));
+            }
+            continue;
+        }
+        own.push(order);
+    }
+    RestingOrders::with_other_market(own, other_market)
 }
 
 /// `(uint256[] cloids, ICrystal.Order[] userOrders)`, as `(cloid, market,
@@ -310,6 +337,7 @@ mod tests {
         ];
         words.resize(14, word(0));
         let (url, server) = mock_rpc(vec![
+            ("eth_chainId", json!({"result": "0x8f"})),
             (
                 "eth_call",
                 json!({"result": format!("0x{}", words.concat())}),
@@ -320,6 +348,7 @@ mod tests {
 
         let params = CrystalMarketParams::fetch(
             &url,
+            crate::evm::chains::MONAD_CHAIN_ID,
             super::super::DEFAULT_ROUTER,
             super::super::MON_USDC_MARKET,
             InstrumentId::from("CRYSTAL.MONUSDC"),
@@ -335,8 +364,26 @@ mod tests {
         assert_eq!(params.min_size, 5_000_000);
         let calls = server.join().unwrap();
         // The decimals reads go to the token contracts the market names.
-        assert_eq!(calls[1][0]["to"], quote);
-        assert_eq!(calls[2][0]["to"], base);
+        assert_eq!(calls[2][0]["to"], quote);
+        assert_eq!(calls[3][0]["to"], base);
+    }
+
+    #[test]
+    fn fetch_refuses_wrong_chain_id_before_contract_calls() {
+        let (url, server) = mock_rpc(vec![("eth_chainId", json!({"result": "0x8f"}))]);
+        let error = CrystalMarketParams::fetch(
+            &url,
+            crate::evm::chains::MONAD_TESTNET_CHAIN_ID,
+            super::super::DEFAULT_ROUTER,
+            super::super::MON_USDC_MARKET,
+            InstrumentId::from("CRYSTAL.MONUSDC"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not chain 10143 (got 143)"),
+            "{error}"
+        );
+        server.join().unwrap();
     }
 
     /// `getAllOrdersByCloid`'s return: the cloid list, then the orders, each
@@ -379,5 +426,32 @@ mod tests {
         assert!(!orders[1].2.is_buy);
         // A response cut short of its last order is refused, not read short.
         assert!(decode_cloid_orders(&data[..data.len() - ORDER_WORDS * 32]).is_err());
+    }
+
+    #[test]
+    fn partition_cloid_orders_reports_other_market_in_strict_mode_and_filters_in_sweep_mode() {
+        let other = "0x1111111111111111111111111111111111111111";
+        let data = cloid_orders(&[
+            (3, true, super::super::MON_USDC_MARKET, 21_300, 300),
+            (17, false, other, 21_500, 5),
+        ]);
+        let strict = partition_cloid_orders(
+            decode_cloid_orders(&data).unwrap(),
+            super::super::MON_USDC_MARKET,
+            true,
+        );
+        assert_eq!(strict.own.len(), 1);
+        assert_eq!(strict.own[0].cloid, 3);
+        let foreign = strict.other_market.expect("strict mode reports other market");
+        assert!(foreign.message().contains("cloid 17"), "{foreign:?}");
+
+        let sweep = partition_cloid_orders(
+            decode_cloid_orders(&data).unwrap(),
+            super::super::MON_USDC_MARKET,
+            false,
+        );
+        assert_eq!(sweep.own.len(), 1);
+        assert_eq!(sweep.own[0].cloid, 3);
+        assert!(sweep.other_market.is_none());
     }
 }

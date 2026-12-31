@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
@@ -15,6 +16,8 @@ from monte.signal_sampling.historical_dispatch import (
     split_instrument,
     utc_date,
 )
+from monte._subprocess import run_labelled
+from monte.market_data.segment_paths import parse_avro_window
 from monte.market_data.sync import (
     FetchPlan,
     ObjectStore,
@@ -76,6 +79,7 @@ def prefetch_market_data(
     runner: Runner | None = None,
     segment_window_start: str | int | None = None,
     segment_window_end: str | int | None = None,
+    ignore_missing_manifest: bool = False,
 ) -> list[FetchPlan]:
     window_start_ns = (
         parse_timestamp_ns(segment_window_start)
@@ -115,11 +119,18 @@ def prefetch_market_data(
                 needs_remote_manifest=plan.needs_remote_manifest,
             )
             if manifest_plan.actions:
-                execute_fetch_plan(
-                    manifest_plan,
-                    rclone_bin=rclone_bin,
-                    runner=runner,
-                )
+                try:
+                    execute_fetch_plan(
+                        manifest_plan,
+                        rclone_bin=rclone_bin,
+                        runner=runner,
+                    )
+                except (subprocess.CalledProcessError, RuntimeError) as exc:
+                    if ignore_missing_manifest and _is_missing_remote_manifest_error(exc):
+                        if plan.needs_remote_manifest:
+                            continue
+                    else:
+                        raise
             followup = build_fetch_partition_plan(
                 market_data_root=market_data_root,
                 catalog_root=catalog_root,
@@ -219,21 +230,7 @@ def object_store_from_env(
 
 def runner_with_env(env: dict[str, str], *, error_label: str = "cloud fetch") -> Runner:
     def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
-        result = subprocess.run(
-            argv,
-            text=True,
-            capture_output=True,
-            check=False,
-            env=env,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"{error_label} failed\n"
-                f"command: {' '.join(argv)}\n"
-                f"stdout:\n{result.stdout}\n"
-                f"stderr:\n{result.stderr}"
-            )
-        return result
+        return run_labelled(argv, label=error_label, env=env)
 
     return run
 
@@ -267,17 +264,53 @@ def _segment_action_overlaps_window(
     start_ns: int,
     end_ns: int,
 ) -> bool:
-    stem = Path(path).stem
-    parts = stem.split("_", 1)
-    if not parts or not parts[0].isdigit():
+    window = parse_avro_window(path)
+    if window is None:
         return True
-    segment_start = int(parts[0])
-    segment_end = None
-    if len(parts) == 2 and parts[1].isdigit():
-        segment_end = int(parts[1])
+    segment_start, segment_end = window
     if segment_end is None:
         return segment_start < end_ns
     return segment_start < end_ns and segment_end > start_ns
+
+
+def _is_missing_remote_manifest_error(exc: Exception) -> bool:
+    if isinstance(exc, subprocess.CalledProcessError):
+        if exc.returncode in (3, 4):
+            return True
+        parts = [
+            part
+            for part in (getattr(exc, "stderr", None), getattr(exc, "stdout", None))
+            if isinstance(part, str) and part
+        ]
+        text = " ".join(parts).lower()
+    else:
+        message = str(exc)
+        rc_match = re.search(r"(?m)^returncode:\s*(\d+)\s*$", message)
+        if rc_match is not None and int(rc_match.group(1)) in (3, 4):
+            return True
+        # For run_labelled RuntimeError, exclude the `command:` line so paths or
+        # ports containing "404" never mask auth/network failures.
+        if "\nstdout:\n" in message:
+            text = message.split("\nstdout:\n", 1)[1].lower()
+        elif "\nstderr:\n" in message:
+            text = message.split("\nstderr:\n", 1)[1].lower()
+        else:
+            text = message.lower()
+
+    if "didn't find section" in text or "failed to create file system" in text:
+        return False
+    return any(
+        needle in text
+        for needle in (
+            "object not found",
+            "directory not found",
+            "doesn't exist",
+            "nosuchkey",
+            "status code: 404",
+            "404 not found",
+            "http 404",
+        )
+    )
 
 
 def _endpoint_includes_bucket(endpoint: str, bucket: str) -> bool:

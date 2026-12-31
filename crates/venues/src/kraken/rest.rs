@@ -3,7 +3,7 @@
 //!
 //! Normal order entry runs on the authenticated WebSocket v2 session; REST is
 //! only used for `AssetPairs`, `GetWebSocketsToken`, `OpenOrders`,
-//! `CancelOrder`, `QueryOrders`, `TradesHistory`, and `Balance`.
+//! `ClosedOrders`, `CancelOrder`, `QueryOrders`, `TradesHistory`, and `Balance`.
 
 use super::signing::{KrakenCredentials, next_nonce};
 use super::units::OrderUnits;
@@ -23,7 +23,7 @@ pub(crate) struct OpenOrder {
     pub(crate) cl_ord_id: Option<String>,
 }
 
-/// Order status reported by REST `QueryOrders`.
+/// Order status reported by REST `QueryOrders` and the order lists.
 #[derive(Clone, Debug)]
 pub(crate) struct RestOrderInfo {
     pub(crate) status: String,
@@ -47,7 +47,7 @@ pub(crate) struct RestTrade {
 
 #[derive(Clone)]
 pub(crate) struct Rest {
-    client: reqwest::Client,
+    pub(super) client: reqwest::Client,
     rest_url: String,
     creds: KrakenCredentials,
 }
@@ -154,27 +154,43 @@ impl Rest {
             .ok_or_else(|| format!("Kraken GetWebSocketsToken returned no token: {result}"))
     }
 
-    /// List open orders on `units.pair`. When `strict_other_pairs` is true (at
-    /// startup), refuses if any open order rests on another pair; during
-    /// recovery or emergency sweeps, filters to `units.pair` so orders on
-    /// another pair never abort our own cancels.
+    /// List open orders on `units.pair`. When `strict_other_pairs` is true,
+    /// refuses if any open order rests on another pair; during recovery or
+    /// emergency sweeps, pass `false` so orders on another pair never abort our
+    /// own cancels. Startup uses [`Self::open_orders_partitioned`] so it can
+    /// cancel `units.pair` before refusing.
     pub(crate) async fn open_orders(
         &self,
         units: &OrderUnits,
         strict_other_pairs: bool,
     ) -> Result<Vec<OpenOrder>, String> {
+        let (orders, other_pair) = self.open_orders_partitioned(units).await?;
+        if strict_other_pairs && let Some(error) = other_pair {
+            return Err(error);
+        }
+        Ok(orders)
+    }
+
+    /// List open orders on `units.pair` alongside any refusal message for an
+    /// order resting on another pair, so startup can cancel this pair before
+    /// refusing to trade.
+    pub(crate) async fn open_orders_partitioned(
+        &self,
+        units: &OrderUnits,
+    ) -> Result<(Vec<OpenOrder>, Option<String>), String> {
         let result = self
             .post_private("/0/private/OpenOrders", Map::new())
             .await?;
         let Some(open) = result["open"].as_object() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
         let mut orders = Vec::new();
+        let mut other_pair = None;
         for (txid, entry) in open {
             let pair = entry["descr"]["pair"].as_str().unwrap_or("");
             if !units.matches_rest_pair(pair) {
-                if strict_other_pairs {
-                    return Err(format!(
+                if other_pair.is_none() {
+                    other_pair = Some(format!(
                         "Kraken account rests order {txid} on another pair ({pair}); \
                          each strategy needs its own account"
                     ));
@@ -190,7 +206,7 @@ impl Rest {
                 cl_ord_id,
             });
         }
-        Ok(orders)
+        Ok((orders, other_pair))
     }
 
     /// Cancel an order by Kraken `txid`. Treats `Unknown order` as already gone.
@@ -263,26 +279,31 @@ impl Rest {
         Ok(out)
     }
 
-    /// Query one order by `cl_ord_id`. Returns `None` if Kraken does not know it.
+    /// Look one order up by `cl_ord_id`. Returns `None` if Kraken does not know it.
+    /// `QueryOrders` needs a `txid`; only the order lists take a client ID.
     pub(crate) async fn query_order_by_cl_ord_id(
         &self,
         cl_ord_id: &str,
     ) -> Result<Option<(String, RestOrderInfo)>, String> {
-        let mut body = Map::new();
-        body.insert("cl_ord_id".to_owned(), json!(cl_ord_id));
-        body.insert("trades".to_owned(), json!(false));
-        let result = match self.post_private("/0/private/QueryOrders", body).await {
-            Ok(result) => result,
-            Err(error) if is_unknown_order(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let Some(map) = result.as_object() else {
-            return Ok(None);
-        };
-        let Some((txid, entry)) = map.iter().next() else {
-            return Ok(None);
-        };
-        Ok(Some((txid.clone(), parse_rest_order(entry)?)))
+        for (path, list) in [
+            ("/0/private/OpenOrders", "open"),
+            ("/0/private/ClosedOrders", "closed"),
+        ] {
+            let mut body = Map::new();
+            body.insert("cl_ord_id".to_owned(), json!(cl_ord_id));
+            let result = self.post_private(path, body).await?;
+            let found = result[list].as_object().and_then(|orders| {
+                orders.iter().find(|(_, entry)| {
+                    entry["cl_ord_id"]
+                        .as_str()
+                        .is_some_and(|id| same_client_id(id, cl_ord_id))
+                })
+            });
+            if let Some((txid, entry)) = found {
+                return Ok(Some((txid.clone(), parse_rest_order(entry)?)));
+            }
+        }
+        Ok(None)
     }
 
     /// Fetch fills for `pair` from `start_secs` (Unix seconds), following
@@ -402,6 +423,28 @@ impl Rest {
         }
         unreachable!("loop returns on attempt 1")
     }
+}
+
+/// The signed GetApiKeyInfo response includes the raw key. Neither its
+/// contents nor the internal account number should reach logs or lock names.
+pub fn account_fingerprint(rest_url: &str, creds: &KrakenCredentials) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let rest = Rest::new(rest_url, creds.clone())?;
+        let info = rest
+            .post_private("/0/private/GetApiKeyInfo", Map::new())
+            .await
+            .map_err(|_| "Kraken GetApiKeyInfo failed".to_string())?;
+        let account = info["iban"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Kraken GetApiKeyInfo returned no account identifier")?;
+        Ok(super::api_key_fingerprint(account))
+    })
 }
 
 /// Read spot base and quote balances synchronously, for wallet telemetry and
@@ -526,6 +569,13 @@ fn parse_json_f64(value: &Value, field: &str) -> Result<f64, String> {
             .map_err(|error| format!("Kraken field {field} {text:?}: {error}"));
     }
     Err(format!("Kraken field {field} missing or invalid: {value}"))
+}
+
+/// Whether two spellings name the same client ID. Kraken stores it as a 128-bit
+/// integer, so it may not echo the dashes and case we sent.
+fn same_client_id(a: &str, b: &str) -> bool {
+    let digits = |id: &str| id.replace('-', "").to_ascii_lowercase();
+    digits(a) == digits(b)
 }
 
 fn is_unknown_order(error: &str) -> bool {

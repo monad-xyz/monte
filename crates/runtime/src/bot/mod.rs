@@ -1,9 +1,12 @@
 use monte_config::{RuntimeConfig, VenueConfig};
+use monte_core::build_info::{ExtensionBuildInfo, startup_line_with_extension};
 use monte_core::clock::instant_now;
 use monte_core::{ActionLifecycleTimestamps, InstrumentId, InternalOrderId, VenueOrderId};
+#[cfg(test)]
+use monte_engine::SourceExchange;
 use monte_engine::{
     ClockTick, EventLoopClockConfig, EventLoopHandler, MarketDataEngine, MarketDataPacket,
-    SourceExchange, VenueEventLoop,
+    VenueEventLoop,
 };
 use monte_execution::live_wake::{self, LiveWake};
 use monte_execution::{
@@ -11,13 +14,18 @@ use monte_execution::{
     OrderRequest, RejectReason, ReplaceOrderRequest, SubmitOrderRequest, TimedActionLifecycle,
     TimedOrderEvent, split_replaces,
 };
+#[cfg(test)]
+use monte_market_data::live_consume::market_data_subject_for_instrument;
+#[cfg(test)]
+use monte_market_data::live_consume::parse_market_data_envelope;
 use monte_market_data::live_consume::{
-    DEFAULT_CHANNEL, EnvelopeMeta, NatsClient, NatsMessage, ParsedEnvelope, live_channels,
-    market_data_subject_for_instrument, parse_market_data_envelope, subject_matches,
+    EnvelopeMeta, NatsClient, NatsMessage, ParsedEnvelope,
 };
-use monte_market_data::live_publish::nats_addr_from_url;
-use monte_market_data::nats_auth::redact_nats_url;
-use monte_post_trade::{ActionRecord, ActionTriggerType, ActionType};
+#[cfg(test)]
+use monte_market_data::nats_auth::{parse_nats_url, redact_nats_url};
+use monte_post_trade::{ActionRecord, ActionTriggerType};
+#[cfg(test)]
+use monte_post_trade::ActionType;
 use crate::{
     DEFAULT_OUTPUT_ROOT, RunOutput, RuntimeBuildError, RuntimePostTradeSink,
     build_kuru_execution_limits, build_kuru_market, build_strategy_engine_starting_at,
@@ -42,7 +50,7 @@ use monte_venues::kuru::{
 use monte_venues::kuru::{
     KuruCancelOrderRequest, KuruIocOrderRequest, KuruLimitOrderRequest, KuruOrderEvent,
 };
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::ffi::c_void;
@@ -53,16 +61,28 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod direct_feed;
 mod envelope_timing;
+mod feed_overrides;
 mod feed_silence;
 mod kuru_live;
 mod live;
+mod live_sim;
 mod multi_venue;
 mod strategy_control;
 
-use feed_silence::FeedSilence;
+#[cfg(test)]
+use feed_silence::{
+    FEED_GAP_HOLD_NS, FRESH_FEED_AGE_NS_BOT as FRESH_FEED_AGE_NS, update_feed_age,
+    without_seeded_recorder_snapshots,
+};
+use feed_silence::{
+    FeedSequences, FeedSilence, STALE_FEED_AGE_NS, feed_age_change_to_hold, is_unexpected_snapshot,
+    out_of_order_drop_message, unexpected_snapshot_message,
+};
 #[cfg(test)]
 use kuru_live::KuruLiveSafetyVenue;
+use direct_feed::{DirectEvent, DirectFeed, live_subjects};
 use live::run_live;
 #[cfg(test)]
 use live::{CancelRejectPolicy, live_error_after_shutdown_result};
@@ -104,7 +124,21 @@ fn shutdown_requested() -> bool {
 /// `registry.validation_registry()`, so any custom signal types registered on
 /// `registry` are accepted alongside the built-in signals.
 pub fn run_cli(args: impl IntoIterator<Item = String>, registry: &SignalRegistry) -> ExitCode {
-    match run_with_registry(args, registry) {
+    print_cli_result(run_with_registry(args, registry, None))
+}
+
+/// Run the `monte_bot` CLI with downstream extension build metadata, included
+/// in the startup line printed to stdout and posted to the strategy log.
+pub fn run_cli_with_extension(
+    args: impl IntoIterator<Item = String>,
+    registry: &SignalRegistry,
+    extension: ExtensionBuildInfo<'_>,
+) -> ExitCode {
+    print_cli_result(run_with_registry(args, registry, Some(extension)))
+}
+
+fn print_cli_result(result: Result<String, CliError>) -> ExitCode {
+    match result {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS
@@ -118,12 +152,13 @@ pub fn run_cli(args: impl IntoIterator<Item = String>, registry: &SignalRegistry
 
 #[cfg(test)]
 fn run(args: impl IntoIterator<Item = String>) -> Result<String, CliError> {
-    run_with_registry(args, &SignalRegistry::with_builtins())
+    run_with_registry(args, &SignalRegistry::with_builtins(), None)
 }
 
 fn run_with_registry(
     args: impl IntoIterator<Item = String>,
     registry: &SignalRegistry,
+    extension: Option<ExtensionBuildInfo<'_>>,
 ) -> Result<String, CliError> {
     let args = CliArgs::parse(args)?;
     if let Some(path) = &args.secrets_env_path {
@@ -137,6 +172,9 @@ fn run_with_registry(
              delete it. A live run starts from the account, and a simulation sets \
              starting_positions in its spec"
         );
+    }
+    for warning in crate::own_order_valuation::warnings(&config.strategy) {
+        eprintln!("warning: {warning}");
     }
 
     match args.mode {
@@ -172,21 +210,56 @@ fn run_with_registry(
             settings,
             run_output(&config, args.output_dir.as_deref())?,
             registry,
+            extension,
         ),
+        CliMode::LiveSim {
+            settings,
+            sim_config,
+        } => {
+            let sim_runtime_config = live_sim::isolate_live_sim_config(&config)?;
+            run_live(
+                &sim_runtime_config,
+                &args.config_path,
+                0,
+                settings,
+                run_output(&sim_runtime_config, args.output_dir.as_deref())?,
+                extension,
+                |sink| {
+                    live_sim::live_sim_runtime(
+                        &sim_runtime_config,
+                        sink,
+                        sim_config.as_deref(),
+                        registry,
+                    )
+                },
+            )
+        }
         // The config names the venues, so it alone picks order entry and fill
         // handling; the command line only says "trade".
-        CliMode::Live(settings) => run_live(
-            &config,
-            &args.config_path,
-            args.prod_strategy_id,
-            settings,
-            run_output(&config, args.output_dir.as_deref())?,
-            |sink| multi_venue::live_runtime(&config, sink, args.prod_strategy_id, registry),
-        ),
+        CliMode::Live(settings) => {
+            let disable_kuru2_reconcile = settings.disable_kuru2_reconcile;
+            run_live(
+                &config,
+                &args.config_path,
+                args.prod_strategy_id,
+                settings,
+                run_output(&config, args.output_dir.as_deref())?,
+                extension,
+                |sink| {
+                    multi_venue::live_runtime(
+                        &config,
+                        sink,
+                        args.prod_strategy_id,
+                        registry,
+                        disable_kuru2_reconcile,
+                    )
+                },
+            )
+        }
     }
 }
 
-fn load_secrets_env(path: &PathBuf) -> Result<(), CliError> {
+fn load_secrets_env(path: &Path) -> Result<(), CliError> {
     crate::secrets_env::load(path).map_err(CliError::Secrets)
 }
 
@@ -204,11 +277,9 @@ fn read_config(
 }
 
 fn inject_runtime_strategy(input: &str, strategy_path: &PathBuf) -> Result<String, CliError> {
-    let mut value =
-        serde_json::from_str::<Value>(input).map_err(monte_config::ConfigError::from)?;
-    let Some(object) = value.as_object_mut() else {
-        return Ok(input.to_owned());
-    };
+    // Preserve duplicate keys inside the strategy for its field validators.
+    let mut object: BTreeMap<String, &RawValue> =
+        serde_json::from_str(input).map_err(monte_config::ConfigError::from)?;
     if object.contains_key("strategy") {
         return Err(CliError::Usage(
             "runtime config files must not embed strategy; pass the strategy JSON with --strategy"
@@ -216,274 +287,16 @@ fn inject_runtime_strategy(input: &str, strategy_path: &PathBuf) -> Result<Strin
         ));
     }
     let strategy_input = fs::read_to_string(strategy_path)?;
-    let strategy = serde_json::from_str::<Value>(&strategy_input)
+    let strategy = serde_json::from_str::<&RawValue>(&strategy_input)
         .map_err(monte_config::ConfigError::from)?;
     object.insert("strategy".to_owned(), strategy);
-    serde_json::to_string(&value)
+    serde_json::to_string(&object)
         .map_err(monte_config::ConfigError::from)
         .map_err(Into::into)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CliArgs {
-    config_path: PathBuf,
-    strategy_path: PathBuf,
-    secrets_env_path: Option<PathBuf>,
-    /// `--output-dir`: where a live or shadow run writes its files. Unset means
-    /// `/data/post_trade/<strategy name>`.
-    output_dir: Option<PathBuf>,
-    mode: CliMode,
-    prod_strategy_id: u64,
-}
-
-impl CliArgs {
-    fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, CliError> {
-        let mut config_path = None;
-        let mut strategy_path = None;
-        let mut secrets_env_path = None;
-        let mut output_dir = None;
-        let mut mode = None;
-        let mut prod_strategy_id = 0;
-        let mut nats_label = env::var("NATS_URL")
-            .or_else(|_| env::var("NATS_ADDR"))
-            .unwrap_or_else(|_| "nats://127.0.0.1:4222".to_owned());
-        let mut subjects = Vec::new();
-        let mut max_messages = None;
-        let mut status_every_messages = 1_000;
-        let mut strategy_status_subject = None;
-        let mut strategy_control_subject = None;
-        let mut initial_strategy_mode = Some(StrategyMode::Stopped);
-        let mut busy_poll = false;
-        let mut pin_cpu = None;
-        let mut args = args.into_iter();
-
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--config" => {
-                    let Some(path) = args.next() else {
-                        return Err(CliError::Usage("--config requires a path".to_owned()));
-                    };
-                    config_path = Some(PathBuf::from(path));
-                }
-                "--strategy" | "--strategy-json" => {
-                    strategy_path = Some(PathBuf::from(next_cli_value(&mut args, arg.as_str())?));
-                }
-                "--secrets-env" | "--env-file" => {
-                    let Some(path) = args.next() else {
-                        return Err(CliError::Usage(format!("{arg} requires a path")));
-                    };
-                    secrets_env_path = Some(PathBuf::from(path));
-                }
-                "--prod-strategy-id" => {
-                    let Some(value) = args.next() else {
-                        return Err(CliError::Usage(
-                            "--prod-strategy-id requires an unsigned integer".to_owned(),
-                        ));
-                    };
-                    prod_strategy_id = value.parse::<u64>().map_err(|_| {
-                        CliError::Usage(
-                            "--prod-strategy-id requires an unsigned integer".to_owned(),
-                        )
-                    })?;
-                }
-                "--nats-url" | "--nats-addr" => {
-                    let Some(value) = args.next() else {
-                        return Err(CliError::Usage(format!(
-                            "{arg} requires a URL or host:port"
-                        )));
-                    };
-                    nats_label = value;
-                }
-                "--subject" => {
-                    let Some(value) = args.next() else {
-                        return Err(CliError::Usage("--subject requires a subject".to_owned()));
-                    };
-                    subjects.push(value);
-                }
-                "--clear-subjects" => subjects.clear(),
-                "--max-messages" => {
-                    let Some(value) = args.next() else {
-                        return Err(CliError::Usage(
-                            "--max-messages requires an unsigned integer".to_owned(),
-                        ));
-                    };
-                    max_messages = Some(value.parse::<u64>().map_err(|_| {
-                        CliError::Usage("--max-messages requires an unsigned integer".to_owned())
-                    })?);
-                }
-                "--status-every-messages" => {
-                    let Some(value) = args.next() else {
-                        return Err(CliError::Usage(
-                            "--status-every-messages requires an unsigned integer".to_owned(),
-                        ));
-                    };
-                    status_every_messages = value.parse::<u64>().map_err(|_| {
-                        CliError::Usage(
-                            "--status-every-messages requires an unsigned integer".to_owned(),
-                        )
-                    })?;
-                }
-                "--strategy-status-subject" => {
-                    strategy_status_subject =
-                        Some(next_cli_value(&mut args, "--strategy-status-subject")?);
-                }
-                "--strategy-control-subject" => {
-                    strategy_control_subject =
-                        Some(next_cli_value(&mut args, "--strategy-control-subject")?);
-                }
-                "--output-dir" => {
-                    output_dir = Some(PathBuf::from(next_cli_value(&mut args, "--output-dir")?));
-                }
-                "--initial-strategy-mode" => {
-                    let value = next_cli_value(&mut args, "--initial-strategy-mode")?;
-                    initial_strategy_mode = Some(parse_initial_strategy_mode(&value)?);
-                }
-                "--busy-poll" => busy_poll = true,
-                "--pin-cpu" => {
-                    let value = next_cli_value(&mut args, "--pin-cpu")?;
-                    pin_cpu = Some(value.parse::<usize>().map_err(|_| {
-                        CliError::Usage("--pin-cpu requires a CPU number".to_owned())
-                    })?);
-                }
-                "--validate-only" => set_mode(&mut mode, CliMode::ValidateOnly)?,
-                "--dry-run" => set_mode(&mut mode, CliMode::DryRun)?,
-                "--shadow-live" => set_mode(
-                    &mut mode,
-                    CliMode::ShadowLive(ShadowLiveSettings::default()),
-                )?,
-                "--live" => set_mode(&mut mode, CliMode::Live(ShadowLiveSettings::default()))?,
-                "--help" | "-h" => return Err(CliError::Usage(usage().to_owned())),
-                unknown => {
-                    return Err(CliError::Usage(format!(
-                        "unknown argument {unknown}\n{}",
-                        usage()
-                    )));
-                }
-            }
-        }
-
-        if matches!(mode, Some(CliMode::ShadowLive(_) | CliMode::Live(_))) {
-            // The label is printed; the address keeps the credentials.
-            let nats_addr = nats_addr_from_url(&nats_label).map_err(|error| {
-                CliError::Usage(format!(
-                    "invalid NATS address {}: {error}",
-                    redact_nats_url(&nats_label)
-                ))
-            })?;
-            let nats_label = redact_nats_url(&nats_label);
-            let settings = ShadowLiveSettings {
-                nats_label,
-                nats_addr,
-                subjects,
-                max_messages,
-                status_every_messages,
-                strategy_status_subject,
-                strategy_control_subject,
-                initial_strategy_mode,
-                busy_poll,
-                pin_cpu,
-            };
-            mode = Some(match mode {
-                Some(CliMode::ShadowLive(_)) => CliMode::ShadowLive(settings),
-                Some(CliMode::Live(_)) => CliMode::Live(settings),
-                other => other.expect("live mode checked above"),
-            });
-        }
-
-        Ok(Self {
-            config_path: config_path
-                .ok_or_else(|| CliError::Usage(format!("missing --config <PATH>\n{}", usage())))?,
-            strategy_path: strategy_path.ok_or_else(|| {
-                CliError::Usage(format!("missing --strategy <PATH>\n{}", usage()))
-            })?,
-            secrets_env_path,
-            output_dir,
-            mode: mode.ok_or_else(|| {
-                CliError::Usage(format!(
-                    "choose exactly one mode: --validate-only, --dry-run, --shadow-live, or --live\n{}",
-                    usage()
-                ))
-            })?,
-            prod_strategy_id,
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum CliMode {
-    ValidateOnly,
-    DryRun,
-    ShadowLive(ShadowLiveSettings),
-    Live(ShadowLiveSettings),
-}
-
-/// `Debug` is written out to redact `nats_addr`, which carries the NATS
-/// credentials.
-#[derive(Clone, Default, PartialEq, Eq)]
-struct ShadowLiveSettings {
-    nats_label: String,
-    nats_addr: String,
-    subjects: Vec<String>,
-    max_messages: Option<u64>,
-    status_every_messages: u64,
-    strategy_status_subject: Option<String>,
-    strategy_control_subject: Option<String>,
-    initial_strategy_mode: Option<StrategyMode>,
-    /// `--busy-poll`: wait for market data by spinning on the socket instead
-    /// of sleeping in the kernel. Costs a whole core.
-    busy_poll: bool,
-    /// `--pin-cpu`: the CPU the loop's thread runs on.
-    pin_cpu: Option<usize>,
-}
-
-impl fmt::Debug for ShadowLiveSettings {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ShadowLiveSettings")
-            .field("nats_label", &self.nats_label)
-            .field("nats_addr", &redact_nats_url(&self.nats_addr))
-            .field("subjects", &self.subjects)
-            .field("max_messages", &self.max_messages)
-            .field("status_every_messages", &self.status_every_messages)
-            .field("strategy_status_subject", &self.strategy_status_subject)
-            .field("strategy_control_subject", &self.strategy_control_subject)
-            .field("initial_strategy_mode", &self.initial_strategy_mode)
-            .field("busy_poll", &self.busy_poll)
-            .field("pin_cpu", &self.pin_cpu)
-            .finish()
-    }
-}
-
-fn set_mode(mode: &mut Option<CliMode>, next: CliMode) -> Result<(), CliError> {
-    if mode.replace(next).is_some() {
-        return Err(CliError::Usage(
-            "choose only one mode: --validate-only, --dry-run, --shadow-live, or --live".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn next_cli_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, CliError> {
-    args.next()
-        .ok_or_else(|| CliError::Usage(format!("{flag} requires a value")))
-}
-
-fn parse_initial_strategy_mode(value: &str) -> Result<StrategyMode, CliError> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "normal" => Ok(StrategyMode::Normal),
-        "reduceposition" | "reduce_position" | "reduce-position" => {
-            Ok(StrategyMode::ReducePosition)
-        }
-        "stopped" => Ok(StrategyMode::Stopped),
-        _ => Err(CliError::Usage(format!(
-            "--initial-strategy-mode must be Normal, ReducePosition, or Stopped; got {value}"
-        ))),
-    }
-}
-
-fn usage() -> &'static str {
-    "usage: monte_bot --config <RUNTIME_JSON> --strategy <STRATEGY_JSON> [--secrets-env PATH] [--prod-strategy-id ID] (--validate-only | --dry-run | --shadow-live | --live [--nats-url URL] [--subject SUBJECT]... [--max-messages N] [--initial-strategy-mode MODE] [--strategy-status-subject SUBJECT] [--strategy-control-subject SUBJECT] [--output-dir DIR] [--busy-poll] [--pin-cpu CPU])"
-}
+mod cli;
+use cli::{CliArgs, CliMode, ShadowLiveSettings};
 
 #[derive(Debug)]
 enum CliError {
@@ -539,11 +352,12 @@ impl From<KuruClientError> for CliError {
 
 fn run_shadow_live(
     config: &RuntimeConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
     prod_strategy_id: u64,
     settings: ShadowLiveSettings,
     output: RunOutput,
     registry: &SignalRegistry,
+    extension: Option<ExtensionBuildInfo<'_>>,
 ) -> Result<String, CliError> {
     let sink = open_post_trade_sink(config, &output)?;
     let subjects = shadow_subjects(config, &settings.subjects)?;
@@ -560,7 +374,7 @@ fn run_shadow_live(
     }
 
     let startup_line =
-        monte_core::build_info::startup_line("monte_bot", env!("MONTE_GIT_COMMIT"));
+        startup_line_with_extension("monte_bot", env!("MONTE_GIT_COMMIT"), extension);
     println!("{startup_line}");
     println!(
         "shadow-live connecting to {} subscribed to {}",
@@ -570,7 +384,7 @@ fn run_shadow_live(
     let mut client = NatsClient::connect(&settings.nats_addr, "monte-shadow-bot", &subjects)
         .map_err(|error| CliError::Shadow(format!("{error:#}")))?;
     let mut stats = ShadowLiveStats::default();
-    let comms = start_strategy_comms(config, prod_strategy_id, &settings, &output)?;
+    let comms = start_strategy_comms(config, prod_strategy_id, &settings, &output, true)?;
     runtime.strategy_log.attach(&comms);
     runtime
         .strategy_log
@@ -592,9 +406,10 @@ fn run_shadow_live_loop(
     settings: &ShadowLiveSettings,
     stats: &mut ShadowLiveStats,
 ) -> Result<String, CliError> {
+    let mut parser = monte_market_data::live_consume::MarketDataParser::default();
     loop {
         drain_shadow_controls(runtime, comms, stats)?;
-        runtime.log_mode_changes(now_timestamp_ns());
+        runtime.log_mode_and_feed_changes(now_timestamp_ns());
         if runtime.release_expired_feed_holds(now_timestamp_ns()) {
             runtime.publish_status_if_due(comms, now_timestamp_ns());
         }
@@ -610,7 +425,7 @@ fn run_shadow_live_loop(
             stats.busy.ran_clock_event();
             stats.record_market_cycles(&cycles);
             drain_shadow_venue(runtime, stats)?;
-            runtime.log_mode_changes(now_timestamp_ns());
+            runtime.log_mode_and_feed_changes(now_timestamp_ns());
             runtime.publish_status_if_due(comms, now_timestamp_ns());
             continue;
         }
@@ -635,7 +450,7 @@ fn run_shadow_live_loop(
         );
         stats.messages += 1;
 
-        match parse_market_data_envelope(&message.payload) {
+        match parser.parse(&message.payload) {
             Ok(Some(envelope)) => {
                 stats.record_meta(&envelope.meta);
                 stats
@@ -650,7 +465,7 @@ fn run_shadow_live_loop(
                 let cycles = runtime.on_envelope(envelope, packet_receive_ts)?;
                 stats.record_market_cycles(&cycles);
                 drain_shadow_venue(runtime, stats)?;
-                runtime.log_mode_changes(now_timestamp_ns());
+                runtime.log_mode_and_feed_changes(now_timestamp_ns());
                 runtime.publish_status_if_due(comms, now_timestamp_ns());
                 stats
                     .envelope_timings
@@ -763,6 +578,10 @@ const MESSAGE_START_WAIT: Duration = Duration::from_millis(1);
 #[derive(Debug)]
 enum LiveRead {
     Message(NatsMessage),
+    /// A message read straight from its recorder.
+    DirectMessage(NatsMessage),
+    /// A direct connection came, went, or lost messages.
+    Direct(DirectEvent),
     /// A venue thread queued something for the loop (see `live_wake`).
     VenueWoke,
     /// `timeout` passed with neither.
@@ -836,7 +655,8 @@ fn next_live_message(
                 #[cfg(target_os = "linux")]
                 Some(wake) => match client.wait_readable_or(wake.fd(), remaining)? {
                     Readiness::Connection => client.next_message_timeout(MESSAGE_START_WAIT)?,
-                    Readiness::Other | Readiness::Timeout => None,
+                    Readiness::Other => return Ok(LiveRead::VenueWoke),
+                    Readiness::Timeout => None,
                 },
                 // Elsewhere the wake has no fd to sleep on, so venue events wait
                 // for the next message or the timeout, as they always did.
@@ -943,6 +763,7 @@ fn start_strategy_comms(
     prod_strategy_id: u64,
     settings: &ShadowLiveSettings,
     output: &RunOutput,
+    start_wallet_monitors: bool,
 ) -> Result<strategy_control::StrategyComms, CliError> {
     let mut comms = strategy_control::StrategyComms::start(
         settings.nats_addr.clone(),
@@ -953,11 +774,13 @@ fn start_strategy_comms(
         settings.strategy_control_subject.clone(),
         output.strategy_log(),
     );
-    comms.context.wallet_monitors = config
-        .venues
-        .iter()
-        .filter_map(crate::wallet_telemetry::WalletMonitor::start)
-        .collect();
+    if start_wallet_monitors {
+        comms.context.wallet_monitors = config
+            .venues
+            .iter()
+            .filter_map(crate::wallet_telemetry::WalletMonitor::start)
+            .collect();
+    }
     Ok(comms)
 }
 
@@ -1030,19 +853,13 @@ fn record_action_diagnostics(
     records: &[ActionRecord],
 ) {
     for record in records {
-        match record.action_type {
-            ActionType::Submit | ActionType::IocSubmit => {
-                diagnostics.submit_actions_sent = diagnostics.submit_actions_sent.saturating_add(1);
-            }
-            ActionType::Cancel => {
-                diagnostics.cancel_actions_sent = diagnostics.cancel_actions_sent.saturating_add(1);
-            }
-            // A modify cancels its parent and submits a new order.
-            ActionType::Modify => {
-                diagnostics.submit_actions_sent = diagnostics.submit_actions_sent.saturating_add(1);
-                diagnostics.cancel_actions_sent = diagnostics.cancel_actions_sent.saturating_add(1);
-            }
-        }
+        let (submits, cancels) = record.action_type.submit_and_cancel_counts();
+        diagnostics.submit_actions_sent = diagnostics
+            .submit_actions_sent
+            .saturating_add(submits as u64);
+        diagnostics.cancel_actions_sent = diagnostics
+            .cancel_actions_sent
+            .saturating_add(cancels as u64);
     }
 }
 
@@ -1063,7 +880,12 @@ fn record_order_event_diagnostics(
             diagnostics.rejects = diagnostics.rejects.saturating_add(1);
         }
         Some(OrderEvent::CancelRejected { reason, .. })
-            if *reason != RejectReason::BatchRolledBack =>
+            if !matches!(
+                reason,
+                RejectReason::BatchRolledBack
+                    | RejectReason::ModifyOvertaken
+                    | RejectReason::ModifyFillPending
+            ) =>
         {
             diagnostics.cancel_rejects = diagnostics.cancel_rejects.saturating_add(1);
         }
@@ -1081,6 +903,7 @@ struct ShadowRuntime {
     action_diagnostics: strategy_control::StrategyActionDiagnostics,
     fill_markouts: strategy_control::FillMarkouts,
     strategy_log: strategy_control::StrategyLog,
+    feed_log: strategy_control::FeedLog,
     feed_sequences: FeedSequences,
     feed_silence: FeedSilence,
 }
@@ -1121,6 +944,7 @@ impl ShadowRuntime {
         let mut runner = StrategyRunner::new(engine, ShadowExecutionVenue::default(), sink);
         runner.enable_wall_clock_lifecycle_timestamps();
         runner.engine.market_data.record_stale_order_removals();
+        let fill_markouts = strategy_control::FillMarkouts::for_engine(&runner.engine);
         Ok(Self {
             runner,
             event_loop,
@@ -1129,8 +953,9 @@ impl ShadowRuntime {
             last_status_publish: None,
             status_dirty: false,
             action_diagnostics: strategy_control::StrategyActionDiagnostics::default(),
-            fill_markouts: strategy_control::FillMarkouts::for_strategy(&config.strategy)?,
+            fill_markouts,
             strategy_log: strategy_control::StrategyLog::disabled(),
+            feed_log: strategy_control::FeedLog::default(),
             feed_sequences: FeedSequences::default(),
             feed_silence: FeedSilence::from_config(config),
         })
@@ -1221,14 +1046,16 @@ impl ShadowRuntime {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        Some(envelope.meta.market_data_trigger())
+                    })
                     .map_err(|error| CliError::Shadow(format!("{error:?}")))?,
             );
             self.record_market_cycles(&cycles);
         }
-        self.feed_silence.heard(
+        self.feed_silence.heard_envelope(
             &self.runner.engine.market_data,
-            &envelope.meta.instrument,
+            &envelope,
             now,
         );
         let Some(packet) = envelope.packet else {
@@ -1254,14 +1081,33 @@ impl ShadowRuntime {
         // The packet's `now_ns`, cycles, feed checks and logs all read this
         // one time, not the recorder's clock the packet carries.
         let now = self.runner.engine.market_data.set_live_now_ns(received_ns);
-        // A snapshot the filter below drops as not from its recorder says
-        // nothing true about the feed's age, so it is left out.
-        let age_change = match is_unexpected_snapshot(&packet, &self.runner.engine.market_data) {
-            true => None,
-            false => update_feed_age(&mut self.runner.engine.market_data, &packet, envelope, now),
+        let crossed_before = self.runner.engine.crossed_feeds().clone();
+        let instrument = packet.instrument().clone();
+        let gapped_before = self.runner.engine.market_data.feed_is_gapped(&instrument);
+        let (packet, age_change, unexpected_snapshots) = match self.feed_sequences.prepare_packet(
+            &mut self.runner.engine.market_data,
+            packet,
+            envelope,
+            now,
+            &mut self.feed_silence,
+        ) {
+            crate::live_feed_health::PreparePacketOutcome::DroppedOutOfOrder(report) => {
+                if let Some(drop) = report {
+                    let message = out_of_order_drop_message(&drop);
+                    println!("shadow-live {message}");
+                    self.strategy_log.warn(now, message);
+                }
+                return Ok(cycles);
+            }
+            crate::live_feed_health::PreparePacketOutcome::Processed {
+                packet,
+                age_change,
+                unexpected_snapshots,
+            } => (packet, age_change, unexpected_snapshots),
         };
-        let fresh_again = age_change.as_ref().is_some_and(|hold| !hold.holds);
-        if let Some(hold) = age_change
+        let age_hold = age_change.map(feed_age_change_to_hold);
+        let fresh_again = age_hold.as_ref().is_some_and(|hold| !hold.holds);
+        if let Some(hold) = age_hold
             && let Some(trigger) = report_feed_hold(
                 &hold,
                 "shadow-live",
@@ -1272,19 +1118,35 @@ impl ShadowRuntime {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
                     .map_err(|error| CliError::Shadow(format!("{error:?}")))?,
             );
         }
-        let crossed_before = self.runner.engine.crossed_feeds().clone();
-        let packet = without_seeded_recorder_snapshots(
-            packet,
+        if let Some(hold) = self.feed_sequences.restarted_feed_change(
             &self.runner.engine.market_data,
-            &mut self.feed_sequences,
-        );
-        if !self.feed_sequences.errors.is_empty() {
-            report_snapshot_errors(
-                &mut self.feed_sequences,
+            &instrument,
+            gapped_before,
+        ) && let Some(trigger) = report_feed_hold(
+            &hold,
+            "shadow-live",
+            &mut self.strategy_log,
+            &mut self.status_dirty,
+            now,
+        ) && cycles.is_empty()
+        {
+            cycles.push(
+                self.runner
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
+                    .map_err(|error| CliError::Shadow(format!("{error:?}")))?,
+            );
+        }
+        if !unexpected_snapshots.is_empty() {
+            report_snapshot_drops(
+                &unexpected_snapshots,
                 "shadow-live",
                 &mut self.strategy_log,
                 &mut self.status_dirty,
@@ -1296,6 +1158,7 @@ impl ShadowRuntime {
                 runner: &mut self.runner,
                 fill_markouts: &mut self.fill_markouts,
                 action_lifecycle_timestamps,
+                envelope,
                 cycles: Vec::new(),
             };
             self.event_loop
@@ -1391,6 +1254,7 @@ impl ShadowRuntime {
             runner: &mut self.runner,
             fill_markouts: &mut self.fill_markouts,
             action_lifecycle_timestamps: ActionLifecycleTimestamps::default(),
+            envelope: None,
             cycles: Vec::new(),
         };
         self.event_loop
@@ -1404,9 +1268,8 @@ impl ShadowRuntime {
     fn poll_venue(&mut self) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError> {
         self.runner
             .poll_venue()
-            .map(|cycles| {
-                self.record_order_event_cycles(&cycles);
-                cycles
+            .inspect(|cycles| {
+                self.record_order_event_cycles(cycles);
             })
             .map_err(|error| CliError::Shadow(format!("{error:?}")))
     }
@@ -1421,12 +1284,16 @@ impl ShadowRuntime {
                 .engine
                 .strategy
                 .state
-                .set_mode(mode, "initial mode at startup");
+                .set_mode(
+                    mode,
+                    monte_strategy::ModeChangeCause::Startup,
+                    "initial mode at startup",
+                );
         }
     }
 
-    /// See [`log_mode_changes`].
-    fn log_mode_changes(&mut self, now: u64) {
+    /// See [`log_mode_changes`] and [`strategy_control::FeedLog`].
+    fn log_mode_and_feed_changes(&mut self, now: u64) {
         if log_mode_changes(
             &mut self.runner.engine,
             &mut self.strategy_log,
@@ -1435,6 +1302,8 @@ impl ShadowRuntime {
         ) {
             self.status_dirty = true;
         }
+        self.feed_log
+            .log_changes(&self.runner.engine.market_data, &mut self.strategy_log, now);
     }
 
     fn publish_status_force(&mut self, comms: &strategy_control::StrategyComms, timestamp: u64) {
@@ -1535,6 +1404,7 @@ struct ShadowRuntimeLoopHandler<'a> {
     runner: &'a mut StrategyRunner<ShadowExecutionVenue, RuntimePostTradeSink>,
     fill_markouts: &'a mut strategy_control::FillMarkouts,
     action_lifecycle_timestamps: ActionLifecycleTimestamps,
+    envelope: Option<&'a EnvelopeMeta>,
     cycles: Vec<StrategyEngineCycle>,
 }
 
@@ -1562,9 +1432,10 @@ impl EventLoopHandler for ShadowRuntimeLoopHandler<'_> {
     fn on_market_data_packet(&mut self, packet: MarketDataPacket) -> Result<(), Self::Error> {
         self.cycles.push(
             self.runner
-                .on_market_data_packet_with_action_lifecycle(
+                .on_market_data_packet_with_trigger(
                     packet,
                     self.action_lifecycle_timestamps,
+                    || self.envelope.map(EnvelopeMeta::market_data_trigger),
                 )
                 .map_err(runner_error)?,
         );
@@ -1575,16 +1446,6 @@ impl EventLoopHandler for ShadowRuntimeLoopHandler<'_> {
 fn runner_error<E: fmt::Debug>(error: StrategyRunnerError<E>) -> CliError {
     CliError::Shadow(format!("{error:?}"))
 }
-
-/// Data that arrives older than this marks its feed stale, and so invalid.
-const STALE_FEED_AGE_NS: u64 = 30_000_000_000;
-
-/// A stale feed is fresh again only once data arrives younger than this, so a
-/// recorder working through a backlog stays stale until it has caught up
-/// rather than until it is just inside `STALE_FEED_AGE_NS`. On-chain venues
-/// stamp whole-second block times and publish finalized blocks, so their data
-/// arrives up to about 2 s old even when caught up.
-const FRESH_FEED_AGE_NS: u64 = 2_000_000_000;
 
 /// Print and log `hold`, and say what the cancels it forces are recorded
 /// against. The live and shadow-live loops both report every feed hold here,
@@ -1606,11 +1467,6 @@ fn report_feed_hold(
     Some(hold.trigger)
 }
 
-/// How long a feed stays invalid after messages were lost on the way here.
-/// Long enough for the updates around the gap to be superseded by fresh ones,
-/// short enough that a strategy is not held out of the market over it.
-const FEED_GAP_HOLD_NS: u64 = 10_000_000_000;
-
 /// A change to a feed's validity, as the live loops report it: an error line
 /// and cancelled open orders while it holds the feed invalid, an info line
 /// when it lets go. Staleness and lost messages both produce these, so both
@@ -1622,268 +1478,6 @@ struct FeedHold {
     holds: bool,
     /// What the cancels are recorded against while it holds.
     trigger: ActionTriggerType,
-}
-
-/// A feed going stale or fresh, and how old the data was that did it.
-#[derive(Debug, PartialEq)]
-enum FeedAgeChange {
-    Stale {
-        instrument: InstrumentId,
-        age_ns: u64,
-    },
-    Fresh {
-        instrument: InstrumentId,
-        age_ns: u64,
-    },
-}
-
-impl FeedAgeChange {
-    fn hold(self) -> FeedHold {
-        FeedHold {
-            message: self.message(),
-            holds: matches!(self, Self::Stale { .. }),
-            trigger: ActionTriggerType::StaleFeed,
-        }
-    }
-
-    fn message(&self) -> String {
-        match self {
-            Self::Stale { instrument, age_ns } => format!(
-                "feed {instrument} stale: data arrived {:.1}s old (limit {}s); cancelling open orders and holding until it is fresh",
-                *age_ns as f64 / 1e9,
-                STALE_FEED_AGE_NS / 1_000_000_000
-            ),
-            Self::Fresh { instrument, age_ns } => format!(
-                "feed {instrument} fresh again: data arrived {:.1}s old (under {}s)",
-                *age_ns as f64 / 1e9,
-                FRESH_FEED_AGE_NS / 1_000_000_000
-            ),
-        }
-    }
-}
-
-/// Mark the packet's feed stale or fresh by how old its data is on arrival:
-/// wall clock minus the time the data describes. That is the recorder's
-/// receive time, the packet's timestamp, for most venues. An on-chain packet
-/// runs on receive time too, but a block's data is as old as the block, so
-/// its age comes from the envelope's block time: an RPC node that has fallen
-/// behind hands the recorder old blocks, which it receives, and stamps, late.
-/// A recorder that has fallen behind delivers old data and goes stale here,
-/// and stays stale until it has caught up to within `FRESH_FEED_AGE_NS`; one
-/// that sends nothing at all goes stale on the wall clock instead (see
-/// [`FeedSilence`]) and recovers here the same way. See
-/// docs/architecture/feed-validity.md.
-fn update_feed_age(
-    market_data: &mut MarketDataEngine,
-    packet: &MarketDataPacket,
-    envelope: Option<&EnvelopeMeta>,
-    now_ns: u64,
-) -> Option<FeedHold> {
-    let instrument = packet.instrument().clone();
-    let block_ns = envelope
-        .filter(|_| SourceExchange::from_instrument(&instrument).is_onchain())
-        .and_then(|meta| meta.event_ts_ns);
-    let age_ns = now_ns.saturating_sub(block_ns.unwrap_or(packet.timestamp()));
-    let stale = match market_data.feed_is_stale(&instrument) {
-        true => age_ns >= FRESH_FEED_AGE_NS,
-        false => age_ns > STALE_FEED_AGE_NS,
-    };
-    if !market_data.set_feed_stale(&instrument, stale) {
-        return None;
-    }
-    Some(
-        match stale {
-            true => FeedAgeChange::Stale { instrument, age_ns },
-            false => FeedAgeChange::Fresh { instrument, age_ns },
-        }
-        .hold(),
-    )
-}
-
-/// Names a publisher session, for a message that carries its own sequences
-/// and so only needs to say which session they belong to.
-fn session_clause(session: Option<&str>) -> String {
-    session.map_or(String::new(), |session| {
-        format!(" on publisher_session_id {session}")
-    })
-}
-
-/// Watches every feed's publisher sequence for messages lost between the
-/// recorder and here.
-///
-/// Each recorder numbers its envelopes per instrument from zero, one up per
-/// envelope, so a jump means Core NATS dropped something: best effort, with no
-/// redelivery. The book is then missing an update and nothing resyncs it, so
-/// the feed is held invalid for `FEED_GAP_HOLD_NS` rather than quoted against.
-/// Holding rather than waiting for a repair is the point: most gaps are one
-/// message in a busy book, which later updates to the same levels supersede,
-/// and a book still wrong after the hold shows up as crossed or stale.
-///
-/// This is venue-agnostic: every recorder numbers its envelopes the same way,
-/// so one tracker covers every feed a strategy reads.
-///
-/// A publisher session that changes is a recorder that restarted, which starts
-/// its numbering again from zero, or the proposed channel replacing a book it
-/// got wrong. That is not a gap, so it restarts the tracking, and the feed
-/// re-seeds from the new session's first book snapshot (see
-/// [`without_seeded_recorder_snapshots`]).
-#[derive(Debug, Default)]
-struct FeedSequences {
-    feeds: BTreeMap<InstrumentId, FeedSequence>,
-    /// Feeds whose publisher session changed, until the new session's first
-    /// recorder book snapshot re-seeds them.
-    reseeding: BTreeSet<InstrumentId>,
-    /// Set when a hold is released, until the loop runs the strategy cycle
-    /// that prices against the feed again.
-    release_cycle_due: bool,
-    /// How many book snapshots not from their recorder each order-by-order
-    /// feed has dropped; reported on the 1st, 2nd, 4th, 8th, ... so a source
-    /// that keeps sending stays visible without flooding the log.
-    unexpected_snapshots: BTreeMap<InstrumentId, u64>,
-    /// Errors [`without_seeded_recorder_snapshots`] found, for the loop to log.
-    errors: Vec<String>,
-}
-
-#[derive(Debug)]
-struct FeedSequence {
-    session: Option<String>,
-    last_sequence: u64,
-    /// When the hold a gap put on this feed runs out, while it is held.
-    hold_until_ns: Option<u64>,
-}
-
-impl FeedSequences {
-    /// Account for `envelope` on its own feed, holding it invalid when its
-    /// sequence skipped. `None` when nothing changed, which is the case for
-    /// every envelope that follows the last one.
-    fn observe(
-        &mut self,
-        market_data: &mut MarketDataEngine,
-        envelope: &EnvelopeMeta,
-        now_ns: u64,
-    ) -> Option<FeedHold> {
-        // Every envelope passes through here, so nothing allocates until a
-        // gap is actually found.
-        let sequence = envelope.publisher_sequence?;
-        let session = envelope.publisher_session_id.as_deref();
-        let instrument = &envelope.instrument;
-        let Some(tracked) = self.feeds.get_mut(instrument) else {
-            // Nothing to compare the first envelope against.
-            self.feeds.insert(
-                instrument.clone(),
-                FeedSequence {
-                    session: session.map(str::to_owned),
-                    last_sequence: sequence,
-                    hold_until_ns: None,
-                },
-            );
-            return None;
-        };
-        let restarted = tracked.session.as_deref() != session;
-        let last_sequence = tracked.last_sequence;
-        let previous_session = match restarted {
-            true => tracked.session.clone(),
-            false => None,
-        };
-        if restarted {
-            tracked.session = session.map(str::to_owned);
-            self.reseeding.insert(instrument.clone());
-        }
-        // A repeat or a reordering leaves the furthest sequence standing; a
-        // restart starts again from wherever the new session has got to.
-        tracked.last_sequence = match restarted {
-            true => sequence,
-            false => last_sequence.max(sequence),
-        };
-        // A new session numbers from zero, so one whose first envelope here is
-        // later lost the ones before it: for the proposed channel's resync,
-        // the very snapshot that re-seeds the feed.
-        let (missing, from) = match restarted {
-            true => (sequence, None),
-            false if sequence <= last_sequence => return None,
-            false => (sequence - last_sequence - 1, Some(last_sequence)),
-        };
-        if missing == 0 {
-            // A restarted recorder, or the proposed channel's resync. Not a
-            // loss, so the feed is not held, but the next recorder snapshot
-            // replaces its book, so say so: a session change from anything
-            // but the feed's recorder would swap the book the same way.
-            if restarted && market_data.feeds.contains_key(instrument) {
-                return Some(FeedHold {
-                    message: format!(
-                        "feed {instrument} publisher session changed from {} to {} (a \
-                         recorder restart or resync); the feed is not held",
-                        previous_session.as_deref().unwrap_or("none"),
-                        session.unwrap_or("none"),
-                    ),
-                    holds: false,
-                    trigger: ActionTriggerType::FeedGap,
-                });
-            }
-            return None;
-        }
-        // An instrument the strategy does not read has no feed to hold.
-        if !market_data.feeds.contains_key(instrument) {
-            return None;
-        }
-        // Every gap is reported, including one that lands while the feed is
-        // already held: it is its own loss, and it pushes the hold out.
-        tracked.hold_until_ns = Some(now_ns.saturating_add(FEED_GAP_HOLD_NS));
-        market_data.set_feed_gapped(instrument, true);
-        Some(FeedHold {
-            message: format!(
-                "feed {instrument} lost {missing} message{}: publisher_sequence {} \
-                 {sequence}{}; cancelling open orders and holding for {}s",
-                if missing == 1 { "" } else { "s" },
-                match from {
-                    Some(last) => format!("went from {last} to"),
-                    None => "began a new session at".to_owned(),
-                },
-                session_clause(session),
-                FEED_GAP_HOLD_NS / 1_000_000_000
-            ),
-            holds: true,
-            trigger: ActionTriggerType::FeedGap,
-        })
-    }
-
-    /// When the next hold runs out, so the loop wakes for it.
-    fn next_hold_expiry_ns(&self) -> Option<u64> {
-        self.feeds
-            .values()
-            .filter_map(|tracked| tracked.hold_until_ns)
-            .min()
-    }
-
-    /// Release every feed whose hold has run out. Driven by the live loop's
-    /// own clock rather than by arriving data, so a feed that went quiet right
-    /// after its gap is still released on time.
-    fn release_expired(
-        &mut self,
-        market_data: &mut MarketDataEngine,
-        now_ns: u64,
-    ) -> Vec<FeedHold> {
-        let mut released = Vec::new();
-        for (instrument, tracked) in &mut self.feeds {
-            if tracked.hold_until_ns.is_none_or(|until| now_ns < until) {
-                continue;
-            }
-            tracked.hold_until_ns = None;
-            if !market_data.set_feed_gapped(instrument, false) {
-                continue;
-            }
-            self.release_cycle_due = true;
-            released.push(FeedHold {
-                message: format!(
-                    "feed {instrument} valid again after its {}s hold for lost messages",
-                    FEED_GAP_HOLD_NS / 1_000_000_000
-                ),
-                holds: false,
-                trigger: ActionTriggerType::FeedGap,
-            });
-        }
-        released
-    }
 }
 
 /// A feed's book crossing or uncrossing since `before`, the strategy's
@@ -1997,7 +1591,7 @@ fn feed_cross_changes(
 }
 
 /// Log each strategy mode change since the last call, with why it changed: to
-/// stdout and the strategy log, as an error when it stops the strategy.
+/// stdout and the strategy log.
 /// Returns whether there was one, so the caller can republish status.
 fn log_mode_changes(
     engine: &mut StrategyEngine,
@@ -2007,13 +1601,8 @@ fn log_mode_changes(
 ) -> bool {
     let changes = engine.take_mode_changes();
     for change in &changes {
-        let message = change.message();
-        println!("{prefix} {message}");
-        if change.to == StrategyMode::Stopped {
-            strategy_log.error(now, message);
-        } else {
-            strategy_log.info(now, message);
-        }
+        println!("{prefix} {}", change.message());
+        strategy_log.mode_change(now, change);
     }
     !changes.is_empty()
 }
@@ -2054,105 +1643,17 @@ fn log_order_minimum_notices(
     }
 }
 
-/// Drop recorders' book snapshots for feeds that are already seeded; `None` if
-/// nothing is left. An order-by-order recorder publishes a book snapshot every
-/// minute; a live strategy seeds from the first and then follows incremental
-/// updates only, since re-applying each one is a blind resync and recovering
-/// from missed messages belongs with detecting them, which the live loop does
-/// not do yet. Venue snapshots (Binance sends every book update as one) are
-/// applied, except on a seeded order-by-order feed (below).
-///
-/// The exception is a feed in `reseeding`, whose publisher session changed:
-/// its book followed a stream that has ended, so the new session's first
-/// recorder book snapshot replaces it. A recorder that restarted lost what
-/// arrived while it was down, and the proposed channel starts a new session
-/// to replace a book an abandoned proposal changed.
-///
-/// An order-by-order feed never gets a venue snapshot: its recorder publishes
-/// its own, typed by venue (`MarketDataUpdate::is_recorder_book_snapshot`).
-/// One that arrives once the feed is seeded did not come from its recorder,
-/// so it is dropped and reported in `sequences.errors` (on the 1st, 2nd, 4th,
-/// ... per feed), rather than replacing the book. Before the feed is seeded
-/// one is applied: a forger could as well type its snapshot as a recorder's,
-/// which seeds an unseeded feed too, and dropping them there would leave a
-/// feed whose recorder snapshots are mistyped never seeded.
-fn without_seeded_recorder_snapshots(
-    packet: MarketDataPacket,
-    market_data: &MarketDataEngine,
-    sequences: &mut FeedSequences,
-) -> Option<MarketDataPacket> {
-    // Every envelope's updates pass through here, so nothing allocates unless
-    // the packet holds a recorder book snapshot or a book snapshot of an
-    // order-by-order venue. A level venue's snapshot (how Binance and
-    // Hyperliquid send book updates) leaves on its venue name alone.
-    let needs_a_look = |update: &monte_engine::MarketDataUpdate| {
-        update.is_recorder_book_snapshot()
-            || (update.as_book_snapshot().is_some()
-                && SourceExchange::instrument_is_order_by_order(update.instrument()))
-    };
-    if !packet.updates().iter().any(needs_a_look) {
-        return Some(packet);
-    }
-    let mut reseeded = Vec::new();
-    let mut kept = Vec::with_capacity(packet.updates().len());
-    for update in packet.into_updates() {
-        if update.is_recorder_book_snapshot() {
-            let instrument = update.instrument();
-            if sequences.reseeding.contains(instrument) {
-                reseeded.push(instrument.clone());
-            } else if market_data.feed_is_valid(instrument) {
-                continue;
-            }
-        } else if update.as_book_snapshot().is_some()
-            && market_data.feed_is_seeded_order_by_order(update.instrument())
-        {
-            let instrument = update.instrument();
-            let count = sequences
-                .unexpected_snapshots
-                .entry(instrument.clone())
-                .or_default();
-            *count += 1;
-            if count.is_power_of_two() {
-                sequences.errors.push(format!(
-                    "feed {instrument} dropped a venue book snapshot ({count} so far): an \
-                     order-by-order feed takes book snapshots only from its recorder, so \
-                     this one came from elsewhere"
-                ));
-            }
-            continue;
-        }
-        kept.push(update);
-    }
-    for instrument in reseeded {
-        sequences.reseeding.remove(&instrument);
-    }
-    (!kept.is_empty()).then(|| MarketDataPacket::new(kept))
-}
-
-/// Whether `packet` opens with a book snapshot that
-/// [`without_seeded_recorder_snapshots`] will drop as not from its recorder: a
-/// venue snapshot of a seeded order-by-order feed. Nearly every packet is
-/// answered by one match, and a level venue's snapshot by its venue name,
-/// without a feed lookup.
-fn is_unexpected_snapshot(packet: &MarketDataPacket, market_data: &MarketDataEngine) -> bool {
-    let Some(first) = packet.updates().first() else {
-        return false;
-    };
-    first.as_book_snapshot().is_some()
-        && !first.is_recorder_book_snapshot()
-        && SourceExchange::instrument_is_order_by_order(first.instrument())
-        && market_data.feed_is_seeded_order_by_order(first.instrument())
-}
-
-/// Log, as errors, what [`without_seeded_recorder_snapshots`] found.
-fn report_snapshot_errors(
-    sequences: &mut FeedSequences,
+/// Log, as errors, unexpected venue book snapshots dropped on seeded
+/// order-by-order feeds.
+fn report_snapshot_drops(
+    drops: &[crate::live_feed_health::UnexpectedSnapshotDrop],
     label: &str,
     strategy_log: &mut strategy_control::StrategyLog,
     status_dirty: &mut bool,
     now_ns: u64,
 ) {
-    for message in std::mem::take(&mut sequences.errors) {
+    for drop in drops {
+        let message = unexpected_snapshot_message(drop);
         println!("{label} {message}");
         strategy_log.error(now_ns, message);
         *status_dirty = true;
@@ -2163,90 +1664,15 @@ fn shadow_subjects(
     config: &RuntimeConfig,
     configured_subjects: &[String],
 ) -> Result<Vec<String>, CliError> {
-    if !configured_subjects.is_empty() {
-        check_configured_subjects(config, configured_subjects)?;
-        return Ok(configured_subjects.to_vec());
-    }
-
-    let mut subjects = Vec::new();
-    for feed in &config.strategy.feeds {
-        let Some(instrument) = feed.params.get("instrument").and_then(Value::as_str) else {
-            return Err(CliError::Shadow(
-                "strategy feed is missing string instrument".to_owned(),
-            ));
-        };
-        let instrument = InstrumentId::from(instrument);
-        // Only an on-chain venue's recorder publishes proposed blocks.
-        let channel = match SourceExchange::from_instrument(&instrument).is_onchain() {
-            true => config.onchain_blocks.channel(),
-            false => DEFAULT_CHANNEL,
-        };
-        subjects.push(market_data_subject_for_instrument(&instrument, channel));
-    }
-    subjects.sort();
-    subjects.dedup();
-    if subjects.is_empty() {
+    let subjects = live_subjects(config, configured_subjects)?;
+    if !subjects.direct.is_empty() {
         return Err(CliError::Shadow(
-            "shadow-live requires at least one strategy feed or --subject".to_owned(),
+            "--shadow-live reads market data only through NATS; drop direct_socket from \
+             feed_overrides, or use --live-sim, which reads it"
+                .to_owned(),
         ));
     }
-    Ok(subjects)
-}
-
-/// Require `--subject` to give every strategy feed exactly one subscription,
-/// on one live stream channel. A feed reading two channels would apply each
-/// block twice and see the two channels' publisher sessions alternate, which
-/// re-seeds and holds it invalid; a feed reading none never becomes valid.
-/// NATS delivers a message once per subscription it matches, so two patterns
-/// matching one channel would also apply every message twice.
-fn check_configured_subjects(
-    config: &RuntimeConfig,
-    configured_subjects: &[String],
-) -> Result<(), CliError> {
-    for feed in &config.strategy.feeds {
-        let Some(instrument) = feed.params.get("instrument").and_then(Value::as_str) else {
-            continue;
-        };
-        let instrument = InstrumentId::from(instrument);
-        let mut subjects = Vec::new();
-        let mut patterns = Vec::new();
-        for channel in live_channels(&instrument) {
-            let subject = market_data_subject_for_instrument(&instrument, channel);
-            let matching = configured_subjects
-                .iter()
-                .filter(|pattern| subject_matches(pattern, &subject))
-                .map(String::as_str);
-            let before = patterns.len();
-            patterns.extend(matching);
-            if patterns.len() > before {
-                subjects.push(subject);
-            }
-        }
-        match (subjects.len(), patterns.len()) {
-            (1, 1) => {}
-            (0, _) => {
-                return Err(CliError::Shadow(format!(
-                    "--subject matches no live stream subject of feed {instrument}"
-                )));
-            }
-            (1, _) => {
-                return Err(CliError::Shadow(format!(
-                    "--subject subscribes feed {instrument} to {} more than once ({}); \
-                     NATS delivers each message once per subscription, so drop the overlap",
-                    subjects[0],
-                    patterns.join(", ")
-                )));
-            }
-            _ => {
-                return Err(CliError::Shadow(format!(
-                    "--subject matches feed {instrument} on more than one channel ({}); \
-                     a feed reads one, so name its channel",
-                    subjects.join(", ")
-                )));
-            }
-        }
-    }
-    Ok(())
+    Ok(subjects.nats)
 }
 
 #[derive(Default)]
@@ -2267,7 +1693,9 @@ struct ShadowLiveStats {
     /// Time from each envelope's publish to reading it, since the last
     /// status line.
     delivery_timings: envelope_timing::EnvelopeTimings,
-    /// Each stretch between NATS reads, since the last status line.
+    /// The same for envelopes read straight from their recorders.
+    direct_delivery_timings: envelope_timing::EnvelopeTimings,
+    /// Each stretch between reads, since the last status line.
     busy_timings: envelope_timing::EnvelopeTimings,
     /// The stretch between reads the loop is in now.
     busy: envelope_timing::BusyStretch,
@@ -2318,7 +1746,7 @@ impl ShadowLiveStats {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "shadow-live messages={} packets={} heartbeats={} bad_envelopes={} market_cycles={} order_event_cycles={} order_requests={} action_records={} fills={} post_trade_enqueued={} post_trade_dropped_full={} post_trade_dropped_disconnected={} post_trade_write_errors={} {} {} {} last_event_ts=[{}]",
+            "shadow-live messages={} packets={} heartbeats={} bad_envelopes={} market_cycles={} order_event_cycles={} order_requests={} action_records={} fills={} post_trade_enqueued={} post_trade_dropped_full={} post_trade_dropped_disconnected={} post_trade_write_errors={} {} {} {} {} last_event_ts=[{}]",
             self.messages,
             self.packets,
             self.heartbeats,
@@ -2333,7 +1761,8 @@ impl ShadowLiveStats {
             post_trade.dropped_disconnected,
             post_trade.write_errors,
             self.envelope_timings.take_status_fields(),
-            self.delivery_timings.take_delivery_fields(),
+            self.delivery_timings.take_delivery_fields("delivery"),
+            self.direct_delivery_timings.take_delivery_fields("direct_delivery"),
             self.busy_timings.take_busy_fields(),
             feeds
         )
@@ -2355,6 +1784,7 @@ impl ShadowExecutionVenue {
 
 impl ExecutionVenue for ShadowExecutionVenue {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
+        request.validate_post_only()?;
         let venue_order_id = self.next_venue_order_id();
         let timestamp = request.timestamp;
         let internal_order_id = request.internal_order_id;
@@ -2418,6 +1848,7 @@ mod tests {
             initial_strategy_mode: Some(StrategyMode::Stopped),
             busy_poll: false,
             pin_cpu: None,
+            disable_kuru2_reconcile: false,
         }
     }
 
@@ -2487,14 +1918,14 @@ mod tests {
                 cli_args(&[
                     "--live",
                     "--nats-url",
-                    "nats://localhost:4223",
+                    "nats://strategy-example:s3cret@localhost:4223",
                     "--max-messages",
                     "10",
                 ]),
                 CliArgs {
                     mode: CliMode::Live(ShadowLiveSettings {
-                        nats_label: "nats://localhost:4223".to_owned(),
-                        nats_addr: "localhost:4223".to_owned(),
+                        nats_label: "nats://strategy-example:***@localhost:4223".to_owned(),
+                        nats_addr: "strategy-example:s3cret@localhost:4223".to_owned(),
                         max_messages: Some(10),
                         ..default_live_settings()
                     }),
@@ -2503,7 +1934,12 @@ mod tests {
             ),
             (
                 "live initial strategy mode",
-                cli_args(&["--live", "--initial-strategy-mode", "normal"]),
+                cli_args(&[
+                    "--live",
+                    "--allow-unauthenticated-nats",
+                    "--initial-strategy-mode",
+                    "normal",
+                ]),
                 CliArgs {
                     mode: CliMode::Live(ShadowLiveSettings {
                         initial_strategy_mode: Some(StrategyMode::Normal),
@@ -2529,6 +1965,7 @@ mod tests {
                     "--secrets-env",
                     "/data/runtime/example/secrets.env",
                     "--live",
+                    "--allow-unauthenticated-nats",
                 ]),
                 CliArgs {
                     secrets_env_path: Some(PathBuf::from("/data/runtime/example/secrets.env")),
@@ -2538,10 +1975,30 @@ mod tests {
             ),
             (
                 "output dir",
-                cli_args(&["--live", "--output-dir", "/data/post_trade/kuru"]),
+                cli_args(&[
+                    "--live",
+                    "--allow-unauthenticated-nats",
+                    "--output-dir",
+                    "/data/post_trade/kuru",
+                ]),
                 CliArgs {
                     output_dir: Some(PathBuf::from("/data/post_trade/kuru")),
                     mode: CliMode::Live(default_live_settings()),
+                    ..base()
+                },
+            ),
+            (
+                "disable kuru2 reconcile",
+                cli_args(&[
+                    "--live",
+                    "--allow-unauthenticated-nats",
+                    "--disable-kuru2-reconcile",
+                ]),
+                CliArgs {
+                    mode: CliMode::Live(ShadowLiveSettings {
+                        disable_kuru2_reconcile: true,
+                        ..default_live_settings()
+                    }),
                     ..base()
                 },
             ),
@@ -2557,6 +2014,32 @@ mod tests {
             }
         }
         assert_no_failed_rows(&failures);
+
+        let unauth_err = CliArgs::parse(cli_args(&[
+            "--live",
+            "--nats-url",
+            "nats://127.0.0.1:4222",
+        ]))
+        .expect_err("--live without NATS credentials should fail");
+        assert!(
+            unauth_err.to_string().contains("--allow-unauthenticated-nats"),
+            "unexpected error: {unauth_err}"
+        );
+
+        let token_live = CliArgs::parse(cli_args(&[
+            "--live",
+            "--nats-url",
+            "nats://tok123@127.0.0.1:4222",
+        ]))
+        .expect("--live with token auth should succeed");
+        assert_eq!(
+            token_live.mode,
+            CliMode::Live(ShadowLiveSettings {
+                nats_label: "nats://***@127.0.0.1:4222".to_owned(),
+                nats_addr: "tok123@127.0.0.1:4222".to_owned(),
+                ..default_live_settings()
+            })
+        );
     }
 
     /// Fails once for a whole table, listing every row that failed, so one
@@ -2621,7 +2104,9 @@ mod tests {
     fn nats_credentials_never_show_in_the_settings_label_or_debug() {
         let settings = ShadowLiveSettings {
             nats_label: redact_nats_url("nats://bot:s3cret@127.0.0.1:4222"),
-            nats_addr: nats_addr_from_url("nats://bot:s3cret@127.0.0.1:4222").unwrap(),
+            nats_addr: parse_nats_url("nats://bot:s3cret@127.0.0.1:4222")
+                .unwrap()
+                .address(),
             ..ShadowLiveSettings::default()
         };
         assert_eq!(settings.nats_addr, "bot:s3cret@127.0.0.1:4222");
@@ -2643,6 +2128,42 @@ mod tests {
 
         assert_eq!(config.strategy.actors.len(), 1);
         assert_eq!(config.strategy.signals.len(), 1);
+    }
+
+    #[test]
+    fn read_config_preserves_order_reference_entries_for_validation() {
+        let dir = test_dir("bot-runtime-order-references");
+        let strategy_path = dir.join("strategy.json");
+        let runtime_path = dir.join("runtime.json");
+        std::fs::write(&runtime_path, runtime_config_without_strategy_json()).unwrap();
+        let load = |entries: &str| {
+            let strategy = strategy_json().replacen(
+                '{',
+                &format!(r#"{{"order_reference_price": {{{entries}}},"#),
+                1,
+            );
+            std::fs::write(&strategy_path, strategy).unwrap();
+            read_config(&runtime_path, &strategy_path, &ValidationRegistry::default())
+        };
+        for (entries, instrument) in [
+            (
+                r#""KURU2.XAUT0USDC":"Midpoint:other","KURU2.XAUT0USDC":"Midpoint:fair""#,
+                "KURU2.XAUT0USDC",
+            ),
+            (
+                r#""KURU.XAUT0USDC":"Midpoint:other","KURU1.XAUT0USDC":"Midpoint:fair""#,
+                "KURU1.XAUT0USDC",
+            ),
+        ] {
+            let error = load(entries).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!(
+                    "strategy: conflicting order_reference_price for {instrument}"
+                )),
+                "{error}"
+            );
+        }
+        load(r#""KURU2.XAUT0USDC":"Midpoint:fair","KURU2.XAUT0USDC":"Midpoint:fair""#).unwrap();
     }
 
     #[test]
@@ -2688,7 +2209,7 @@ mod tests {
 
     /// An envelope meta as the live stream carries it, for the sequence the
     /// gap tracker reads.
-    fn envelope_meta(
+    pub(in crate::bot) fn envelope_meta(
         instrument: &str,
         publisher_sequence: Option<u64>,
         session: &str,
@@ -2698,6 +2219,8 @@ mod tests {
             exchange: "OKX".to_owned(),
             instrument: InstrumentId::from(instrument),
             channel: "default".to_owned(),
+            market_type: None,
+            source_sequence: None,
             publisher_sequence,
             publisher_session_id: Some(session.to_owned()),
             event_ts_ns: None,
@@ -2765,6 +2288,30 @@ mod tests {
         );
         assert!(market_data.feed_is_gapped(&okx));
 
+        // Without a book update after the gap, expiry alone must not release it.
+        assert!(
+            sequences
+                .release_expired(&mut market_data, now + 5_000_000_000 + FEED_GAP_HOLD_NS)
+                .is_empty(),
+            "a quiet feed stays held until a book update arrives"
+        );
+        assert!(market_data.feed_is_gapped(&okx));
+
+        let at = now + 5_000_000_000 + FEED_GAP_HOLD_NS;
+        let meta = envelope_meta("OKX.TEST", Some(48), "okx-7-1790000000000000000");
+        sequences.observe(&mut market_data, &meta, at);
+        sequences.prepare_packet(
+            &mut market_data,
+            MarketDataPacket::book_snapshot(monte_engine::BookSnapshot::new(
+                at,
+                "OKX.TEST",
+                vec![monte_feed::FeedBookLevel::aggregate(99.0, 1.0)],
+                vec![monte_feed::FeedBookLevel::aggregate(101.0, 1.0)],
+            )),
+            Some(&meta),
+            at,
+            &mut FeedSilence::default(),
+        );
         let released =
             sequences.release_expired(&mut market_data, now + 5_000_000_000 + FEED_GAP_HOLD_NS);
         assert_eq!(
@@ -2782,6 +2329,79 @@ mod tests {
                 .release_expired(&mut market_data, now + 60_000_000_000)
                 .is_empty()
         );
+    }
+
+    /// A restarted Kraken Futures feed logs one hold and, once its book is
+    /// back, one release, and never that it is not held in between. A feed that
+    /// started over after losing its recorder reports its own recovery instead.
+    #[test]
+    fn a_kraken_futures_restart_logs_its_hold_and_its_release() {
+        let id = InstrumentId::from("KRAKEN.XAUUSDP");
+        let now = 1_000_000_000_000;
+        let trade = |at| {
+            monte_engine::MarketDataUpdate::trade_update(
+                id.clone(),
+                monte_feed::TradeUpdate::new(at, monte_core::Side::Buy, 2400.5, 0.1),
+            )
+        };
+        let book = |at| {
+            monte_engine::MarketDataUpdate::book_snapshot(monte_engine::BookSnapshot::new(
+                at,
+                id.clone(),
+                vec![monte_feed::FeedBookLevel::aggregate(2400.0, 1.0)],
+                vec![monte_feed::FeedBookLevel::aggregate(2401.0, 1.0)],
+            ))
+        };
+        for lost_recorder in [false, true] {
+            let mut market_data = MarketDataEngine::from_signal_configs(
+                &[],
+                [id.clone()],
+                &SignalRegistry::with_builtins(),
+            )
+            .unwrap();
+            let mut sequences = FeedSequences::default();
+            let mut silence = FeedSilence::default();
+            let mut messages = Vec::new();
+            for (session, sequence, update) in [
+                ("old", 7, book(now)),
+                ("new", 0, trade(now + 1)),
+                ("new", 1, trade(now + 2)),
+                ("new", 2, book(now + 3)),
+                ("new", 3, trade(now + 4)),
+            ] {
+                let at = update.timestamp();
+                let meta = envelope_meta(id.as_str(), Some(sequence), session);
+                let observed = sequences.observe(&mut market_data, &meta, at);
+                messages.extend(observed.map(|hold| hold.message));
+                let gapped_before = market_data.feed_is_gapped(&id);
+                sequences.prepare_packet(
+                    &mut market_data,
+                    MarketDataPacket::single(update),
+                    Some(&meta),
+                    at,
+                    &mut silence,
+                );
+                let change = sequences.restarted_feed_change(&market_data, &id, gapped_before);
+                messages.extend(change.map(|hold| hold.message));
+                if lost_recorder && session == "old" {
+                    market_data.set_feed_gapped(&id, true);
+                    sequences.restart(&id, feed_silence::RestartNeeds::Book);
+                    sequences.mark_reseeding(id.clone());
+                }
+            }
+            let expected: &[&str] = if lost_recorder {
+                &["feed KRAKEN.XAUUSDP receiving again; holding until it has a new book"]
+            } else {
+                &[
+                    "feed KRAKEN.XAUUSDP publisher session changed from old to new (a recorder \
+                     restart or resync)",
+                    "feed KRAKEN.XAUUSDP restarted without its book; cancelling open orders and \
+                     holding until the book arrives",
+                    "feed KRAKEN.XAUUSDP has its book again after a restart; no longer held for it",
+                ]
+            };
+            assert_eq!(messages, expected, "lost_recorder={lost_recorder}");
+        }
     }
 
     /// A new session numbers from zero, so one first seen past zero lost its
@@ -2828,7 +2448,7 @@ mod tests {
             None
         );
         assert!(
-            sequences.reseeding.is_empty(),
+            sequences.reseeding().is_empty(),
             "a first session is no restart"
         );
         // A new session starting far below the old sequence is a restart,
@@ -2844,7 +2464,7 @@ mod tests {
             "feed OKX.TEST publisher session changed from okx-7-1 to okx-8-2 (a recorder \
              restart or resync); the feed is not held"
         );
-        assert!(sequences.reseeding.contains(&okx));
+        assert!(sequences.reseeding().contains(&okx));
         assert_eq!(
             observe(&mut sequences, &mut market_data, 1, "okx-8-2"),
             None
@@ -2902,10 +2522,10 @@ mod tests {
 
         runtime.apply_initial_mode(Some(StrategyMode::Stopped));
         runtime.status_dirty = false;
-        runtime.log_mode_changes(1);
+        runtime.log_mode_and_feed_changes(1);
         assert!(runtime.status_dirty);
         runtime.status_dirty = false;
-        runtime.log_mode_changes(2);
+        runtime.log_mode_and_feed_changes(2);
         assert!(!runtime.status_dirty);
 
         strategy_control::apply_control_command(
@@ -2918,6 +2538,7 @@ mod tests {
         .unwrap();
         let changes = runtime.runner.engine.take_mode_changes();
         assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].cause.code(), "control_command");
         assert_eq!(
             changes[0].message(),
             "strategy mode Stopped -> Normal: set by control command"
@@ -2983,6 +2604,42 @@ mod tests {
         assert!(runtime.release_expired_feed_holds(past_hold));
         assert!(!runtime.runner.engine.market_data.feed_is_gapped(&okx));
         assert!(!runtime.release_expired_feed_holds(past_hold));
+    }
+
+    #[test]
+    fn external_hold_is_visible_in_status_without_changing_the_operator_mode() {
+        let config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let mut runtime = ShadowRuntime::from_config(&config, sink, 0).unwrap();
+        let runner = &mut runtime.runner;
+        let context = strategy_control::StrategyStatusContext {
+            strategy_id: "test".into(),
+            prod_strategy_id: 0,
+            session_id: "test".into(),
+            status_subject: String::new(),
+            control_subject: String::new(),
+            wallet_monitors: Vec::new(),
+        };
+        let snapshot = |engine: &StrategyEngine| {
+            strategy_control::build_status_snapshot(
+                engine,
+                &context,
+                1,
+                1,
+                None,
+                Default::default(),
+                &Default::default(),
+            )
+        };
+        let before = serde_json::to_value(snapshot(&runner.engine)).unwrap();
+        assert!(before.get("active_holds").is_none());
+        let key = runner.engine.strategy.register_hold("connection");
+        runner.hold(key, 1).unwrap();
+        runner.engine.strategy.state.reset_to_normal();
+        let held = snapshot(&runner.engine);
+        assert_eq!(held.mode, "Stopped");
+        assert_eq!(held.active_holds, ["connection"]);
+        assert_eq!(runner.engine.strategy.state.mode, StrategyMode::Normal);
     }
 
     fn timed_event_triggers(cycles: &[StrategyEngineCycle]) -> Vec<ActionTriggerType> {
@@ -3104,6 +2761,11 @@ mod tests {
             .on_envelope(envelope("OKX.XAUUSDTP", 4), start_ns + 1_000)
             .unwrap();
         assert!(timed_event_triggers(&cycles).contains(&ActionTriggerType::FeedGap));
+        for action in cycles.iter().flat_map(|cycle| &cycle.action_records) {
+            let trigger = action.market_data_trigger.as_ref().unwrap();
+            assert_eq!(trigger.instrument.as_str(), "OKX.XAUUSDTP");
+            assert_eq!(trigger.publisher_sequence, Some(4));
+        }
         runtime.poll_venue().unwrap();
         let hold_expiry_ns = start_ns + 1_000 + FEED_GAP_HOLD_NS;
         assert_eq!(
@@ -3127,6 +2789,12 @@ mod tests {
             timed_event_triggers(&cycles)
                 .iter()
                 .all(|trigger| *trigger == ActionTriggerType::FeedHoldReleased)
+        );
+        assert!(
+            cycles
+                .iter()
+                .flat_map(|cycle| &cycle.action_records)
+                .all(|action| action.market_data_trigger.is_none())
         );
         assert!(!runtime.feed_sequences.release_cycle_due);
         assert_eq!(runtime.runner.engine.next_deadline_ns(), None);
@@ -3155,13 +2823,13 @@ mod tests {
         );
         assert_eq!(
             update_feed_age(&mut market_data, &update(STALE_FEED_AGE_NS + 1), None, now),
-            Some(
-                FeedAgeChange::Stale {
+            Some(feed_age_change_to_hold(
+                crate::live_feed_health::FeedAgeChange::Stale {
                     instrument: okx.clone(),
                     age_ns: STALE_FEED_AGE_NS + 1,
+                    stale_limit_ns: STALE_FEED_AGE_NS,
                 }
-                .hold()
-            )
+            ))
         );
         assert!(market_data.feed_is_stale(&okx));
         assert!(!market_data.feed_is_valid(&okx));
@@ -3183,13 +2851,13 @@ mod tests {
         assert!(market_data.feed_is_stale(&okx));
         assert_eq!(
             update_feed_age(&mut market_data, &update(FRESH_FEED_AGE_NS - 1), None, now),
-            Some(
-                FeedAgeChange::Fresh {
+            Some(feed_age_change_to_hold(
+                crate::live_feed_health::FeedAgeChange::Fresh {
                     instrument: okx.clone(),
                     age_ns: FRESH_FEED_AGE_NS - 1,
+                    fresh_limit_ns: FRESH_FEED_AGE_NS,
                 }
-                .hold()
-            )
+            ))
         );
         assert!(!market_data.feed_is_stale(&okx));
         // A fresh feed tolerates data up to the stale limit.
@@ -3229,6 +2897,8 @@ mod tests {
             exchange: "KURU2".to_owned(),
             instrument: kuru.clone(),
             channel: "default".to_owned(),
+            market_type: None,
+            source_sequence: None,
             publisher_sequence: Some(1),
             publisher_session_id: None,
             event_ts_ns: Some(block_ns),
@@ -3239,13 +2909,13 @@ mod tests {
 
         assert_eq!(
             update_feed_age(&mut market_data, &received, Some(&envelope), now),
-            Some(
-                FeedAgeChange::Stale {
+            Some(feed_age_change_to_hold(
+                crate::live_feed_health::FeedAgeChange::Stale {
                     instrument: kuru.clone(),
                     age_ns: now - block_ns,
+                    stale_limit_ns: STALE_FEED_AGE_NS,
                 }
-                .hold()
-            )
+            ))
         );
         assert!(market_data.feed_is_stale(&kuru));
     }
@@ -3304,8 +2974,7 @@ mod tests {
         // a publisher session change, so the cross arrives that way.
         runtime
             .feed_sequences
-            .reseeding
-            .insert(InstrumentId::from("KURU2.XAUT0USDC"));
+            .mark_reseeding(InstrumentId::from("KURU2.XAUT0USDC"));
         let crossed = MarketDataPacket::single(MarketDataUpdate::kuru2_order_book_snapshot(
             monte_engine::BookSnapshot::new(
                 now_timestamp_ns(),
@@ -3347,8 +3016,7 @@ mod tests {
         // An uncrossed book, again from the recorder, releases the hold.
         runtime
             .feed_sequences
-            .reseeding
-            .insert(InstrumentId::from("KURU2.XAUT0USDC"));
+            .mark_reseeding(InstrumentId::from("KURU2.XAUT0USDC"));
         let uncrossed = MarketDataPacket::single(MarketDataUpdate::kuru2_order_book_snapshot(
             monte_engine::BookSnapshot::new(
                 now_timestamp_ns(),
@@ -3363,6 +3031,94 @@ mod tests {
         runtime.poll_venue().unwrap();
         assert!(runtime.runner.engine.feeds_valid());
         assert!(open_orders(&runtime) > 0, "the strategy quotes again");
+    }
+
+    /// A runner that keeps its own graph gets notifications only for what the
+    /// strategy reads, and trades the same with them. That holds too when a
+    /// packet's updates are batched into one evaluation of the valuation.
+    #[test]
+    fn a_strategys_own_graph_notifies_only_valuations_and_pnl_marks() {
+        use monte_engine::{BookSnapshot, MarketDataUpdate};
+        let mut config: serde_json::Value = serde_json::from_str(runtime_config_json()).unwrap();
+        let strategy = &mut config["strategy"];
+        // Only a reduction such as `LinearCombination` starts a batch.
+        strategy["signals"] = serde_json::json!([
+            {"id": "Midpoint:traded", "type": "Midpoint", "instrument": "KURU2.XAUT0USDC"},
+            {"id": "Midpoint:reference", "type": "Midpoint", "instrument": "OKX.XAUUSDTP"},
+            {"id": "Midpoint:mark", "type": "Midpoint", "instrument": "KURU2.XAUT0USDC"},
+            {
+                "id": "LinearCombination:fair",
+                "type": "LinearCombination",
+                "signals": ["Midpoint:traded", "Midpoint:reference"],
+                "weights": [0.5, 0.5]
+            }
+        ]);
+        strategy["actors"][0]["valuation"] = "LinearCombination:fair".into();
+        strategy["pnl_mark_signal"] = "Midpoint:mark".into();
+        let config = RuntimeConfig::from_json(&config.to_string()).unwrap();
+        let run = |configure: bool| {
+            let mut engine = crate::build_strategy_engine_with_prod_strategy_id(
+                &config,
+                &SignalRegistry::with_builtins(),
+                1,
+            )
+            .unwrap();
+            if configure {
+                crate::configure_signal_graph(&mut engine);
+            }
+            let snapshot = |timestamp, instrument, price| {
+                MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                    timestamp,
+                    instrument,
+                    vec![monte_feed::FeedBookLevel::aggregate(price, 1.0)],
+                    vec![monte_feed::FeedBookLevel::aggregate(price + 1.0, 1.0)],
+                ))
+            };
+            let mut notified = Vec::new();
+            let mut outcomes = Vec::new();
+            for (timestamp, books) in [
+                (1, vec![("OKX.XAUUSDTP", 2400.0)]),
+                (2, vec![("BINANCE.XAUTUSDTP", 2400.0)]),
+                (3, vec![("KURU2.XAUT0USDC", 2400.0)]),
+                (4, vec![("KURU2.XAUT0USDC", 2450.0)]),
+                // Both move the valuation, so it is batched.
+                (5, vec![("OKX.XAUUSDTP", 2500.0), ("KURU2.XAUT0USDC", 2500.0)]),
+            ] {
+                let updates = books
+                    .into_iter()
+                    .map(|(instrument, price)| snapshot(timestamp, instrument, price))
+                    .collect();
+                let cycle = engine
+                    .on_market_data_packet(MarketDataPacket::new(updates))
+                    .unwrap();
+                notified.push(
+                    cycle
+                        .signal_notifications
+                        .iter()
+                        .map(|notification| notification.id.to_string())
+                        .collect::<Vec<_>>(),
+                );
+                outcomes.push((cycle.metrics, cycle.pnl_mark_values, cycle.order_intents));
+            }
+            (notified, outcomes)
+        };
+        let (all, expected) = run(false);
+        let (read, outcomes) = run(true);
+        assert!(all.iter().flatten().any(|id| id == "Midpoint:reference"));
+        assert_eq!(
+            read.iter().flatten().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["LinearCombination:fair", "Midpoint:mark"])
+        );
+        let valuations = |packet: &[String]| {
+            packet
+                .iter()
+                .filter(|id| *id == "LinearCombination:fair")
+                .count()
+        };
+        assert_eq!(valuations(&all[4]), 2, "evaluated for each update");
+        assert_eq!(valuations(&read[4]), 1, "evaluated once for the packet");
+        assert_eq!(outcomes, expected);
+        assert!(!outcomes[4].2.is_empty(), "the batched packet requotes");
     }
 
     /// Live clocks fire on the wall clock, not with packets: a packet that
@@ -3692,7 +3448,7 @@ mod tests {
                 snapshot("OKX.XAUUSDTP", stale),
                 now_timestamp_ns(),
                 lifecycle,
-                None,
+                Some(&envelope_meta("OKX.XAUUSDTP", Some(5), "session-1")),
             )
             .unwrap();
         assert!(
@@ -3700,7 +3456,13 @@ mod tests {
                 .iter()
                 .flat_map(|cycle| &cycle.action_records)
                 .all(|record| record.trigger_type
-                    == monte_post_trade::ActionTriggerType::StaleFeed),
+                    == monte_post_trade::ActionTriggerType::StaleFeed
+                    && record
+                        .market_data_trigger
+                        .as_ref()
+                        .unwrap()
+                        .publisher_sequence
+                        == Some(5)),
             "only the stale-feed cancels act"
         );
         runtime.poll_venue().unwrap();
@@ -3912,6 +3674,7 @@ mod tests {
                 price: 1.0,
                 quantity: 2.0,
                 post_only: false,
+                reference_price: None,
             })
             .unwrap();
 
@@ -3976,39 +3739,142 @@ mod tests {
         }
     }
 
-    /// KURU2 frees an order's slot only on an explicit removal: a snapshot
-    /// can predate an order a receipt has already confirmed.
+    /// Unconfirmed market-data removals (and snapshots) do not free a KURU2
+    /// slot; a slot is freed only after the strategy's own RPC confirms the
+    /// order is no longer resting on chain.
     #[test]
-    fn kuru_live_safety_venue_reports_removed_orders_to_the_client_but_not_snapshots() {
+    fn kuru_live_safety_venue_frees_slot_only_after_rpc_confirms_removal() {
+        use monte_venues::kuru::v2::{
+            Kuru2Context, Kuru2Gas, Kuru2SlotConfirmer, Kuru2SlotConfirmerConfig, Kuru2SlotReader,
+            slots::{MAX_SLOTS, SlotBook},
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicU32, Ordering},
+        };
+
+        struct FakeReader {
+            slots: Arc<Mutex<[u64; MAX_SLOTS as usize]>>,
+            reads: Arc<AtomicU32>,
+        }
+        impl Kuru2SlotReader for FakeReader {
+            fn read_slot_order_id(
+                &self,
+                slot: u8,
+            ) -> Result<u64, monte_venues::kuru::KuruClientError> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Ok(self.slots.lock().unwrap()[usize::from(slot)])
+            }
+        }
+
+        let chain_slots = Arc::new(Mutex::new([0u64; MAX_SLOTS as usize]));
+        let reads = Arc::new(AtomicU32::new(0));
+        chain_slots.lock().unwrap()[0] = 41;
+        let ctx = Arc::new(Kuru2Context::new(
+            54,
+            "0xmarket",
+            1,
+            1,
+            Kuru2Gas::default(),
+            SlotBook::with_occupants(&[(0, 41)]),
+        ));
+        let confirmer = Kuru2SlotConfirmer::spawn(
+            FakeReader {
+                slots: Arc::clone(&chain_slots),
+                reads: Arc::clone(&reads),
+            },
+            Arc::clone(&ctx),
+            Kuru2SlotConfirmerConfig {
+                retry_delay: Duration::from_millis(5),
+                max_attempts: 2,
+                cooldown: Duration::ZERO,
+            },
+        );
         let inner = KuruExecutionVenue::new(
             RecordingKuruClient::default(),
             KuruMarket::new("KURU2.TEST", "0xmarket"),
         );
-        let mut venue = KuruLiveSafetyVenue::new(inner);
-        let update = |order_id: &str, qty_after: f64| {
-            monte_engine::MarketDataUpdate::kuru2_order_update(
-                "KURU2.TEST",
-                monte_engine::Kuru2SourceEventType::OrderRemoved,
-                monte_feed::OrderBookUpdate::new(
-                    monte_feed::BookUpdate::new(11, monte_core::Side::Buy, 1.0, 2.0, 1.0),
-                    order_id,
-                    qty_after,
+        let mut venue = KuruLiveSafetyVenue::with_slot_confirmer(inner, confirmer);
+        venue.live_venue_order_ids.insert("41".into());
+
+        let trade_packet = MarketDataPacket::single(monte_engine::MarketDataUpdate::kuru2_trade_order(
+            "KURU2.TEST",
+            monte_engine::Kuru2TradeOrderUpdate {
+                order_book_update: monte_feed::OrderBookUpdate::new(
+                    monte_feed::BookUpdate::new(11, monte_core::Side::Buy, 1.0, 2.0, 0.0),
+                    "41",
+                    0.0,
                 ),
-            )
-        };
-        venue.apply_market_data_packet(&MarketDataPacket::new(vec![
-            update("41", 0.0),
-            update("42", 1.0),
+                trade_update: monte_feed::TradeUpdate::new(11, monte_core::Side::Sell, 1.0, 2.0),
+                trade_id: 7,
+                order_id: 41,
+                maker_account_id: 54,
+                taker_account_id: 9,
+                maker_side: monte_core::Side::Buy,
+                taker_side: monte_core::Side::Sell,
+                price_raw: 10_000,
+                price: 1.0,
+                filled_size_raw: 2,
+                filled_size: 2.0,
+                remaining_size_raw: 0,
+                remaining_size: 0.0,
+                notional: 2.0,
+                maker_fee_pps: 0,
+                maker_fee_quote: 0.0,
+            },
+        ));
+        let unrelated_packet = MarketDataPacket::single(
             monte_engine::MarketDataUpdate::kuru2_order_book_snapshot(
                 monte_engine::BookSnapshot::new(
-                    11,
+                    12,
                     "KURU2.TEST",
                     Vec::<monte_feed::FeedBookLevel>::new(),
                     Vec::<monte_feed::FeedBookLevel>::new(),
                 ),
             ),
-        ]));
+        );
+
+        // Chain still holds order 41 (forged or unfinalized removal): wait until
+        // both RPC attempts complete, then verify slot is NOT freed.
+        venue.apply_market_data_packet(&trade_packet);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && reads.load(Ordering::Relaxed) < 2 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reads.load(Ordering::Relaxed) >= 2);
+        venue.poll();
+        assert!(venue.inner.client().gone.is_empty());
+        assert!(venue.live_venue_order_ids.contains(&VenueOrderId::from("41")));
+
+        // An intervening market-data packet must NOT wipe filled_by_packet before RPC confirms.
+        venue.apply_market_data_packet(&unrelated_packet);
+
+        // Once chain clears slot 0 and market data reports removal, RPC confirms and frees it.
+        chain_slots.lock().unwrap()[0] = 0;
+        venue.apply_market_data_packet(&trade_packet);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && venue.inner.client().gone.is_empty() {
+            venue.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(venue.inner.client().gone, vec![VenueOrderId::from("41")]);
+        assert!(!venue.live_venue_order_ids.contains(&VenueOrderId::from("41")));
+
+        // Canceling the now RPC-confirmed filled order is rejected as OrderAlreadyFilled,
+        // not Expired, even though unrelated_packet arrived in between.
+        let mut cancel = cancel_request("client-41", "41");
+        cancel.instrument = "KURU2.TEST".into();
+        venue.cancel(cancel).unwrap();
+        assert_eq!(
+            venue.poll(),
+            vec![OrderEvent::CancelRejected {
+                timestamp: 10,
+                internal_order_id: "client-41".into(),
+                reason: RejectReason::OrderAlreadyFilled,
+                transaction_hash: None,
+            }]
+        );
+        assert!(venue.check_health().is_ok());
     }
 
     #[test]
@@ -4095,13 +3961,13 @@ mod tests {
 
         // After its publisher session changes, the feed's next book snapshot
         // re-seeds it, once; those after are dropped again.
-        sequences.reseeding.insert(InstrumentId::from("KURU2.TEST"));
+        sequences.mark_reseeding(InstrumentId::from("KURU2.TEST"));
         let reseed = MarketDataPacket::new(vec![level(40), snapshot(40, 400.0)]);
         assert_eq!(
             without_seeded_recorder_snapshots(reseed.clone(), &market_data, &mut sequences),
             Some(reseed)
         );
-        assert!(sequences.reseeding.is_empty());
+        assert!(sequences.reseeding().is_empty());
         assert_eq!(
             without_seeded_recorder_snapshots(
                 MarketDataPacket::single(snapshot(50, 500.0)),
@@ -4131,7 +3997,7 @@ mod tests {
         );
         assert_eq!(sequences.errors.len(), 1, "{:?}", sequences.errors);
         assert!(sequences.errors[0].contains("feed KURU2.TEST dropped a venue book snapshot"));
-        sequences.reseeding.insert(InstrumentId::from("KURU2.TEST"));
+        sequences.mark_reseeding(InstrumentId::from("KURU2.TEST"));
         assert_eq!(
             without_seeded_recorder_snapshots(
                 MarketDataPacket::single(foreign(70, 2.0)),
@@ -4259,14 +4125,12 @@ mod tests {
         );
     }
 
-    /// A packet whose trades fill two of our orders reaches the strategy one
-    /// fill at a time, so it can cancel the second before that order's own
-    /// fill arrives. The cancel of an order a trade took off the book is
-    /// rejected as already filled, which stays valid once the fill lands; an
-    /// expiry would not. An order removed without a
-    /// trade still expires.
+    /// Unconfirmed market-data removals (whether trade or order-removed) do
+    /// not suppress cancels: cancels are sent to chain anyway, where
+    /// `replaceBySlotPacked` is a no-op on an empty slot and cancels a real
+    /// resting order if the market data was forged.
     #[test]
-    fn kuru_live_safety_venue_rejects_a_cancel_of_an_order_this_packet_filled() {
+    fn kuru_live_safety_venue_sends_cancel_when_market_data_removal_is_unconfirmed() {
         use monte_core::Side;
         use monte_feed::{BookUpdate, OrderBookUpdate, TradeUpdate};
         let inner = KuruExecutionVenue::new(
@@ -4319,23 +4183,9 @@ mod tests {
             venue.cancel(cancel).unwrap();
         }
 
-        assert!(venue.inner.client().cancels.is_empty());
-        assert_eq!(
-            venue.poll(),
-            vec![
-                OrderEvent::CancelRejected {
-                    timestamp: 10,
-                    internal_order_id: "client-41".into(),
-                    reason: RejectReason::OrderAlreadyFilled,
-                    transaction_hash: None,
-                },
-                OrderEvent::Expired {
-                    timestamp: 10,
-                    internal_order_id: "client-42".into(),
-                    transaction_hash: None,
-                },
-            ]
-        );
+        // Both cancels go to chain because neither removal was confirmed via RPC.
+        assert_eq!(venue.inner.client().cancels.len(), 2);
+        assert!(venue.poll().is_empty());
     }
 
     #[test]
@@ -4434,9 +4284,11 @@ mod tests {
             matches!(&events[2], OrderEvent::Accepted { internal_order_id, .. }
             if internal_order_id.as_str() == "client-2")
         );
-        assert_eq!(venue.inner.client().gone, vec![VenueOrderId::from("10")]);
+        // Without RPC confirmation, releasing a held fill does not free the slot
+        // or mark the order absent from live_venue_order_ids.
+        assert!(venue.inner.client().gone.is_empty());
         assert!(
-            !venue
+            venue
                 .live_venue_order_ids
                 .contains(&VenueOrderId::from("10"))
         );
@@ -4461,9 +4313,10 @@ mod tests {
             KuruMarket::new("KURU2.TEST", "0xmarket"),
         );
         let mut venue = KuruLiveSafetyVenue::new(inner);
-        venue.hold_fills(vec![held_fill("10", 1, true)], 1);
+        // Even a forged future packet timestamp (u64::MAX) expires on wall-clock time.
+        venue.hold_fills(vec![held_fill("10", u64::MAX, true)], 1);
         venue.hold_fills(vec![held_fill("11", 25_000_000_000, false)], 25_000_000_000);
-        // 31s after the first fill: it is dropped, the second still held.
+        // 31s after the first fill on the local wall clock: it is dropped, the second still held.
         venue.hold_fills(Vec::new(), 31_000_000_001);
         venue
             .inner
@@ -4482,11 +4335,10 @@ mod tests {
         assert!(venue.inner.client().gone.is_empty());
     }
 
-    /// A released held fill reaches the strategy behind its acceptance, so a
-    /// cancel the strategy sends on that acceptance is refused as already
-    /// filled. An expiry would close the order before its own fill lands.
+    /// Without RPC confirmation, a cancel of an order that a held fill claimed
+    /// emptied is still sent to chain rather than suppressed locally.
     #[test]
-    fn kuru_live_safety_venue_refuses_a_cancel_of_an_order_a_held_fill_emptied() {
+    fn kuru_live_safety_venue_sends_cancel_of_order_unconfirmed_held_fill_emptied() {
         let inner = KuruExecutionVenue::new(
             RecordingKuruClient::default(),
             KuruMarket::new("KURU2.TEST", "0xmarket"),
@@ -4512,8 +4364,6 @@ mod tests {
         // The packet carrying the fill, before any receipt names order 10.
         venue.apply_market_data_packet(&removed("10", 15));
         venue.hold_fills(vec![held_fill("10", 15, true)], 15);
-        // A packet lands before the receipt does, clearing `filled_by_packet`.
-        // Receipts lag their block, so this is the ordinary case.
         venue.apply_market_data_packet(&removed("41", 16));
         venue
             .inner
@@ -4536,17 +4386,9 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(
-            venue.poll(),
-            vec![OrderEvent::CancelRejected {
-                timestamp: 21,
-                internal_order_id: "client-1".into(),
-                reason: RejectReason::OrderAlreadyFilled,
-                transaction_hash: None,
-            }]
-        );
-        // The cancel is answered here, not sent on chain.
-        assert!(venue.inner.client().cancels.is_empty());
+        // Cancel goes on chain because no RPC confirmation freed the order yet.
+        assert_eq!(venue.inner.client().cancels.len(), 1);
+        assert!(venue.poll().is_empty());
     }
 
     /// A GTC limit order that partially takes liquidity on arrival and rests
@@ -4667,17 +4509,14 @@ mod tests {
                     && *liquidity == FillLiquidity::Passive
                     && *left_book
         ));
-        assert_eq!(
-            venue.inner.client().gone,
-            vec![VenueOrderId::from("10"), VenueOrderId::from("11")]
-        );
+        assert!(venue.inner.client().gone.is_empty());
         assert!(
-            !venue
+            venue
                 .live_venue_order_ids
                 .contains(&VenueOrderId::from("10"))
         );
         assert!(
-            !venue
+            venue
                 .live_venue_order_ids
                 .contains(&VenueOrderId::from("11"))
         );
@@ -4699,15 +4538,21 @@ mod tests {
     }
 
     #[test]
-    fn batch_rollbacks_do_not_count_or_reset_standalone_cancel_failures() {
+    fn modify_reconciliation_and_rollbacks_do_not_count_as_cancel_failures() {
         let mut policy = CancelRejectPolicy::default();
         policy.record_applied_order_event(&cancel_rejected("old"));
-        for _ in 0..6 {
-            let mut event = cancel_rejected("old");
-            if let OrderEvent::CancelRejected { reason, .. } = &mut event {
-                *reason = RejectReason::BatchRolledBack;
+        for outcome in [
+            RejectReason::BatchRolledBack,
+            RejectReason::ModifyOvertaken,
+            RejectReason::ModifyFillPending,
+        ] {
+            for _ in 0..6 {
+                let mut event = cancel_rejected("old");
+                if let OrderEvent::CancelRejected { reason, .. } = &mut event {
+                    *reason = outcome.clone();
+                }
+                policy.record_applied_order_event(&event);
             }
-            policy.record_applied_order_event(&event);
         }
         assert!(policy.take_shutdown_reason().is_none());
         assert!(policy.stop_reason().is_none());
@@ -4724,16 +4569,22 @@ mod tests {
     /// The strategy's rate-limit backoff delays a venue's cancels and stops
     /// the strategy if they keep being refused, so a rate-limited cancel does
     /// not count here: a burst of them would shut down within milliseconds.
+    /// Neither does one refused while the venue recovers its connection.
     #[test]
-    fn rate_limited_cancel_rejects_are_left_to_the_backoff() {
+    fn rate_limited_and_reconnecting_cancel_rejects_are_left_to_the_backoff() {
         let mut policy = CancelRejectPolicy::default();
-        for timestamp in [0, 8, 59, 64, 1_000] {
-            policy.record_applied_order_event(&OrderEvent::CancelRejected {
-                timestamp,
-                internal_order_id: "burst".into(),
-                reason: RejectReason::RateLimited("HelloTrade error 4029".into()),
-                transaction_hash: None,
-            });
+        for reason in [
+            RejectReason::RateLimited("HelloTrade error 4029".into()),
+            RejectReason::Reconnecting("Bybit is recovering its connection".into()),
+        ] {
+            for timestamp in [0, 8, 59, 64, 1_000] {
+                policy.record_applied_order_event(&OrderEvent::CancelRejected {
+                    timestamp,
+                    internal_order_id: "burst".into(),
+                    reason: reason.clone(),
+                    transaction_hash: None,
+                });
+            }
         }
         assert!(policy.take_shutdown_reason().is_none());
         assert!(policy.stop_reason().is_none());
@@ -4853,36 +4704,13 @@ mod tests {
         );
     }
 
-    /// Nor a connection to Perpl: the market ID lookup and the chain's units
-    /// wait for --live.
-    #[test]
-    fn perpl_config_validates_and_dry_runs_offline() {
-        let dir = test_dir("perpl-dry-run");
-        let config = format!(
-            r#"{{
-              "strategy_id": "Strategy:perpl",
-              "venue": {{
-                "type": "Perpl",
-                "instrument": "PERPL.MONAUSDP",
-                "tick_size": 0.000001,
-                "leverage": 5,
-                "max_order_quantity": 10000,
-                "max_order_quote_notional": 200
-              }}
-            }}"#
-        );
-        let strategy = crystal_strategy_json().replace("CRYSTAL.MONUSDC", "PERPL.MONAUSDP");
-        assert_validates_and_dry_runs_offline(&dir, &config, &strategy);
-    }
-
     /// Nor a connection to HelloTrade or a key.
     #[test]
     fn hellotrade_config_validates_and_dry_runs_offline() {
         let dir = test_dir("hellotrade-dry-run");
-        let config = format!(
-            r#"{{
+        let config = r#"{
               "strategy_id": "Strategy:hellotrade",
-              "venue": {{
+              "venue": {
                 "type": "HelloTrade",
                 "instrument": "HELLOTRADE.BTCUSDCP",
                 "tick_size": 0.5,
@@ -4890,9 +4718,8 @@ mod tests {
                 "leverage": 5,
                 "max_order_quantity": 0.01,
                 "max_order_quote_notional": 1000
-              }}
-            }}"#
-        );
+              }
+            }"#.to_string();
         let strategy = strategy_json().replace("KURU2.XAUT0USDC", "HELLOTRADE.BTCUSDCP");
         assert_validates_and_dry_runs_offline(&dir, &config, &strategy);
     }
@@ -4901,10 +4728,9 @@ mod tests {
     #[test]
     fn hyperliquid_config_validates_and_dry_runs_offline() {
         let dir = test_dir("hyperliquid-dry-run");
-        let config = format!(
-            r#"{{
+        let config = r#"{
               "strategy_id": "Strategy:hyperliquid",
-              "venue": {{
+              "venue": {
                 "type": "Hyperliquid",
                 "instrument": "HYPERLIQUID.BTCUSDCP",
                 "tick_size": 1,
@@ -4913,9 +4739,8 @@ mod tests {
                 "account_address": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
                 "max_order_quantity": 0.01,
                 "max_order_quote_notional": 1000
-              }}
-            }}"#
-        );
+              }
+            }"#.to_string();
         let strategy = strategy_json().replace("KURU2.XAUT0USDC", "HYPERLIQUID.BTCUSDCP");
         assert_validates_and_dry_runs_offline(&dir, &config, &strategy);
     }
@@ -5004,10 +4829,9 @@ mod tests {
     }
 
     fn crystal_runtime_config_json() -> String {
-        format!(
-            r#"{{
+        r#"{
               "strategy_id": "Strategy:crystal",
-              "venue": {{
+              "venue": {
                 "type": "Crystal",
                 "instrument": "CRYSTAL.MONUSDC",
                 "tick_size": 0.000001,
@@ -5015,9 +4839,8 @@ mod tests {
                 "deposited_balances": true,
                 "max_order_quantity": 500,
                 "max_order_quote_notional": 20
-              }}
-            }}"#
-        )
+              }
+            }"#.to_string()
     }
 
     fn crystal_strategy_json() -> String {
@@ -5059,7 +4882,7 @@ mod tests {
             metrics: None,
             response_bbo: None,
             order_intents: Vec::new(),
-            order_requests: Vec::new(),
+            order_requests: Default::default(),
             action_records: Vec::new(),
             fill_record: None,
         }

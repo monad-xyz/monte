@@ -12,3 +12,6 @@ path = "src/lib.rs"
 [dependencies]
 monte-core.workspace = true
 monte-signals.workspace = true
+
+[lints]
+workspace = true

@@ -1,10 +1,8 @@
 use super::venue::CrystalVenue;
 use super::{CrystalConfig, CrystalMarket, WalkLimits};
-use crate::clickhouse::ClickHouseClient;
 use crate::evm_rpc::EvmRpcClient;
 use crate::onchain::resolve::{ResolveAt, listed_once};
-use crate::onchain::run::{RunConfig, run, run_with_source};
-use crate::onchain::source::ClickHouseLogSource;
+use crate::onchain::run::RunConfig;
 use crate::recorded_instruments::load_recorded;
 use monte_venues::crystal::DEFAULT_ROUTER;
 use monte_venues::crystal::definition::{self, MarketDefinition};
@@ -54,20 +52,16 @@ pub async fn run_from_env() -> Result<()> {
     // An empty value means "not configured", so a run can opt out of the
     // mirror with `CLICKHOUSE_URL=` without editing the environment file
     // `dotenvy` just loaded.
-    let clickhouse_url = env::var("CLICKHOUSE_URL")
-        .ok()
-        .filter(|url| !url.trim().is_empty());
-    match (clickhouse_url, run_config.end) {
-        (Some(url), Some(_)) => {
-            eprintln!("CRYSTAL: reading backfill logs from the ClickHouse mirror");
-            let source = ClickHouseLogSource::new(
-                ClickHouseClient::new(&url, RPC_TIMEOUT_SECS)?,
-                rpc.clone(),
-            );
-            run_with_source(venue, &source, rpc, &run_config, publisher).await
-        }
-        _ => run(venue, rpc, &run_config, publisher).await,
-    }
+    let clickhouse_url = crate::onchain::run::clickhouse_url_from_env();
+    crate::onchain::run::run_with_optional_clickhouse(
+        venue,
+        rpc,
+        &run_config,
+        publisher,
+        clickhouse_url.as_deref(),
+        RPC_TIMEOUT_SECS,
+    )
+    .await
 }
 
 /// One entry of the recorded instruments file: a market address. The

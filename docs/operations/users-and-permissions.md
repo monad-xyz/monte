@@ -9,8 +9,8 @@
 - **Root changes the host.** Installing units, editing a strategy's files, and
   anything touching secrets go through root (the deploy helper's `ssh_user`,
   or `sudo`). Operator accounts need no sudo to analyze.
-- **Secrets are the one thing the group never reads:** `secrets.env` is
-  `0600`.
+- **Secrets are the one thing the group never reads:** `secrets.env`,
+  `/etc/monte/monte.env`, and `/etc/monte/rclone.conf` are `0600`.
 - **Strategy units run with `UMask=0077`,** so anything the strategy process creates is
   private unless the strategy process opens it up. It grants group read on its own
   [output files](live-strategies.md#output-files) and nothing else.
@@ -52,9 +52,12 @@ files).
 | `/data/runtime/<strategy>/`, and each run directory under it | `monte:monte` | `0750` | Group can list and read the configs. |
 | `strategy.json`, `runtime.json`, and their dated backups | `monte:monte` | `0640` | Operators diff and review configs. They hold no secrets. |
 | `secrets.env` | `monte:monte` | `0600` | Private key and RPC URL. Never group-readable. |
+| `/etc/monte/monte.env` | `root:root` | `0600` | Shared `EnvironmentFile` holding DB URLs, API keys, and venue credentials; systemd reads it as root. Never group-readable. |
+| `/etc/monte/rclone.conf` | `monte:monte` | `0600` | Object-storage credentials for upload jobs and prefetch. Owned by the service user, never group-readable. |
 | `/data/post_trade/<strategy name>/` | `monte:monte` | `0750` | The strategy process adds group read and traverse when it opens a run. |
 | Post-trade and strategy log files in it | `monte:monte` | `0640` | The strategy process adds group read when it creates each file. |
 | `/etc/systemd/system/monte-*.service` | `root:root` | `0644` | Units hold no secrets; operators read them to see how a strategy runs. |
+| `/run/monte-wallets` | `monte:monte` | `0700` | Wallet and account locks, provisioned at boot by `/etc/tmpfiles.d/monte-wallets.conf`. |
 
 - A `runtime.json` must not hold secrets, which is what lets it be `0640`.
   Keys and RPC credentials go in `secrets.env` only; see
@@ -85,7 +88,7 @@ ExecStart=/srv/monte/target/release/monte_bot \
   --config /data/runtime/<strategy>/<id>/runtime.json \
   --strategy /data/runtime/<strategy>/<id>/strategy.json \
   --secrets-env /data/runtime/<strategy>/<id>/secrets.env \
-  --prod-strategy-id <id> --live --nats-url nats://127.0.0.1:4222
+  --prod-strategy-id <id> --live
 Restart=no
 KillSignal=SIGINT
 TimeoutStopSec=60
@@ -93,6 +96,11 @@ TimeoutStopSec=60
 [Install]
 WantedBy=multi-user.target
 ```
+
+- Pass `NATS_URL` via an `EnvironmentFile` drop-in (see
+  [NATS authentication](nats-server.md#client-credentials)), not `--nats-url` on
+  `ExecStart=` (a CLI flag leaks credentials in `ps` and overrides
+  `EnvironmentFile`).
 
 - `User` and `Group` are the service user, so the strategy reads its
   `0600` secrets and writes its records as `monte`.
@@ -105,9 +113,9 @@ WantedBy=multi-user.target
   matches a Ctrl-C by hand.
 - Keep `TimeoutStopSec` well above the venue's shutdown grace, or systemd
   kills the strategy process mid-cancel and leaves orders on the book. Grace is 5s on
-  KURU2 and `shutdown_grace_secs` elsewhere (default 30s on Crystal and Perpl,
-  10s on HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bybit, and
-  Coinbase; see [Order Entry](../venues/order-entry/README.md)).
+  KURU2 and `shutdown_grace_secs` elsewhere (default 30s on Crystal,
+  10s on HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bitget,
+  Bybit, and Coinbase; see [Order Entry](../venues/order-entry/README.md)).
   `60` covers every default; raise it with `shutdown_grace_secs`.
 - `Restart=no`: a strategy that exits stays down until an operator looks at
   why, rather than restarting into the same failure with orders at stake.
@@ -137,10 +145,13 @@ install -o monte -g monte -m 0600 secrets.env "$dir/secrets.env"   # secrets onl
 
 ```sh
 id <operator>                                  # lists the monte group
-stat -c '%A %U:%G %n' /data/runtime/*/ /data/runtime/*/*/* /data/post_trade/*/*
+stat -c '%A %U:%G %n' /etc/monte/monte.env /etc/monte/rclone.conf /run/monte-wallets /data/runtime/*/ /data/runtime/*/*/* /data/post_trade/*/*
 grep -L '^UMask=0077' /etc/systemd/system/monte-strategy-*.service
 ```
 
 Anything owned by `root` under a strategy directory, a `secrets.env` that is
-not `-rw-------`, a config or record the group cannot read, or a strategy unit
-the last command lists, is a deviation from the tables above.
+not `-rw------- monte:monte`, a `/etc/monte/monte.env` that is not
+`-rw------- root:root`, a `/etc/monte/rclone.conf` that is not
+`-rw------- monte:monte` (hosts without services or object storage may omit one
+of those two `/etc/monte/` files), a config or record the group cannot read, or
+a strategy unit the last command lists, is a deviation from the tables above.

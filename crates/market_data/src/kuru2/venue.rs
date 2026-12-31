@@ -14,20 +14,16 @@ use super::{Kuru2Config, Kuru2Market};
 use crate::evm_rpc::{EvmRpcClient, RpcLog};
 use crate::onchain::{
     BlockOutput, BlockRef, DatasetSpec, Datasets, HeldMarkets, MarketKey, OnchainVenue, Seed,
-    SeedBlock,
+    SeedBlock, block_is_recent_for_verify,
 };
 use monte_engine::MarketDataUpdate;
 use anyhow::{Context, Result};
 use apache_avro::types::Value as AvroValue;
 use serde_json::{Value as JsonValue, json};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Levels per side compared with `getL2Book` once per window.
 const VERIFY_LEVELS: usize = 10;
-/// Only blocks this recent are checked: a backfill's blocks are older than the
-/// state most RPC providers keep.
-const VERIFY_MAX_AGE_NS: i64 = 10 * 60 * 1_000_000_000;
 
 pub(crate) struct Kuru2Venue {
     config: Kuru2Config,
@@ -128,13 +124,6 @@ pub(crate) fn recover(
         );
     }
     Ok(seed)
-}
-
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos() as i64)
-        .unwrap_or(0)
 }
 
 impl OnchainVenue for Kuru2Venue {
@@ -290,13 +279,18 @@ impl OnchainVenue for Kuru2Venue {
     /// Compare the top of each book with `getL2Book`. The book cannot be
     /// repaired from an aggregate view, so a difference is reported, loudly,
     /// rather than fixed; a failed check never stops recording.
-    async fn verify(&self, state: &mut Kuru2State, at: &BlockRef) -> Result<()> {
-        if now_ns() - at.timestamp_ns > VERIFY_MAX_AGE_NS {
-            return Ok(());
+    async fn verify(&self, state: &mut Kuru2State, at: &BlockRef) -> Result<super::super::onchain::VerifyOutcome> {
+        if !block_is_recent_for_verify(at) {
+            return Ok(Default::default());
         }
-        for book in &state.books {
+        let checks = state.books.iter().map(|book| {
             let market = book.market();
-            match l2_book(&self.rpc, market, VERIFY_LEVELS, at.number).await {
+            async move { l2_book(&self.rpc, market, VERIFY_LEVELS, at.number).await }
+        });
+        let results = futures_util::future::join_all(checks).await;
+        for (book, result) in state.books.iter().zip(results) {
+            let market = book.market();
+            match result {
                 Ok(chain) => {
                     let local = book.top_levels(VERIFY_LEVELS);
                     if local != chain {
@@ -313,6 +307,6 @@ impl OnchainVenue for Kuru2Venue {
                 ),
             }
         }
-        Ok(())
+        Ok(Default::default())
     }
 }

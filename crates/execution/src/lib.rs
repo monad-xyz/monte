@@ -1,6 +1,10 @@
+/// A single quote replacement fits inline. Larger batches spill to the heap.
+pub type OrderRequests = smallvec::SmallVec<[OrderRequest; 2]>;
+
 mod error;
 mod event;
 mod fees;
+mod fill_ids;
 mod limits;
 pub mod live_wake;
 mod manager;
@@ -12,7 +16,7 @@ mod transitions;
 mod venue;
 
 pub use error::{BatchSendError, ExecutionError, OrderManagerError};
-pub use event::{FillLiquidity, OrderEvent};
+pub use event::{FillLiquidity, GroupFill, OrderEvent};
 pub use fees::FeeBps;
 pub use limits::{ExecutionLimits, GuardedExecutionVenue};
 pub use manager::{OrderManager, PRUNED_ORDER_RETENTION_NS, actor_order_status};
@@ -26,9 +30,10 @@ pub use request::{
     CancelOrderRequest, GenericCancel, GenericOrder, GenericReplace, OrderRequest,
     ReplaceOrderRequest, SubmitOrderRequest, split_replaces,
 };
+pub use transitions::fill_slack;
 pub use venue::{
-    ExecutionVenue, Gateway, RecordingExecutionVenue, TimedActionLifecycle, TimedOrderEvent,
-    VenueTime,
+    ExecutionVenue, FundingPayment, Gateway, RecordingExecutionVenue, TimedActionLifecycle,
+    TimedOrderEvent, VenueTime,
 };
 
 #[cfg(test)]

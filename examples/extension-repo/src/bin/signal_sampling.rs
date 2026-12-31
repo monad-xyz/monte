@@ -5,5 +5,9 @@ use std::env;
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 fn main() -> Result<()> {
-    monte_signal_sampling::run_cli(env::args().skip(1), &my_signals::signal_registry())
+    monte_signal_sampling::run_cli_with_extension(
+        env::args().skip(1),
+        &my_signals::signal_registry(),
+        my_signals::EXTENSION_BUILD_INFO,
+    )
 }

@@ -1,0 +1,69 @@
+{
+  "type": "record",
+  "name": "AftermathPerpsOrderBookSnapshot",
+  "namespace": "io.aftermath.perps.orderbook.v1",
+  "doc": "Full Aftermath Perpetuals L3 order book snapshot as of a finalized Sui checkpoint.",
+  "fields": [
+    {
+      "name": "snapshotTimestampNs",
+      "type": "long",
+      "doc": "Snapshot boundary timestamp in Unix nanoseconds."
+    },
+    {
+      "name": "checkpoint",
+      "type": "long",
+      "doc": "Last Sui checkpoint sequence number applied to this book."
+    },
+    {
+      "name": "checkpointDigest",
+      "type": "string",
+      "doc": "Digest of the checkpoint this snapshot is valid as of."
+    },
+    {
+      "name": "receivedTimestampNs",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "When the recorder received the last checkpoint in the book, but no earlier than snapshotTimestampNs. Null when it was not received live, as in a backfill, and absent before the field existed."
+    },
+    {
+      "name": "marketId",
+      "type": "string",
+      "doc": "Clearing house object ID (0x-prefixed, 64 lowercase hex digits)."
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Instrument symbol, e.g. BTCUSDCP."
+    },
+    {
+      "name": "orders",
+      "type": {
+        "type": "array",
+        "items": {
+          "type": "record",
+          "name": "AftermathPerpsSnapshotOrder",
+          "fields": [
+            {
+              "name": "orderId",
+              "type": "string",
+              "doc": "Decimal u128 order ID encoding side, raw price, and queue counter."
+            },
+            {
+              "name": "accountId",
+              "type": "long"
+            },
+            {
+              "name": "sizeRaw",
+              "type": "long",
+              "doc": "Raw 9-decimal resting size."
+            }
+          ]
+        }
+      },
+      "doc": "Every resting order in priority order (ascending orderId)."
+    }
+  ]
+}

@@ -21,9 +21,6 @@ use monte_venues::hellotrade::{
 use monte_venues::strategy_key;
 use std::time::Duration;
 
-/// Cancels are acknowledged within a round trip, with no chain to wait on.
-const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
-
 pub fn hellotrade_venue_config(
     venue: &VenueConfig,
 ) -> Result<&HelloTradeVenueConfig, RuntimeBuildError> {
@@ -36,9 +33,7 @@ pub fn hellotrade_venue_config(
 }
 
 pub fn hellotrade_shutdown_grace(venue: &HelloTradeVenueConfig) -> Duration {
-    venue
-        .shutdown_grace_secs
-        .map_or(DEFAULT_SHUTDOWN_GRACE, Duration::from_secs)
+    crate::worker_venue::offchain_shutdown_grace(venue.shutdown_grace_secs)
 }
 
 /// Connect to HelloTrade and start the venue. Startup cancels the orders the
@@ -58,31 +53,24 @@ fn hellotrade_fees(
             ))
         })
     };
-    Ok(FeeBps {
-        maker: side(
-            venue.maker_fee_bps,
-            default.map(|fees| fees.maker),
-            "maker_fee_bps",
-        )?,
-        taker: side(
-            venue.taker_fee_bps,
-            default.map(|fees| fees.taker),
-            "taker_fee_bps",
-        )?,
-    })
+    let maker = side(
+        venue.maker_fee_bps,
+        default.map(FeeBps::maker_bps),
+        "maker_fee_bps",
+    )?;
+    let taker = side(
+        venue.taker_fee_bps,
+        default.map(FeeBps::taker_bps),
+        "taker_fee_bps",
+    )?;
+    FeeBps::new(maker, taker).map_err(venue_error)
 }
 
 pub fn build_hellotrade_live_venue(
     venue_config: &VenueConfig,
 ) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
     let venue = hellotrade_venue_config(venue_config)?;
-    let instrument = venue
-        .instrument
-        .clone()
-        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-    let tick_size = venue
-        .tick_size
-        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    let (instrument, tick_size) = crate::instrument_and_tick_size(venue_config)?;
     let native_id = venue
         .native_id
         .clone()

@@ -21,6 +21,8 @@ The canonical reference for callback order inside `VenueEventLoop`,
 starting from normalized `MarketDataPacket`s. Components:
 [System Overview](overview.md#components). The signal author's view:
 [Signal Callbacks](../concepts/signal-callbacks.md#the-callback-model).
+Terminology: [Glossary](../glossary.md) and
+[Trading & Market-Making Primer](../trading-primer.md).
 
 ## Contents
 
@@ -112,8 +114,9 @@ Replay order around a packet at timestamp `t`:
 4. Interleaved in time order with all of the above: the handler's deadlines
    (`EventLoopHandler::next_deadline_ns`), moments the strategy needs a cycle
    with no packet or clock event to run one, such as a paused strategy's
-   PnL-mark resume. A clock event at the same time goes first, since its cycle
-   may already resume the strategy. Each deadline runs once.
+   PnL-mark resume or a simulated order event. A clock event at the same time
+   goes first, since its cycle may already resume the strategy. Each deadline
+   runs once.
 
 Live differences:
 
@@ -224,16 +227,34 @@ message is one cycle even when it touches many price levels.
 A cycle does not carry the feed because a later step of the same update, such
 as a fill's trade after its book change, changes the feed in place. A caller
 that needs the book as each cycle left it, as signal sampling does to detect
-BBO changes, reads it as the cycle is made through
+BBO (best bid and offer) changes, reads it as the cycle is made through
 `MarketDataEngine::on_update_observing`. The strategy reads only the
 notifications, so it gets no cycles at all.
 
 ## Strategy Consumer
 
-`StrategyEngine::on_market_data_packet` gives the whole packet to
-`MarketDataEngine::on_packet`, flattens the returned cycle notifications, and
-evaluates actors once for the packet, after every update has finished Feed and
-signal processing:
+The Strategy reads the packet's notifications through
+`MarketDataEngine::on_packet_signal_notifications`. Live trading, live simulation
+and single-case simulation can evaluate a `LinearCombination` and its
+downstream `Expression` Signals once at the end of a multi-update packet
+when all consumers need only the final valuation.
+A stateful dependent or a PnL mark keeps its inputs eager.
+Shadow live, shared replay and Signal sampling still process every update.
+
+If a deferred result is invalid, its stored number can come from an earlier
+update in the packet. The graph replays the deferred formulas on the saved
+inputs to recover that number and preserve Actor callbacks. It also takes
+this path for zero results to preserve the sign of zero. End-of-packet
+callbacks and cleanup remain separate.
+
+Most consumers read only a few Signals' notifications, so they install a
+filter on the graph. Live trading and simulation keep only Actor valuations
+and PnL marks, the signal runner keeps only its outputs, and Signal sampling
+keeps only the Signals its samplers and lookaheads read. Every Signal is still
+computed. A Signal missing from the notifications may have changed: read its
+current value from the graph.
+
+After the packet's main updates the Strategy takes these steps.
 
 1. Snapshot signal values.
 2. Mark strategy PnL with the configured PnL mark signal.
@@ -258,8 +279,9 @@ before `start_ns` warm up market-data and signal state without sending orders.
 Engine and immediately passes the returned cycles to
 `SignalSamplingProcess::on_market_data_update`, which:
 
-1. Records signal notifications so lookaheads and impulse samplers see dirty
-   signals.
+1. Records signal notifications so lookaheads (future target/label values
+   recorded for offline research and ML training rows) and impulse samplers see
+   dirty signals.
 2. Advances matching instrument-scoped event-clock lookaheads
    (`TradeCountLookahead`, `BBOPriceChangeLookahead`,
    `BBOQuantityChangeLookahead`) and `VolumeLookahead`s. A BBO change is read
@@ -337,8 +359,10 @@ Consumers:
 
 - **Strategy**:
   `StrategyRuntime::collect_actor_intents_from_end_of_packet_updates`. Actors
-  whose valuation changed in this phase receive
-  `on_end_of_packet_signal_changed`. Returned intents go through the same
+  whose edge Signal changed in this phase receive `on_signal_update`, so
+  they reprice at the new edge. Other Actors whose valuation changed receive
+  `on_end_of_packet_signal_changed`, which the Quoter and Aggressor ignore.
+  Returned intents go through the same
   gating and `OrderManager` path as market-update intents.
 - **Signal sampling**:
   `SignalSamplingProcess::on_market_data_before_end_of_packet` records dirty

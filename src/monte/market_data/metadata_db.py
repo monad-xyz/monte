@@ -15,12 +15,15 @@ from typing import Iterable
 from monte.market_data.psql import (
     PsqlRunner,
     psql_copy_path,
+    psql_copy_to_csv_script,
     psql_env,
     quote_ident,
     quote_table_name,
     require_database_url,
     run_psql_checked,
+    run_psql_copy_to_csv,
     run_psql_file,
+    sql_in_list,
     sql_literal as _sql_literal,
 )
 from monte.market_data.catalog import (
@@ -29,10 +32,12 @@ from monte.market_data.catalog import (
     PartitionKey,
     Segment,
     classify_partition,
+    external_catalog_channel,
     segment_from_path,
     write_manifest,
 )
 from monte.market_data import colo as colo_layout
+from monte.market_data.segment_paths import validate_relative_segment_path
 from monte.market_data.spool_retry import (
     acknowledge_event,
     preserve_missing_event,
@@ -331,6 +336,7 @@ COMMIT;
 
 
 def build_upsert_update_assignments(table: str) -> str:
+    same_content = f"{table}.sha256 = EXCLUDED.sha256 AND {table}.byte_size = EXCLUDED.byte_size"
     assignments: list[str] = []
     for column in SEGMENT_COLUMNS:
         if column == "object_key":
@@ -338,16 +344,23 @@ def build_upsert_update_assignments(table: str) -> str:
         if column == "status":
             assignments.append(
                 f"""status = CASE
-            WHEN {table}.status IN ('uploaded', 'verified')
+            WHEN {same_content}
+             AND {table}.status IN ('uploaded', 'verified')
              AND EXCLUDED.status IN ('closed_local', 'upload_pending')
             THEN {table}.status
             ELSE EXCLUDED.status
         END"""
             )
         elif column in {"uploaded_at", "verified_at"}:
-            assignments.append(f"{column} = COALESCE(EXCLUDED.{column}, {table}.{column})")
+            assignments.append(
+                f"{column} = CASE WHEN {same_content} "
+                f"THEN COALESCE(EXCLUDED.{column}, {table}.{column}) ELSE EXCLUDED.{column} END"
+            )
         elif column == "closed_at":
-            assignments.append(f"{column} = COALESCE({table}.{column}, EXCLUDED.{column})")
+            assignments.append(
+                f"{column} = CASE WHEN {same_content} "
+                f"THEN COALESCE({table}.{column}, EXCLUDED.{column}) ELSE EXCLUDED.{column} END"
+            )
         else:
             assignments.append(f"{column} = EXCLUDED.{column}")
     return ",\n        ".join(assignments)
@@ -467,6 +480,9 @@ def write_spool_segments_csv(
             if not path.is_absolute():
                 path = market_data_root / path
             try:
+                # A missing file has no header to name its market, so look for
+                # the file before resolving the market.
+                path.stat()
                 segment = segment_from_path(
                     market_data_root,
                     path,
@@ -741,21 +757,37 @@ def build_manifest_export_query_script(
     csv_path: str | Path,
     table_name: str,
     colo: str,
-    date: str,
+    date: str | None = None,
+    updated_days: int | None = None,
     statuses: tuple[str, ...] = REMOTE_READY_STATUSES,
 ) -> str:
+    """Select one UTC `date`, or every past day with a row updated in `updated_days`."""
+    if (date is None) == (updated_days is None):
+        raise ValueError("pass either date or updated_days")
+    if updated_days is not None and updated_days < 1:
+        raise ValueError("updated_days must be at least 1")
     table = quote_table_name(table_name)
     columns = ", ".join(SEGMENT_COLUMNS)
-    status_values = ", ".join(_sql_literal(status) for status in statuses)
+    ready = (
+        f"colo = {_sql_literal(colo_layout.require_colo(colo))} "
+        f"AND status IN ({sql_in_list(statuses)})"
+    )
+    if date is not None:
+        days = f"date = {_sql_literal(date)}"
+    else:
+        # A manifest lists a whole day, so select all rows of each day.
+        days = (
+            "date < (now() AT TIME ZONE 'UTC')::date AND (instrument_id, date) IN ("
+            f"SELECT instrument_id, date FROM {table} WHERE {ready} "
+            f"AND updated_at >= now() - interval '{int(updated_days)} days')"
+        )
     query = (
         f"SELECT {columns} "
         f"FROM {table} "
-        f"WHERE colo = {_sql_literal(colo_layout.require_colo(colo))} "
-        f"AND date = {_sql_literal(date)} "
-        f"AND status IN ({status_values}) "
+        f"WHERE {ready} AND {days} "
         "ORDER BY exchange, instrument_id, stream, segment_start_ns"
     )
-    return f"\\copy ({query}) TO '{psql_copy_path(csv_path)}' WITH (FORMAT csv, HEADER true)\n"
+    return psql_copy_to_csv_script(query, csv_path)
 
 
 def export_manifests_from_database(
@@ -763,36 +795,35 @@ def export_manifests_from_database(
     catalog_root: str | Path,
     market_data_root: str | Path,
     database_url: str,
-    date: str,
+    date: str | None = None,
+    updated_days: int | None = None,
     table_name: str = DEFAULT_TABLE_NAME,
     colo: str,
     statuses: tuple[str, ...] = REMOTE_READY_STATUSES,
     psql_bin: str = "psql",
     runner: Runner | None = None,
 ) -> ManifestExportSummary:
-    runner = runner or run_psql_checked
-    env = psql_env(database_url)
-    with tempfile.TemporaryDirectory(prefix="monte-manifest-export-") as tmp:
-        tmp_path = Path(tmp)
-        csv_path = tmp_path / "segments.csv"
-        script_path = tmp_path / "export.sql"
-        script_path.write_text(
-            build_manifest_export_query_script(
-                csv_path=csv_path,
-                table_name=table_name,
-                colo=colo,
-                date=date,
-                statuses=statuses,
-            ),
-            encoding="utf-8",
-        )
-        run_psql_file(runner, psql_bin=psql_bin, script_path=script_path, env=env)
-        return write_manifests_from_segments_csv(
+    return run_psql_copy_to_csv(
+        build_script=lambda csv_path: build_manifest_export_query_script(
+            csv_path=csv_path,
+            table_name=table_name,
+            colo=colo,
+            date=date,
+            updated_days=updated_days,
+            statuses=statuses,
+        ),
+        parse_csv=lambda csv_path: write_manifests_from_segments_csv(
             csv_path=csv_path,
             catalog_root=catalog_root,
             market_data_root=market_data_root,
             colo=colo,
-        )
+        ),
+        database_url=database_url,
+        psql_bin=psql_bin,
+        runner=runner,
+        prefix="monte-manifest-export-",
+        script_name="export.sql",
+    )
 
 
 def write_manifests_from_segments_csv(
@@ -809,16 +840,13 @@ def write_manifests_from_segments_csv(
     with Path(csv_path).open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
         for row in reader:
-            key = _partition_key_from_row(row)
+            path = _relative_path_from_row(row, market_data_root=market_data_root, colo=colo)
+            key = _partition_key_from_row(row, path)
             manifests.setdefault(key, []).append(
                 Segment(
                     partition=key,
                     source_stream=row["stream"],
-                    path=_relative_path_from_row(
-                        row,
-                        market_data_root=market_data_root,
-                        colo=colo,
-                    ),
+                    path=path,
                     start_ns=int(row["segment_start_ns"]),
                     end_ns=int(row["segment_end_ns"]),
                     closed=True,
@@ -848,17 +876,22 @@ def index_name(table_name: str, suffix: str) -> str:
     return quote_table_name(f"{base}_{suffix}_idx")
 
 
-def _partition_key_from_row(row: dict[str, str]) -> PartitionKey:
+def _partition_key_from_row(row: dict[str, str], path: str) -> PartitionKey:
     exchange = row["exchange"].upper()
     instrument_id = row["instrument_id"]
     prefix = f"{exchange}."
     instrument = instrument_id.removeprefix(prefix)
     if instrument == instrument_id:
         instrument = row["venue_symbol"]
+    match path.split("/"):
+        case ["external", exchange_dir, _, external_channel, *_]:
+            channel = external_catalog_channel(exchange_dir, external_channel)
+        case _:
+            channel = DEFAULT_CHANNEL
     return PartitionKey(
         exchange=exchange,
         instrument=instrument,
-        channel=DEFAULT_CHANNEL,
+        channel=channel,
         date=row["date"],
     )
 
@@ -874,12 +907,20 @@ def _relative_path_from_row(
     if object_key == prefix:
         raise ValueError("segment object_key cannot equal the data prefix")
     if object_key.startswith(f"{prefix}/"):
-        return object_key[len(prefix) + 1 :]
-    local_path = Path(row["local_path"])
-    try:
-        return local_path.relative_to(market_data_root).as_posix()
-    except ValueError:
-        return object_key
+        return validate_relative_segment_path(object_key[len(prefix) + 1 :])
+    raw_local = row.get("local_path") or ""
+    if not raw_local:
+        raise ValueError(f"segment row missing local_path for object_key={row['object_key']!r}")
+    resolved_root = market_data_root.resolve()
+    resolved_local = Path(raw_local).resolve()
+    if resolved_root not in resolved_local.parents:
+        raise ValueError(
+            f"segment row escapes colo prefix {prefix!r} and market_data_root {resolved_root}: "
+            f"object_key={row['object_key']!r}, local_path={row['local_path']!r}"
+        )
+    return validate_relative_segment_path(
+        resolved_local.relative_to(resolved_root).as_posix()
+    )
 
 
 def _path_matches_date(path: Path, date: str) -> bool:
@@ -998,12 +1039,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.command == "export-manifests":
+        if args.updated_days is not None and args.updated_days < 1:
+            parser.error("--updated-days must be at least 1")
         database_url = require_database_url(parser, args.database_url_env)
         summary = export_manifests_from_database(
             catalog_root=args.catalog_root,
             market_data_root=args.market_data_root,
             database_url=database_url,
             date=args.date,
+            updated_days=args.updated_days,
             table_name=args.table_name,
             colo=args.colo,
             statuses=tuple(args.status),
@@ -1078,7 +1122,13 @@ def arg_parser() -> argparse.ArgumentParser:
     )
     export.add_argument("--market-data-root", required=True)
     export.add_argument("--catalog-root", required=True)
-    export.add_argument("--date", required=True)
+    days = export.add_mutually_exclusive_group(required=True)
+    days.add_argument("--date", help="export one UTC day")
+    days.add_argument(
+        "--updated-days",
+        type=int,
+        help="export every past UTC day with a segment indexed or uploaded in this many days",
+    )
     export.add_argument("--database-url-env", default=DEFAULT_DATABASE_URL_ENV)
     export.add_argument("--table-name", default=DEFAULT_TABLE_NAME)
     _add_colo_arg(export)

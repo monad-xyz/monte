@@ -91,20 +91,20 @@ mod tests {
     #[test]
     fn a_resting_order_removes_only_the_other_side_and_a_cancel_nothing() {
         let order = |qty: f64| {
-            MarketDataUpdate::perpl_order_update(
-                "PERPL.MONUSDP",
-                monte_engine::PerplSourceEventType::OrderPlaced,
+            MarketDataUpdate::crystal_order_update(
+                "CRYSTAL.MONUSDC",
+                monte_engine::CrystalSourceEventType::OrderPlaced,
                 OrderBookUpdate::new(BookUpdate::new(1, Side::Sell, 0.0213, 0.0, qty), "a9", qty),
             )
         };
         let mut book = book();
 
         assert_eq!(
-            remove_stale_orders(&mut book, "PERPL.MONUSDP", &[order(0.0)]),
+            remove_stale_orders(&mut book, "CRYSTAL.MONUSDC", &[order(0.0)]),
             0
         );
         assert_eq!(
-            remove_stale_orders(&mut book, "PERPL.MONUSDP", &[order(5.0)]),
+            remove_stale_orders(&mut book, "CRYSTAL.MONUSDC", &[order(5.0)]),
             1
         );
         assert_eq!(

@@ -8,9 +8,8 @@ use super::super::{
     Category, ExchangeInfo, MarketDefinition, exchange_info_url, parse_perp_position_amt,
     parse_spot_asset_total, resolve_trading_symbol,
 };
-use crate::worker::now_timestamp_ns;
 use serde_json::Value;
-use std::sync::atomic::{AtomicI64, Ordering};
+use crate::binance_compat::ServerClock;
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -22,7 +21,7 @@ pub(super) struct Rest {
     category: Category,
     symbol: String,
     signer: BinanceSigner,
-    clock_offset_ms: AtomicI64,
+    clock: ServerClock,
 }
 
 impl Rest {
@@ -42,7 +41,7 @@ impl Rest {
             category,
             symbol,
             signer,
-            clock_offset_ms: AtomicI64::new(0),
+            clock: ServerClock::default(),
         })
     }
 
@@ -54,51 +53,18 @@ impl Rest {
         &self.symbol
     }
 
-    fn local_now_ms() -> u64 {
-        now_timestamp_ns() / 1_000_000
-    }
-
-    /// Current Unix timestamp in milliseconds adjusted by the synced Binance
-    /// server-time offset so local clock skew does not trigger `-1021`.
     pub(super) fn adjusted_now_ms(&self) -> u64 {
-        let offset = self.clock_offset_ms.load(Ordering::Relaxed);
-        Self::local_now_ms().saturating_add_signed(offset)
+        self.clock.now_ms()
     }
 
-    /// Fetch Binance server time (`/api/v3/time` or `/fapi/v1/time`) and
-    /// record the midpoint clock offset.
     pub(super) async fn sync_server_time(&self) -> Result<i64, String> {
         let path = match self.category {
             Category::Spot => "/api/v3/time",
             Category::Perp => "/fapi/v1/time",
         };
-        let url = format!("{}{path}", self.base_url);
-        let t0 = Self::local_now_ms();
-        let resp = self
-            .client
-            .get(&url)
-            .send()
+        self.clock
+            .sync(&self.client, "Binance", &self.base_url, path)
             .await
-            .map_err(|e| format!("Binance {path}: {}", e.without_url()))?;
-        let t1 = Self::local_now_ms();
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Binance {path} body: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("Binance {path} refused ({status}): {text}"));
-        }
-        let json: Value =
-            serde_json::from_str(&text).map_err(|e| format!("Binance {path} JSON: {e}"))?;
-        let server_ms = json["serverTime"]
-            .as_u64()
-            .ok_or_else(|| format!("Binance {path} missing serverTime: {json}"))?;
-        let midpoint = t0 + (t1.saturating_sub(t0)) / 2;
-        let offset = (server_ms as i128 - midpoint as i128)
-            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-        self.clock_offset_ms.store(offset, Ordering::Relaxed);
-        Ok(offset)
     }
 
     /// Fetch `exchangeInfo` and validate that `symbol` is listed and `TRADING`.
@@ -154,11 +120,15 @@ impl Rest {
 
     /// All open orders on the account across ALL symbols: `(symbol, orderId)`.
     pub(super) async fn all_open_orders(&self) -> Result<Vec<(String, u64)>, String> {
+        self.open_orders(&[]).await
+    }
+
+    pub(super) async fn open_orders(&self, params: &[(&str, String)]) -> Result<Vec<(String, u64)>, String> {
         let path = match self.category {
             Category::Spot => "/api/v3/openOrders",
             Category::Perp => "/fapi/v1/openOrders",
         };
-        let json = self.signed_request(reqwest::Method::GET, path, &[]).await?;
+        let json = self.signed_request(reqwest::Method::GET, path, params).await?;
         let list = json
             .as_array()
             .ok_or_else(|| format!("Binance openOrders is not an array: {json}"))?;
@@ -181,13 +151,13 @@ impl Rest {
     pub(super) async fn cancel_all_open_orders(&self) -> Result<(), String> {
         match self.cancel_all_open_orders_raw().await {
             Ok(()) => Ok(()),
-            Err((-2011, _)) => Ok(()),
-            Err((code, msg)) => Err(format!("Binance cancel-all failed ({code}): {msg}")),
+            Err((_, -2011, _)) => Ok(()),
+            Err((_, code, msg)) => Err(format!("Binance cancel-all failed ({code}): {msg}")),
         }
     }
 
-    /// Cancel all open orders on `self.symbol`, preserving `(code, msg)` on refusal.
-    pub(super) async fn cancel_all_open_orders_raw(&self) -> Result<(), (i64, String)> {
+    /// Cancel all open orders on `self.symbol`, preserving `(http_status, code, msg)` on refusal.
+    pub(super) async fn cancel_all_open_orders_raw(&self) -> Result<(), (Option<u16>, i64, String)> {
         let path = match self.category {
             Category::Spot => "/api/v3/openOrders",
             Category::Perp => "/fapi/v1/allOpenOrders",
@@ -217,7 +187,11 @@ impl Rest {
 
     /// Query one order by `origClientOrderId`. Returns `Ok(None)` if Binance
     /// reports `-2013` (Order does not exist).
-    pub(super) async fn query_order(&self, cloid: &str) -> Result<Option<RestOrderStatus>, String> {
+    pub(super) async fn query_order(
+        &self,
+        cloid: &str,
+        step: f64,
+    ) -> Result<Option<RestOrderStatus>, String> {
         let path = match self.category {
             Category::Spot => "/api/v3/order",
             Category::Perp => "/fapi/v1/order",
@@ -231,25 +205,10 @@ impl Rest {
             .await
         {
             Ok(json) => {
-                let order_id = json["orderId"]
-                    .as_u64()
-                    .ok_or_else(|| format!("Binance order query missing orderId: {json}"))?;
-                let status = json["status"]
-                    .as_str()
-                    .ok_or_else(|| format!("Binance order query missing status: {json}"))?
-                    .to_owned();
-                let update_time_ms = json["updateTime"]
-                    .as_u64()
-                    .or_else(|| json["time"].as_u64());
-                Ok(Some(RestOrderStatus {
-                    order_id,
-                    status,
-                    update_time_ms,
-                    orig_qty: json["origQty"].as_str().map(str::to_owned),
-                }))
+                RestOrderStatus::parse(&json, cloid, step).map(Some)
             }
-            Err((-2013, _)) => Ok(None),
-            Err((code, msg)) => Err(format!("Binance order query failed ({code}): {msg}")),
+            Err((_, -2013, _)) => Ok(None),
+            Err((_, code, msg)) => Err(format!("Binance order query failed ({code}): {msg}")),
         }
     }
 
@@ -406,7 +365,7 @@ impl Rest {
     ) -> Result<Value, String> {
         self.signed_request_raw(method, path, params)
             .await
-            .map_err(|(code, msg)| format!("Binance {path} failed ({code}): {msg}"))
+            .map_err(|(_, code, msg)| format!("Binance {path} failed ({code}): {msg}"))
     }
 
     async fn signed_request_raw(
@@ -414,7 +373,7 @@ impl Rest {
         method: reqwest::Method,
         path: &str,
         params: &[(&str, String)],
-    ) -> Result<Value, (i64, String)> {
+    ) -> Result<Value, (Option<u16>, i64, String)> {
         let mut signed_params = Vec::with_capacity(params.len() + 1);
         signed_params.extend_from_slice(params);
         signed_params.push(("recvWindow", DEFAULT_RECV_WINDOW_MS.to_string()));
@@ -428,23 +387,24 @@ impl Rest {
             .header("X-MBX-APIKEY", self.signer.api_key())
             .send()
             .await
-            .map_err(|e| (-1, format!("HTTP error: {}", e.without_url())))?;
+            .map_err(|e| (None, -1, format!("HTTP error: {}", e.without_url())))?;
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|e| (-1, format!("HTTP body error: {e}")))?;
+            .map_err(|e| (None, -1, format!("HTTP body error: {e}")))?;
         if !status.is_success() {
+            let status_code = status.as_u16();
             if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                let code = val["code"].as_i64().unwrap_or(status.as_u16() as i64);
+                let code = val["code"].as_i64().unwrap_or(status_code as i64);
                 let msg = val["msg"]
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| text.clone());
-                return Err((code, msg));
+                return Err((Some(status_code), code, msg));
             }
-            return Err((status.as_u16() as i64, text));
+            return Err((Some(status_code), status_code as i64, text));
         }
-        serde_json::from_str(&text).map_err(|e| (-1, format!("JSON parse error: {e}: {text}")))
+        serde_json::from_str(&text).map_err(|e| (None, -1, format!("JSON parse error: {e}: {text}")))
     }
 }

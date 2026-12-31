@@ -1,6 +1,7 @@
 """Signal specification builders grouped by market-data domain."""
 
 from .book import (
+    BookActivityImpulse,
     BookField,
     Microprice,
     Midpoint,
@@ -13,9 +14,11 @@ from .component import (
     Accumulator,
     Aggregate,
     BollingerBand,
+    RollingRank,
     Cond,
     Constant,
     EMA,
+    EWCovariance,
     Expression,
     Hold,
     Invalid,
@@ -23,10 +26,13 @@ from .component import (
     Now,
     PreviousPacket,
     TimeClock,
+    TimeLag,
+    TreeEnsemble,
     VolumeClockedEMA,
     WeightedEMA,
 )
-from .market_update import BlockchainAttr, MarketDataCounter
+from .market_update import BlockchainAttr, CandleField, ExternalScalar, MarketDataCounter
+from .rates import ImpliedApy, RealizedApy, TimeToExpiry
 from .serde import (
     SIGNAL_MODULES_ENV,
     deserialize_signal,
@@ -36,19 +42,31 @@ from .serde import (
     unregister_signal_type,
 )
 from .signal import JsonObject, Signal
-from .trade import TradeAttrImpulse, TradePacketAccumulatorImpulse
+from .trade import (
+    AggressorTradeImpulse,
+    TradeAttrImpulse,
+    TradeImpactImpulse,
+    TradePacketAccumulatorImpulse,
+)
 
 __all__ = [
     "Accumulator",
     "Aggregate",
     "BlockchainAttr",
     "BollingerBand",
+    "RollingRank",
+    "BookActivityImpulse",
     "BookField",
+    "CandleField",
     "Cond",
     "Constant",
     "EMA",
+    "EWCovariance",
     "Expression",
+    "ExternalScalar",
     "Hold",
+    "ImpliedApy",
+    "RealizedApy",
     "Invalid",
     "JsonObject",
     "LinearCombination",
@@ -64,8 +82,13 @@ __all__ = [
     "SIGNAL_MODULES_ENV",
     "Signal",
     "TimeClock",
+    "TimeLag",
+    "TimeToExpiry",
+    "AggressorTradeImpulse",
     "TradeAttrImpulse",
+    "TradeImpactImpulse",
     "TradePacketAccumulatorImpulse",
+    "TreeEnsemble",
     "VolumeClockedEMA",
     "WeightedEMA",
     "deserialize_signal",

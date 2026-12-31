@@ -5,10 +5,11 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 from pathlib import PurePosixPath
+import re
 import shlex
 from typing import Any
 
-from . import recorded_instruments
+from . import funding, recorded_instruments
 from .recorded_instruments import (
     DEFAULT_RECORDED_INSTRUMENTS_DIR,
     RECORDED_INSTRUMENTS_ENV,
@@ -32,11 +33,13 @@ from .cpu_weights import (
     cpu_weight_line,
     write_cpu_weight_dropins,
 )
-from . import cpu_isolation, segment_compaction
+from . import cpu_isolation, direct_socket, direct_waker, segment_compaction
 from .cpu_isolation import CpuIsolation
+from .direct_waker import DirectWaker
 from .segment_compaction import SegmentCompaction
 from .spool_ingest import generate_spool_ingest
 from monte._config import optional_str as _optional_str
+from monte._recorder import RECORDER_SOURCE, recorder_command, recorder_names
 from monte.deployment import control_repo
 from monte.market_data import colo as colo_layout
 from monte.market_data.colo import (
@@ -59,6 +62,8 @@ DEFAULT_AVRO_CODEC = "zstandard"
 DEFAULT_VIEWER_BIND = "127.0.0.1:8787"
 DEFAULT_VIEWER_NATS_URL = "nats://127.0.0.1:4222"
 DEFAULT_VIEWER_SUBJECTS = ("md.*.*.*",)
+WALLET_LOCK_DIR = "/run/monte-wallets"
+WALLET_LOCK_TMPFILES_NAME = "monte-wallets.conf"
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,12 @@ class RecorderService:
     instruments: tuple[Any, ...] = ()
     # The isolated core its feed thread busy polls on: see `cpu_isolation`.
     busy_poll_cpu: int | None = None
+    # Serves strategies on this host through shared memory: see `direct_socket`.
+    direct_socket: bool = False
+    # MiB of memory for each subject it serves there; None for its default.
+    direct_ring_mib: int | None = None
+    # The same for single instruments, by instrument ID.
+    direct_ring_mib_overrides: dict[str, int] | None = None
 
     @property
     def unit_name(self) -> str:
@@ -83,9 +94,9 @@ VIEWER_MEMORY_MAX = "2G"
 @dataclass(frozen=True)
 class ViewerService:
     """The browser viewer. It reads NATS, serves HTTP, and sends strategy
-    controls (mode, drawdown limits, high-water mark reset) to running bots,
-    so it is not read-only. It places no orders and can be restarted on its
-    own."""
+    controls (mode, drawdown limits, high-water mark reset) to running strategy
+    processes, so it is not read-only unless ``read_only`` is set. It places no
+    orders and can be restarted on its own."""
 
     enabled: bool = False
     bind: str = DEFAULT_VIEWER_BIND
@@ -97,6 +108,7 @@ class ViewerService:
     strategy_subjects: tuple[str, ...] = ()
     book_depth: int | None = None
     allowed_origins: tuple[str, ...] = ()
+    read_only: bool = False
 
     @property
     def unit_name(self) -> str:
@@ -130,10 +142,12 @@ class DeploymentConfig:
     python_bin: str = "python3"
     rclone_bin: str = "rclone"
     recorders: tuple[RecorderService, ...] = ()
+    funding_sync: bool = False
     market_stats_job: MarketStatsJob = MarketStatsJob()
     viewer_service: ViewerService = ViewerService()
     segment_compaction: SegmentCompaction = SegmentCompaction()
     cpu_isolation: CpuIsolation = CpuIsolation()
+    direct_waker: DirectWaker = DirectWaker()
 
     @property
     def market_data_root(self) -> str:
@@ -169,9 +183,14 @@ class DeploymentConfig:
             if key in data:
                 raise ValueError(f"{key} is derived from colo; remove it")
         colo = require_colo(data.get("colo"))
+        enabled = data.get("funding_sync", False)
+        if not isinstance(enabled, bool) or (enabled and colo != "univ"):
+            raise ValueError("funding_sync must be a boolean enabled only on a univ host")
+
         return cls(
             repo_path=repo_path,
             colo=colo,
+            funding_sync=enabled,
             user=str(data.get("user", DEFAULT_USER)),
             group=str(data.get("group", DEFAULT_GROUP)),
             env_file=str(data.get("env_file", DEFAULT_ENV_FILE)),
@@ -205,6 +224,7 @@ class DeploymentConfig:
             market_stats_job=market_stats_job_from_dict(data.get("market_stats_job")),
             segment_compaction=SegmentCompaction.from_dict(data.get("segment_compaction")),
             cpu_isolation=CpuIsolation.from_dict(data.get("cpu_isolation")),
+            direct_waker=DirectWaker.from_dict(data.get("direct_waker")),
             viewer_service=_viewer_service_from_dict(data.get("viewer_service")),
         )
 
@@ -231,6 +251,7 @@ def generate_deployment(config: DeploymentConfig, output_dir: str | Path) -> lis
         )
         written.append(instruments_path)
 
+    written.extend(funding.generate(config, output_dir))
     written.extend(generate_spool_ingest(config, output_dir))
 
     upload_script = bin_dir / "monte-catalog-upload.sh"
@@ -268,6 +289,7 @@ def generate_deployment(config: DeploymentConfig, output_dir: str | Path) -> lis
     written.extend(write_cpu_weight_dropins(systemd_dir))
     written.extend(cpu_isolation.write_dropins(config, systemd_dir))
     written.extend(segment_compaction.write_compactor_unit(config, systemd_dir))
+    written.extend(direct_waker.write_waker_unit(config, systemd_dir))
 
     if config.viewer_service.enabled:
         viewer_path = systemd_dir / config.viewer_service.unit_name
@@ -277,6 +299,12 @@ def generate_deployment(config: DeploymentConfig, output_dir: str | Path) -> lis
     env_path = env_dir / "monte.env.example"
     env_path.write_text(env_example(config), encoding="utf-8")
     written.append(env_path)
+
+    tmpfiles_dir = env_dir / "tmpfiles.d"
+    tmpfiles_dir.mkdir(parents=True, exist_ok=True)
+    tmpfiles_path = tmpfiles_dir / WALLET_LOCK_TMPFILES_NAME
+    tmpfiles_path.write_text(wallet_lock_tmpfiles(config), encoding="utf-8")
+    written.append(tmpfiles_path)
 
     readme_path = output_dir / "README.md"
     readme_path.write_text(bundle_readme(config), encoding="utf-8")
@@ -316,6 +344,8 @@ def validate_deployment(
     errors.extend(market_stats_job_errors(config))
     errors.extend(segment_compaction.errors(config))
     errors.extend(cpu_isolation.errors(config))
+    errors.extend(direct_socket.errors(config))
+    errors.extend(direct_waker.errors(config))
 
     if config.viewer_service.enabled:
         viewer = config.viewer_service
@@ -335,12 +365,51 @@ def validate_deployment(
         if viewer.book_depth is not None and viewer.book_depth <= 0:
             errors.append("viewer_service.book_depth must be positive")
 
+    try:
+        runnable = recorder_names(repo_root)
+    except OSError as exc:
+        errors.append(f"cannot read the recorder list; is repo_root a full checkout? {exc}")
+        runnable = None
     seen_units: set[str] = set()
+    single_writers: dict[str, str] = {}
     seen_categories: dict[tuple[str, str], str] = {}
     for service in config.recorders:
         if service.unit_name in seen_units:
             errors.append(f"duplicate recorder unit {service.unit_name}")
         seen_units.add(service.unit_name)
+
+        # Venues that cap active streams per WebSocket connection.
+        capped_venue = {
+            # Two streams, and a third while a book seeds or refills.
+            "arcus_recorder": ("Arcus", 33, "three"),
+            "aster_recorder": ("Aster", 100, "two"),
+            "bullet_recorder": ("Bullet", 500, "two"),
+            "gum_recorder": ("Gum", 100, "two"),
+        }.get(service.binary)
+        if capped_venue is not None:
+            venue_label, max_markets, streams = capped_venue
+            if len(service.instruments) > max_markets:
+                errors.append(
+                    f"{service.name} exceeds the {venue_label} limit of {max_markets} markets "
+                    f"({streams} streams per market)."
+                )
+
+        venue = {
+            "arcus_recorder": "ARCUS",
+            "aster_recorder": "ASTER",
+            "bullet_recorder": "BULLET",
+            "bulk_recorder": "BULK",
+            "gum_recorder": "GUM",
+            "pendle_lob_recorder": "PENDLELOB",
+            "kraken_futures_recorder": "KRAKEN",
+        }.get(service.binary)
+        if venue is not None:
+            if venue in single_writers:
+                errors.append(
+                    f"{single_writers[venue]} and {service.name} both record {venue}. "
+                    "Combine their instruments in one unit."
+                )
+            single_writers[venue] = service.name
 
         category_recorder = CATEGORY_RECORDERS.get(service.binary)
         if category_recorder is not None:
@@ -360,24 +429,31 @@ def validate_deployment(
                 )
             )
 
-        bin_paths = [
-            repo_root
-            / "crates"
-            / crate
-            / "src"
-            / "bin"
-            / f"{service.binary}.rs"
-            for crate in ("market_data_recorder", "market_data_backfill")
-        ]
-        if not any(path.exists() for path in bin_paths):
-            errors.append(
-                f"missing Rust writer binary source for {service.binary}: {bin_paths[0]}"
-            )
+        if runnable is not None and service.binary not in runnable:
+            errors.append(f"{service.name}: {service.binary} is not a recorder in {RECORDER_SOURCE}")
 
     return errors
 
 
+_ACCOUNT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+
+
+def wallet_lock_tmpfiles(config: DeploymentConfig) -> str:
+    """systemd-tmpfiles.d entry provisioning the wallet lock directory at boot."""
+    for field, value in (("user", config.user), ("group", config.group)):
+        if not _ACCOUNT_NAME.fullmatch(value):
+            raise ValueError(
+                f"invalid {field} {value!r} for {WALLET_LOCK_TMPFILES_NAME}: "
+                f"must match {_ACCOUNT_NAME.pattern}"
+            )
+    return f"d {WALLET_LOCK_DIR} 0700 {config.user} {config.group} -\n"
+
+
 def recorder_unit(config: DeploymentConfig, service: RecorderService) -> str:
+    # Lighter applies websocket client-message limits per address over a
+    # one-minute window. A full window prevents a rejected connection from
+    # refreshing that limit in a tight restart loop.
+    restart_seconds = 65 if service.binary == "lighter_recorder" else 5
     lines = [
         "[Unit]",
         f"Description=monte market data recording ({service.name})",
@@ -387,6 +463,7 @@ def recorder_unit(config: DeploymentConfig, service: RecorderService) -> str:
         "[Service]",
         f"User={config.user}",
         f"Group={config.group}",
+        "UMask=0077",
         f"WorkingDirectory={config.repo_path}",
         f"EnvironmentFile={config.env_file}",
         f"Environment=MARKET_DATA_ROOT={config.market_data_root}",
@@ -401,11 +478,13 @@ def recorder_unit(config: DeploymentConfig, service: RecorderService) -> str:
     for key, value in sorted((service.extra_env or {}).items()):
         lines.append(f"Environment={key}={value}")
     lines.extend(cpu_isolation.recorder_lines(config, service))
+    lines.extend(direct_socket.recorder_lines(service))
+    lines.extend(direct_waker.recorder_lines(config, service))
     lines.extend(
         [
-            f"ExecStart={config.repo_path}/target/release/{service.binary}",
+            f"ExecStart={config.repo_path}/target/release/{' '.join(recorder_command(service.binary))}",
             "Restart=always",
-            "RestartSec=5",
+            f"RestartSec={restart_seconds}",
             "KillSignal=SIGINT",
             "TimeoutStopSec=60",
             "LimitNOFILE=1048576",
@@ -448,9 +527,16 @@ def viewer_unit(config: DeploymentConfig) -> str:
             "Environment=LIVE_VIEWER_ALLOWED_ORIGINS="
             f"{','.join(viewer.allowed_origins)}"
         )
+    if viewer.read_only:
+        lines.append("Environment=LIVE_VIEWER_READ_ONLY=true")
+    exec_start = f"{config.repo_path}/target/release/live_viewer"
+    if viewer.read_only:
+        # systemd applies EnvironmentFile= after Environment=, so the CLI flag
+        # ensures a stale value in monte.env cannot silently re-enable control.
+        exec_start += " --read-only"
     lines.extend(
         [
-            f"ExecStart={config.repo_path}/target/release/live_viewer",
+            f"ExecStart={exec_start}",
             "Restart=always",
             "RestartSec=5",
             "KillSignal=SIGINT",
@@ -484,13 +570,16 @@ def catalog_upload_script(config: DeploymentConfig) -> str:
             f"MARKET_DATA_ROOT={shlex.quote(config.market_data_root)}",
             f"CATALOG_ROOT={shlex.quote(config.catalog_root)}",
             remote_note,
+            *funding.publish_lines(config),
             "",
             f'if [ -n "${{{DEFAULT_MARKET_DATA_SEGMENTS_DATABASE_URL_ENV}:-}}" ]; then',
             f"  {shlex.quote(config.python_bin)} scripts/market_data/sync.py upload-db \\",
+            '    --market-data-root "$MARKET_DATA_ROOT" \\',
             '    --remote "$REMOTE" \\',
             f"    --colo {shlex.quote(config.colo)} \\",
             f"    --table-name {shlex.quote(DEFAULT_MARKET_DATA_SEGMENTS_TABLE)} \\",
             f"    --rclone-bin {shlex.quote(config.rclone_bin)} \\",
+            "    --verify-local-sha256 \\",
             "    --execute",
             "else",
             f"  {shlex.quote(config.python_bin)} scripts/market_data/catalog.py build \\",
@@ -525,7 +614,7 @@ def catalog_upload_unit(config: DeploymentConfig) -> str:
             f"User={config.user}",
             f"Group={config.group}",
             f"EnvironmentFile={config.env_file}",
-            f"ExecStart=/opt/monte/bin/monte-catalog-upload.sh",
+            "ExecStart=/opt/monte/bin/monte-catalog-upload.sh",
             "TimeoutStartSec=6h",
             cpu_weight_line(BACKGROUND_CPU_WEIGHT),
             "",
@@ -547,7 +636,10 @@ def manifest_export_script(config: DeploymentConfig) -> str:
             f"MARKET_DATA_ROOT={shlex.quote(config.market_data_root)}",
             f"CATALOG_ROOT={shlex.quote(config.catalog_root)}",
             remote_note,
-            'DATE="${MONTE_MANIFEST_DATE:-$(date -u -d yesterday +%F)}"',
+            "# Files can be indexed after the day's export has run, and backfills add",
+            "# older days. A week also covers runs that failed.",
+            "DAYS=(--updated-days 7)",
+            'if [ -n "${MONTE_MANIFEST_DATE:-}" ]; then DAYS=(--date "$MONTE_MANIFEST_DATE"); fi',
             "",
             f'if [ -z "${{{DEFAULT_MARKET_DATA_SEGMENTS_DATABASE_URL_ENV}:-}}" ]; then',
             f"  echo {shlex.quote(DEFAULT_MARKET_DATA_SEGMENTS_DATABASE_URL_ENV + ' is not set; skipping manifest export')}",
@@ -557,7 +649,7 @@ def manifest_export_script(config: DeploymentConfig) -> str:
             f"{shlex.quote(config.python_bin)} scripts/market_data/metadata_db.py export-manifests \\",
             '  --market-data-root "$MARKET_DATA_ROOT" \\',
             '  --catalog-root "$CATALOG_ROOT" \\',
-            '  --date "$DATE" \\',
+            '  "${DAYS[@]}" \\',
             f"  --colo {shlex.quote(config.colo)} \\",
             f"  --table-name {shlex.quote(DEFAULT_MARKET_DATA_SEGMENTS_TABLE)}",
             "",
@@ -630,13 +722,14 @@ def catalog_upload_timer(config: DeploymentConfig) -> str:
 
 
 def env_example(config: DeploymentConfig) -> str:
+    # Every unit reads this one file, and systemd lets EnvironmentFile= override
+    # Environment=, so a recorder's own settings stay in its unit.
     lines = [
         f"MARKET_DATA_ROOT={config.market_data_root}",
         f"AVRO_CODEC={config.avro_codec}",
         "MARKET_DATA_NATS_URL=nats://127.0.0.1:4222",
         f"MONTE_CATALOG_ROOT={config.catalog_root}",
         f"MONTE_RCLONE_REMOTE={config.rclone_remote or 'hetzner:your-bucket-name'}",
-        f"MARKET_DATA_SEGMENT_SPOOL={config.segment_spool_root}",
         f"MARKET_DATA_DIAGNOSTIC_SPOOL={config.diagnostic_spool_root}",
         "# Postgres/Neon URL used to publish market-data segment metadata.",
         f"# {DEFAULT_MARKET_DATA_SEGMENTS_DATABASE_URL_ENV}=postgresql://user:password@host/db?sslmode=require",
@@ -644,22 +737,17 @@ def env_example(config: DeploymentConfig) -> str:
         f"# {DEFAULT_MARKET_STATS_DATABASE_URL_ENV}=postgresql://user:password@host/db?sslmode=require",
         "# Optional: set to YYYY-MM-DD when rerunning the daily hourly stats job.",
         "# MONTE_STATS_DATE=2026-06-21",
-        "# Optional: set to YYYY-MM-DD when rerunning the daily manifest export job.",
+        "# Optional: set to YYYY-MM-DD when exporting only one day's manifests.",
         "# MONTE_MANIFEST_DATE=2026-06-21",
         "# Databento live client key. Required only for Databento recorders.",
         "# DATABENTO_API_KEY=replace-me",
+        "# Pyth Pro access token. Required only for Pyth recorders.",
+        "# PYTH_PRO_API_KEY=replace-me",
     ]
+    if not config.segment_compaction.enabled:
+        lines.append(f"MARKET_DATA_SEGMENT_SPOOL={config.segment_spool_root}")
     if config.rclone_config_path:
         lines.append(f"RCLONE_CONFIG={config.rclone_config_path}")
-    for service in config.recorders:
-        for key, value in sorted((service.extra_env or {}).items()):
-            # The category a recorder records differs per unit, and this file
-            # is shared by all of them: systemd lets EnvironmentFile= override
-            # Environment=, so a second unit's line here would decide the
-            # category for both. The unit carries it instead.
-            if key in CATEGORY_RECORDER_ENV:
-                continue
-            lines.append(f"{key}={value}")
     return "\n".join(lines) + "\n"
 
 
@@ -671,15 +759,25 @@ def bundle_readme(config: DeploymentConfig) -> str:
         if config.market_stats_job.enabled
         else ""
     )
-    viewer_note = (
-        f"\nEnable `{config.viewer_service.unit_name}` to serve the browser viewer "
-        f"on `{config.viewer_service.bind}`. It is not read-only: anyone who can "
-        "reach its port can change running strategies' modes and drawdown limits, "
-        "so keep it on loopback or behind an authenticating proxy. It can be "
-        "restarted without affecting recording or trading.\n"
-        if config.viewer_service.enabled
-        else ""
-    )
+    if config.viewer_service.enabled:
+        if config.viewer_service.read_only:
+            viewer_note = (
+                f"\nEnable `{config.viewer_service.unit_name}` to serve the browser viewer "
+                f"on `{config.viewer_service.bind}` in read-only mode "
+                "(`LIVE_VIEWER_READ_ONLY=true`, `--read-only`): it refuses strategy "
+                "control requests and can be restarted without affecting recording or "
+                "trading.\n"
+            )
+        else:
+            viewer_note = (
+                f"\nEnable `{config.viewer_service.unit_name}` to serve the browser viewer "
+                f"on `{config.viewer_service.bind}`. It is not read-only: anyone who can "
+                "reach its port can change running strategies' modes and drawdown limits, "
+                "so keep it on loopback or behind an authenticating proxy. It can be "
+                "restarted without affecting recording or trading.\n"
+            )
+    else:
+        viewer_note = ""
     return f"""# monte Deployment Bundle
 
 Generated files for installing monte recorders on a host.
@@ -689,10 +787,12 @@ Generated files for installing monte recorders on a host.
 ```sh
 sudo mkdir -p /opt/monte/bin /etc/monte
 sudo cp bin/monte-spool-ingest.sh bin/monte-catalog-upload.sh bin/monte-manifest-export.sh /opt/monte/bin/
-sudo cp etc/monte.env.example {config.env_file}
+sudo install -m 0600 -o root -g root etc/monte.env.example {config.env_file}
 sudo cp systemd/*.service systemd/*.timer /etc/systemd/system/
 sudo install -d {config.recorded_instruments_dir}
 sudo cp etc/recorded-instruments/*.json {config.recorded_instruments_dir}/  # if any unit lists its instruments
+sudo install -D -m 0644 etc/tmpfiles.d/{WALLET_LOCK_TMPFILES_NAME} /etc/tmpfiles.d/{WALLET_LOCK_TMPFILES_NAME}
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/{WALLET_LOCK_TMPFILES_NAME}
 sudo systemctl daemon-reload
 sudo systemctl enable --now monte-spool-ingest.timer
 sudo systemctl enable --now monte-catalog-upload.timer
@@ -736,7 +836,6 @@ def main(argv: list[str] | None = None) -> int:
 
 _RENAMED_RECORDER_BINARIES = {
     "kuru_historical_market_data_writer": "kuru_recorder",
-    "perpl_backfill": "perpl_recorder",
 }
 
 
@@ -785,18 +884,16 @@ def _resolve_databento_schema(dataset: str, raw_schema: object) -> str:
 # one category left the other keeping the process alive, so systemd never
 # restarted it and the first category went unrecorded for days.
 CATEGORY_RECORDERS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "based_recorder": ("BASED_CATEGORY", SPOT_OR_PERP),
     "binance_recorder": ("BINANCE_CATEGORY", SPOT_OR_PERP),
     "bitget_recorder": ("BITGET_CATEGORY", SPOT_OR_PERP),
     "bybit_recorder": ("BYBIT_CATEGORY", SPOT_OR_PERP),
     "gate_recorder": ("GATE_CATEGORY", SPOT_OR_PERP),
+    "kalshi_recorder": ("KALSHI_CATEGORY", ("event", "perp")),
     "kucoin_recorder": ("KUCOIN_CATEGORY", SPOT_OR_PERP),
     "okx_recorder": ("OKX_CATEGORY", SPOT_OR_PERP),
     "databento_recorder": ("DATABENTO_DATASET", DATABENTO_DATASETS),
 }
-
-CATEGORY_RECORDER_ENV = frozenset(env for env, _ in CATEGORY_RECORDERS.values()) | frozenset(
-    {"DATABENTO_SCHEMA"}
-)
 
 
 def _recorder_service_from_dict(data: JsonObject) -> RecorderService:
@@ -849,6 +946,11 @@ def _recorder_service_from_dict(data: JsonObject) -> RecorderService:
         extra_env={str(key): str(value) for key, value in (extra_env or {}).items()},
         instruments=parse_instruments(name, binary, data.get("instruments")),
         busy_poll_cpu=cpu_isolation.parse_busy_poll_cpu(name, data.get("busy_poll_cpu")),
+        direct_socket=direct_socket.parse(name, data.get("direct_socket")),
+        direct_ring_mib=direct_socket.parse_ring_mib(name, data.get("direct_ring_mib")),
+        direct_ring_mib_overrides=direct_socket.parse_ring_mib_overrides(
+            name, data.get("direct_ring_mib_overrides")
+        ),
     )
 
 
@@ -858,6 +960,9 @@ def _viewer_service_from_dict(data: Any) -> ViewerService:
     if not isinstance(data, dict):
         raise ValueError("viewer_service must be a JSON object")
     book_depth = data.get("book_depth")
+    read_only = data.get("read_only", False)
+    if not isinstance(read_only, bool):
+        raise ValueError("viewer_service.read_only must be a boolean")
     return ViewerService(
         enabled=bool(data.get("enabled", False)),
         bind=str(data.get("bind", DEFAULT_VIEWER_BIND)),
@@ -872,6 +977,7 @@ def _viewer_service_from_dict(data: Any) -> ViewerService:
         allowed_origins=_string_tuple(
             data.get("allowed_origins"), "viewer_service.allowed_origins", ()
         ),
+        read_only=read_only,
     )
 
 

@@ -13,6 +13,10 @@ pub(crate) struct CancelRecovery {
 }
 
 impl CancelRecovery {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.orders.is_empty()
+    }
+
     pub fn record_event(&mut self, event: &OrderEvent, manager: &OrderManager) {
         if let OrderEvent::CancelRejected {
             internal_order_id,
@@ -72,11 +76,11 @@ impl CancelRecovery {
 /// Whether this rolled-back cancel is the parent's leg of a modify still
 /// waiting on the venue: a new order naming the parent was sent and has not
 /// been accepted, rejected, or withdrawn. A terminal order can stay in the
-/// order manager (a `Filled` one always does; others are pruned after a
-/// while), so a modify that already failed must not keep the parent out of
+/// order manager (live, a `Filled` one always does; others are pruned after
+/// a while), so a modify that already failed must not keep the parent out of
 /// recovery when a later standalone cancel of it rolls back too.
 fn has_replace_in_flight(manager: &OrderManager, internal_order_id: &InternalOrderId) -> bool {
-    manager.orders().values().any(|order| {
+    manager.unordered_values().any(|order| {
         order.parent_internal_order_id.as_ref() == Some(internal_order_id)
             && matches!(
                 order.status,

@@ -1,9 +1,8 @@
 use super::continuation::ReplayContinuation;
-use super::level_archive::{LevelArchive, load_level_packets};
-use super::recorded_markets::market_dir_name;
+use super::level_archive::{LevelArchive, load_venue_events_packets};
+use anyhow::Result;
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::MarketDataPacket;
-use anyhow::{Result, anyhow};
 use std::path::Path;
 
 #[cfg(feature = "profiling")]
@@ -31,10 +30,11 @@ impl UpbitHistoricalSource {
         continuation: Option<&mut ReplayContinuation>,
         #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
     ) -> Result<Vec<MarketDataPacket>> {
-        let events = market_data_root.join("upbit").join("events");
-        load_level_packets(
+        load_venue_events_packets(
             &ARCHIVE,
-            &events.join(self.market_dir(&events, instrument)?),
+            market_data_root,
+            "upbit",
+            "Upbit",
             instrument,
             start_ns,
             end_ns,
@@ -43,16 +43,5 @@ impl UpbitHistoricalSource {
             #[cfg(feature = "profiling")]
             profile,
         )
-    }
-
-    /// The market directory under `events` that `instrument` is recorded in,
-    /// named by its newest segment header.
-    fn market_dir(&self, events: &Path, instrument: &InstrumentId) -> Result<String> {
-        market_dir_name(events, instrument.as_str())?.ok_or_else(|| {
-            anyhow!(
-                "no Upbit market recorded under {} for instrument {instrument}",
-                events.display()
-            )
-        })
     }
 }

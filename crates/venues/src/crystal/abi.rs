@@ -64,7 +64,7 @@ impl CrystalMarketParams {
         if self.market_type != 0 {
             let ticks = raw / self.tick_size;
             let digits = ticks.to_string().len();
-            if digits > 5 && ticks % 10u128.pow((digits - 5) as u32) != 0 {
+            if digits > 5 && !ticks.is_multiple_of(10u128.pow((digits - 5) as u32)) {
                 return Err(error("Crystal price exceeds five significant figures"));
             }
         }

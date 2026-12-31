@@ -121,4 +121,71 @@ mod tests {
         }
         assert_eq!(popped, vec![2, 5, 70, 300]);
     }
+
+    mod prop_tests {
+        use super::PendingSignals;
+        use proptest::prelude::*;
+        use std::collections::BTreeSet;
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            Insert(usize),
+            Remove(usize),
+            Append(Vec<usize>),
+            PopFirst,
+        }
+
+        fn op_strategy() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                4 => (0usize..320).prop_map(Op::Insert),
+                3 => (0usize..320).prop_map(Op::Remove),
+                2 => prop::collection::vec(0usize..320, 0..16).prop_map(Op::Append),
+                3 => Just(Op::PopFirst),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn matches_btreeset_across_random_operations(
+                ops in prop::collection::vec(op_strategy(), 1..=80),
+            ) {
+                let mut pending = PendingSignals::default();
+                let mut model = BTreeSet::new();
+                for op in ops {
+                    match op {
+                        Op::Insert(i) => {
+                            pending.insert(i);
+                            model.insert(i);
+                        }
+                        Op::Remove(i) => {
+                            prop_assert_eq!(pending.remove(i), model.remove(&i));
+                        }
+                        Op::Append(indices) => {
+                            let mut other = PendingSignals::default();
+                            for i in indices {
+                                other.insert(i);
+                                model.insert(i);
+                            }
+                            pending.append(&mut other);
+                            prop_assert!(other.is_empty());
+                            prop_assert_eq!(other.first(), None);
+                        }
+                        Op::PopFirst => {
+                            let got = pending.first();
+                            let expected = model.first().copied();
+                            prop_assert_eq!(got, expected);
+                            if let Some(i) = got {
+                                prop_assert!(pending.remove(i));
+                                prop_assert!(model.remove(&i));
+                            }
+                        }
+                    }
+                    prop_assert_eq!(pending.is_empty(), model.is_empty());
+                    prop_assert_eq!(pending.first(), model.first().copied());
+                }
+            }
+        }
+    }
 }

@@ -1,7 +1,7 @@
 use crate::config::ViewerConfig;
 use crate::control::send_strategy_control;
 use crate::state::{SharedState, sse_event};
-use crate::ui::{INDEX_HTML, index_html_from_source, with_read_only_tag};
+use crate::ui::{INDEX_HTML, index_html_from_source, render_index_html};
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Every snapshot carries the full state, so a client that is sent one per
@@ -27,12 +28,24 @@ const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ZSTD_WINDOW_LOG: u32 = 23;
 const ZSTD_LEVEL: i32 = 3;
 
+const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1"];
+const WILDCARD_HOSTS: &[&str] = &["", "0.0.0.0", "::"];
+
 pub(crate) fn serve_http(config: ViewerConfig, shared: SharedState) -> Result<()> {
     let listener = TcpListener::bind(&config.bind_addr)
         .with_context(|| format!("failed to bind {}", config.bind_addr))?;
     let address = listener
         .local_addr()
         .context("failed to read listener address")?;
+    let bound_ip = address.ip();
+    if !config.read_only
+        && (config.control_token.is_none() || config.embed_control_token)
+        && !bound_ip.is_loopback()
+    {
+        bail!(
+            "refusing to serve non-loopback address {address} without --read-only (LIVE_VIEWER_READ_ONLY) or --control-token (LIVE_VIEWER_CONTROL_TOKEN)"
+        );
+    }
     match config.default_query.as_deref() {
         Some(query) => println!("LiveViewer: http://{address}/?{query}"),
         None => println!("LiveViewer: http://{address}/"),
@@ -42,7 +55,9 @@ pub(crate) fn serve_http(config: ViewerConfig, shared: SharedState) -> Result<()
         let shared = shared.clone();
         let config = config.clone();
         thread::spawn(move || {
-            if let Err(error) = handle_http_client(stream, shared, config) {
+            if let Err(error) =
+                handle_http_client_with_bound_ip(stream, shared, config, Some(bound_ip))
+            {
                 eprintln!("LiveViewer HTTP error: {error:#}");
             }
         });
@@ -50,27 +65,69 @@ pub(crate) fn serve_http(config: ViewerConfig, shared: SharedState) -> Result<()
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn handle_http_client(
-    mut stream: TcpStream,
+    stream: TcpStream,
     shared: SharedState,
     config: ViewerConfig,
 ) -> Result<()> {
+    handle_http_client_with_bound_ip(stream, shared, config, None)
+}
+
+pub(crate) fn handle_http_client_with_bound_ip(
+    mut stream: TcpStream,
+    shared: SharedState,
+    config: ViewerConfig,
+    bound_ip: Option<std::net::IpAddr>,
+) -> Result<()> {
     let request = HttpRequest::read(&stream)?;
-    let cors_headers =
-        match cors_headers(&config, request.origin.as_deref(), request.host.as_deref()) {
-            Ok(headers) => headers,
-            Err(_) => {
-                return send_response(
-                    &mut stream,
-                    "403 Forbidden",
-                    "text/plain; charset=utf-8",
-                    b"forbidden\n",
-                );
-            }
-        };
+    let parsed_host = match request.hosts.as_slice() {
+        [host] => parse_host_header(host),
+        _ => None,
+    };
+    let Some((ref host_name, _)) = parsed_host else {
+        return send_response(
+            &mut stream,
+            "421 Misdirected Request",
+            "text/plain; charset=utf-8",
+            b"misdirected request\n",
+        );
+    };
+    if !allowed_hosts_with_bound_ip(&config, bound_ip).contains(host_name) {
+        return send_response(
+            &mut stream,
+            "421 Misdirected Request",
+            "text/plain; charset=utf-8",
+            b"misdirected request\n",
+        );
+    }
+    if request.origins.len() > 1 {
+        return send_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            b"forbidden\n",
+        );
+    }
+    let cors_headers = match cors_headers_with_bound_ip(
+        &config,
+        request.origins.first().map(String::as_str),
+        request.hosts.first().map(String::as_str),
+        bound_ip,
+    ) {
+        Ok(headers) => headers,
+        Err(_) => {
+            return send_response(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                b"forbidden\n",
+            );
+        }
+    };
     if request.method == "OPTIONS" {
         let preflight_headers = format!(
-            "{cors_headers}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Accept, Content-Type\r\nAccess-Control-Max-Age: 600\r\n"
+            "{cors_headers}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Accept, Content-Type, X-Control-Token\r\nAccess-Control-Max-Age: 600\r\n"
         );
         return send_response_with_headers(
             &mut stream,
@@ -82,41 +139,53 @@ pub(crate) fn handle_http_client(
     }
     if request.method == "POST" {
         return match request.path.as_str() {
-            "/strategy-control" if config.read_only => {
-                let body = serde_json::to_vec(&serde_json::json!({
-                    "accepted": false,
-                    "message": "strategy control is disabled: the viewer runs with --read-only",
-                }))?;
-                send_response_with_headers(
-                    &mut stream,
-                    "403 Forbidden",
-                    "application/json; charset=utf-8",
-                    &body,
-                    &cors_headers,
-                )
-            }
-            "/strategy-control" => match send_strategy_control(&config, &shared, &request.body) {
-                Ok(body) => send_response_with_headers(
-                    &mut stream,
-                    "200 OK",
-                    "application/json; charset=utf-8",
-                    &body,
-                    &cors_headers,
-                ),
-                Err(error) => {
+            "/strategy-control" => {
+                let forbidden_message = if config.read_only {
+                    Some("strategy control is disabled: the viewer runs with --read-only")
+                } else if !control_token_matches(
+                    config.control_token.as_deref(),
+                    request.control_token.as_deref(),
+                ) {
+                    Some("strategy control requires a valid X-Control-Token header")
+                } else {
+                    None
+                };
+                if let Some(message) = forbidden_message {
                     let body = serde_json::to_vec(&serde_json::json!({
                         "accepted": false,
-                        "message": format!("{error:#}"),
+                        "message": message,
                     }))?;
-                    send_response_with_headers(
+                    return send_response_with_headers(
                         &mut stream,
-                        "502 Bad Gateway",
+                        "403 Forbidden",
                         "application/json; charset=utf-8",
                         &body,
                         &cors_headers,
-                    )
+                    );
                 }
-            },
+                match send_strategy_control(&config, &shared, &request.body) {
+                    Ok(body) => send_response_with_headers(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &body,
+                        &cors_headers,
+                    ),
+                    Err(error) => {
+                        let body = serde_json::to_vec(&serde_json::json!({
+                            "accepted": false,
+                            "message": format!("{error:#}"),
+                        }))?;
+                        send_response_with_headers(
+                            &mut stream,
+                            "502 Bad Gateway",
+                            "application/json; charset=utf-8",
+                            &body,
+                            &cors_headers,
+                        )
+                    }
+                }
+            }
             _ => send_response(
                 &mut stream,
                 "404 Not Found",
@@ -133,6 +202,11 @@ pub(crate) fn handle_http_client(
             b"method not allowed\n",
         );
     }
+    let embedded_control_token = if config.embed_control_token {
+        config.control_token.as_deref()
+    } else {
+        None
+    };
     match request.path.as_str() {
         "/" | "/index.html"
             if request.query.is_empty() && config.default_query.is_some() =>
@@ -152,7 +226,7 @@ pub(crate) fn handle_http_client(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
-                with_read_only_tag(&page, config.read_only).as_bytes(),
+                render_index_html(&page, config.read_only, embedded_control_token).as_bytes(),
             ),
             Err(error) => send_response(
                 &mut stream,
@@ -165,7 +239,7 @@ pub(crate) fn handle_http_client(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            with_read_only_tag(&INDEX_HTML, config.read_only).as_bytes(),
+            render_index_html(&INDEX_HTML, config.read_only, embedded_control_token).as_bytes(),
         ),
         "/state.json" => {
             let body = serde_json::to_vec(&shared.snapshot())?;
@@ -215,12 +289,20 @@ pub(crate) fn handle_http_client(
     }
 }
 
+fn control_token_matches(expected: Option<&str>, provided: Option<&str>) -> bool {
+    let (Some(expected), Some(provided)) = (expected, provided) else {
+        return false;
+    };
+    bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
+}
+
 struct HttpRequest {
     method: String,
     path: String,
     query: String,
-    host: Option<String>,
-    origin: Option<String>,
+    hosts: Vec<String>,
+    origins: Vec<String>,
+    control_token: Option<String>,
     stream_encoding: StreamEncoding,
     body: Vec<u8>,
 }
@@ -242,8 +324,9 @@ impl HttpRequest {
         let method = parts[0].to_owned();
         let (path, query) = parts[1].split_once('?').unwrap_or((parts[1], ""));
         let (path, query) = (path.to_owned(), query.to_owned());
-        let mut host = None;
-        let mut origin = None;
+        let mut hosts = Vec::new();
+        let mut origins = Vec::new();
+        let mut control_token = None;
         let mut stream_encoding = StreamEncoding::Identity;
         let mut content_length = 0_usize;
         loop {
@@ -256,9 +339,11 @@ impl HttpRequest {
             }
             if let Some((name, value)) = line.trim_end().split_once(':') {
                 if name.eq_ignore_ascii_case("host") {
-                    host = Some(value.trim().to_owned());
+                    hosts.push(value.trim().to_owned());
                 } else if name.eq_ignore_ascii_case("origin") {
-                    origin = Some(value.trim().to_owned());
+                    origins.push(value.trim().to_owned());
+                } else if name.eq_ignore_ascii_case("x-control-token") {
+                    control_token = Some(value.trim().to_owned());
                 } else if name.eq_ignore_ascii_case("accept-encoding") {
                     stream_encoding = StreamEncoding::negotiate(value);
                 } else if name.eq_ignore_ascii_case("content-length") {
@@ -283,8 +368,9 @@ impl HttpRequest {
             method,
             path,
             query,
-            host,
-            origin,
+            hosts,
+            origins,
+            control_token,
             stream_encoding,
             body,
         })
@@ -365,19 +451,42 @@ fn send_response_with_headers(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn cors_headers(
     config: &ViewerConfig,
     origin: Option<&str>,
     host: Option<&str>,
 ) -> Result<String> {
+    cors_headers_with_bound_ip(config, origin, host, None)
+}
+
+fn cors_headers_with_bound_ip(
+    config: &ViewerConfig,
+    origin: Option<&str>,
+    host: Option<&str>,
+    bound_ip: Option<std::net::IpAddr>,
+) -> Result<String> {
     let Some(origin) = origin else {
         return Ok(String::new());
     };
-    if config
-        .allowed_origins
-        .iter()
-        .any(|allowed| allowed == origin)
-        || origin_matches_host(origin, host)
+    let origin = origin.trim();
+    let parsed_origin = parse_origin(origin);
+    let explicitly_allowed = parsed_origin.as_ref().is_some_and(|parsed| {
+        config
+            .allowed_origins
+            .iter()
+            .filter_map(|allowed| parse_origin(allowed))
+            .any(|allowed| allowed == *parsed)
+    });
+    if explicitly_allowed
+        || host
+            .and_then(parse_host_header)
+            .is_some_and(|parsed_host| {
+                local_hosts(config, bound_ip).contains(&parsed_host.0)
+                    && parsed_origin
+                        .as_ref()
+                        .is_some_and(|parsed| origin_matches_host(parsed, &parsed_host))
+            })
     {
         return Ok(format!(
             "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
@@ -386,21 +495,141 @@ pub(crate) fn cors_headers(
     bail!("origin {origin} is not allowed")
 }
 
-fn origin_matches_host(origin: &str, host: Option<&str>) -> bool {
-    let Some(host) = host else {
-        return false;
+pub(crate) fn parse_host_header(raw_host: &str) -> Option<(String, Option<u16>)> {
+    let host = raw_host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    if host
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '@' | '\\'))
+    {
+        return None;
+    }
+    let (hostname, port_str) = if let Some(after_open) = host.strip_prefix('[') {
+        let end_bracket = after_open.find(']')?;
+        if end_bracket == 0 {
+            return None;
+        }
+        let addr: std::net::Ipv6Addr = after_open[..end_bracket].parse().ok()?;
+        let hostname = addr.to_string();
+        let rest = &after_open[end_bracket + 1..];
+        if rest.is_empty() {
+            return Some((hostname, None));
+        }
+        let port_str = rest.strip_prefix(':')?;
+        (hostname, port_str)
+    } else if let Some((hostname, port_str)) = host.split_once(':') {
+        if port_str.contains(':') {
+            return None;
+        }
+        (hostname.to_ascii_lowercase(), port_str)
+    } else {
+        return Some((host.to_ascii_lowercase(), None));
     };
-    origin_authority(origin).is_some_and(|authority| authority.eq_ignore_ascii_case(host.trim()))
+
+    if hostname.is_empty()
+        || port_str.is_empty()
+        || !port_str.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((hostname, Some(port)))
 }
 
-fn origin_authority(origin: &str) -> Option<&str> {
-    let (_, rest) = origin.split_once("://")?;
-    let authority = rest.split('/').next().unwrap_or(rest);
-    if authority.is_empty() {
-        None
-    } else {
-        Some(authority)
+fn local_hosts(config: &ViewerConfig, bound_ip: Option<std::net::IpAddr>) -> BTreeSet<String> {
+    let mut hosts: BTreeSet<String> = LOOPBACK_HOSTS
+        .iter()
+        .map(|host| (*host).to_owned())
+        .collect();
+    if let Some(bound_host) = extract_bind_host(&config.bind_addr) {
+        if !WILDCARD_HOSTS.contains(&bound_host.as_str()) {
+            hosts.insert(bound_host);
+        }
     }
+    if let Some(ip) = bound_ip {
+        if !ip.is_unspecified() {
+            hosts.insert(ip.to_string());
+        }
+    }
+    hosts
+}
+
+#[cfg(test)]
+pub(crate) fn allowed_hosts(config: &ViewerConfig) -> BTreeSet<String> {
+    allowed_hosts_with_bound_ip(config, None)
+}
+
+fn allowed_hosts_with_bound_ip(
+    config: &ViewerConfig,
+    bound_ip: Option<std::net::IpAddr>,
+) -> BTreeSet<String> {
+    let mut allowed = local_hosts(config, bound_ip);
+    for origin in &config.allowed_origins {
+        if let Some((_, hostname, _)) = parse_origin(origin) {
+            allowed.insert(hostname);
+        }
+    }
+    allowed
+}
+
+fn extract_bind_host(bind_addr: &str) -> Option<String> {
+    let trimmed = bind_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(addr.ip().to_string().to_ascii_lowercase());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        return (!host.is_empty()).then(|| host.to_ascii_lowercase());
+    }
+    let host = match trimmed.rsplit_once(':') {
+        Some((host, port))
+            if !host.contains(':')
+                && !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            host
+        }
+        _ => trimmed,
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn parse_origin(raw_origin: &str) -> Option<(&'static str, String, u16)> {
+    let origin = raw_origin.trim();
+    if origin.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = origin.split_once("://")?;
+    let (canonical_scheme, default_port) = if scheme.eq_ignore_ascii_case("http") {
+        ("http", 80_u16)
+    } else if scheme.eq_ignore_ascii_case("https") {
+        ("https", 443_u16)
+    } else {
+        return None;
+    };
+    if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (hostname, port) = parse_host_header(rest)?;
+    Some((canonical_scheme, hostname, port.unwrap_or(default_port)))
+}
+
+fn origin_matches_host(
+    parsed_origin: &(&'static str, String, u16),
+    request_host: &(String, Option<u16>),
+) -> bool {
+    let (_, origin_hostname, origin_port) = parsed_origin;
+    let (req_hostname, req_port) = request_host;
+    origin_hostname == req_hostname && *origin_port == req_port.unwrap_or(80)
 }
 
 /// The first value of `name` in a query string, percent-decoded.

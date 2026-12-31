@@ -1,10 +1,13 @@
 //! Wire parser for KuCoin UTA WebSocket V2 public channels (`obu` and `trade`).
 
 use crate::level_events::{Level, TradeExtra};
-use crate::recorder_common::{WsLevel, optional_bool_value, raw_field, raw_str};
+use crate::recorder_common::{
+    WsLevel, optional_bool_value, parse_buy_sell_side, raw_field, raw_str,
+};
 use crate::sequenced_obu::{ObuUpdate, ParsedMessage, ParsedTrade};
 use anyhow::{Context, Result, anyhow, bail};
 use apache_avro::types::Value;
+#[cfg(test)]
 use monte_core::Side;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -15,6 +18,9 @@ struct Envelope<'a> {
     /// Topic (`"obu.SPOT"`, `"obu.FUTURES"`, `"trade.SPOT"`, `"trade.FUTURES"`).
     #[serde(rename = "T", default, borrow, deserialize_with = "raw_field")]
     topic: Option<&'a RawValue>,
+    /// OBU depth tag (`"1"`, `"increment@10ms"`).
+    #[serde(rename = "dp", default, borrow, deserialize_with = "raw_field")]
+    depth: Option<&'a RawValue>,
     /// OBU message kind (`"snapshot"` or `"delta"`).
     #[serde(rename = "t", default, borrow, deserialize_with = "raw_field")]
     kind: Option<&'a RawValue>,
@@ -100,6 +106,20 @@ impl TradeExtra for KucoinTradeExtra {
     fn avro_fields(self) -> Vec<(String, Value)> {
         vec![("rpi".to_string(), optional_bool_value(self.rpi))]
     }
+
+    /// Every trade goes out whole, not just RPI ones, so that each keeps its
+    /// own match time. One taker order can fill both kinds, and
+    /// `AggressorTradeImpulse` groups its fills by that time.
+    fn live_public_trade(
+        &self,
+        trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        Some(if self.rpi == Some(true) {
+            monte_feed::PublicTradeUpdate::Rpi(trade)
+        } else {
+            monte_feed::PublicTradeUpdate::TradeUpdate(trade)
+        })
+    }
 }
 
 pub(crate) fn parse_message(raw: &str) -> Result<ParsedMessage<KucoinTradeExtra>> {
@@ -148,17 +168,31 @@ pub(crate) fn parse_message(raw: &str) -> Result<ParsedMessage<KucoinTradeExtra>
             .ok_or_else(|| anyhow!("KuCoin {topic} message missing d payload"))?;
         let obu: ObuData<'_> = serde_json::from_str(data.get())
             .with_context(|| format!("invalid KuCoin {topic} payload"))?;
+        let dp_raw = env
+            .depth
+            .filter(|raw| raw.get().trim() != "null")
+            .ok_or_else(|| anyhow!("KuCoin {topic} message missing dp field"))?;
+        let dp_cow = raw_str(dp_raw);
+        let dp_str = dp_cow.as_deref().unwrap_or_else(|| dp_raw.get().trim());
+        let (depth, incremental) = match dp_str {
+            "1" => (1_u16, false),
+            "increment@10ms" => (500_u16, true),
+            other => bail!("unsupported KuCoin {topic} depth {other:?}"),
+        };
         let kind = env.kind.and_then(raw_str);
         let full = match kind.as_deref() {
             Some("snapshot") => true,
-            Some("delta") => false,
+            Some("delta") if incremental => false,
             other => bail!("unsupported KuCoin {topic} message kind {other:?}"),
         };
         let bids = parse_levels(&obu.bids, full)?;
         let asks = parse_levels(&obu.asks, full)?;
         return Ok(ParsedMessage::Obu(ObuUpdate {
             pair: obu.symbol,
+            depth,
+            incremental,
             full,
+            first_update_id: Some(obu.seq_start),
             first_seq: obu.seq_start,
             last_seq: obu.seq_end,
             timestamp_ns: normalize_ns(obu.match_ns),
@@ -174,7 +208,7 @@ pub(crate) fn parse_message(raw: &str) -> Result<ParsedMessage<KucoinTradeExtra>
             .ok_or_else(|| anyhow!("KuCoin {topic} message missing d payload"))?;
         let trade: TradeData<'_> = serde_json::from_str(data.get())
             .with_context(|| format!("invalid KuCoin {topic} payload"))?;
-        let side = parse_side(&trade.side)?;
+        let side = parse_buy_sell_side("KuCoin", &trade.side)?;
         let price = parse_f64(&trade.price, "KuCoin trade price")?;
         let size = parse_f64(&trade.size, "KuCoin trade size")?;
         let trade_id = trade
@@ -231,14 +265,6 @@ fn parse_f64(raw: &str, label: &str) -> Result<f64> {
         bail!("non-finite {label} {raw:?}");
     }
     Ok(value)
-}
-
-fn parse_side(raw: &str) -> Result<Side> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "buy" => Ok(Side::Buy),
-        "sell" => Ok(Side::Sell),
-        other => bail!("unsupported KuCoin trade side {other:?}"),
-    }
 }
 
 /// KuCoin UTA timestamps (`M` and `P`) are Unix epoch nanoseconds, though
@@ -347,6 +373,8 @@ mod tests {
             panic!("expected obu");
         };
         assert!(!obu.full);
+        assert!(obu.incremental);
+        assert_eq!(obu.depth, 500);
         assert_eq!(obu.pair, "XBTUSDTM");
         assert_eq!(obu.first_seq, 1751220938084);
         assert_eq!(obu.last_seq, 1751220938165);
@@ -365,6 +393,31 @@ mod tests {
                 },
             ]
         );
+
+        let bbo = r#"{
+            "T": "obu.SPOT",
+            "dp": "1",
+            "t": "snapshot",
+            "P": 1796658183076127700,
+            "d": {
+                "s": "BTC-USDT",
+                "M": 1796658183075000000,
+                "O": 42321755900,
+                "C": 42321755900,
+                "b": [["47682.4", "0.5"]],
+                "a": [["47682.5", "0.75"]]
+            }
+        }"#;
+        let ParsedMessage::Obu(obu) = parse_message(bbo).unwrap() else {
+            panic!("expected obu bbo");
+        };
+        assert!(obu.full);
+        assert!(!obu.incremental);
+        assert_eq!(obu.depth, 1);
+        assert_eq!(obu.first_seq, 42321755900);
+        assert_eq!(obu.last_seq, 42321755900);
+        assert_eq!(obu.bids, vec![Level { price: 47682.4, size: 0.5 }]);
+        assert_eq!(obu.asks, vec![Level { price: 47682.5, size: 0.75 }]);
     }
 
     #[test]

@@ -48,14 +48,18 @@ sudo systemctl start monte-spool-ingest.service
 - The upload service may stay active meanwhile; its current batch does not
   include newly ingested rows, which later upload runs pick up.
 - The daily object-store manifest export (`monte-manifest-export.timer`) is
-  separate and normally exports only yesterday, so new PostgreSQL rows do not
-  immediately update manifests.
+  separate, so new PostgreSQL rows do not immediately update manifests. Each
+  run exports every past UTC day with a segment indexed or uploaded in the last
+  seven days. Set `MONTE_MANIFEST_DATE` to export one day instead.
 
 ## Recorder diagnostics
 
-Recorders with diagnostic-spool support record skipped unconfigured-market
-events and keep recording configured markets. Other errors can still stop a
-recorder.
+Some venues deliver events over shared streams — especially on-chain singleton
+or router contracts that emit logs for every market on the contract, not just
+the ones configured on your host. Recorders with diagnostic-spool support
+record those skipped unconfigured-market events to the diagnostic spool and
+keep recording configured markets rather than crashing. Other errors can still
+stop a recorder.
 
 - `MARKET_DATA_DIAGNOSTIC_SPOOL` selects the diagnostic spool directory.
 - The spool decouples recording from database availability: events accumulate as
@@ -95,6 +99,33 @@ range it covers.
 - Only events successfully imported into PostgreSQL are removed (along with
   their retry reports). Do not delete a retry event until the missing data has
   been investigated.
+
+## Segments replaced before automatic re-upload
+
+When a recorded segment file is replaced, ingestion now queues it for upload
+again. Earlier versions updated the file's hash in the segment index but left
+its row `uploaded`, so object storage kept the old file. Ingesting the file
+again does not fix such a row: its hash already matches, so it looks unchanged.
+
+The symptom is `downloaded checksum mismatch` when fetching the file, even
+after its day's manifest is exported again. To repair it, on the host that
+recorded the segment:
+
+1. Check that the local file is the one to keep, and that its SHA-256 matches
+   the row's `sha256`. The upload skips a file that does not match.
+2. Put the row back in the upload queue:
+
+   ```sql
+   UPDATE market_data_segments
+   SET status = 'upload_pending', uploaded_at = NULL, verified_at = NULL,
+       updated_at = now()
+   WHERE object_key = '<object key>' AND status IN ('uploaded', 'verified');
+   ```
+
+3. Wait for the next `monte-catalog-upload.timer` run to mark the row
+   `uploaded`.
+4. Export and upload that day's manifest again if it does not already list the
+   new hash.
 
 ## Unresolved markets
 

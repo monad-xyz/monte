@@ -10,8 +10,32 @@ NATS_SERVER_CONF_PATH = "/etc/nats-server.conf"
 # max_payload matches production; the package default is 1 MB. The local
 # monitoring endpoint names every connection and its pending bytes; see
 # docs/operations/nats-server.md.
+#
+# Fresh hosts start deny-by-default: a single locked placeholder user with
+# deny-all permissions forces nats-server to reject unauthenticated clients
+# (nats-server treats an empty `users = []` as auth disabled). Run
+# `scripts/deployment/nats-auth.py` to populate per-unit credentials and users.
+_BOOTSTRAP_LOCKED_BCRYPT = (
+    "$2b$11$000000000000000000000u0000000000000000000000000000000"
+)
 NATS_SERVER_CONF = (
-    "host: 127.0.0.1\nport: 4222\nmax_payload: 8MB\nhttp: 127.0.0.1:8222\n"
+    "host: 127.0.0.1\n"
+    "port: 4222\n"
+    "max_payload: 8MB\n"
+    "http: 127.0.0.1:8222\n"
+    "\n"
+    "authorization {\n"
+    "  users = [\n"
+    "    {\n"
+    '      user: "bootstrap-locked"\n'
+    f'      password: "{_BOOTSTRAP_LOCKED_BCRYPT}"\n'
+    "      permissions: {\n"
+    '        publish: { deny: ">" }\n'
+    '        subscribe: { deny: ">" }\n'
+    "      }\n"
+    "    }\n"
+    "  ]\n"
+    "}\n"
 )
 # Two threads stop the server holding a subscriber's data for as long as
 # recorders publish a burst; see docs/operations/nats-server.md.
@@ -39,6 +63,8 @@ def nats_server_command(become: str) -> str:
         f"{become}systemctl daemon-reload; fi && "
         f"if ! dpkg -V nats-server | grep -q ' {NATS_SERVER_CONF_PATH}$'; then "
         f"printf %s {shlex.quote(NATS_SERVER_CONF)} | {become}tee {conf} >/dev/null && "
+        f"{become}chown root:nats {conf} && "
+        f"{become}chmod 0640 {conf} && "
         f"{become}systemctl restart nats-server; fi && "
         f"{become}systemctl enable --now nats-server"
     )

@@ -6,12 +6,19 @@ import json
 import posixpath
 from pathlib import Path
 import shlex
+import shutil
 import tarfile
 from typing import Any, Sequence
 
 from monte.signal_sampling.cloud_prefetch import partitions_for_range
 from monte.market_data.sync import ObjectStore
-from monte._subprocess import run_labelled
+from monte._subprocess import (
+    DEFAULT_SERVICE_USER,
+    as_service_user,
+    run_labelled,
+    scp_from_argv,
+    ssh_argv,
+)
 from monte._config import read_json as _read_json
 
 JsonObject = dict[str, Any]
@@ -219,7 +226,7 @@ def copy_remote_manifests_to_local_catalog(
         _remote_scp_from_argv(remote_config, remote_archive_path, local_archive_path),
         label="copy availability manifests",
     )
-    _extract_manifest_archive(local_archive_path, local_catalog_root)
+    _extract_manifest_archive(local_archive_path, local_catalog_root, rel_paths)
     return local_catalog_root
 
 
@@ -288,11 +295,15 @@ def _create_remote_manifest_archive(
 
 
 def _remote_ssh_argv(remote_config: Any, command: str) -> list[str]:
-    argv = ["ssh", *remote_config.ssh_args]
-    if remote_config.ssh_port != 22:
-        argv.extend(["-p", str(remote_config.ssh_port)])
-    argv.extend([remote_config.ssh_target, command])
-    return argv
+    service_user = getattr(remote_config, "service_user", None)
+    if service_user is None:
+        service_user = DEFAULT_SERVICE_USER
+    return ssh_argv(
+        remote_config.ssh_target,
+        as_service_user(command, user=service_user),
+        ssh_args=remote_config.ssh_args,
+        ssh_port=remote_config.ssh_port,
+    )
 
 
 def _remote_scp_from_argv(
@@ -300,21 +311,40 @@ def _remote_scp_from_argv(
     remote_path: str,
     local_path: str | Path,
 ) -> list[str]:
-    argv = ["scp", "-C", *remote_config.ssh_args]
-    if remote_config.ssh_port != 22:
-        argv.extend(["-P", str(remote_config.ssh_port)])
-    argv.extend([f"{remote_config.ssh_target}:{remote_path}", str(local_path)])
-    return argv
+    return scp_from_argv(
+        remote_config.ssh_target,
+        remote_path,
+        local_path,
+        ssh_args=remote_config.ssh_args,
+        ssh_port=remote_config.ssh_port,
+    )
 
 
-def _extract_manifest_archive(archive_path: Path, destination: Path) -> None:
+def _extract_manifest_archive(
+    archive_path: Path,
+    destination: Path,
+    rel_paths: Sequence[str],
+) -> None:
     destination = destination.resolve()
     with tarfile.open(archive_path, "r:gz") as archive:
-        for member in archive.getmembers():
-            target = (destination / member.name).resolve()
-            if target != destination and destination not in target.parents:
-                raise ValueError(f"archive member escapes destination: {member.name}")
-        archive.extractall(destination)
+        for rel in rel_paths:
+            target = (destination / rel).resolve()
+            if target == destination or destination not in target.parents:
+                raise ValueError(f"manifest path escapes destination: {rel}")
+            try:
+                member = archive.getmember(rel)
+            except KeyError:
+                continue
+            if not member.isreg() or member.name != rel:
+                raise ValueError(
+                    f"archive member is not a regular file matching {rel}: {member.name}"
+                )
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError(f"archive member has no readable file data: {rel}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source, target.open("wb") as output:
+                shutil.copyfileobj(source, output)
 
 
 def _instrument_intervals(

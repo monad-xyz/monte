@@ -148,6 +148,12 @@ impl SubmitRejectPolicy {
         self.side_blocked_until.values().copied().min()
     }
 
+    /// Only these two maps can block an intent. Skip fingerprinting the
+    /// batch when both are empty, even if reject counters remain.
+    pub fn has_blocks(&self) -> bool {
+        !self.same_intent_blocked_until.is_empty() || !self.side_blocked_until.is_empty()
+    }
+
     pub fn allows_intent(&mut self, intent: &OrderIntent, timestamp: Timestamp) -> bool {
         if let OrderIntent::ModifyLimit {
             actor_id,
@@ -203,9 +209,9 @@ impl SubmitRejectPolicy {
     /// identical submit, the side after a burst, and the strategy after a
     /// run of one kind with nothing accepted, or after a burst of rejects
     /// other than expected ones on the actor. A replace whose parent had
-    /// already left the book holds nothing back, but counts toward the run
-    /// of expected rejects. A venue's rate limit is left to the rate-limit
-    /// backoff, which mutes the whole venue.
+    /// already left the book or was not yet live on the venue holds nothing
+    /// back, but counts toward the run of expected rejects. A venue's rate
+    /// limit is left to the rate-limit backoff, which mutes the whole venue.
     pub fn record_rejected_order(
         &mut self,
         order: &LiveOrder,
@@ -217,6 +223,12 @@ impl SubmitRejectPolicy {
         }
         let fingerprint = self.fingerprint_for_order(order);
         let side_key = SubmitSideKey::from(&fingerprint);
+        // A recovery refusal throttles retries without advancing or clearing
+        // either stop counter. Only an accepted submit clears a run.
+        if matches!(reason, RejectReason::Reconnecting(_)) {
+            self.apply_cooldowns(fingerprint, side_key, timestamp);
+            return SubmitRejectPolicyAction::default();
+        }
         let kind = reason.kind();
         let consecutive = self
             .consecutive_rejects
@@ -232,23 +244,15 @@ impl SubmitRejectPolicy {
                     order.actor_id, order.side, order.instrument
                 )
             });
-        if *reason == RejectReason::ReplacedOrderGone {
+        if matches!(
+            reason,
+            RejectReason::ReplacedOrderGone | RejectReason::OrderNotLive(_)
+        ) {
             return SubmitRejectPolicyAction { stop_reason };
         }
 
         let actor_key = SubmitActorInstrumentKey::from(&fingerprint);
-        self.same_intent_blocked_until.insert(
-            fingerprint,
-            timestamp.saturating_add(self.config.same_intent_cooldown_ns),
-        );
-        let side_rejects = self.side_rejects.entry(side_key.clone()).or_default();
-        push_recent(side_rejects, timestamp, self.config.side_reject_window_ns);
-        if side_rejects.len() >= self.config.side_reject_threshold {
-            self.side_blocked_until.insert(
-                side_key,
-                timestamp.saturating_add(self.config.side_cooldown_ns),
-            );
-        }
+        self.apply_cooldowns(fingerprint, side_key, timestamp);
         // Expected rejects come in bursts in a fast market with nothing
         // wrong, so they stop the strategy only by their own run limit.
         if kind == RejectKind::Expected {
@@ -271,6 +275,26 @@ impl SubmitRejectPolicy {
             ));
         }
         SubmitRejectPolicyAction { stop_reason }
+    }
+
+    fn apply_cooldowns(
+        &mut self,
+        fingerprint: SubmitFingerprint,
+        side_key: SubmitSideKey,
+        timestamp: Timestamp,
+    ) {
+        self.same_intent_blocked_until.insert(
+            fingerprint,
+            timestamp.saturating_add(self.config.same_intent_cooldown_ns),
+        );
+        let side_rejects = self.side_rejects.entry(side_key.clone()).or_default();
+        push_recent(side_rejects, timestamp, self.config.side_reject_window_ns);
+        if side_rejects.len() >= self.config.side_reject_threshold {
+            self.side_blocked_until.insert(
+                side_key,
+                timestamp.saturating_add(self.config.side_cooldown_ns),
+            );
+        }
     }
 
     fn fingerprint_for_intent(&self, intent: &OrderIntent) -> Option<SubmitFingerprint> {
@@ -310,6 +334,7 @@ impl SubmitRejectPolicy {
             )),
             OrderIntent::ModifyLimit { .. }
             | OrderIntent::Cancel { .. }
+            | OrderIntent::CancelAllForSide { .. }
             | OrderIntent::CancelOrder { .. }
             | OrderIntent::CancelAllForActor { .. } => None,
         }
@@ -474,6 +499,29 @@ mod tests {
     use monte_execution::{OrderEvent, OrderManager, RejectReason};
 
     #[test]
+    fn either_cooldown_keeps_intent_filtering_enabled() {
+        let mut policy = policy();
+        let order = live_order(Side::Buy, 100.0, 1.0);
+        assert!(!policy.has_blocks());
+
+        policy.record_rejected_order(&order, &venue_error(), 0);
+        assert!(policy.has_blocks());
+        assert!(!policy.allows_intent(&submit(Side::Buy, 100.0, 1.0), 1));
+
+        policy.record_rejected_order(&order, &venue_error(), 1);
+        policy.record_rejected_order(&order, &venue_error(), 2);
+        // Looking up the expired fingerprint removes it, leaving only the side block.
+        let now = 5 * NANOS_PER_SECOND + 2;
+        assert!(!policy.allows_intent(&submit(Side::Buy, 100.0, 1.0), now));
+        assert!(policy.same_intent_blocked_until.is_empty());
+        assert!(policy.has_blocks());
+        assert!(!policy.allows_intent(&submit(Side::Buy, 100.01, 1.0), now));
+
+        assert!(policy.release_side_blocks(30 * NANOS_PER_SECOND + 2));
+        assert!(!policy.has_blocks());
+    }
+
+    #[test]
     fn same_intent_reject_suppresses_matching_submit_only() {
         let mut policy = policy();
         let order = live_order(Side::Buy, 100.0, 1.0);
@@ -538,6 +586,73 @@ mod tests {
     }
 
     #[test]
+    fn invalidated_batch_keeps_cooldowns_without_hitting_the_live_burst_limit() {
+        let mut policy = policy();
+        let reason = RejectReason::Reconnecting("recovery consumed the placement nonce".into());
+        let count = SubmitRejectPolicyConfig::minimal_live().actor_reject_threshold;
+        for level in 0..count {
+            let order = live_order(Side::Buy, 100.0 - level as f64, 1.0);
+            let action = policy.record_rejected_order(&order, &reason, 0);
+            assert!(action.stop_reason.is_none());
+        }
+        assert!(!policy.allows_intent(&submit(Side::Buy, 101.0, 1.0), 1));
+        assert!(policy.allows_intent(&submit(Side::Sell, 101.0, 1.0), 1));
+    }
+
+    #[test]
+    fn recovery_refusals_neither_advance_nor_reset_stop_counters() {
+        let mut policy = policy();
+        let order = live_order(Side::Buy, 100.0, 1.0);
+        let recovering = RejectReason::Reconnecting("venue is reconnecting".into());
+        let unknown = RejectReason::NotSent("order outcome unknown".into());
+        for timestamp in 0..5 {
+            assert!(
+                policy
+                    .record_rejected_order(&order, &unknown, timestamp)
+                    .stop_reason
+                    .is_none()
+            );
+        }
+        for timestamp in 5..25 {
+            assert!(
+                policy
+                    .record_rejected_order(&order, &recovering, timestamp)
+                    .stop_reason
+                    .is_none()
+            );
+        }
+        // The five genuine rejects still count. The sixth trips the burst stop.
+        assert!(
+            policy
+                .record_rejected_order(&order, &unknown, 25)
+                .stop_reason
+                .is_some()
+        );
+        // After the burst expires, four more reach the original run limit of ten.
+        for attempt in 7..=10 {
+            let action =
+                policy.record_rejected_order(&order, &unknown, attempt * 60 * NANOS_PER_SECOND);
+            assert_eq!(action.stop_reason.is_some(), attempt == 10);
+        }
+    }
+
+    #[test]
+    fn recovery_refusals_keep_both_cooldowns_and_release_the_side() {
+        let mut policy = policy();
+        let order = live_order(Side::Buy, 100.0, 1.0);
+        let reason = RejectReason::Reconnecting("venue is reconnecting".into());
+        let same = submit(Side::Buy, 100.0, 1.0);
+        let changed = submit(Side::Buy, 101.0, 1.0);
+        policy.record_rejected_order(&order, &reason, 0);
+        assert!(!policy.allows_intent(&same, 1));
+        assert!(policy.allows_intent(&changed, 1));
+        policy.record_rejected_order(&order, &reason, 2);
+        policy.record_rejected_order(&order, &reason, 3);
+        assert!(!policy.allows_intent(&changed, 4));
+        assert!(policy.allows_intent(&same, 30 * NANOS_PER_SECOND + 3));
+    }
+
+    #[test]
     fn repeated_actor_rejects_request_strategy_stop() {
         let mut policy = policy();
         let mut action = SubmitRejectPolicyAction::default();
@@ -588,7 +703,7 @@ mod tests {
                 25,
             ),
             (
-                RejectReason::NotSent("HelloTrade is reconnecting".to_owned()),
+                RejectReason::NotSent("order outcome unknown".to_owned()),
                 10,
             ),
         ] {
@@ -723,6 +838,23 @@ mod tests {
             assert!(policy.allows_intent(&intent, attempt));
         }
         let action = policy.record_rejected_order(&order, &RejectReason::ReplacedOrderGone, 50);
+        assert!(action.stop_reason.is_some());
+    }
+
+    #[test]
+    fn order_not_live_does_not_hold_back_but_counts_toward_expected_run() {
+        let mut policy = policy();
+        let order = live_order(Side::Buy, 100.0, 10.0);
+        let intent = modify(Side::Buy, 100.0, 10.0);
+        let reason = RejectReason::OrderNotLive("parent has not been sent yet".to_owned());
+
+        for attempt in 1..50 {
+            let action = policy.record_rejected_order(&order, &reason, attempt);
+            assert!(action.stop_reason.is_none());
+            assert!(policy.allows_intent(&intent, attempt));
+            assert!(policy.blocked_sides(attempt).is_empty());
+        }
+        let action = policy.record_rejected_order(&order, &reason, 50);
         assert!(action.stop_reason.is_some());
     }
 

@@ -19,9 +19,6 @@ use monte_venues::bybit::{
 use monte_venues::strategy_key;
 use std::time::Duration;
 
-/// Cancels execute within a round trip over REST / WebSocket.
-const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
-
 pub fn bybit_venue_config(venue: &VenueConfig) -> Result<&BybitVenueConfig, RuntimeBuildError> {
     match venue {
         VenueConfig::Bybit(venue) => Ok(venue),
@@ -32,9 +29,7 @@ pub fn bybit_venue_config(venue: &VenueConfig) -> Result<&BybitVenueConfig, Runt
 }
 
 pub fn bybit_shutdown_grace(venue: &BybitVenueConfig) -> Duration {
-    venue
-        .shutdown_grace_secs
-        .map_or(DEFAULT_SHUTDOWN_GRACE, Duration::from_secs)
+    crate::worker_venue::offchain_shutdown_grace(venue.shutdown_grace_secs)
 }
 
 pub fn bybit_network(venue: &BybitVenueConfig) -> BybitNetwork {
@@ -66,13 +61,7 @@ pub fn build_bybit_live_venue(
     venue_config: &VenueConfig,
 ) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
     let venue = bybit_venue_config(venue_config)?;
-    let instrument = venue
-        .instrument
-        .clone()
-        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-    let tick_size = venue
-        .tick_size
-        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    let (instrument, tick_size) = crate::instrument_and_tick_size(venue_config)?;
     let category = bybit_category(
         venue
             .category

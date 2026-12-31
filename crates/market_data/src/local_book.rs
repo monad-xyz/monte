@@ -51,6 +51,45 @@ impl LocalBook {
             self.asks.iter().map(level).collect(),
         )
     }
+
+    /// Highest bid price currently in the book, if any.
+    pub(crate) fn best_bid(&self) -> Option<f64> {
+        self.bids.keys().next_back().copied().map(f64::from_bits)
+    }
+
+    /// Lowest ask price currently in the book, if any.
+    pub(crate) fn best_ask(&self) -> Option<f64> {
+        self.asks.keys().next().copied().map(f64::from_bits)
+    }
+
+    /// Aggregate quantity at `price` on `side`, or `0.0` when absent.
+    pub(crate) fn size_at(&self, side: Side, price: f64) -> f64 {
+        let map = match side {
+            Side::Buy => &self.bids,
+            Side::Sell => &self.asks,
+        };
+        map.get(&price.to_bits()).copied().unwrap_or(0.0)
+    }
+
+    /// Resting prices strictly better than `price` on `side` (bids `> price`
+    /// highest-first, asks `< price` lowest-first).
+    pub(crate) fn levels_better_than(&self, side: Side, price: f64) -> Vec<f64> {
+        use std::ops::Bound;
+        let bits = price.to_bits();
+        match side {
+            Side::Buy => self
+                .bids
+                .range((Bound::Excluded(bits), Bound::Unbounded))
+                .rev()
+                .map(|(k, _)| f64::from_bits(*k))
+                .collect(),
+            Side::Sell => self
+                .asks
+                .range((Bound::Unbounded, Bound::Excluded(bits)))
+                .map(|(k, _)| f64::from_bits(*k))
+                .collect(),
+        }
+    }
 }
 
 fn set_level(side: &mut BTreeMap<u64, f64>, price: f64, size: f64) {
@@ -83,9 +122,23 @@ pub(crate) enum SequenceCheck {
     Gap { expected_next: i64, got_first: i64 },
 }
 
+/// Outcome of checking an incremental update `(prev_seq, seq)` where the venue
+/// links each delta explicitly to the previous sequence ID (Bitget `pseq`/`seq`,
+/// Crypto.com `pu`/`u`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrevSequenceCheck {
+    /// Delta connects cleanly (`prev_seq == Some(last_update_id)` and `seq > last_update_id`).
+    Apply,
+    /// Stale or duplicate delta (`seq <= last_update_id`); ignore without resyncing.
+    Stale,
+    /// Sequence gap (`prev_seq != Some(last_update_id)`); caller must invalidate and resubscribe.
+    Gap { expected_prev: i64, got_prev: Option<i64> },
+}
+
 /// A [`LocalBook`] paired with the latest applied venue sequence ID, shared by
-/// OBU recorders (Gate `U`/`u` and KuCoin `O`/`C`) that verify sequence
-/// continuity and archive minute book images.
+/// OBU recorders (Gate `U`/`u`, KuCoin `O`/`C`, Bitget `pseq`/`seq`, and
+/// Crypto.com `pu`/`u`) that verify sequence continuity and archive minute book
+/// images.
 #[derive(Default)]
 pub(crate) struct SequencedLocalBook {
     inner: LocalBook,
@@ -116,6 +169,7 @@ impl SequencedLocalBook {
 
     /// Check whether an incremental update `(first_seq, last_seq)` connects to
     /// the current book state.
+    #[cfg(test)]
     pub(crate) fn check_sequence(&self, first_seq: i64, last_seq: i64) -> Option<SequenceCheck> {
         let prev = self.last_update_id?;
         if last_seq <= prev {
@@ -129,6 +183,26 @@ impl SequencedLocalBook {
             });
         }
         Some(SequenceCheck::Apply)
+    }
+
+    /// Check whether an incremental update `(prev_seq, seq)` connects to the
+    /// current book state (`prev_seq == Some(last_update_id)`).
+    pub(crate) fn check_prev_sequence(
+        &self,
+        prev_seq: Option<i64>,
+        seq: i64,
+    ) -> Option<PrevSequenceCheck> {
+        let last = self.last_update_id?;
+        if seq <= last {
+            return Some(PrevSequenceCheck::Stale);
+        }
+        match prev_seq {
+            Some(p) if p == last => Some(PrevSequenceCheck::Apply),
+            got_prev => Some(PrevSequenceCheck::Gap {
+                expected_prev: last,
+                got_prev,
+            }),
+        }
     }
 
     /// Apply incremental level changes and advance `last_update_id`.
@@ -185,8 +259,12 @@ mod tests {
         let (bids, asks) = book.image();
         assert_eq!(bids, vec![level(100.5, 4.0), level(100.0, 2.0)]);
         assert_eq!(asks, vec![level(101.0, 1.5), level(102.0, 1.0)]);
+        assert_eq!(book.best_bid(), Some(100.5));
+        assert_eq!(book.best_ask(), Some(101.0));
         book.clear();
         assert_eq!(book.image(), (vec![], vec![]));
+        assert_eq!(book.best_bid(), None);
+        assert_eq!(book.best_ask(), None);
     }
 
     #[test]
@@ -239,5 +317,50 @@ mod tests {
         book.invalidate();
         assert!(!book.is_synced());
         assert_eq!(book.image(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn sequenced_book_check_prev_sequence_handles_apply_stale_and_gap() {
+        let mut book = SequencedLocalBook::default();
+        assert_eq!(book.check_prev_sequence(Some(10), 12), None);
+
+        book.reset(&[level(100.0, 2.0)], &[level(101.0, 3.0)], 100);
+        assert_eq!(
+            book.check_prev_sequence(Some(99), 100),
+            Some(PrevSequenceCheck::Stale)
+        );
+        assert_eq!(
+            book.check_prev_sequence(Some(100), 100),
+            Some(PrevSequenceCheck::Stale)
+        );
+        assert_eq!(
+            book.check_prev_sequence(None, 99),
+            Some(PrevSequenceCheck::Stale)
+        );
+        assert_eq!(
+            book.check_prev_sequence(Some(100), 105),
+            Some(PrevSequenceCheck::Apply)
+        );
+        assert_eq!(
+            book.check_prev_sequence(Some(99), 105),
+            Some(PrevSequenceCheck::Gap {
+                expected_prev: 100,
+                got_prev: Some(99),
+            })
+        );
+        assert_eq!(
+            book.check_prev_sequence(Some(102), 105),
+            Some(PrevSequenceCheck::Gap {
+                expected_prev: 100,
+                got_prev: Some(102),
+            })
+        );
+        assert_eq!(
+            book.check_prev_sequence(None, 105),
+            Some(PrevSequenceCheck::Gap {
+                expected_prev: 100,
+                got_prev: None,
+            })
+        );
     }
 }

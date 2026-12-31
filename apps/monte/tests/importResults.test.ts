@@ -82,7 +82,7 @@ test("real single and combined fixtures show the recorded results without inferr
   for (const [folder, output, count] of [
     ["lighter_btcusdcp_2026-10-26_023020_023120", "result.json", 1],
     ["kuru2_monusdc_20261204_multi_strategy", "summary.json", 5],
-    ["kuru2_perpl_coinbase_global_2026-12-04_150000_150100", "result.json", 1],
+    ["hyperliquid_lighter_monusdcp_2026-12-15_204245_204355", "result.json", 1],
   ] as const) {
     const read = (name: string) => readFileSync(new URL(`../../../tests/fixtures/simulations/${folder}/${name}`, import.meta.url), "utf8");
     const run = await importResults(["simulation.json", output].map(name => file(`${folder}/${name}`, read(name))));
@@ -97,7 +97,9 @@ test("real single and combined fixtures show the recorded results without inferr
         assert.equal(fig.volume, null);
         assert.equal(fig.passiveShare, null);
         assert.equal(fig.maxExposure, null);
-        assert.equal(fig.quote, "");
+        assert.equal(fig.quote, "USDC");
+        const mixed = { ...sim, instruments: ["KURU2.MONUSDC", "X.MONAUSDP"] };
+        assert.equal(caseFigures(mixed).quote, "");
       }
     }
   }
@@ -164,13 +166,18 @@ test("exact replay time, fees and case-specific positions govern comparison", as
   assert.equal(b.replay?.start, "1792981820000000001");
   assert.match(comparisonWarning([a, b]), /windows/);
   assert.equal(comparisonWarning([a, await load(0)]), "");
-  for (const overrides of [{ fees_bps: { "X.AUSDC": { maker: 1 } } }, { gas: { "X.AUSDC": {} } }, { simulator: { submit_latency_to_md_ms: 20 } }]) {
+  for (const overrides of [{ fees_bps: { "X.AUSDC": { maker: 1 } } }, { gas: { "X.AUSDC": {} } }, { simulator: { latency_model: { type: "constant_receive", cancel_ms: 20 } } }]) {
     assert.match(comparisonWarning([a, await load(0, overrides)]), /conditions/);
   }
   const strategy_cases = [{ name: "a" }, { name: "b", starting_positions: { "X.AUSDC": 2 } }];
   const batch = await importResults([file("run/simulation.json", { ...spec, strategy_cases }),
     file("run/summary.json", { strategies: { a: result, b: result } })]);
   assert.match(comparisonWarning(batch.cases), /conditions/);
+  const simulators = [{ instrument: "X.AUSDC", latency_model: { type: "constant_receive", cancel_ms: 20 } }];
+  const stressed = await importResults([
+    file("run/simulation.json", { ...spec, strategy_cases: [{ name: "a" }, { name: "b", simulators }] }),
+    file("run/summary.json", { strategies: { a: result, b: result } })]);
+  assert.match(comparisonWarning(stressed.cases), /conditions/);
 });
 
 test("small differences stay visible and reselecting a source keeps the comparison", async () => {

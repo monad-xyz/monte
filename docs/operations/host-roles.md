@@ -73,13 +73,14 @@ the control repo, `deploy/hosts/<host>/`; see
 
 | Process | What it does | Runs as | Build |
 | --- | --- | --- | --- |
-| Recorders (`monte-recorder-<name>.service`) | One per venue, per category for Binance, Bybit, Gate, KuCoin, and OKX: record segments and publish the live stream | systemd service | `target/release/<venue>_recorder` |
+| Recorders (`monte-recorder-<name>.service`) | One per venue, per category for Binance, Bybit, Gate, KuCoin, and OKX: record segments and publish the live stream | systemd service | `target/release/recorder <venue>` |
 | NATS server | Carries the live stream on `127.0.0.1:4222` | systemd service | Ubuntu's `nats-server` package |
 | Strategy processes (`monte_bot`) | One per strategy, reading the live stream and sending orders | systemd service per strategy; see [Running Live Strategies](live-strategies.md) | `target/release/monte_bot` |
 | LiveViewer (`monte-live-viewer.service`) | Live ladders, strategy status, operator controls | systemd service | `target/release/live_viewer` |
 | Spool ingestion (`monte-spool-ingest.timer`) | Registers finalized segments in the segment index | timer | Python |
 | Upload and manifest export (`monte-catalog-upload.timer`, `monte-manifest-export.timer`) | Copy segments to the colo's trees in object storage | timers | Python and rclone |
 | Segment compactor (`monte-segment-compactor`) | Recompresses segments off the recorders' threads, when `segment_compaction.enabled` | systemd service | `target/release/segment_compactor` |
+| Direct waker (`monte-direct-waker`) | Wakes strategies that read recorders directly, when [`direct_waker`](recorder-setup/README.md#direct-waker) is set | systemd service | `target/release/direct_waker` |
 | Hourly market stats (`monte-hourly-market-stats.timer`) | Hourly statistics for the Data Dashboard, when `market_stats_job.enabled` | timer | Python and `target/release/signal_sampling` |
 
 - Every unit runs as the service user `monte` from `/srv/monte`.
@@ -168,6 +169,10 @@ Set up with a `research-host.json` in the host's folder
 - It can also run the hourly market stats job, with
   `"market_stats_job": true` in its host config, fetching each day from
   object storage.
+- Because a research host holds no trading keys and may have wider SSH access
+  than prod hosts, do not use it as the sole `--build-host-config` for
+  production `ship-release.py` runs; build on a production-tier builder (or in
+  place on a prod host), or rebuild independently and compare `SHA256SUMS`.
 
 ## A Host That Does Both
 
@@ -315,13 +320,17 @@ The usual path. The host replays with whatever its `target/release` holds.
            colo="fal",
        )
    )
-   client.sample_signals(spec, output_path="target/samples/fit.csv")
+   client.sample_signals(spec, output_path="target/samples/fit.csv")  # a directory for npy output
    ```
 
-   The client SSHes in as the host config's `ssh_user`, fetches the
-   partitions the spec needs, runs the binary, and copies the output back.
+   The client SSHes in as the host config's `ssh_user` (or SSH's default user
+   when omitted), stages uploaded specs in an owner-only temporary directory,
+   runs every remote command as the service user (`sudo -u monte -H`) so root
+   never executes code or binaries from `/srv/monte`, fetches the partitions
+   the spec needs, runs the binary, and copies the output back.
    `run_simulation` and `run_simulation_batch` do the same for strategy
-   simulations.
+   simulations. Existing hosts that ran research jobs as root before this
+   change need a one-time `chown -R monte:monte /data/historical_outputs`.
 
 ### In your own checkout
 
@@ -349,7 +358,7 @@ control host that sends it. In your own checkout:
 | --- | --- | --- |
 | `MONTE_CARGO_PROFILE` | `release` for replays of real data; unset for tests | `SignalSampling.run`, `StrategySimulation` |
 | `MARKET_DATA_ROOT` | The colo's tree, such as `/data/market_data/fal`, or wherever you fetched it | `signal_sampling`, `strategy_simulation` |
-| `RCLONE_CONFIG` | `/etc/monte/rclone.conf` on a host, or your own copy | `historical_research.py prefetch`, rclone |
+| `RCLONE_CONFIG` | Your own copy (such as `$MONTE_CONTROL_REPO/deploy/rclone.conf`); `/etc/monte/rclone.conf` is `0600 monte:monte` for service jobs and `RemoteHistoricalResearchClient` | `historical_research.py prefetch`, rclone |
 | `PYTHONPATH` | `src` | Every Python entry point |
 | `SIGNAL_SAMPLING_ROOT` | A directory for outputs, if a spec has no `output_path` | `SignalSampling.run` |
 | `MONTE_CONTROL_REPO` | Your clone of the control repo, such as `~/git/monte-control` | `hosts.py`, `ship-release.py`, `services.py validate`, research scripts |

@@ -286,11 +286,10 @@ impl BackfillApp {
                     );
                 }
                 writer.append(timestamp_ns, event.to_avro(sequence_number))?;
-                if snapshot_due_at.is_some() {
-                    snapshot_due_at = Some((timestamp_ns, sequence_number));
-                } else if book.is_complete()
-                    && !book.in_snapshot()
-                    && next_snapshot_ns.is_none_or(|due| timestamp_ns >= due)
+                if snapshot_due_at.is_some()
+                    || (book.is_complete()
+                        && !book.in_snapshot()
+                        && next_snapshot_ns.is_none_or(|due| timestamp_ns >= due))
                 {
                     snapshot_due_at = Some((timestamp_ns, sequence_number));
                 }

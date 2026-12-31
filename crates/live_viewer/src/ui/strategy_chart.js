@@ -90,9 +90,15 @@ function formatChartValue(value) {
   return value.toFixed(digits);
 }
 
-/// Enough decimals that neighbouring ticks never print the same.
+/// Enough decimals to print each tick exactly; every tick is a multiple of the step.
 function formatChartTick(value, step) {
-  const digits = Math.min(6, Math.max(0, -Math.floor(Math.log10(step) + 1e-9)));
+  let digits = 0;
+  while (digits < 6) {
+    const scaled = step * 10 ** digits;
+    const rounded = Math.round(scaled);
+    if (rounded !== 0 && Math.abs(scaled - rounded) < 1e-6) break;
+    digits += 1;
+  }
   return (Math.abs(value) < step / 2 ? 0 : value).toFixed(digits);
 }
 
@@ -253,12 +259,16 @@ class MarketChartHistory {
     const activeByInst = new Map();   // inst -> Map<strategyId, Map<orderId, order>>
     const filledByInst = new Map();   // inst -> Map<strategyId, Map<orderId, order>>
     const stratMeta = new Map();      // strategyId -> { timestampNs }
+    const stale = new Set();          // strategies whose status is late
 
     for (const strategy of strategies.values()) {
       const sId = strategy.strategy_id;
-      const online = strategyTelemetryStatus(strategy).label === "Online";
-      if (!online) continue;
+      const { label } = strategyTelemetryStatus(strategy);
+      if (label === "Stale") stale.add(sId);
+      if (label !== "Online") continue;
       stratMeta.set(sId, { timestampNs: Number(strategy.timestamp_ns) });
+      // A restarted strategy reuses order IDs, so the session is part of the key.
+      const orderKey = order => `${strategy.session_id}|${order.internal_order_id}`;
 
       for (const actor of strategy.actors || []) {
         const inst = canonicalInstrument(actor.instrument);
@@ -277,7 +287,7 @@ class MarketChartHistory {
         if (!byStrat) { byStrat = new Map(); activeByInst.set(inst, byStrat); }
         let map = byStrat.get(sId);
         if (!map) { map = new Map(); byStrat.set(sId, map); }
-        map.set(order.internal_order_id, order);
+        map.set(orderKey(order), order);
       }
 
       for (const order of strategy.recently_filled_orders || []) {
@@ -288,7 +298,7 @@ class MarketChartHistory {
         if (!byStrat) { byStrat = new Map(); filledByInst.set(inst, byStrat); }
         let map = byStrat.get(sId);
         if (!map) { map = new Map(); byStrat.set(sId, map); }
-        map.set(order.internal_order_id, order);
+        map.set(orderKey(order), order);
       }
     }
 
@@ -312,6 +322,8 @@ class MarketChartHistory {
         ...(filledByInst.get(inst)?.keys() || []),
       ]);
       for (const sId of stratIds) {
+        // A late status says nothing about the orders, so they stay as they are.
+        if (stale.has(sId)) continue;
         let store = entry.orders.get(sId);
         if (!store) {
           store = { active: new Map(), history: [] };
@@ -468,7 +480,7 @@ function marketPriceTicks(yMin, yMax, tickSize, plotH) {
 }
 
 function drawMarketCanvas(canvas, tooltipEl, opts) {
-  const { entry, stratId, windowMs, nowMs, compact, hover, formatPrice, domMapper, showOrders = true } = opts;
+  const { entry, stratId, windowMs, nowMs, compact, hover, formatPrice, formatQuantity, domMapper, showOrders = true } = opts;
   if (!canvas || !entry) return;
   const rect = canvas.getBoundingClientRect();
   if (rect.width < 10 || rect.height < 10) return;
@@ -777,7 +789,7 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
         const tolMs = Math.max(1000, windowMs * 0.015);
         const nearFills = fillStore.events.filter(f => Math.abs(f.t - hoverT) <= tolMs);
         if (nearFills.length > 0) {
-          lines.push(`Fills: ${nearFills.map(f => `${f.side === "buy" ? "▲" : "▼"}${f.qty}@${formatPrice(f.price)}`).join(", ")}`);
+          lines.push(`Fills: ${nearFills.map(f => `${f.side === "buy" ? "▲" : "▼"}${formatQuantity(f.qty)}@${formatPrice(f.price)}`).join(", ")}`);
         }
       }
       tooltipEl.textContent = lines.join("\n");

@@ -54,10 +54,17 @@ impl OrderSizeRules {
         if whole < 1.0 { 0.0 } else { whole / size_units }
     }
 
+    /// Whether `quantity` is at least the venue's minimum quantity. That may
+    /// be a product, such as OKX's 0.1 contracts of 0.1 AAVE, which floating
+    /// point puts a hair above 0.01.
+    pub fn meets_min_quantity(&self, quantity: f64) -> bool {
+        quantity >= self.min_quantity * (1.0 - 1e-9)
+    }
+
     /// Whether `quantity` at `price` is at least the venue's minimum
     /// quantity and worth at least its minimum value.
     pub fn meets_minimum(&self, quantity: f64, price: f64) -> bool {
-        quantity >= self.min_quantity && quantity * price >= self.min_notional
+        self.meets_min_quantity(quantity) && quantity * price >= self.min_notional
     }
 
     /// Whether `quantity`, as configured, is a whole number of size units,
@@ -75,7 +82,7 @@ impl OrderSizeRules {
 mod tests {
     use super::*;
 
-    const PERPL_BTC: OrderSizeRules = OrderSizeRules {
+    const BTC_FIVE_DECIMALS: OrderSizeRules = OrderSizeRules {
         size_units: Some(100_000.0),
         min_notional: 0.0,
         min_quantity: 0.0,
@@ -92,11 +99,11 @@ mod tests {
     fn residue_from_a_sum_of_fills_snaps_to_the_grid_size_it_is_off_by() {
         // Nine 0.00001 lots summed in floating point: more than the five
         // decimals the venue takes.
-        assert_eq!(PERPL_BTC.on_grid(0.00009000000000000021), 0.00009);
-        assert_eq!(PERPL_BTC.on_grid(0.0001099999999999998), 0.00011);
-        assert_eq!(PERPL_BTC.on_grid(0.00008999999999999979), 0.00009);
+        assert_eq!(BTC_FIVE_DECIMALS.on_grid(0.00009000000000000021), 0.00009);
+        assert_eq!(BTC_FIVE_DECIMALS.on_grid(0.0001099999999999998), 0.00011);
+        assert_eq!(BTC_FIVE_DECIMALS.on_grid(0.00008999999999999979), 0.00009);
         // A size really between two lots is rounded down, never up.
-        assert_eq!(PERPL_BTC.on_grid(0.000095), 0.00009);
+        assert_eq!(BTC_FIVE_DECIMALS.on_grid(0.000095), 0.00009);
     }
 
     #[test]
@@ -108,16 +115,16 @@ mod tests {
             min_quantity: 0.0,
         };
         assert_eq!(kuru2_weth.on_grid(0.00000000008290218858619802), 0.0);
-        assert_eq!(PERPL_BTC.on_grid(0.000004), 0.0);
-        assert_eq!(PERPL_BTC.on_grid(0.0), 0.0);
-        assert_eq!(PERPL_BTC.on_grid(-0.00009), 0.0);
+        assert_eq!(BTC_FIVE_DECIMALS.on_grid(0.000004), 0.0);
+        assert_eq!(BTC_FIVE_DECIMALS.on_grid(0.0), 0.0);
+        assert_eq!(BTC_FIVE_DECIMALS.on_grid(-0.00009), 0.0);
     }
 
     #[test]
     fn a_size_on_the_grid_is_unchanged() {
         for quantity in [0.00001, 0.0011, 0.25, 3.0, 800.0] {
-            assert_eq!(PERPL_BTC.on_grid(quantity), quantity, "{quantity}");
-            assert!(PERPL_BTC.is_on_grid(quantity), "{quantity}");
+            assert_eq!(BTC_FIVE_DECIMALS.on_grid(quantity), quantity, "{quantity}");
+            assert!(BTC_FIVE_DECIMALS.is_on_grid(quantity), "{quantity}");
         }
         // 800 MON at KURU2's 1e10 units is 8e12 units, where one ulp is a
         // thousandth of a unit: still exact.
@@ -137,7 +144,7 @@ mod tests {
         // minimum.
         assert!(!KURU2_CBBTC.meets_minimum(0.00000117, 61_256.0));
         assert!(KURU2_CBBTC.meets_minimum(0.0002, 61_256.0));
-        assert!(PERPL_BTC.meets_minimum(0.00001, 60_000.0));
+        assert!(BTC_FIVE_DECIMALS.meets_minimum(0.00001, 60_000.0));
     }
 
     #[test]
@@ -153,8 +160,8 @@ mod tests {
 
     #[test]
     fn a_configured_size_off_the_grid_is_refused() {
-        assert!(!PERPL_BTC.is_on_grid(0.000015));
-        assert!(!PERPL_BTC.is_on_grid(0.000001));
+        assert!(!BTC_FIVE_DECIMALS.is_on_grid(0.000015));
+        assert!(!BTC_FIVE_DECIMALS.is_on_grid(0.000001));
         assert!(OrderSizeRules::default().is_on_grid(0.000015));
     }
 

@@ -73,6 +73,7 @@ pub(super) fn write_envelope(
     header: &Header,
     fields: &Fields,
     updates: &[LiveMarketDataUpdate],
+    books: &[super::batch::BookRow],
     out: &mut Vec<u8>,
 ) -> serde_json::Result<()> {
     use std::io::Write as _;
@@ -85,7 +86,7 @@ pub(super) fn write_envelope(
         r#"{},"received_ts_ns":{},"normalized_ts_ns":{},"source":"#,
         fields.event_ts_ns, fields.received_ts_ns, fields.normalized_ts_ns
     );
-    serde_json::to_writer(&mut *out, &Source(fields.source_sequence))?;
+    serde_json::to_writer(&mut *out, &Source(fields.source_sequence, books))?;
     out.extend_from_slice(br#","updates":"#);
     write_updates(out, updates)?;
     out.push(b'}');
@@ -134,12 +135,17 @@ impl Display for FeedId<'_> {
     }
 }
 
-/// `{"source_sequence": n}`, or `{}` without one.
-struct Source(Option<i64>);
+/// Preserve per-row metadata even when multiple frames share an envelope.
+struct Source<'a>(Option<i64>, &'a [super::batch::BookRow]);
 
-impl Serialize for Source {
+impl Serialize for Source<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut source = serializer.serialize_map(Some(usize::from(self.0.is_some())))?;
+        let mut source = serializer.serialize_map(Some(
+            usize::from(self.0.is_some()) + usize::from(!self.1.is_empty()),
+        ))?;
+        if !self.1.is_empty() {
+            source.serialize_entry("book_rows", self.1)?;
+        }
         if let Some(sequence) = &self.0 {
             source.serialize_entry("source_sequence", sequence)?;
         }
@@ -152,7 +158,10 @@ impl Serialize for Source {
 /// serializing them key by key cost about twice as much. The bytes are
 /// `serde_json`'s: the same keys in the same order, numbers as it writes them
 /// (see [`write_f64`]), and strings and `MarketDataUpdate`s through it.
-fn write_updates(out: &mut Vec<u8>, updates: &[LiveMarketDataUpdate]) -> serde_json::Result<()> {
+pub(super) fn write_updates(
+    out: &mut Vec<u8>,
+    updates: &[LiveMarketDataUpdate],
+) -> serde_json::Result<()> {
     out.push(b'[');
     for (index, update) in updates.iter().enumerate() {
         if index > 0 {
@@ -220,6 +229,34 @@ fn write_update(out: &mut Vec<u8>, update: &LiveMarketDataUpdate) -> serde_json:
                 serde_json::to_writer(&mut *out, trade_id)?;
             }
             out.extend_from_slice(br#","type":"Trade"}"#);
+        }
+        LiveMarketDataUpdate::TimedTrade {
+            side,
+            price,
+            quantity,
+            trade_id,
+            trade_ts_ns,
+        } => {
+            out.extend_from_slice(br#"{"price":"#);
+            write_f64(out, *price);
+            out.extend_from_slice(br#","quantity":"#);
+            write_f64(out, *quantity);
+            write_side(out, *side);
+            out.extend_from_slice(br#","trade_id":"#);
+            serde_json::to_writer(&mut *out, trade_id)?;
+            out.extend_from_slice(br#","trade_ts_ns":"#);
+            let _ = CompactFormatter.write_i64(out, *trade_ts_ns);
+            out.extend_from_slice(br#","type":"Trade"}"#);
+        }
+        LiveMarketDataUpdate::Scalar { key, value } => {
+            out.extend_from_slice(br#"{"key":"#);
+            serde_json::to_writer(&mut *out, key)?;
+            out.extend_from_slice(br#","type":"Scalar""#);
+            if let Some(value) = value {
+                out.extend_from_slice(br#","value":"#);
+                write_f64(out, *value);
+            }
+            out.push(b'}');
         }
         LiveMarketDataUpdate::Status { message } => {
             out.extend_from_slice(br#"{"message":"#);
@@ -403,6 +440,25 @@ mod tests {
                     }
                     JsonValue::Object(value)
                 }
+                LiveMarketDataUpdate::TimedTrade {
+                    side,
+                    price,
+                    quantity,
+                    trade_id,
+                    trade_ts_ns,
+                } => json!({
+                    "type":"Trade", "side":side.as_str(), "price":price, "quantity":quantity,
+                    "trade_id":trade_id, "trade_ts_ns":trade_ts_ns,
+                }),
+                LiveMarketDataUpdate::Scalar { key, value } => {
+                    let mut map = serde_json::Map::new();
+                    map.insert("key".to_string(), json!(key));
+                    map.insert("type".to_string(), json!("Scalar"));
+                    if let Some(value) = value {
+                        map.insert("value".to_string(), json!(value));
+                    }
+                    JsonValue::Object(map)
+                }
                 LiveMarketDataUpdate::Status { message } => json!({
                     "type": "Status",
                     "message": message,
@@ -423,7 +479,14 @@ mod tests {
 
     fn encode(meta: &LiveEnvelopeMeta, updates: &[LiveMarketDataUpdate]) -> Vec<u8> {
         let mut out = Vec::new();
-        write_envelope(&Header::new(meta), &Fields::from(meta), updates, &mut out).unwrap();
+        write_envelope(
+            &Header::new(meta),
+            &Fields::from(meta),
+            updates,
+            &[],
+            &mut out,
+        )
+        .unwrap();
         out
     }
 
@@ -465,7 +528,7 @@ mod tests {
     }
 
     fn update(rng: &mut StdRng) -> LiveMarketDataUpdate {
-        match rng.random_range(0..6) {
+        match rng.random_range(0..7) {
             0 => LiveMarketDataUpdate::BookDelta {
                 side: side(rng),
                 price: float(rng),
@@ -485,6 +548,10 @@ mod tests {
             },
             3 => LiveMarketDataUpdate::Status { message: text(rng) },
             4 => LiveMarketDataUpdate::RowBoundary,
+            5 => LiveMarketDataUpdate::Scalar {
+                key: text(rng),
+                value: rng.random_bool(0.5).then(|| float(rng)),
+            },
             _ => {
                 let update = BookUpdate::new(
                     11,

@@ -13,20 +13,23 @@ Python packages required**.
 
 ## Prerequisites
 
-- **Rust `1.95+`** (pinned in `rust-toolchain.toml`)
-- **Python `3.10+`** (standard library only for this quickstart)
+- **Python `3.10+`** (standard library only for this quickstart). macOS's own
+  `python3` is 3.9, so use a newer one, such as `python3.12`.
+- **Rust `1.95+`** (pinned in `rust-toolchain.toml`), unless your machine can use
+  the [release binaries](#release-binaries-or-your-own-build).
 
 ## 1. Clone and run
 
 ```sh
-git clone https://github.com/monad-crypto/monte.git
+git clone https://github.com/monad-xyz/monte.git
 cd monte
 
 python3 examples/local_quickstart.py
 ```
 
-The first run compiles the Rust `signal_sampling` and `strategy_simulation`
-binaries (~1–2 minutes). Subsequent runs finish in a few seconds and print:
+The first run downloads monte's Rust binaries (about 90 MB), or compiles them
+if your machine can't use the download, which can take several minutes. Later runs
+finish in a few seconds. Each run prints:
 
 ```text
 [1/3] Sampling 15 minutes of multi-venue training data (Rust signal_sampling)...
@@ -52,14 +55,33 @@ fitted_nnls                6.46     ...
 > **Tip:** On large real datasets, set `MONTE_CARGO_PROFILE=release` so the
 > Python wrappers build and run release binaries (5–7× faster, identical output).
 
+### Release binaries or your own build
+
+The simulator and signal sampler are Rust programs. On Apple silicon Macs and
+x86-64 Linux with glibc 2.39 or newer (such as Ubuntu 24.04), the example scripts
+download them from the [release](https://github.com/monad-xyz/monte/releases)
+named in `pyproject.toml`, check their SHA-256 digests, and keep them in
+`~/.cache/monte/releases`.
+
+The scripts compile your checkout with Cargo instead when:
+
+- you pass `--build`, which you need to run Rust changes you have committed
+- the checkout has uncommitted Rust changes, or has built both programs before
+- `MONTE_CARGO_PROFILE` or `MONTE_CARGO_MANIFEST_PATH` is set
+- the download fails, or no release suits your machine
+
+Only `examples/local_quickstart.py` and `examples/first_experiment.py` choose
+binaries this way. Your own scripts compile with Cargo unless you set
+`MONTE_SIGNAL_SAMPLING_BINARY` and `MONTE_STRATEGY_SIMULATION_BINARY`.
+
 ### Reading the output
 
 | Column | Meaning |
 | --- | --- |
 | `PnL ($)` | Net profit or loss in quote currency (USDC), counting both realized cash from fills and the marked value of any remaining inventory. |
 | `Fills` | Number of order executions during the 15-minute window. |
-| `Pass Vol` | Passive (maker) volume filled by resting limit orders on the book. |
-| `Aggr Vol` | Aggressive (taker) volume filled by crossing the spread (`0` here because `Quoter` only posts passive orders). |
+| `Pass Vol` | Passive (maker) volume in **base units** (MON) filled by resting limit orders on the book. |
+| `Aggr Vol` | Aggressive (taker) volume in **base units** (MON) filled by crossing the spread. Not `0` here even though `Quoter` only posts limit orders: it does not set `post_only`, so a quote that is already marketable when it reaches the book after the simulated order latency fills immediately as a taker. With `post_only=True` the venue rejects such orders instead. |
 | `End Pos` | Ending inventory in **base units** (MON). Positive = long, negative = short, `0` = flat. |
 | `Submits` / `Cancels` | Total order placements and cancellations sent to the simulated exchange. |
 
@@ -109,15 +131,16 @@ flowchart LR
 
 Signals are immutable Python objects that serialize to JSON for Rust to execute.
 Here we build a target `Midpoint` on `KURU2.MONUSDC` and candidate reference
-signals (`Midpoint` and `PriceForSize` at 25k and 100k quantity) across the CEX
-venues:
+signals (`Midpoint` and `PriceForSize` — the volume-weighted price to fill 25k
+or 100k MON into the book, capturing depth beyond the BBO) across centralized
+exchange (CEX) venues:
 
 ```python
 from monte.signals import Midpoint, PriceForSize
 
 target_midpoint = Midpoint("KURU2.MONUSDC")
 coinbase_mid = Midpoint("COINBASE.MONUSD")
-coinbase_depth = PriceForSize("COINBASE.MONUSD", target_qty=25_000)
+coinbase_depth = PriceForSize("COINBASE.MONUSD", target_qty=25_000, max_depth_bps=200)
 ```
 
 Learn more: [Signals](concepts/signals.md) and [Signal Library](signals/README.md).
@@ -155,7 +178,8 @@ writes `train_samples.csv`. Learn more: [Signal Sampling](core-workflow/signal-s
 ### Step C — Fit a `LinearCombination` valuation
 
 Using `train_samples.csv`, Python runs a linear regression predicting the
-2-second price move from the centered reference signals (this quickstart script
+2-second price move from the reference signals relative to the target midpoint
+(`ref_signal - target_midpoint`; this quickstart script
 uses a simple non-negative linear fit to stay stdlib-only; in your own research
 you can use ordinary linear regression, Lasso, Ridge, decision trees, etc.), and
 wraps the result into a `LinearCombination` signal:
@@ -175,7 +199,8 @@ strategy process. Learn more: [Fit a Model](core-workflow/fitting-a-model.md).
 
 We build two `Strategy` configs — one quoting around the raw `KURU2.MONUSDC`
 midpoint, and one quoting around our fitted `valuation` — and run both in
-parallel over the held-out 15-minute window with realistic 400 ms order latency:
+parallel over the held-out 15-minute window with realistic 400 ms order latency
+(matching Monad's on-chain block cadence):
 
 ```python
 from monte.strategy import (
@@ -197,6 +222,7 @@ strategy = Strategy(
         )
     ],
     pnl_mark_signal=target_midpoint,
+    # Quote-currency ($) drawdown thresholds: switch to ReducePosition at $4k, Stopped at $5k
     pnl_monitor_params={"drawdown_reduce": 4000, "drawdown_shutdown": 5000},
 )
 ```
@@ -219,7 +245,7 @@ fit together:
 | `crates/` | Rust | Performance-critical engine: `market_data` (recorders & normalizers), `signals` (reactive Signal DAG), `simulator` (queue-accurate exchange sim), `runtime` (`monte_bot`), `venues` (live order entry). |
 | `examples/` | Python / Jupyter | Runnable end-to-end scripts (`local_quickstart.py`, `build_strategy.ipynb`). |
 | `scripts/` | Python / Shell | CLI entry points for deployment (`scripts/deployment/`), market stats, backfills, and research. |
-| `apps/` | TypeScript / Rust | `apps/live-viewer` (real-time order-book & strategy UI) and `apps/docs` (this docs site). |
+| `apps/docs/` | TypeScript | VitePress documentation site. |
 | `docker/` | Docker | Local LiveViewer + multi-venue recorder stack (`docker-compose.yml`). |
 | `control-repo-example/` | JSON / CSV | Template for your private production config repo. |
 
@@ -236,13 +262,13 @@ fit together:
 
 - **Interactive Signal Viewer Demo (no build required):** step through a real
   `signal_sampling` + `strategy_simulation` trace in your browser at
-  [monte-docs.vercel.app/demo/](https://monte-docs.vercel.app/demo/),
-  or locally with `python3 -m http.server 8000 --directory demo`.
+  [monte.trade/demo/signal-viewer/](https://monte.trade/demo/signal-viewer/),
+  or locally with `python3 -m http.server 8000 --directory demo/signal-viewer`.
 - **Run the test suites:**
 
   ```sh
-  cargo test --workspace
-  PYTHONPATH=src python3 -m unittest discover -s tests
+  scripts/test_rust.sh
+  scripts/test_python.sh
   ```
 
 ## Where to go next

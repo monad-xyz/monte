@@ -29,11 +29,20 @@ import sys
 import tempfile
 import time
 
+# Before the `monte` imports, so an old interpreter gets this message instead
+# of an error from newer syntax. macOS's own python3 is 3.9.
+if sys.version_info < (3, 10):
+    raise SystemExit(
+        f"monte needs Python 3.10 or newer; this is {sys.version.split()[0]}. "
+        "Re-run with a newer one, such as `python3.12 examples/local_quickstart.py`."
+    )
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from monte._release_binaries import run_example
 from monte.fitting import save_signal
 from monte.signal_sampling import (
     SignalSampling,
@@ -48,6 +57,7 @@ from monte.signals import (
     Signal,
 )
 from monte.strategy import (
+    ConstantReceive,
     Quoter,
     SimulationCase,
     SimulationOutput,
@@ -88,7 +98,7 @@ def build_candidate_signals() -> tuple[Signal, OrderedDict[str, Signal]]:
             candidates[f"{venue_key}_midpoint"] = Midpoint(instrument)
         for qty in DEPTH_QUANTITIES:
             candidates[f"{venue_key}_pfs_{qty // 1000}k"] = PriceForSize(
-                instrument, target_qty=qty
+                instrument, target_qty=qty, max_depth_bps=200
             )
 
     return target_midpoint, candidates
@@ -343,8 +353,9 @@ def run_quickstart(out_dir: Path) -> dict[str, object]:
         end_ns=TEST_END_NS,
         simulator=SimulatorConfig(
             instrument=TRADED_INSTRUMENT,
-            submit_latency_to_md_ms=400,
-            cancel_latency_to_md_ms=400,
+            latency_model=ConstantReceive(
+                alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400
+            ),
         ),
         instruments=[*REFERENCE_INSTRUMENTS.values(), TRADED_INSTRUMENT],
         tick_sizes={TRADED_INSTRUMENT: 0.000001},
@@ -397,8 +408,17 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(tempfile.gettempdir()) / "monte_quickstart",
         help="Directory for generated samples, valuation.json, and simulation outputs.",
     )
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="Compile this checkout's Rust binaries instead of using release binaries.",
+    )
     args = parser.parse_args(argv)
-    run_quickstart(args.out)
+    # Resolve here: simulation specs resolve relative paths against other
+    # directories (strategy_path against the spec's own directory, outputs
+    # against the repo root), so a relative --out would point elsewhere.
+    out_dir = args.out.resolve()
+    run_example(REPO_ROOT, lambda: run_quickstart(out_dir), build=args.build)
     return 0
 
 

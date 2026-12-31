@@ -1,0 +1,244 @@
+use crate::validation::{
+    ValidationError, validate_distinct_api_key_envs, validate_env_names, validate_nonzero_options,
+    validate_order_caps, validate_positive_option, validate_venue_instrument,
+    validate_whole_leverage,
+};
+use monte_core::InstrumentId;
+use monte_core::endpoint_url::{EndpointTransport, check_endpoint_url};
+use serde::Deserialize;
+
+/// A Bitget USDT-settled linear perpetual, traded from a unified trading account
+/// (one-way position mode, crossed margin) over the v3 private websocket.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BitgetVenueConfig {
+    /// `BITGET.<SYMBOL>P`, e.g. `BITGET.ETHUSDTP`.
+    pub instrument: Option<InstrumentId>,
+    /// The strategy's price tick, a whole multiple of Bitget's.
+    pub tick_size: Option<f64>,
+    /// Bitget's symbol, e.g. `ETHUSDT`.
+    pub symbol: Option<String>,
+    /// The contract's cross-margin leverage, a whole number.
+    pub leverage: Option<f64>,
+    /// Set `leverage` at startup when the account has another (the key needs
+    /// account-management permission), instead of refusing to start.
+    pub set_leverage_at_startup: bool,
+    /// Bitget's account-wide dead-man switch (`countdown-cancel-all`):
+    /// `required` (the default) arms it at startup, failing startup if it
+    /// cannot, and refreshes it every 15 s; `off` never arms it.
+    pub dead_man_switch: BitgetDeadManSwitchConfig,
+    /// `batch-cancel` frames a second at most (default 5); past it, cancels go
+    /// one by one. Mainnet reports a `rateLimit.limit` of 30 for them.
+    pub batch_cancel_per_sec: Option<u32>,
+    /// A cap of 2 to 600 on orders placed or cancelled over any rolling second,
+    /// 30% of it kept for cancels and position-reducing placements. Set it to
+    /// the account's real Bitget limit, not lower as a throttle.
+    pub orders_per_second: Option<u32>,
+    /// Replaces `https://api.bitget.com`, e.g. with a dedicated host.
+    pub rest_url: Option<String>,
+    /// Replaces `wss://ws.bitget.com/v3/ws/private`.
+    pub websocket_url: Option<String>,
+    /// Environment variables holding the API credentials; they default to
+    /// `BITGET_API_KEY`, `BITGET_API_SECRET`, and `BITGET_API_PASSPHRASE`.
+    pub api_key_env: Option<String>,
+    pub api_secret_env: Option<String>,
+    pub api_passphrase_env: Option<String>,
+    /// How long graceful shutdown waits for cancels to be confirmed.
+    pub shutdown_grace_secs: Option<u64>,
+    pub max_order_quantity: Option<f64>,
+    pub max_order_quote_notional: Option<f64>,
+}
+
+/// See [`BitgetVenueConfig::dead_man_switch`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BitgetDeadManSwitchConfig {
+    #[default]
+    Required,
+    Off,
+}
+
+impl BitgetVenueConfig {
+    pub fn api_key_env(&self) -> &str {
+        self.api_key_env.as_deref().unwrap_or("BITGET_API_KEY")
+    }
+
+    pub fn api_secret_env(&self) -> &str {
+        let name = self.api_secret_env.as_deref();
+        name.unwrap_or("BITGET_API_SECRET")
+    }
+
+    pub fn api_passphrase_env(&self) -> &str {
+        let name = self.api_passphrase_env.as_deref();
+        name.unwrap_or("BITGET_API_PASSPHRASE")
+    }
+}
+
+pub(crate) fn validate_bitget_venue(venue: &BitgetVenueConfig, errors: &mut Vec<ValidationError>) {
+    validate_venue_instrument(venue.instrument.as_ref(), "BITGET.", "Bitget", errors);
+    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
+    let mut refuse = |path, message: &str| errors.push(ValidationError::new(path, message));
+    let symbol = venue.symbol.as_deref().unwrap_or("");
+    let instrument = venue.instrument.as_ref().map(|id| id.as_str());
+    let spelled = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit();
+    if symbol.is_empty() || !symbol.bytes().all(spelled) {
+        let message = "must be uppercase ASCII letters and digits, e.g. ETHUSDT";
+        refuse("venue.symbol", message);
+    } else if instrument.is_some_and(|id| id != format!("BITGET.{symbol}P")) {
+        let message = format!("Bitget trades USDT perpetuals only; {symbol}'s is BITGET.{symbol}P");
+        refuse("venue.instrument", &message);
+    }
+    if venue.leverage.is_none_or(|leverage| leverage < 1.0) {
+        let message = "must be the contract's cross-margin leverage, at least 1";
+        refuse("venue.leverage", message);
+    }
+    if venue.batch_cancel_per_sec == Some(0) {
+        refuse("venue.batch_cancel_per_sec", "must be at least 1");
+    }
+    if let Some(rate) = venue.orders_per_second
+        && !(2..=600).contains(&rate)
+    {
+        let message = "must be within 2..=600; 1 would leave none for openings past the reserve";
+        refuse("venue.orders_per_second", message);
+    }
+    let http = (&venue.rest_url, "venue.rest_url", EndpointTransport::Http);
+    let ws = EndpointTransport::WebSocket;
+    for (url, path, transport) in [http, (&venue.websocket_url, "venue.websocket_url", ws)] {
+        if let Some(url) = url
+            && let Err(message) = check_endpoint_url(url, transport)
+        {
+            refuse(path, &message);
+        }
+    }
+    validate_whole_leverage(venue.leverage, errors);
+    let passphrase = venue.api_passphrase_env.as_deref();
+    let names = [
+        (venue.api_key_env.as_deref(), "venue.api_key_env"),
+        (venue.api_secret_env.as_deref(), "venue.api_secret_env"),
+        (passphrase, "venue.api_passphrase_env"),
+    ];
+    validate_env_names(&names, errors);
+    let grace = (venue.shutdown_grace_secs, "venue.shutdown_grace_secs");
+    validate_nonzero_options(&[grace], errors);
+    let notional = venue.max_order_quote_notional;
+    validate_order_caps(venue.max_order_quantity, notional, errors);
+}
+
+/// Venues of one strategy name distinct Bitget API keys. Two keys of one account
+/// are refused at startup, once each key's account is read.
+pub(crate) fn validate_bitget_multi_venue(
+    venues: &[crate::VenueConfig],
+    listed_venues: bool,
+    errors: &mut Vec<ValidationError>,
+) {
+    let message = |paths: &str, name: &str| {
+        format!("{paths} all use Bitget API key {name}; give each Bitget venue its own")
+    };
+    validate_distinct_api_key_envs(
+        venues,
+        listed_venues,
+        "api_key_env",
+        |venue| match venue {
+            crate::VenueConfig::Bitget(bitget) => Some(bitget.api_key_env()),
+            _ => None,
+        },
+        message,
+        errors,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{KeyUse, RuntimeConfig, VenueConfig};
+    use serde_json::{Value, json};
+
+    /// A valid venue with `changes` applied, and the paths of its errors.
+    fn bitget(changes: Value) -> (BitgetVenueConfig, Vec<String>) {
+        let mut venue = json!({"type": "Bitget", "instrument": "BITGET.ETHUSDTP",
+                               "symbol": "ETHUSDT", "tick_size": 0.01, "leverage": 5});
+        for (field, value) in changes.as_object().unwrap() {
+            venue[field] = value.clone();
+        }
+        let VenueConfig::Bitget(venue) = serde_json::from_value(venue).unwrap() else {
+            panic!("expected a Bitget venue");
+        };
+        let mut errors = Vec::new();
+        validate_bitget_venue(&venue, &mut errors);
+        (venue, errors.into_iter().map(|error| error.path).collect())
+    }
+
+    #[test]
+    fn a_minimal_venue_takes_the_safe_defaults_and_every_field_reads() {
+        let (venue, errors) = bitget(json!({}));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(venue.dead_man_switch, BitgetDeadManSwitchConfig::Required);
+        assert!(!venue.set_leverage_at_startup && venue.orders_per_second.is_none());
+        assert_eq!(venue.api_key_env(), "BITGET_API_KEY");
+        let config = VenueConfig::Bitget(venue);
+        assert_eq!(config.venue_type(), "Bitget");
+        assert_eq!(config.key_use(), KeyUse::Unshared);
+        assert!(!config.signs_with_key() && config.tick_size() == Some(0.01));
+
+        let (venue, errors) = bitget(json!({
+            "set_leverage_at_startup": true, "dead_man_switch": "off", "batch_cancel_per_sec": 2,
+            "orders_per_second": 600, "rest_url": "http://127.0.0.1:8080",
+            "websocket_url": "wss://example.invalid/v3/ws/private", "api_key_env": "BG_KEY",
+            "api_secret_env": "BG_SECRET", "api_passphrase_env": "BG_PASS",
+            "shutdown_grace_secs": 10, "max_order_quantity": 1.5, "max_order_quote_notional": 5000
+        }));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(venue.dead_man_switch, BitgetDeadManSwitchConfig::Off);
+        assert_eq!(venue.api_passphrase_env(), "BG_PASS");
+        let unknown = r#"{"type": "Bitget", "colour": 1}"#;
+        assert!(serde_json::from_str::<VenueConfig>(unknown).is_err());
+    }
+
+    #[test]
+    fn each_bad_field_is_refused_by_name() {
+        // Spot, another contract, and another venue.
+        let instruments = json!(["BITGET.ETHUSDT", "BITGET.BTCUSDTP", "OKX.ETHUSDTP", null]);
+        for (field, values) in [
+            ("instrument", instruments),
+            ("symbol", json!(["ethusdt", "", null])),
+            ("tick_size", json!([-0.01, null])),
+            ("leverage", json!([2.5, 0, null])),
+            ("batch_cancel_per_sec", json!([0])),
+            ("orders_per_second", json!([0, 1, 601, u32::MAX])),
+            ("rest_url", json!(["http://a.com", "https://u:p@a.com"])),
+            ("websocket_url", json!(["ws://a.com", "https://a.com"])),
+            ("api_key_env", json!(["123BAD"])),
+            ("api_secret_env", json!(["BAD NAME"])),
+            ("api_passphrase_env", json!([""])),
+            ("shutdown_grace_secs", json!([0])),
+            ("max_order_quantity", json!([-1])),
+        ] {
+            for value in values.as_array().unwrap() {
+                let (_, errors) = bitget(json!({field: value}));
+                let path = format!("venue.{field}");
+                assert!(errors.contains(&path), "{field} {value}: {errors:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_bitget_venues_need_their_own_api_keys() {
+        let error = |second_key: &str| {
+            let venue = |symbol: &str, key: &str| {
+                json!({"type": "Bitget", "instrument": format!("BITGET.{symbol}P"),
+                       "symbol": symbol, "tick_size": 0.1, "leverage": 5, "api_key_env": key})
+            };
+            let pnl = json!({"drawdown_reduce": 50, "drawdown_shutdown": 100});
+            let config = json!({
+                "strategy_id": "Test:bitget",
+                "strategy": {"pnl_monitor_params": pnl, "signals": [], "actors": [], "feeds": []},
+                "venues": [venue("ETHUSDT", "BITGET_API_KEY"), venue("BTCUSDT", second_key)]
+            });
+            let config: RuntimeConfig = serde_json::from_value(config).unwrap();
+            config.validate().unwrap_err().to_string()
+        };
+        let shared = error("BITGET_API_KEY");
+        assert!(shared.contains("all use Bitget API key BITGET_API_KEY"));
+        assert!(!error("BITGET_API_KEY_2").contains("Bitget API key"));
+    }
+}

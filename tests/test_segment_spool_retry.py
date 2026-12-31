@@ -19,18 +19,18 @@ class SegmentSpoolRetryTests(unittest.TestCase):
         self.spool = self.root / "spool"
         self.spool.mkdir()
         self.rows = []
-        market_dir = self.market / "perpl/order_events/1"
+        market_dir = self.market / "crystal/incremental/0x1"
         market_dir.mkdir(parents=True)
         (market_dir / "legacy-market.json").write_text(
             render_sidecar(
                 sidecar_payload(
-                    venue="perpl", instrument="PERPL.BTCAUSDP", market={"id": 1}, venue_config={}
+                    venue="crystal", instrument="CRYSTAL.WBTCUSDC", market={"address": "0x1"}, venue_config={}
                 )
             )
         )
 
     def event(self, name, *, exists=True):
-        segment = self.market / "perpl/order_events/1/2026/09/19" / f"{name}_200.avro"
+        segment = self.market / "crystal/incremental/0x1/2026/09/19" / f"{name}_200.avro"
         segment.parent.mkdir(parents=True, exist_ok=True)
         if exists:
             segment.write_bytes(b"test segment")
@@ -82,6 +82,14 @@ class SegmentSpoolRetryTests(unittest.TestCase):
         self.assertFalse(retry.exists())
         self.assertFalse(report.exists())
         self.assertEqual(result.missing_events, ())
+
+    def test_missing_entry_is_reported_when_only_its_header_named_the_market(self):
+        (self.market / "crystal/incremental/0x1/legacy-market.json").unlink()
+        missing, event = self.event("100", exists=False)
+        result = self.ingest()
+        self.assertEqual([entry["local_path"] for entry in result.missing_events], [str(missing)])
+        self.assertFalse(event.exists())
+        self.assertTrue((self.spool / "retry" / event.name).exists())
 
     def test_database_failure_preserves_pending_and_retry_entries(self):
         missing, event = self.event("100", exists=False)

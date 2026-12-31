@@ -16,5 +16,12 @@ profiling = []
 monte-config.workspace = true
 monte-core.workspace = true
 monte-feed.workspace = true
+libm.workspace = true
 rustc-hash = "2.1"
 serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

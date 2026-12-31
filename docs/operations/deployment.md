@@ -26,6 +26,7 @@ Related docs:
   - [Pull and rebuild](#pull-and-rebuild)
   - [Build on another host](#build-on-another-host)
   - [Running commit](#running-commit)
+- [Releases](#releases)
 - [Reference](#reference)
   - [Services config](#services-config)
   - [Recorded instruments](#recorded-instruments)
@@ -65,7 +66,7 @@ flowchart LR
 | `deploy/hosts/<alias>/production-services.json` | Control repo | **What runs on a host:** its `colo`, recorder units and their `instruments`, upload remote, and optional jobs/tuning. |
 | `scripts/deployment/services.py` | `monte` | Validates a services config and previews the systemd bundle locally (control host). |
 | `scripts/deployment/hosts.py` | `monte` | Provisions packages, Rust, `monte` user, NATS, checkout, build, and systemd units over SSH (control host). |
-| `scripts/deployment/ship-release.py` | `monte` | Builds release binaries on one host (usually a research host) and ships them to target hosts (control host). |
+| `scripts/deployment/ship-release.py` | `monte` | Builds release binaries on a production-tier build host and ships them to target hosts (control host). |
 | `scripts/deployment/build-release.sh` | `monte` | Pulls and builds release binaries in place on a host (target host, as `monte`). |
 
 ### Key rules
@@ -77,9 +78,10 @@ flowchart LR
 - **Never build as `root`:** the `monte` user owns `/srv/monte` and builds all
   binaries; `root` only installs systemd units and OS-level config.
 - **Rebuilds never auto-restart services:** pull and build safely while
-  recorders and strategies run, then restart units explicitly. Live strategies
-  and recorders are also excluded from `needrestart` so unattended OS upgrades
-  do not kill them.
+  recorders and strategies run, then restart units explicitly. Live
+  strategies, recorders, and NATS are also excluded from `needrestart` so
+  unattended OS upgrades do not kill them
+  ([one exception](#automatic-restarts)).
 
 ## Set Up a Host
 
@@ -121,6 +123,14 @@ SSH.
    tok,"Tokyo, Japan (AWS ap-northeast-1)"
    ```
 
+   For consistency with the examples, use `fal` for Falkenstein, `tok` for Tokyo,
+   `nova` for Northern Virginia and `lon` for London. Reserve `trds` for the
+   Tardis archive. [Tardis fallback](../venues/market-data/tardis.md#choose-the-archive)
+   uses the primary colo to estimate when data would arrive there. A name like
+   `tokyo` works for recording and primary-only replay, but fallback won't
+   recognize it. Give other locations their own names so replay never applies
+   another location's latency estimate.
+
    Both `services.py validate` and `hosts.py` refuse unlisted colos. See
    [Colos](../architecture/segment-index.md#colos).
 
@@ -156,7 +166,8 @@ checkout.
    - Optional jobs and tuning: `viewer_service` ([LiveViewer](#liveviewer)),
      `market_stats_job` ([Market Stats](market-stats.md#deployment)),
      `segment_compaction` ([Segment compaction](host-tuning.md#segment-compaction)),
-     and `cpu_isolation` ([CPU isolation](host-tuning.md#cpu-isolation)).
+     `cpu_isolation` ([CPU isolation](host-tuning.md#cpu-isolation)), and
+     `direct_waker` ([Direct Waker](recorder-setup/README.md#direct-waker)).
 
    Every host has its own services config (keep shared settings like user,
    paths, and bucket in sync across hosts). Validate it before deploying:
@@ -199,7 +210,8 @@ checkout.
 SSH into the **target host** for the remaining steps.
 
 7. **Fill in `/etc/monte/monte.env` and restart recorders.** The first run
-   installs a template readable by the `monte` group and never overwrites it.
+   installs a `0600 root:root` template and never overwrites it (systemd reads
+   `EnvironmentFile=` as root, so the `monte` group never needs access).
    Set:
    - `MARKET_DATA_SEGMENTS_DATABASE_URL`: Postgres segment index URL. Without
      it, spool ingestion skips every run and nothing appears on the Data
@@ -210,6 +222,9 @@ SSH into the **target host** for the remaining steps.
    - `MARKET_STATS_DATABASE_URL` (if `market_stats_job.database_upload` is
      enabled) and `DATABENTO_API_KEY` (for Databento recorders).
    - Any venue API credentials required by your recorders.
+
+   A line here overrides the same setting on every unit, so keep a single
+   recorder's settings in its `extra_env`.
 
    Restart the recorders so they pick up the env file:
 
@@ -283,12 +298,11 @@ What you run — and where — depends on what changed:
 | --- | --- | --- |
 | Code (single host) | `build-release.sh --pull` *(target host)* | Yes — restart each service manually |
 | Code (multi-host, or avoid build CPU on prod) | `ship-release.py --execute` *(control host)* | Yes — restart each service manually |
-| Recorder `instruments` list | Commit + `hosts.py --execute` *(control host)* | Only for recorders that do not hot-reload\* |
+| Recorder `instruments` list | Commit + `hosts.py --execute` *(control host)* | To remove an instrument, or if the recorder does not hot-reload\* |
 | Services config (new recorder, jobs, tuning) | Commit + `hosts.py --execute` *(control host)* | Helper restarts affected recorders; restart strategies manually |
 
-\*Recorders that pick up `instruments` file changes automatically without a
-restart: **Hyperliquid, Binance, Bitget, Bybit, CDC, Gate, KuCoin, OKX,
-Coinbase, Kraken, Upbit, and Lighter**.
+\*The [recorder table](recorder-setup/README.md#venues) shows which recorders
+hot-reload, meaning they pick up added `instruments` without a restart.
 
 ### Pull and rebuild
 
@@ -304,6 +318,11 @@ sudo -u monte -H /srv/monte/scripts/deployment/build-release.sh --pull
 - `--pull` fast-forwards the checkout before building; omit it to build the
   current checkout. Cargo replaces binaries under new inodes, so running
   services keep their old binaries until restarted.
+- **Upgrading from a build with one program per recorder:** build first, then run
+  `hosts.py --execute` to rewrite the recorder units. A unit written earlier
+  still starts `target/release/<venue>_recorder`, which builds no longer update,
+  so it keeps running old code. Delete those files once every unit runs
+  `target/release/recorder <venue>`.
 - The script refuses to run as `root` (a root build leaves root-owned files
   under `target/release/.fingerprint` that break future `monte` builds).
 - The `monte` user needs only its own home (`~/.cargo`, `~/.rustup`,
@@ -317,13 +336,13 @@ sudo -u monte -H /srv/monte/scripts/deployment/build-release.sh --pull
 *Run on your **control host**.*
 
 A release build uses every core and several GB of RAM for minutes, adding
-latency to co-located recorders and strategies. If you have a
-[research host](#research-host) with a compatible OS/glibc, build there once and
+latency to co-located recorders and strategies. If you have a dedicated
+production-tier build host with a compatible OS/glibc, build there once and
 ship the binaries to one or more target hosts:
 
 ```sh
 PYTHONPATH=src python3 scripts/deployment/ship-release.py \
-  --build-host-config "$MONTE_CONTROL_REPO/deploy/hosts/fal1/research-host.json" \
+  --build-host-config "$MONTE_CONTROL_REPO/deploy/hosts/build0/production-host.json" \
   --host-config "$MONTE_CONTROL_REPO/deploy/hosts/fal0/production-host.json" \
   --host-config "$MONTE_CONTROL_REPO/deploy/hosts/tok0/production-host.json" \
   --services-config "$MONTE_CONTROL_REPO/deploy/hosts/fal0/production-services.json"
@@ -334,17 +353,30 @@ Preview the plan, then add `--execute` (with committed configs in
 services config works here since `ship-release.py` reads only the shared user
 and repo path.
 
+- **Build-host trust boundary:** Any host that builds `monte_bot` for
+  production sits in the production trusted computing base because those
+  binaries run with every strategy's keys. Use a production-tier builder (same
+  operator access boundary as prod hosts) or build in place on a prod host —
+  do not use a shared lower-trust research host as the sole builder unless you
+  rebuild independently and compare `SHA256SUMS`.
 - The build host runs `build-release.sh --pull --stage`, refusing uncommitted
-  changes or untracked files under `crates/`, and packages the binaries and
-  commit hash. (Research jobs running on the build host slow down during the
-  build.)
-- The bundle transfers through your control host, so target hosts need no SSH
-  access to each other.
-- Each target checks every binary with `ldd`, fast-forwards its checkout to the
-  bundle's commit (requiring that commit on the target's configured `branch` at
-  `origin`), and renames the binaries into `target/release`. Any failed check or
-  diverged checkout leaves the target unchanged.
+  changes or untracked files under `crates/`, and packages the binaries,
+  `COMMIT`, and `SHA256SUMS` over `bin/*`.
+- The bundle transfers through your control host, which records its SHA-256 on
+  download, verifies it has not changed before each target upload, and prints
+  `bundle_sha256` in the summary. Target hosts need no SSH access to each other.
+- Each target verifies `SHA256SUMS` with `sha256sum -c` (and confirms every
+  file in `bin/` is listed), checks every binary with `ldd`, fast-forwards its
+  checkout to the bundle's commit (requiring that commit on the target's
+  configured `branch` at `origin`), and renames the binaries into
+  `target/release`. Any failed check or diverged checkout leaves the target
+  unchanged. (`SHA256SUMS` catches corruption and transit tampering, not a
+  compromised build host.)
 - Nothing is restarted automatically; restart services when ready.
+- **Upgrading from a build with one program per recorder:** ship first, then run
+  `hosts.py --execute` for each target to rewrite its recorder units. Restarting
+  a unit written earlier still runs the old program. `hosts.py` refuses to
+  install units that start recorders while `target/release/recorder` is missing.
 - Set `"build_release": false` in target host configs so `hosts.py` does not
   build on them either.
 
@@ -352,15 +384,76 @@ and repo path.
 
 *Run on the **target host** over SSH.*
 
-Recorders, `monte_bot`, and LiveViewer stamp their git commit at build time
-and log `<binary> git_commit=<12-char hash> exe=<path>` at startup (`-dirty` if
+Recorders, `monte_bot`, `signal_sampling`, `strategy_simulation`, and
+LiveViewer stamp their git commit at build time and log
+`<binary> git_commit=<12-char hash> exe=<path>` at startup (`-dirty` if
 `crates/` or workspace manifests had uncommitted changes; `unknown` outside a
-git checkout). `monte_bot` also posts this line to the strategy log shown in
-LiveViewer.
+git checkout). Binaries built from an [extension repo](../core-workflow/extension-repo.md)
+using `run_cli_with_extension` also include `ext=<crate>@<12-char hash>` on the
+same line. `monte_bot` posts this line to the strategy log shown in LiveViewer.
 
 ```sh
 journalctl -u monte-recorder-kuru2 -o cat --no-pager | grep git_commit= | tail -1
 ```
+
+## Releases
+
+Releases are GitHub Releases of `monte`, versioned from the Conventional Commit
+titles merged to `main`.
+
+- Every push to `main` updates the Release PR, which bumps the version in
+  `pyproject.toml`, `Cargo.toml`, and `Cargo.lock`. Merging it starts the
+  release: its run builds the release commit, then waits for approval.
+- Version: a breaking change (`!` or `BREAKING CHANGE`) or a `feat` bumps the
+  minor version; any other type bumps the patch. The major version changes only
+  by hand: put `Release-As: X.0.0` in a squash commit's body.
+- Release notes list `feat`, `fix`, `perf`, and `revert` changes, plus breaking
+  changes of any type, such as `refactor(simulator)!: …`. Each commit on `main`
+  gets one entry, worded as the PR title. They are on the GitHub Release only;
+  [the changelog](../changelog.md) stays curated by hand.
+- Release notes are grouped by topic, then by type of change. The first scope in
+  the PR title picks the topic: `fix(binance): …` goes under Venues.
+  `scripts/release/topics.cjs` lists the scopes and their topics, and the PR
+  Title check rejects a scope it doesn't list.
+- The release commit is built without caches for `x86_64-unknown-linux-gnu`
+  (on Ubuntu 24.04, so glibc 2.39 or newer) and `aarch64-apple-darwin`, with
+  `build-release.sh --stage`.
+- Approval: a reviewer of the `release` environment approves the run's
+  `publish-release` job; the person who merged the Release PR cannot. Read the
+  release notes in the run's summary first. Build archives are kept 7 days, so
+  approve within that.
+- After approval, `publish-release` creates the `v<version>` tag and a draft,
+  uploads the assets, and publishes only if the draft holds exactly those
+  assets with the build's digests, with the notes from the run's summary.
+- Only `publish-release` can create `v*` tags: the Release PR job's GitHub App
+  cannot.
+- A failed or rejected release does not restart on a later push: re-run the
+  Release PR merge's run. A re-run keeps that run's workflow file, so if the
+  release needs a workflow fix merged since, start it by hand instead:
+  `gh workflow run release-please.yml --ref main`. This uses `main`'s current
+  workflows and `scripts/release/`, and still needs approval. The source and
+  `build-release.sh` still come from the release commit, so later fixes to them
+  do not apply. Only the person who merged the Release PR can start or re-run
+  it, so that they cannot approve their own merge. Its attestations name the
+  `main` commit the run started from; the archive's `COMMIT` file names the
+  release commit.
+- No new Release PR opens while a merged one is unpublished; runs on later
+  pushes show a warning naming the release they wait for. Once it is published,
+  the `refresh-release-pr` job opens the next Release PR if anything releasable
+  merged in the meantime.
+- A published release is immutable. Its assets are
+  `monte-<tag>-<target>.tar.gz`, each with a `.sha256`, a combined
+  `SHA256SUMS`, and build provenance attestations. Verify an archive with:
+
+  ```sh
+  gh attestation verify <archive> -R monad-xyz/monte \
+    --signer-workflow monad-xyz/monte/.github/workflows/release-please.yml \
+    --source-ref refs/heads/main \
+    --deny-self-hosted-runners
+  ```
+- The same build runs on PRs that change the release workflows,
+  `build-release.sh`, or `rust-toolchain.toml`; weekly on `main`; and by hand
+  from the Release Build workflow.
 
 ## Reference
 
@@ -430,48 +523,33 @@ To add or remove instruments on a host:
      --execute
    ```
 
-4. **Restart the recorder if needed** *(target host)*. The 12 venues marked
-   *Hot-reloads* below pick up changes automatically without a restart. For
-   other venues, restart the unit:
+4. **Restart the recorder if needed** *(target host)*. Most recorders
+   *hot-reload*: they start recording an added instrument without a
+   restart, within about a minute by default. Restart the unit if you removed an instrument, or if the
+   [recorder table](recorder-setup/README.md#venues) says the venue does not
+   hot-reload:
 
    ```sh
    sudo systemctl restart monte-recorder-<name>
    ```
 
-#### Exact entry shape by venue
+#### Find a venue's entry
 
-Defined by `NATIVE_ID_RECORDERS` in
-`src/monte/deployment/recorded_instruments.py`:
-
-| Venue(s) | Recorder binary | Entry to add to `"instruments"` | Notes |
-| --- | --- | --- | --- |
-| Hyperliquid | `hyperliquid_recorder` | `{"coin": "MON"}` or `{"coin": "xyz:ANT"}` | Hot-reloads |
-| Binance | `binance_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BINANCE_CATEGORY`; hot-reloads |
-| Bybit | `bybit_recorder` | `{"category": "spot" \| "linear", "symbol": "BTCUSDT"}` | Must match unit's `BYBIT_CATEGORY`; hot-reloads |
-| Bitget | `bitget_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BITGET_CATEGORY`; hot-reloads |
-| Gate | `gate_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC_USDT"}` | Must match unit's `GATE_CATEGORY`; hot-reloads |
-| KuCoin | `kucoin_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC-USDT" \| "XBTUSDTM"}` | Must match unit's `KUCOIN_CATEGORY`; hot-reloads |
-| OKX | `okx_recorder` | `{"inst_id": "BTC-USDT-SWAP"}` | Must match unit's `OKX_CATEGORY`; hot-reloads |
-| Crypto.com (CDC) | `cdc_recorder` | `{"instrument_name": "BTC_USD"}` or `{"instrument_name": "BTCUSD-PERP"}` | Hot-reloads |
-| Coinbase | `coinbase_recorder` | `{"product_id": "MON-USD"}` | Hot-reloads |
-| Kraken | `kraken_recorder` | `{"pair": "BTC/USD"}` | Hot-reloads |
-| Upbit | `upbit_recorder` | `{"market": "KRW-BTC"}` | Hot-reloads |
-| Lighter | `lighter_recorder` | `{"market_index": 91}` | Hot-reloads |
-| Databento | `databento_recorder` | `{"raw_symbol": "SPY"}` | Within `DATABENTO_DATASET` |
-| HelloTrade | `hellotrade_recorder` | `{"native_id": "BTC"}` | Same name used in strategy venue config |
-| Kuru, KURU2, Crystal | `kuru_recorder`, `kuru2_recorder`, `crystal_recorder` | `{"market_address": "0x...", "comment": "KURU2.MONUSDC"}` | `"comment"` is optional and ignored |
-| Perpl | `perpl_recorder` | `{"market_id": 10, "comment": "PERPL.BTCP"}` | `"comment"` is optional and ignored |
-| UNIV3 | `univ3_recorder` | `{"chain_id": 143, "pool_address": "0x...", "comment": "..."}` | `"comment"` is optional and ignored |
-| UNIV4 | `univ4_recorder` | `{"chain_id": 143, "pool_id": "0x...", "currency0": "0x...", "currency1": "0x...", "fee": 500, "tick_spacing": 10, "hooks": "0x...", "comment": "..."}` | Pool ID plus hash key |
+Each venue's page has a recorder entry you can copy, with its optional fields
+and environment variables, under **Recording and Development**. For example, see
+[Binance](../venues/market-data/binance.md#configuration). The
+[recorder table](recorder-setup/README.md#venues) links to every venue's page
+and lists its binary, required fields, and whether it hot-reloads.
 
 - **No checked-in market configs:** recorder entries reject `config_env` and
   `config_path`. For opaque addresses/IDs, add a `"comment"` field naming the
   market (see [On-chain venues](recorder-setup/onchain.md) and
   [Recorder Setup](recorder-setup/README.md#venues)).
 - **How it reaches the recorder:** `services.py validate` checks entry shape,
-  duplicates, and single-category matches (`BINANCE_CATEGORY`, `BITGET_CATEGORY`,
-  `BYBIT_CATEGORY`, `GATE_CATEGORY`, `OKX_CATEGORY`); whether an ID exists on the venue is checked by the recorder
-  at startup. `generate` writes each unit's list to
+  duplicates, and, for a venue whose units each record one category, such as
+  spot or perpetuals, that each entry matches the unit's category (for example
+  `BINANCE_CATEGORY`). The recorder checks at startup whether an ID exists on
+  the venue. `generate` writes each unit's list to
   `/etc/monte/recorded-instruments/<name>.json` and sets
   `MARKET_DATA_RECORDED_INSTRUMENTS` on that unit only (never in the shared env
   file).
@@ -488,7 +566,8 @@ Defined by `NATIVE_ID_RECORDERS` in
 | `monte-catalog-upload.timer`, `monte-manifest-export.timer` | Object-storage backup and historical fetch | Always enabled; disable if not using `rclone_remote` |
 | `monte-hourly-market-stats.timer` | Hourly stats on Data Dashboard | When `market_stats_job.enabled` and host `market_stats_job` is unset/true |
 | `monte-live-viewer.service` | LiveViewer | When `viewer_service.enabled` |
-| `/etc/needrestart/conf.d/monte.conf` | Prevent OS upgrades from restarting `monte-*` | Yes, where `needrestart` is installed |
+| `/etc/needrestart/conf.d/monte.conf` | Keep `needrestart` from restarting `monte-*` and `nats-server` | Yes, where `needrestart` is installed |
+| `/etc/tmpfiles.d/monte-wallets.conf` | Provision `/run/monte-wallets` (`0700 monte:monte`) at boot | Yes, and applied immediately via `systemd-tmpfiles --create` |
 
 - The minimum needed to record is the env file, recorders, and spool ingestion.
   The Data Dashboard reads locally finalized segments from Postgres without
@@ -504,12 +583,14 @@ Defined by `NATIVE_ID_RECORDERS` in
 Set `viewer_service.enabled: true` in `production-services.json` to generate
 `monte-live-viewer.service`.
 
-- **Not read-only:** anyone reaching its HTTP port can send strategy controls
-  (mode, drawdown limits, high-water mark reset). Keep it bound to loopback or
-  behind an authenticating proxy.
-- **Behind a proxy:** forward the browser's original `Host` header or list the
-  proxy origin in `viewer_service.allowed_origins`; otherwise requests carrying
-  an `Origin` header receive `403`.
+- **Not read-only by default:** anyone reaching its HTTP port can send strategy
+  controls (mode, drawdown limits, high-water mark reset — the loss-limit
+  circuit breakers that automatically halt trading on losses) unless
+  `viewer_service.read_only: true` is set. Keep it bound to loopback or behind
+  an authenticating proxy.
+- **Behind a proxy:** list the proxy origin in `viewer_service.allowed_origins`
+  (otherwise requests with a non-loopback `Host` receive `421` and requests
+  carrying a proxy `Origin` receive `403`).
 - **Independent restarts:** restarting LiveViewer does not affect recorders or
   strategies:
 
@@ -520,11 +601,20 @@ Set `viewer_service.enabled: true` in `production-services.json` to generate
 
 - **Memory cap:** the unit sets `MemoryMax=2G` so a runaway viewer is restarted
   by systemd without starving co-located recorders.
-- **Config mapping:** `subjects`, `bind`, `book_depth`, and `allowed_origins`
-  map to `LIVE_VIEWER_*` env vars, and `nats_url` maps to `NATS_URL`. Leave
-  `strategy_subjects` unset unless overriding defaults (validation rejects a
-  list that omits `strategy.*.log`). The binary refuses to start if legacy
-  `MARKET_DATA_VIEWER_*` variables are set.
+- **Config mapping:** `subjects`, `bind`, `book_depth`, `allowed_origins`, and
+  `read_only` map to `LIVE_VIEWER_*` env vars, and `nats_url` maps to
+  `NATS_URL`. Set `viewer_service.read_only: true` (`LIVE_VIEWER_READ_ONLY=true`
+  and `--read-only`) when the managed viewer should refuse strategy control
+  requests. If binding a non-loopback address without read-only mode, set
+  `LIVE_VIEWER_CONTROL_TOKEN` in `/etc/monte/monte.env` (never in
+  `production-services.json`, since systemd units are `0644`); explicit tokens
+  are never embedded in the served HTML, so browser controls require the
+  authenticating reverse proxy to inject `X-Control-Token` (or direct HTTP
+  clients passing the header). Leave `strategy_subjects` unset unless
+  overriding defaults (validation rejects a list that omits `strategy.*.log`).
+  The binary refuses to start if legacy `MARKET_DATA_VIEWER_*` variables are
+  set, or if bound to a non-loopback address without read-only mode or
+  `LIVE_VIEWER_CONTROL_TOKEN`.
 
 For flags and UI usage, see [LiveViewer](../core-workflow/live-viewer/README.md).
 
@@ -541,9 +631,9 @@ never executes code from the checkout or installs from `monte`-writable paths
   (`/tmp/monte-deploy-<random>`) on the target host. Uploaded configs are
   deleted immediately after install whether or not the step succeeds.
 - Before installing, `root` takes ownership (`chown -R root:root`), installs
-  each unit, script, and recorded-instruments file by exact name (never by
-  glob), and deletes the staging directory. Non-plain recorder unit names fail
-  before anything runs.
+  each unit, script, `tmpfiles.d` config, and recorded-instruments file by exact
+  name (never by glob), and deletes the staging directory. Non-plain recorder
+  unit names fail before anything runs.
 - `ship-release.py` stages release bundles the same way and feeds them to `monte`
   over stdin.
 
@@ -556,15 +646,24 @@ Ubuntu unattended upgrades run `needrestart`, which restarts services whose
 binary or libraries changed. Because rebuilding replaces binaries in place,
 without an exclusion the 06:00–07:00 UTC upgrade window would restart every
 `monte-*` service still running an older binary (returning strategies to
-`Stopped` and splitting recorder segments mid-window).
+`Stopped` and splitting recorder segments mid-window). A `libc6` upgrade would
+also restart `nats-server`, which shuts down every live strategy.
 
-`hosts.py` writes `/etc/needrestart/conf.d/monte.conf`:
+`hosts.py` writes `/etc/needrestart/conf.d/monte.conf` (only the first line on a
+research host, which runs no NATS):
 
 ```perl
 $nrconf{override_rc}->{qr(^monte-)} = 0;
+$nrconf{override_rc}->{qr(^nats-server)} = 0;
 ```
 
-- `needrestart` then reports `monte-*` units under "Service restarts being
+- `needrestart` then reports these units under "Service restarts being
   deferred" (inspect with `sudo needrestart -r l`).
 - Restart services yourself when convenient: recorders at a 15-minute window
-  boundary, strategies when an operator can re-enable their mode.
+  boundary, strategies when an operator can re-enable their mode, and NATS in
+  the order given in [Restarting](nats-server.md#restarting).
+- An unattended upgrade of the `nats-server` package itself still restarts
+  NATS, because the package's own install script does it.
+- `hosts.py` installs missing packages but never upgrades `nats-server` or the
+  other packages it lists. Upgrade NATS yourself in a maintenance window,
+  following the same restart order.

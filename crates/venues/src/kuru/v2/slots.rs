@@ -15,6 +15,15 @@
 
 pub const MAX_SLOTS: u8 = 62;
 
+/// Snapshot of one slot's local state, for in-run reconciliation against chain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotState {
+    /// The order resting here as far as we know.
+    pub order_id: Option<u64>,
+    /// Sent transactions that name this slot and have not settled.
+    pub in_flight: u32,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Slot {
     /// The order resting here as far as we know.
@@ -113,6 +122,24 @@ impl SlotBook {
             .get(usize::from(slot))
             .and_then(|entry| entry.order_id)
     }
+
+    /// The slot currently holding `order_id`, if any.
+    pub fn slot_of(&self, order_id: u64) -> Option<u8> {
+        self.slots
+            .iter()
+            .position(|slot| slot.order_id == Some(order_id))
+            .map(|index| index as u8)
+    }
+
+    pub fn snapshot(&self) -> [SlotState; MAX_SLOTS as usize] {
+        std::array::from_fn(|index| {
+            let slot = self.slots[index];
+            SlotState {
+                order_id: slot.order_id,
+                in_flight: slot.in_flight,
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -154,5 +181,30 @@ mod tests {
             assert!(book.reserve_for_place().is_some());
         }
         assert_eq!(book.reserve_for_place(), None);
+    }
+
+    #[test]
+    fn slot_of_and_snapshot_report_occupants_and_in_flight_counts() {
+        let mut book = SlotBook::with_occupants(&[(3, 42)]);
+        assert_eq!(book.slot_of(42), Some(3));
+        assert_eq!(book.slot_of(99), None);
+        let reserved = book.reserve_for_place().unwrap();
+        assert_eq!(reserved, 0);
+
+        let snap = book.snapshot();
+        assert_eq!(
+            snap[0],
+            SlotState {
+                order_id: None,
+                in_flight: 1,
+            }
+        );
+        assert_eq!(
+            snap[3],
+            SlotState {
+                order_id: Some(42),
+                in_flight: 0,
+            }
+        );
     }
 }

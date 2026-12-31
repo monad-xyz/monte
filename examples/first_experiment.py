@@ -24,11 +24,20 @@ from pathlib import Path
 import sys
 import tempfile
 
+# Before the `monte` imports, so an old interpreter gets this message instead
+# of an error from newer syntax. macOS's own python3 is 3.9.
+if sys.version_info < (3, 10):
+    raise SystemExit(
+        f"monte needs Python 3.10 or newer; this is {sys.version.split()[0]}. "
+        "Re-run with a newer one, such as `python3.12 examples/first_experiment.py`."
+    )
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from monte._release_binaries import run_example
 from monte.signals import (
     BookField,
     Cond,
@@ -41,6 +50,7 @@ from monte.signals import (
     Signal,
 )
 from monte.strategy import (
+    ConstantReceive,
     Quoter,
     SimulationCase,
     SimulationOutput,
@@ -78,7 +88,7 @@ def build_valuations() -> dict[str, Signal]:
         weights=[0.5, 0.3, 0.2],
         signals=[
             Microprice("COINBASE.MONUSD"),
-            PriceForSize("BINANCE.MONUSDTP", target_qty=25_000),
+            PriceForSize("BINANCE.MONUSDTP", target_qty=25_000, max_depth_bps=200),
             Midpoint("BYBIT.MONUSDTP"),
         ],
     )
@@ -196,8 +206,9 @@ def run_experiment(out_dir: Path) -> None:
         end_ns=END_NS,
         simulator=SimulatorConfig(
             instrument=TRADED,
-            submit_latency_to_md_ms=400,
-            cancel_latency_to_md_ms=400,
+            latency_model=ConstantReceive(
+                alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400
+            ),
         ),
         instruments=[*REFS, TRADED],
         tick_sizes={TRADED: 0.000001},
@@ -218,8 +229,17 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(tempfile.gettempdir()) / "my_first_experiment",
         help="Output directory for simulation CSVs and summaries.",
     )
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="Compile this checkout's Rust binaries instead of using release binaries.",
+    )
     args = parser.parse_args(argv)
-    run_experiment(args.out)
+    # Resolve here: simulation specs resolve relative paths against other
+    # directories (strategy_path against the spec's own directory, outputs
+    # against the repo root), so a relative --out would point elsewhere.
+    out_dir = args.out.resolve()
+    run_example(REPO_ROOT, lambda: run_experiment(out_dir), names=["strategy_simulation"], build=args.build)
     return 0
 
 

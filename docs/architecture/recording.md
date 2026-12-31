@@ -14,13 +14,14 @@
   segment gets registered in the segment index and uploaded.
 - **Order-by-order venues write a full book snapshot every minute,** so
   replay can seed a book close to any start time.
-- **A websocket recorder exits whenever its connection ends,** so the service
-  manager restarts it and the gap shows in the names. Each connection gets its
-  own process.
+- **A live-only recorder exits if any required connection fails.** Multiple
+  connections can share a process when they restart together. The service
+  manager restarts the recorder and the gap shows in the segment names.
 - **The live stream must match replay exactly,** and a recorder publishes
   every envelope it numbers, even one that normalizes to no updates: a hole in
   `publisher_sequence` holds the consumer's feed invalid.
 
+Book models and feed semantics: [Market Data](../concepts/market-data.md).
 Settings and supervision: [Live Recording Setup](../operations/recorder-setup/README.md).
 On-chain engine and storage: [Market Data Storage And Replay Spec](../reference/market-data-spec/README.md).
 Past ranges: [Data Backfill](../operations/data-backfill/README.md). Output
@@ -40,17 +41,27 @@ invariants: [Market Data Correctness](market-data-correctness.md).
 
 ## Kinds Of Recorder
 
-Each venue has one recorder binary in `crates/market_data_recorder`, run as
-one service unit (one per category for Binance, Bitget, Bybit, Gate, KuCoin,
-and OKX, and one per Databento `(dataset, schema)` subscription).
+Every recorder is the same program, `recorder` in `crates/market_data_recorder`,
+run with the venue as its argument: `recorder hyperliquid`. The deployment config
+and these docs call that one `hyperliquid_recorder`. Each venue runs as its own
+process, in one service unit (one per category for Binance, Bitget, Bybit,
+Gate, KuCoin, and OKX, and one per Databento `(dataset, schema)` subscription).
 
 | Kind | Venues | Writer | Can re-fetch the past |
 | --- | --- | --- | --- |
-| Websocket, level-based | Binance, Bitget, Bybit, CDC, Coinbase, Gate, Hyperliquid, Kraken, KuCoin, Lighter, OKX, Upbit | `RotatingAvroWriter` | No: a stopped recorder leaves a gap |
+| Websocket, level-based | Binance, Bitget, Bybit, CDC, Coinbase, Gate, Gum, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit | `RotatingAvroWriter` | No: a stopped recorder leaves a gap |
 | Websocket, level-based | HelloTrade | Its own archive writer | No |
 | Market-data API | Databento | `RotatingAvroWriter`; `databento_backfill` for history | Yes, through the historical API |
-| On-chain, order-by-order | Crystal, KURU2, Perpl | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
-| On-chain, levels drawn from a pool | UNIV3, UNIV4 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+| Market-data API, quotes only | [Pyth Pro](../venues/market-data/pyth.md) | `RotatingAvroWriter`; `pyth_backfill` for history | Yes, through the REST history API |
+| On-chain, order-by-order | Crystal, KURU2 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+| On-chain, levels drawn from a pool | PENDLE, SLIPSTREAM, UNIV3, UNIV4 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+
+In this table and below, **level-based** feeds report aggregated quantity per
+price level (`price → qty`), **order-by-order** feeds report individual resting
+orders with order IDs, **pool** feeds discretize an on-chain AMM liquidity
+curve into price levels, and Databento's **MBO** vs. **MBP-N** schemas stand
+for Market-By-Order (individual orders) vs. top-N Market-By-Price (aggregated
+levels).
 
 Whether a venue can re-fetch the past is the main difference between the
 kinds: it decides how restarts work, whether a gap is permanent, and whether
@@ -135,14 +146,17 @@ book.
   snapshot every minute, in their own snapshot stream (so also one segment per
   window), plus one when a run starts or a market joins. Without one, an
   order-keyed book cannot be rebuilt from events alone.
-- **UNIV3 and UNIV4** write each pool's state every minute in their own
+- **PENDLE, SLIPSTREAM, UNIV3, and UNIV4** write each pool's state every minute in their own
   snapshot stream, from which the level book is drawn.
-- **Binance (diff stream), Bitget, Bybit, CDC, Gate, Kraken, and KuCoin**
-  recorders keep the book and write an image of it every minute into the event
-  stream.
-- **Hyperliquid, non-MBO Databento (`MBP-1`, `CMBP-1`, `MBP-10`), HelloTrade,
-  and Upbit** receive a full top-N book on every book message, so every message
-  is an image.
+- **Binance (diff stream), Bitget, Bybit, CDC, Gate, Kraken, KuCoin, and
+  Polymarket** recorders keep the book and write an image of it every minute
+  into the event stream.
+- **Gum, Hyperliquid, non-MBO Databento (`MBP-1`, `CMBP-1`, `MBP-10`), HelloTrade,
+  PENDLELOB, QFEX, and Upbit** receive a full book snapshot on every book
+  message, so every message is an image.
+- **Pyth Pro** sends one quote (best bid and ask) per feed per channel tick;
+  every fresh quote is a top-of-book image, and a carried-forward tick changes
+  nothing.
 - **Coinbase, OKX, and Lighter** send one snapshot, on subscribe. Replay
   builds their books from level updates and holds them invalid until enough
   have arrived.
@@ -166,23 +180,50 @@ stop recorders with SIGINT and allow 60 seconds before killing them.
   from the segment names, re-seeds each book from its newest book snapshot
   (from the archive, or by walking the chain at that snapshot's block), and
   re-records the open window into its single segment. There is no checkpoint
-  file, except Perpl's expired-order metadata. Details are under "Resume" in
+  file. Details are under "Resume" in
   the [on-chain engine spec](../reference/market-data-spec/onchain-engine.md).
 
 ## Connections
 
-A websocket recorder exits with an error whenever its connection ends,
-including on a Close frame, and the service manager restarts it. Silently
-reconnecting would hide a gap that the segment names should show.
+For live-only feeds, a dropped connection can lose trades, so a recorder should
+be receiving again as soon as possible. New live-only recorders
+[reconnect in process](../operations/recorder-setup/README.md#reconnects). They
+keep the segment open, and publish and archive empty book snapshots at the
+disconnect. Look for these markers when checking a segment for gaps. A new
+image restores the book. Trades lost during the gap stay missing unless the
+venue sends them again.
 
-Each connection gets its own process. Binance, Bybit, and OKX once ran spot
-and perp in one process: a category whose connection ended went unrecorded
-while the other kept the process alive. They (plus Bitget, Gate, and KuCoin)
-now run one unit per category (`<VENUE>_CATEGORY`).
+Some older recorders exit with an error instead if any required WebSocket ends,
+sends a Close frame, or exceeds its silence deadline. They finalize the open
+segments so the gap is visible in their names, and the service manager restarts
+the recorder.
 
 On-chain recorders follow finalized blocks over a websocket and reconnect
 with backoff when it drops, then catch up the finalized head over RPC. Chain
 data can be re-fetched, so a reconnect loses nothing.
+
+### Several connections
+
+Some recorders read more than one WebSocket. What losing one should affect
+depends on whether the connections feed the same book.
+
+- **Same book: replace them together.** For example, Bybit and OKX read fast,
+  shallow updates on one connection and deep updates on another, then merge
+  them. If only the deep connection were replaced, its new snapshot could mix
+  with older changes from the other. So losing either one replaces both and
+  clears every book they feed. This also loses trades on the connection that
+  was still working, which is the price of a correct book.
+- **No shared book: keep them apart.** Losing one should not interrupt the
+  other's markets. Prefer separate units, as Binance, Bitget, Bybit, Gate,
+  KuCoin and OKX do with one per category (`<VENUE>_CATEGORY`). The shared
+  reconnect loop replaces every connection it manages, so do not put unrelated
+  ones in the same loop.
+
+Track each connection independently. Traffic on a healthy socket must never
+mask a stalled one. Extended reads three streams per market, and runs a separate
+reconnect loop for each market in one process, so losing a stream interrupts only
+that market. PENDLELOB still manages multiple sockets in one process that exits
+when any of them fails, which interrupts all of its markets.
 
 ## The Live Stream
 
@@ -208,6 +249,28 @@ consumers are in [Live Deployment Design](live-deployment-design.md).
   the envelope is published, so waking the writer thread never delays it.
   In the recorder latency benchmarks this added about 3 us to receive to
   publish at the median and lowered the p99.
+- Bitget, Crypto.com and Extended keep trades in exchange order. Avro marks
+  the first retained trade of each message with `batchStart`. NATS puts a
+  `RowBoundary` before each batch, including the first, and carries the
+  execution time in `trade_ts_ns`. For example, two Bitget messages with
+  trade IDs `12, 11` and `15, 14` reach the Engine as `11, 12, 14, 15` in
+  one packet when they share a socket read. Both parsers leave unmarked
+  trades in their existing order because older recorders ordered them.
+  Upgrade live and replay consumers before deploying these recorders.
+  Older consumers would apply the raw trades in exchange order.
+- To identify the exchange message behind a book change, inspect the
+  optional `source.book_rows` list in a NATS envelope. Each entry gives a
+  zero-based `update_index` and an `update_count` in the wire `updates`
+  array, counting boundary markers when locating the start. It carries the
+  row's `source_sequence` even when a later event sets the envelope's sequence.
+  OKX and Bitget also report `source_channel` and, when supplied,
+  `previous_final_update_id`. Gate and KuCoin provide `first_update_id` when
+  supplied. The corresponding Avro fields are `sourceChannel`,
+  `previousFinalUpdateId` and `firstUpdateId`. [Bitget](../venues/market-data/bitget.md)
+  keeps each depth message, including repeats. Its `book_mode` (Avro
+  `bookMode`) distinguishes these rows from older merged changes. A channel
+  name alone on an older recording only identifies the message that
+  triggered the merged change. Older recordings can lack these fields.
 - Each archive row records the `publisher_sequence` of the envelope that
   carried it, so the rows of one envelope share it.
 - Each envelope carries a `publisher_sequence` per instrument. A consumer
@@ -234,6 +297,9 @@ These apply to every on-chain recorder run with `END_BLOCK`:
   any 5xx, transport faults), backing off from 250 ms to 32 s over nine
   attempts. A 4xx or JSON-RPC error, such as `block range too large`, is not
   retried. `BATCH_BLOCKS` (default 100) sets the `eth_getLogs` span.
+  A recorder built with `--features mip16-backfill` reads a bounded backfill's
+  logs and headers through MIP-16 (`eth_queryLogs`, `eth_queryBlocks`) instead,
+  where the server sizes the pages and `BATCH_BLOCKS` does not apply.
 - A failed publish can leave a hidden `.partial` file. Inspect it before
   removing it and retrying.
 

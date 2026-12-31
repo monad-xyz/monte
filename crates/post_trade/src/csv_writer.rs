@@ -9,23 +9,48 @@ use std::{
 
 const CSV_BUFFER_CAPACITY: usize = 1024 * 1024;
 
+// Prices and quantities often recur across adjacent actions and responses.
+// A collision only replaces the previous value. Compare the full bits so
+// signed zero and adjacent prices always keep their own spelling.
+#[derive(Clone, Copy, Default)]
+struct FloatCell {
+    bits: u64,
+    len: u8,
+    bytes: [u8; 24],
+}
+
+const CACHE_BITS: u32 = 7;
+type FloatCache = [FloatCell; 1 << CACHE_BITS];
+
 pub struct CsvFile<W> {
     file: W,
     scratch: String,
+    floats: Box<FloatCache>,
 }
 
 impl CsvFile<BufWriter<File>> {
     pub fn create(path: &Path, header: &[&str]) -> io::Result<Self> {
+        Self::create_with_capacity(path, header, CSV_BUFFER_CAPACITY)
+    }
+
+    /// [`Self::create`] with a buffer of `capacity` bytes, for a caller that
+    /// keeps many files open.
+    pub(crate) fn create_with_capacity(
+        path: &Path,
+        header: &[&str],
+        capacity: usize,
+    ) -> io::Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        let mut file = BufWriter::with_capacity(CSV_BUFFER_CAPACITY, File::create(path)?);
+        let mut file = BufWriter::with_capacity(capacity, File::create(path)?);
         write_csv_line(&mut file, header.iter().copied())?;
         Ok(Self {
             file,
             scratch: String::with_capacity(64),
+            floats: Box::new([FloatCell::default(); 1 << CACHE_BITS]),
         })
     }
 
@@ -42,6 +67,7 @@ impl CsvFile<BufWriter<File>> {
         Ok(Self {
             file,
             scratch: String::with_capacity(64),
+            floats: Box::new([FloatCell::default(); 1 << CACHE_BITS]),
         })
     }
 }
@@ -53,6 +79,7 @@ impl<W: Write> CsvFile<W> {
         Ok(Self {
             file,
             scratch: String::with_capacity(64),
+            floats: Box::new([FloatCell::default(); 1 << CACHE_BITS]),
         })
     }
 
@@ -69,6 +96,7 @@ impl<W: Write> CsvFile<W> {
             file: &mut self.file,
             first: true,
             scratch: &mut self.scratch,
+            floats: &mut self.floats,
         };
         write_fields(&mut row)?;
         row.finish()
@@ -83,6 +111,7 @@ pub struct CsvRow<'a, W> {
     file: &'a mut W,
     first: bool,
     scratch: &'a mut String,
+    floats: &'a mut FloatCache,
 }
 
 impl<W: Write> CsvRow<'_, W> {
@@ -115,6 +144,14 @@ impl<W: Write> CsvRow<'_, W> {
     pub fn field_f64(&mut self, value: f64) -> io::Result<()> {
         self.write_separator()?;
         if value.is_finite() {
+            let bits = value.to_bits();
+            // Use the high bits of a multiplicative hash. The low mantissa
+            // bits alone collide for integers and common tick sizes.
+            let slot = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - CACHE_BITS);
+            let cell = &mut self.floats[slot as usize];
+            if cell.len != 0 && cell.bits == bits {
+                return self.file.write_all(&cell.bytes[..usize::from(cell.len)]);
+            }
             let mut buf = ryu::Buffer::new();
             let s = buf.format_finite(value);
             // ryu breaks a tie between two shortest decimals toward an even
@@ -122,6 +159,11 @@ impl<W: Write> CsvRow<'_, W> {
             // them to Display.
             if !s.as_bytes().contains(&b'e') && !is_shortest_decimal_tie(value, s) {
                 let s = s.strip_suffix(".0").unwrap_or(s);
+                if s.len() <= cell.bytes.len() {
+                    cell.bytes[..s.len()].copy_from_slice(s.as_bytes());
+                    cell.bits = bits;
+                    cell.len = s.len() as u8;
+                }
                 return self.file.write_all(s.as_bytes());
             }
         }
@@ -198,7 +240,7 @@ fn write_csv_line(
     file.write_all(b"\n")
 }
 
-fn write_csv_field(file: &mut impl Write, field: &str) -> io::Result<()> {
+pub fn write_csv_field<W: Write + ?Sized>(file: &mut W, field: &str) -> io::Result<()> {
     if !field
         .bytes()
         .any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r'))
@@ -268,6 +310,19 @@ mod tests {
     }
 
     #[test]
+    fn repeated_and_colliding_floats_match_display_across_rows() {
+        let mut csv = CsvFile::with_header(Vec::new(), &["v"]).unwrap();
+        let mut expected = String::from("v\n");
+        for i in 0..512 {
+            for v in [0.0, -0.0, i as f64, 0.001, 0.001, f64::MAX, 0.001] {
+                csv.write_row(|row| row.field_f64(v)).unwrap();
+                writeln!(expected, "{v}").unwrap();
+            }
+        }
+        assert_eq!(csv.into_inner(), expected.as_bytes());
+    }
+
+    #[test]
     fn field_f64_matches_display() {
         let values = [
             0.0,
@@ -295,9 +350,13 @@ mod tests {
             5e-324,
             // Ties between two shortest decimals, where ryu alone rounds the
             // last digit to even and Display rounds it away from zero.
+            #[allow(clippy::excessive_precision)]
             1690060720831323.25,
+            #[allow(clippy::excessive_precision)]
             233115890514796.125,
+            #[allow(clippy::excessive_precision)]
             -26829767983277.3125,
+            #[allow(clippy::excessive_precision)]
             -80268389491067.125,
             0.5,
             2.5,

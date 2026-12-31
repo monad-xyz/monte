@@ -18,8 +18,9 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from monte.signal_sampling import SignalSampling, SignalSamplingSpec, TradeSampler
-from monte.signals import BookField, Expression, Hold, Now, TradeAttrImpulse
+from monte.signals import Expression, Hold, Now, TradeAttrImpulse
 from tests.signal_sampling_fixture import assert_matches_fixture
+from tests.venue_sampling import book_level_fields, trade_fields
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
@@ -34,12 +35,8 @@ def last_ref_trade_ns():
 
 def sampling_spec(output_path):
     fields = [
-        BookField(INSTRUMENT, "bid", "price", 0),
-        BookField(INSTRUMENT, "bid", "quantity", 0),
-        BookField(INSTRUMENT, "ask", "quantity", 0),
-        BookField(INSTRUMENT, "ask", "price", 0),
-        TradeAttrImpulse(INSTRUMENT, "signed_quantity"),
-        TradeAttrImpulse(INSTRUMENT, "price"),
+        *book_level_fields(INSTRUMENT),
+        *trade_fields(INSTRUMENT),
         Now(),
         last_ref_trade_ns(),
         Expression("(s0 - s1) / 1000000000", [Now(), last_ref_trade_ns()]),
@@ -61,7 +58,7 @@ class CoinbaseTradeAgeSignalSamplingTests(unittest.TestCase):
             output = Path(tmp) / "samples.csv"
             SignalSampling.run(
                 sampling_spec(output),
-                binary_path=os.environ.get("KURU2_TEST_SIGNAL_SAMPLING_BINARY"),
+                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
                 env={"MARKET_DATA_ROOT": FIXTURES / "market_data"},
             )
             expected = FIXTURES / f"{STEM}.csv"

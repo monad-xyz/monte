@@ -193,8 +193,11 @@ fn shift_right(word: &[u8; 32], shift: u32) -> [u8; 32] {
 }
 
 fn word_at(bytes: &[u8], offset: usize) -> Result<[u8; 32], String> {
+    let end = offset
+        .checked_add(32)
+        .ok_or_else(|| format!("ABI word offset {offset} overflows"))?;
     bytes
-        .get(offset..offset + 32)
+        .get(offset..end)
         .map(|slice| slice.try_into().expect("32 bytes"))
         .ok_or_else(|| format!("ABI data too short for a word at {offset}"))
 }
@@ -209,9 +212,18 @@ fn usize_word(bytes: &[u8], offset: usize) -> Result<usize, String> {
 
 /// The ABI `bytes` argument whose head is word `index` of `data`.
 fn dynamic_bytes(data: &[u8], index: usize) -> Result<&[u8], String> {
-    let offset = usize_word(data, index * 32)?;
+    let head = index
+        .checked_mul(32)
+        .ok_or_else(|| format!("ABI head index {index} overflows"))?;
+    let offset = usize_word(data, head)?;
     let length = usize_word(data, offset)?;
-    data.get(offset + 32..offset + 32 + length)
+    let start = offset
+        .checked_add(32)
+        .ok_or_else(|| format!("ABI bytes offset {offset} overflows"))?;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| format!("ABI bytes length {length} at {offset} overflows"))?;
+    data.get(start..end)
         .ok_or_else(|| format!("ABI bytes at {offset} overrun the data"))
 }
 

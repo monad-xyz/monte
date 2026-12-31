@@ -1,8 +1,8 @@
 //! The Crystal recorder's markets, resolved against a fake chain from the
 //! market addresses a host lists, and replayed from the definitions their
 //! segments carry. Recording itself is the shared engine's, which writes a
-//! venue's definitions into every segment (the KURU2 and Perpl
-//! recorder tests run it end to end); Crystal's seed walk reads the router's
+//! venue's definitions into every segment (the KURU2 recorder
+//! tests run it end to end); Crystal's seed walk reads the router's
 //! book, which a fake chain would have to reimplement.
 use super::*;
 use crate::evm_rpc::EvmRpcClient;

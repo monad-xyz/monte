@@ -491,3 +491,71 @@ pub(in crate::kuru) fn relayed_intent_failure(receipt: &KuruTransactionReceipt) 
         None => format!("{INTENT_FAILED_REASON}: undecodable failure"),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `BookUpdatesPacked` `Sentinel` record with a non-`None` outcome and no
+    /// `TradesPacked` log decodes an `Ioc` leg as `Accepted` followed by
+    /// `Expired` with zero fills. This documents why receipt-only accounting
+    /// cannot detect stripped `TradesPacked` logs on its own and needs
+    /// independent AccountCore balance reconciliation.
+    #[test]
+    fn sentinel_outcome_without_trades_decodes_ioc_as_accepted_then_expired() {
+        let params = test_params(&[]);
+        let ctx = params.kuru2();
+        // Sentinel record: order_id = 0, size = 0, outcome = 3 (NotRested / non-None), op = 0.
+        let mut header = [0u8; 32];
+        header[..5].copy_from_slice(&ctx.account_id.to_be_bytes()[3..]);
+        header[6] = 3u8 << 3;
+        let mut payload = header.to_vec();
+        payload.extend_from_slice(&[0u8; 7]);
+
+        let mut data = vec![0x11; 32];
+        push_word_u128(&mut data, 0x40);
+        push_word_u128(&mut data, payload.len() as u128);
+        data.extend_from_slice(&payload);
+        data.resize(data.len().div_ceil(32) * 32, 0);
+
+        let receipt = KuruTransactionReceipt {
+            tx_hash: "0xdeadbeef".to_owned(),
+            timestamp: 100,
+            receipt_poll_start_ts: 90,
+            block_number: Some(1),
+            block_ts: Some(100),
+            success: true,
+            effective_gas_price: None,
+            logs: vec![KuruTransactionLog {
+                address: ctx.market_address.clone(),
+                topic0: BOOK_UPDATES_PACKED_TOPIC0.to_owned(),
+                data,
+                log_index: Some("0x0".to_owned()),
+            }],
+        };
+        let pending = PendingKuruTransaction {
+            internal_order_id: InternalOrderId::new("ioc-1"),
+            action: KuruOnchainAction::SubmitIoc,
+            side: Some(Side::Buy),
+            batch: Vec::new(),
+            kuru2: Some(Kuru2Leg::Ioc),
+        };
+
+        let events = events_from_receipt(&pending, &receipt, &params, ctx);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            KuruOrderEvent::Accepted {
+                internal_order_id,
+                ..
+            } if internal_order_id == &InternalOrderId::new("ioc-1")
+        ));
+        assert!(matches!(
+            &events[1],
+            KuruOrderEvent::Expired {
+                internal_order_id,
+                ..
+            } if internal_order_id == &InternalOrderId::new("ioc-1")
+        ));
+    }
+}

@@ -4,9 +4,7 @@
 //! production zstd level takes long enough that doing it on the recording
 //! task holds up the venue's live stream at every segment boundary. Follow
 //! mode hands each closed window here instead: one thread per recorder, at
-//! background priority, writes windows in the order they closed, then runs
-//! what the venue persists for that window, so a persisted file never claims
-//! more than the archive holds.
+//! background priority, writes windows in the order they closed.
 //!
 //! A write that fails stops the recorder at its next block, as it would have
 //! when writing inline. A window still queued when the process is killed is
@@ -42,13 +40,8 @@ impl ClosedWindowFile {
     }
 }
 
-/// What a venue persists for a window, run after the window's files are
-/// written. See `OnchainVenue::persisted`.
-pub(crate) type Persisted = Box<dyn FnOnce() -> Result<()> + Send>;
-
 struct Job {
     files: Vec<ClosedWindowFile>,
-    persisted: Option<Persisted>,
 }
 
 pub(crate) struct WindowWriter {
@@ -75,9 +68,8 @@ impl WindowWriter {
                     let result = write(job, codec, spool.as_deref());
                     let failed = result.is_err();
                     if result_sender.send(result).is_err() || failed {
-                        // Later windows wait for the recorder to stop: the
-                        // persisted state must never get ahead of a window
-                        // that is not on disk.
+                        // Later windows wait for the recorder to stop so we
+                        // never write ahead of a failed window.
                         break;
                     }
                 }
@@ -93,12 +85,8 @@ impl WindowWriter {
         })
     }
 
-    /// Queue a closed window, then whatever the venue persists for it.
-    pub(crate) fn submit(
-        &mut self,
-        files: Vec<ClosedWindowFile>,
-        persisted: Option<Persisted>,
-    ) -> Result<()> {
+    /// Queue a closed window for writing.
+    pub(crate) fn submit(&mut self, files: Vec<ClosedWindowFile>) -> Result<()> {
         self.check()?;
         if self.failed {
             return Err(self.stopped());
@@ -106,7 +94,7 @@ impl WindowWriter {
         self.jobs
             .as_ref()
             .expect("jobs are open until drop")
-            .send(Job { files, persisted })
+            .send(Job { files })
             .map_err(|_| self.stopped())?;
         self.pending += 1;
         Ok(())
@@ -157,23 +145,19 @@ impl Drop for WindowWriter {
 }
 
 fn write(job: Job, codec: Codec, spool: Option<&std::path::Path>) -> Result<()> {
-    write_window(&job.files, job.persisted, codec, spool)
+    write_window(&job.files, codec, spool)
 }
 
-/// Publish a closed window's files, then what the venue persists for it.
+/// Publish a closed window's files.
 pub(crate) fn write_window(
     files: &[ClosedWindowFile],
-    persisted: Option<Persisted>,
     codec: Codec,
     spool: Option<&std::path::Path>,
 ) -> Result<()> {
     for file in files {
         publish(&file.as_file(), codec, spool)?;
     }
-    match persisted {
-        Some(persisted) => persisted(),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -181,7 +165,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::OnceLock;
 
     fn schema() -> &'static Schema {
         static SCHEMA: OnceLock<Schema> = OnceLock::new();
@@ -220,35 +204,23 @@ mod tests {
         fs::read_dir(dir).is_ok()
     }
 
-    /// Windows are written in the order they closed, and each window's
-    /// persisted state only once its files are on disk.
+    /// Windows are written in the order they closed.
     #[test]
-    fn persists_each_window_after_its_files_in_order() {
+    fn writes_each_window_in_order() {
         let root = temp_root("order");
         let mut writer = WindowWriter::spawn("FAKE", Codec::Null, None).unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
         for window in 0..3 {
             let dir = root.join(format!("market{window}"));
-            let check = dir.clone();
-            let seen = Arc::clone(&seen);
-            writer
-                .submit(
-                    vec![file(dir, window)],
-                    Some(Box::new(move || {
-                        assert!(written(&check), "persisted before its window's files");
-                        seen.lock().unwrap().push(window);
-                        Ok(())
-                    })),
-                )
-                .unwrap();
+            writer.submit(vec![file(dir, window)]).unwrap();
         }
         writer.wait().unwrap();
-        assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2]);
+        for window in 0..3 {
+            assert!(written(&root.join(format!("market{window}"))));
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A failed write is reported, its window's persisted state is never
-    /// written, and no later window is written ahead of it.
+    /// A failed write is reported, and no later window is written ahead of it.
     #[test]
     fn a_failed_write_stops_the_writer() {
         let root = temp_root("failure");
@@ -256,25 +228,12 @@ mod tests {
         // A file where a directory has to go makes the write fail.
         let blocked = root.join("blocked");
         fs::write(&blocked, b"").unwrap();
-        let persisted = Arc::new(Mutex::new(false));
         let mut writer = WindowWriter::spawn("FAKE", Codec::Null, None).unwrap();
-        let flag = Arc::clone(&persisted);
         writer
-            .submit(
-                vec![file(blocked.join("market"), 0)],
-                Some(Box::new(move || {
-                    *flag.lock().unwrap() = true;
-                    Ok(())
-                })),
-            )
+            .submit(vec![file(blocked.join("market"), 0)])
             .unwrap();
         assert!(writer.wait().is_err());
-        assert!(!*persisted.lock().unwrap());
-        assert!(
-            writer
-                .submit(vec![file(root.join("later"), 1)], None)
-                .is_err()
-        );
+        assert!(writer.submit(vec![file(root.join("later"), 1)]).is_err());
         assert!(!written(&root.join("later")));
         let _ = fs::remove_dir_all(&root);
     }
@@ -287,10 +246,7 @@ mod tests {
         let mut writer = WindowWriter::spawn("FAKE", Codec::Null, None).unwrap();
         for window in 0..3 {
             writer
-                .submit(
-                    vec![file(root.join(format!("market{window}")), window)],
-                    None,
-                )
+                .submit(vec![file(root.join(format!("market{window}")), window)])
                 .unwrap();
         }
         drop(writer);

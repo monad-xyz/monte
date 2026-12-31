@@ -38,16 +38,18 @@ pub(crate) fn signed(word: &[u8], bits: u32) -> Result<i128> {
     Ok(value)
 }
 
-/// The `liquidityNet` of every tick a pool's positions start or end at,
-/// leaving out zeros. `bitmap_slot` and `tick_slot` give the storage slots of
-/// a tick bitmap word and of a tick's info; `read` reads the words at slots,
-/// however the venue reaches the pool's storage.
+/// The `liquidityNet` of every initialized tick in `tick_range` (inclusive,
+/// clamped to `[MIN_TICK, MAX_TICK]`), leaving out zeros. `bitmap_slot` and
+/// `tick_slot` give the storage slots of a tick bitmap word and of a tick's
+/// info; `read` reads the words at slots, however the venue reaches the pool's
+/// storage.
 ///
 /// Every such tick has its bit set in the bitmap, by tick divided by the
 /// spacing, and its info's first word holds `liquidityNet` in its high 128
 /// bits, in v3 and v4 alike.
 pub(crate) async fn initialized_ticks<Read, Fut>(
     spacing: i32,
+    tick_range: (i32, i32),
     bitmap_slot: impl Fn(i16) -> Word,
     tick_slot: impl Fn(i32) -> Word,
     read: Read,
@@ -57,8 +59,11 @@ where
     Fut: Future<Output = Result<Vec<Word>>>,
 {
     ensure!(spacing > 0, "tick spacing {spacing}");
-    let first_word = (MIN_TICK.div_euclid(spacing) >> 8) as i16;
-    let last_word = (MAX_TICK.div_euclid(spacing) >> 8) as i16;
+    let lo = tick_range.0.clamp(MIN_TICK, MAX_TICK);
+    let hi = tick_range.1.clamp(MIN_TICK, MAX_TICK);
+    ensure!(lo <= hi, "empty tick range {lo}..={hi}");
+    let first_word = (lo.div_euclid(spacing) >> 8) as i16;
+    let last_word = (hi.div_euclid(spacing) >> 8) as i16;
     let words: Vec<i16> = (first_word..=last_word).collect();
     let bitmap = read(words.iter().map(|word| bitmap_slot(*word)).collect()).await?;
     ensure!(
@@ -73,10 +78,16 @@ where
             for bit in 0..8 {
                 if byte & (1 << bit) != 0 {
                     let position = (31 - byte_index) * 8 + bit;
-                    ticks.push((i32::from(*word) * 256 + position as i32) * spacing);
+                    let tick = (i32::from(*word) * 256 + position as i32) * spacing;
+                    if (lo..=hi).contains(&tick) {
+                        ticks.push(tick);
+                    }
                 }
             }
         }
+    }
+    if ticks.is_empty() {
+        return Ok(BTreeMap::new());
     }
     ticks.sort_unstable();
     let infos = read(ticks.iter().map(|tick| tick_slot(*tick)).collect()).await?;
@@ -125,6 +136,7 @@ mod tests {
         let net = runtime
             .block_on(initialized_ticks(
                 10,
+                (-500, 500),
                 bitmap_slot,
                 tick_slot,
                 |slots| async move {
@@ -144,6 +156,67 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(net, BTreeMap::from([(-10, 5), (20, -5)]));
+    }
+
+    #[test]
+    fn initialized_ticks_reads_only_requested_window() {
+        use std::sync::{Arc, Mutex};
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let bitmap_slot = |word: i16| word_for(1, i64::from(word));
+        let tick_slot = |tick: i32| word_for(2, i64::from(tick));
+        let requested_words = Arc::new(Mutex::new(Vec::new()));
+        let requested_ticks = Arc::new(Mutex::new(Vec::new()));
+        let words_seen = Arc::clone(&requested_words);
+        let ticks_seen = Arc::clone(&requested_ticks);
+
+        // At spacing 10, word 0 covers ticks 0..=2550 and word -1 covers -2560..=-10.
+        // Bit 2 in word 0 is tick 20 (inside -100..=100); bit 20 in word 0 is tick 200 (outside).
+        // Word 10 is completely outside -100..=100 and must never be requested.
+        let mut word0 = word_with_bit(2);
+        let bit20 = word_with_bit(20);
+        for (dst, src) in word0.iter_mut().zip(&bit20) {
+            *dst |= *src;
+        }
+        let net = runtime
+            .block_on(initialized_ticks(
+                10,
+                (-100, 100),
+                bitmap_slot,
+                tick_slot,
+                move |slots| {
+                    let words_seen = Arc::clone(&words_seen);
+                    let ticks_seen = Arc::clone(&ticks_seen);
+                    async move {
+                        Ok(slots
+                            .iter()
+                            .map(|slot| match (slot[0], read_i64(slot)) {
+                                (1, word) => {
+                                    words_seen.lock().unwrap().push(word);
+                                    match word {
+                                        -1 => word_with_bit(255),
+                                        0 => word0,
+                                        _ => [0; 32],
+                                    }
+                                }
+                                (2, tick) => {
+                                    ticks_seen.lock().unwrap().push(tick);
+                                    match tick {
+                                        -10 => net_word(5),
+                                        20 => net_word(-5),
+                                        _ => [0; 32],
+                                    }
+                                }
+                                _ => [0; 32],
+                            })
+                            .collect())
+                    }
+                },
+            ))
+            .unwrap();
+        assert_eq!(net, BTreeMap::from([(-10, 5), (20, -5)]));
+        assert_eq!(*requested_words.lock().unwrap(), vec![-1, 0]);
+        assert_eq!(*requested_ticks.lock().unwrap(), vec![-10, 20]);
     }
 
     fn word_for(kind: u8, key: i64) -> Word {

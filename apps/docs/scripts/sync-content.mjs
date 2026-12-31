@@ -19,9 +19,12 @@ if (fs.existsSync(publicSrc)) {
   fs.cpSync(publicSrc, publicDir, { recursive: true });
 }
 
+const signalViewerDemoSrc = path.join(demoSrc, "signal-viewer");
+const publicSignalViewerDemoDir = path.join(publicDemoDir, "signal-viewer");
+fs.mkdirSync(publicSignalViewerDemoDir, { recursive: true });
 for (const filename of ["index.html", "trace.json"]) {
-  const src = path.join(demoSrc, filename);
-  const dest = path.join(publicDemoDir, filename);
+  const src = path.join(signalViewerDemoSrc, filename);
+  const dest = path.join(publicSignalViewerDemoDir, filename);
   if (!fs.existsSync(src)) {
     throw new Error(`Missing demo asset: ${src}. Run \`python3 scripts/build_demo.py\` first.`);
   }

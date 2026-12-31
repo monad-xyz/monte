@@ -1,24 +1,27 @@
 use crate::background_avro_writer::BackgroundAvroWriter;
-use crate::config_refresh::{recv_refresh, spawn_config_watcher};
+use crate::config_refresh::{ConfigRefresh, recv_refresh, spawn_config_watcher};
 use crate::level_events::{
-    ArchivedTradeSide, Level, LevelPayload, TradeExtra, is_book_trade_type,
+    Level, LevelChange, LevelPayload, RPI_TRADE_TYPE, TradeExtra, is_book_trade_type,
     levels_from_string_pairs,
 };
 use crate::live_publish::{
-    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
+    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, LiveMarketDataUpdate,
+    new_publisher_session_id,
 };
-use crate::recorded_instruments::{RECORDED_INSTRUMENTS_ENV, load_recorded};
+use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
+use crate::recorder_output;
 use crate::recorder_common::{
-    AvroCodecChoice, ShutdownSignal, WsStr, env_var_any, initial_lookback_env,
-    market_data_root_env, normalize_symbol, now_timestamp_ns, optional_long_value, optional_value,
-    parse_decimal_f64, parse_segment_duration_env, periodic_images_enabled, run_seconds_env,
-    timestamp_ms_to_ns,
+    WsStr, normalize_symbol, now_timestamp_ns, optional_long_value, optional_value,
+    parse_decimal_f64, periodic_images_enabled, timestamp_ms_to_ns,
 };
-use crate::recorder_websocket::{ReadyFrames, connect_websocket};
+use crate::recorder_websocket::{
+    Connection, Handled, ReadyFrames, Session, bail_lost, connect_websocket, record_connections,
+};
+use crate::replay::binance_book::{BinanceBookState, is_valid_bbo};
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use monte_core::Side;
 use monte_venues::binance;
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use apache_avro::{Codec, Schema, types::Value};
 use dotenvy::dotenv;
 use futures_util::{Sink, SinkExt, StreamExt, future::try_join_all};
@@ -28,13 +31,14 @@ use serde_json::Value as JsonValue;
 use serde_json::{json, value::RawValue};
 use std::{
     collections::{HashMap, HashSet},
-    env,
     ops::Deref,
     path::PathBuf,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::{Duration, Instant, sleep_until};
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::tungstenite::{
+    Error as WsError, Message, client::IntoClientRequest, http::HeaderValue,
+};
 
 /// The venue as error messages name it.
 const VENUE: &str = "Binance";
@@ -57,38 +61,31 @@ const DEPTH_FIELDS: &[&str] = &[
 ];
 /// Every field the spot and USD-M trade streams send, archived or dropped.
 const TRADE_FIELDS: &[&str] = &["e", "E", "T", "s", "t", "p", "q", "m", "M", "X", "st"];
-const BINANCE_DATA_DIR_NAME: &str = "binance";
-const DEFAULT_SPOT_WS_URL: &str = "wss://stream.binance.com:9443";
-const DEFAULT_USDM_WS_URL: &str = "wss://fstream.binance.com/public";
-const DEFAULT_DEPTH_LEVELS: u16 = 20;
-const DEFAULT_DEPTH_INTERVAL: &str = "100ms";
+/// Every field the spot and USD-M `@bookTicker` streams send, archived or dropped.
+const BOOK_TICKER_FIELDS: &[&str] = &["e", "u", "E", "T", "s", "b", "B", "a", "A", "ps", "st"];
+/// Client WebSocket ping cadence. Binance answers client pings with a pong,
+/// so a silent connection fails within [`SILENCE_LIMIT`] instead of hanging
+/// indefinitely on a black-holed TCP socket.
+const HEARTBEAT_PERIOD: Duration = Duration::from_secs(20);
+/// Fail if no WebSocket frame arrives within 3x [`HEARTBEAT_PERIOD`] so the
+/// recorder reconnects a half-open connection.
+const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+/// Fail if no data message (text or binary) arrives for this long. A
+/// connection can keep answering our pings after its streams stop, and
+/// [`SILENCE_LIMIT`] counts those pongs, so it never fires on one.
+const DATA_SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 120 });
 
-mod book_sync;
-mod depth_snapshot;
+pub(crate) mod book_sync;
+mod config;
+pub(crate) mod depth_snapshot;
 mod diff_book;
+mod sbe;
 
-use diff_book::{DiffBook, SnapshotFetcher, SnapshotResult};
-
-/// How the recorder follows a market's book.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BookStream {
-    /// The diff-depth stream (`<symbol>@depth@100ms`) seeded by a REST
-    /// snapshot: the whole book. See `diff_book`.
-    Diff,
-    /// The partial-depth stream (`<symbol>@depth20@100ms`): the top levels,
-    /// each message a whole book.
-    Partial,
-}
-
-impl BookStream {
-    fn parse(value: &str) -> Result<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "diff" => Ok(Self::Diff),
-            "partial" => Ok(Self::Partial),
-            other => bail!("unsupported Binance book stream {other}; expected diff or partial"),
-        }
-    }
-}
+use config::{BinanceCategory, BookStream, Config, MarketConfig, market_streams};
+pub(crate) use diff_book::{FastGapLog, level_changes};
+use crate::binance::depth_snapshot::{SnapshotFetcher, SnapshotResult};
+use diff_book::DiffBook;
+use sbe::SbeStreamEvent;
 
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
@@ -120,6 +117,10 @@ struct CategoryApp {
     book_stream: BookStream,
     depth_levels: u16,
     depth_interval: String,
+    book_ticker: bool,
+    usdm_fast_depth: bool,
+    spot_sbe: bool,
+    sbe_api_key: Option<String>,
     markets: HashMap<String, MarketRuntime>,
     /// The book each diff-depth market follows, by symbol; empty on the
     /// partial stream.
@@ -134,7 +135,15 @@ struct CategoryApp {
     publisher_session_id: String,
     /// Stream field names already reported by [`CategoryApp::warn_unknown_fields`].
     reported_unknown_fields: HashSet<String>,
+    /// Message counters used to sample `warn_unknown_fields` on high-rate
+    /// `@bookTicker` and `@depth@0ms` streams (checked on frame 1 and every
+    /// 10,000th frame to avoid a second JSON pass on every tick).
+    book_ticker_frames: u64,
+    fast_depth_frames: u64,
 }
+
+/// What a recorder keeps across connections: depth snapshots and config changes.
+type Kept = (UnboundedReceiver<SnapshotResult>, ConfigRefresh<Config>);
 
 impl CategoryApp {
     fn from_config(config: Config, schema: &'static Schema) -> Result<Vec<Self>> {
@@ -163,6 +172,7 @@ impl CategoryApp {
                                     &publisher_session_id,
                                 ),
                             ),
+                            book_state: BinanceBookState::default(),
                             writer: new_background(
                                 schema,
                                 config.avro_codec.codec(),
@@ -186,6 +196,10 @@ impl CategoryApp {
                 })
                 .collect();
             let ws_url = config.ws_url_for(category, markets.keys())?;
+            let spot_sbe = config.uses_sbe(category);
+            let usdm_fast_depth = category == BinanceCategory::Usdm
+                && config.usdm_fast_depth
+                && config.depth_interval != "0ms";
             let (snapshot_sender, snapshot_results) = unbounded_channel();
             apps.push(Self {
                 category,
@@ -196,12 +210,17 @@ impl CategoryApp {
                 book_stream: config.book_stream,
                 depth_levels: config.depth_levels,
                 depth_interval: config.depth_interval.clone(),
+                book_ticker: config.book_ticker,
+                usdm_fast_depth,
+                spot_sbe,
+                sbe_api_key: spot_sbe.then(|| config.sbe_api_key.clone()).flatten(),
                 markets,
                 diff_books,
                 fetcher: SnapshotFetcher::new(
                     http.clone(),
                     config.rest_url(category).to_string(),
-                    category,
+                    VENUE,
+                    category == BinanceCategory::Usdm,
                     config.snapshot_limit,
                     snapshot_sender,
                 ),
@@ -209,6 +228,8 @@ impl CategoryApp {
                 min_event_timestamp_ns,
                 subscription_request_id: 0,
                 reported_unknown_fields: HashSet::new(),
+                book_ticker_frames: 0,
+                fast_depth_frames: 0,
                 publisher: publisher.clone(),
                 publisher_session_id: publisher_session_id.clone(),
             });
@@ -227,26 +248,68 @@ impl CategoryApp {
     }
 
     async fn run_loop(&mut self) -> Result<()> {
-        let mut shutdown = ShutdownSignal::new()?;
-        let (mut ws, receive_clock) = connect_websocket(&self.ws_url)
-            .await
-            .with_context(|| format!("failed to connect {}", self.ws_url))?;
-
-        let stop_at = self.run_seconds.map(|duration| Instant::now() + duration);
-        let mut rotate_tick = tokio::time::interval(Duration::from_secs(1));
-        rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut book_tick = tokio::time::interval(diff_book::TICK);
-        book_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut snapshot_results = self
+        let snapshot_results = self
             .snapshot_results
             .take()
             .context("Binance snapshot results already taken")?;
         // Editing the recorded instruments file adds its new markets.
-        let mut config_refresh =
-            spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
+        let refresh = spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
+        let steps = (Self::connect, Self::record, Self::forget_books);
+        record_connections(self.run_seconds, self, (snapshot_results, refresh), steps).await
+    }
+
+    /// Connect to every recorded market's streams, hot-added ones included.
+    async fn connect(&mut self) -> Result<Connection> {
+        let mut request = self
+            .ws_url
+            .as_str()
+            .into_client_request()
+            .with_context(|| format!("invalid Binance websocket URL {}", self.ws_url))?;
+        if let Some(api_key) = &self.sbe_api_key {
+            request.headers_mut().insert(
+                "X-MBX-APIKEY",
+                HeaderValue::from_str(api_key)
+                    .context("invalid characters in Binance SBE API key header")?,
+            );
+        }
+        connect_websocket(request)
+            .await
+            .with_context(|| format!("failed to connect {}", self.ws_url))
+    }
+
+    /// Record from a connection until it is lost or the recorder stops.
+    async fn record(
+        &mut self,
+        (mut ws, receive_clock): Connection,
+        (snapshot_results, config_refresh): &mut Kept,
+        (shutdown, stop_at, health): Session<'_>,
+    ) -> Result<()> {
+        let mut last_message = Instant::now();
+        let mut last_data = last_message;
+        let mut heartbeat =
+            tokio::time::interval_at(Instant::now() + HEARTBEAT_PERIOD, HEARTBEAT_PERIOD);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut rotate_tick = tokio::time::interval(Duration::from_secs(1));
+        rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut book_tick = tokio::time::interval(diff_book::TICK);
+        book_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = rotate_tick.tick() => {
+                    if last_message.elapsed() > SILENCE_LIMIT {
+                        bail_lost!(
+                            "Binance {} websocket silent for {:?}",
+                            self.category.as_str(),
+                            last_message.elapsed()
+                        );
+                    }
+                    if last_data.elapsed() > DATA_SILENCE_LIMIT {
+                        bail_lost!(
+                            "Binance {} websocket sent no data for {:?}",
+                            self.category.as_str(),
+                            last_data.elapsed()
+                        );
+                    }
                     self.close_expired_writers(now_timestamp_ns()?)?;
                 }
                 _ = book_tick.tick() => {
@@ -258,11 +321,11 @@ impl CategoryApp {
                 Some(result) = snapshot_results.recv() => {
                     self.handle_depth_snapshot(result)?;
                 }
-                refresh = recv_refresh(&mut config_refresh) => {
+                refresh = recv_refresh(config_refresh) => {
                     if let Some(new_config) = refresh {
                         self.refresh_config(&mut ws, new_config).await?;
                     } else {
-                        config_refresh = None;
+                        *config_refresh = None;
                     }
                 }
                 _ = shutdown.recv() => break,
@@ -273,6 +336,11 @@ impl CategoryApp {
                         std::future::pending::<()>().await;
                     }
                 } => break,
+                _ = heartbeat.tick() => {
+                    ws.send(Message::Ping(Vec::new().into()))
+                        .await
+                        .with_context(|| format!("failed to send Binance {} ping", self.category.as_str()))?;
+                }
                 message = ws.next() => {
                     // Take every frame that is ready before publishing, so the
                     // frames of one socket read go out as one envelope per market.
@@ -281,19 +349,32 @@ impl CategoryApp {
                     loop {
                         let (message, received_timestamp_ns) = frame;
                         let Some(message) = message else {
-                            bail!("Binance websocket closed for {}", self.category.as_str());
+                            bail_lost!("Binance websocket closed for {}", self.category.as_str());
                         };
+                        last_message = Instant::now();
                         match message.context("Binance websocket error")? {
-                            Message::Text(text) => self.handle_text(&text, received_timestamp_ns)?,
+                            Message::Text(text) => {
+                                last_data = last_message;
+                                if self.spot_sbe {
+                                    self.handle_sbe_text(&text)?;
+                                } else {
+                                    health.note(self.handle_text(&text, received_timestamp_ns)?);
+                                }
+                            }
                             Message::Binary(bytes) => {
-                                let text = std::str::from_utf8(&bytes)
-                                    .context("Binance websocket binary message is not UTF-8")?;
-                                self.handle_text(text, received_timestamp_ns)?;
+                                last_data = last_message;
+                                if self.spot_sbe {
+                                    health.note(self.handle_sbe(&bytes, received_timestamp_ns)?);
+                                } else {
+                                    let text = std::str::from_utf8(&bytes)
+                                        .context("Binance websocket binary message is not UTF-8")?;
+                                    health.note(self.handle_text(text, received_timestamp_ns)?);
+                                }
                             }
                             Message::Ping(payload) => {
                                 ws.send(Message::Pong(payload)).await.context("failed to send Binance pong")?;
                             }
-                            Message::Close(frame) => bail!(
+                            Message::Close(frame) => bail_lost!(
                                 "Binance {} websocket closed by the venue: {frame:?}",
                                 self.category.as_str()
                             ),
@@ -317,10 +398,16 @@ impl CategoryApp {
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
+        let new_fast_depth = self.category == BinanceCategory::Usdm
+            && new_config.usdm_fast_depth
+            && new_config.depth_interval != "0ms";
         if new_config.base_ws_url(self.category) != self.base_ws_url
             || new_config.book_stream != self.book_stream
             || new_config.depth_levels != self.depth_levels
             || new_config.depth_interval != self.depth_interval
+            || new_config.book_ticker != self.book_ticker
+            || new_fast_depth != self.usdm_fast_depth
+            || new_config.uses_sbe(self.category) != self.spot_sbe
         {
             eprintln!(
                 "Binance websocket or depth settings changed; restart required to apply connection settings"
@@ -336,9 +423,13 @@ impl CategoryApp {
             })
             .cloned()
             .collect::<Vec<_>>();
+        for market in &new_markets {
+            self.add_market(&new_config, market.clone())?;
+        }
+        // A reconnect subscribes them too, even if subscribing here fails.
+        self.ws_url = new_config.ws_url_for(self.category, self.markets.keys())?;
         for market in new_markets {
             self.subscribe_market(ws, &market).await?;
-            self.add_market(&new_config, market.clone())?;
             eprintln!(
                 "hot-added Binance {} market {}",
                 self.category.as_str(),
@@ -381,6 +472,7 @@ impl CategoryApp {
                         &self.publisher_session_id,
                     ),
                 ),
+                book_state: BinanceBookState::default(),
                 writer: new_background(
                     self.schema,
                     config.avro_codec.codec(),
@@ -402,52 +494,205 @@ impl CategoryApp {
             self.book_stream,
             self.depth_levels,
             &self.depth_interval,
+            self.book_ticker,
+            self.usdm_fast_depth,
+            self.spot_sbe,
             symbol,
         )
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     /// Publishes every market's gathered live envelope, then queues the
     /// archive rows held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 
-    fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
-        let envelope: WsCombinedEnvelope = serde_json::from_str(text)
-            .with_context(|| format!("bad Binance websocket message {text}"))?;
+    fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<Handled> {
+        const HIGH_RATE_AUDIT_EVERY: u64 = 10_000;
+        let envelope = match serde_json::from_str::<WsCombinedEnvelope>(text) {
+            Err(_) if serde_json::from_str::<WsAck>(text).is_ok() => return Ok(Handled::Control),
+            envelope => {
+                envelope.with_context(|| format!("bad Binance websocket message {text}"))?
+            }
+        };
         let stream = envelope.stream.to_ascii_lowercase();
-        // Fields are checked after the message is published: a scan of a
-        // large diff costs about as much as decoding it.
-        if stream.contains("@depth") {
+        if stream.ends_with("@bookticker") {
+            let result = self.handle_book_ticker(envelope.data.get(), received_timestamp_ns);
+            self.book_ticker_frames += 1;
+            if self.book_ticker_frames == 1
+                || self.book_ticker_frames.is_multiple_of(HIGH_RATE_AUDIT_EVERY)
+            {
+                self.warn_unknown_fields("bookTicker", envelope.data, BOOK_TICKER_FIELDS);
+            }
+            result.map(|()| Handled::MarketData)
+        } else if stream.contains("@depth") {
+            let is_fast = self.usdm_fast_depth && stream.ends_with("@depth@0ms");
             let result = self.handle_depth(stream, envelope.data.get(), received_timestamp_ns);
-            self.warn_unknown_fields("depth", envelope.data, DEPTH_FIELDS);
-            result
+            if is_fast {
+                self.fast_depth_frames += 1;
+                if self.fast_depth_frames == 1
+                    || self.fast_depth_frames.is_multiple_of(HIGH_RATE_AUDIT_EVERY)
+                {
+                    self.warn_unknown_fields("depth", envelope.data, DEPTH_FIELDS);
+                }
+            } else {
+                self.warn_unknown_fields("depth", envelope.data, DEPTH_FIELDS);
+            }
+            result.map(|()| Handled::MarketData)
         } else if stream.contains("@trade") {
             let result = self.handle_trade(envelope.data.get(), received_timestamp_ns);
             self.warn_unknown_fields("trade", envelope.data, TRADE_FIELDS);
-            result
+            result.map(|()| Handled::MarketData)
         } else {
-            Ok(())
+            Ok(Handled::Control)
+        }
+    }
+
+    /// Handle JSON text control frames on a Spot SBE session (`serverShutdown`,
+    /// subscribe/unsubscribe acks, and error responses).
+    fn handle_sbe_text(&self, text: &str) -> Result<()> {
+        check_sbe_control_text(text)
+    }
+
+    /// Decode and dispatch one Binance Spot SBE binary WebSocket frame.
+    fn handle_sbe(&mut self, bytes: &[u8], received_timestamp_ns: i64) -> Result<Handled> {
+        let event = sbe::decode_frame(bytes)?;
+        let handled = match &event {
+            SbeStreamEvent::Trades { trades, .. } => Handled::batch_of(trades),
+            SbeStreamEvent::BestBidAsk { .. }
+            | SbeStreamEvent::DepthSnapshot { .. }
+            | SbeStreamEvent::DepthDiff { .. } => Handled::MarketData,
+        };
+        self.dispatch_sbe(event, received_timestamp_ns)?;
+        Ok(handled)
+    }
+
+    fn dispatch_sbe(&mut self, event: SbeStreamEvent, received_timestamp_ns: i64) -> Result<()> {
+        match event {
+            SbeStreamEvent::BestBidAsk {
+                symbol,
+                event_time_ns,
+                book_update_id,
+                bid_price,
+                bid_qty,
+                ask_price,
+                ask_qty,
+            } => self.handle_bbo_values(
+                normalize_symbol(&symbol),
+                Some(book_update_id),
+                Some(event_time_ns),
+                event_time_ns,
+                received_timestamp_ns,
+                None,
+                bid_price,
+                bid_qty,
+                ask_price,
+                ask_qty,
+            ),
+            SbeStreamEvent::DepthDiff {
+                symbol,
+                event_time_ns,
+                first_book_update_id,
+                last_book_update_id,
+                bids,
+                asks,
+            } => {
+                let symbol = normalize_symbol(&symbol);
+                let changes = level_changes(bids, asks);
+                let event = BinanceEvent {
+                    timestamp_ns: event_time_ns,
+                    event_timestamp_ns: Some(event_time_ns),
+                    received_timestamp_ns,
+                    category: self.category,
+                    symbol: symbol.clone(),
+                    source_sequence: Some(last_book_update_id),
+                    first_update_id: Some(first_book_update_id),
+                    previous_final_update_id: None,
+                    st: None,
+                    fast_depth: false,
+                    payload: BinancePayload::L2Update { changes },
+                };
+                self.handle_canonical_depth_diff_event(
+                    symbol,
+                    first_book_update_id,
+                    last_book_update_id,
+                    None,
+                    event,
+                )
+            }
+            SbeStreamEvent::DepthSnapshot {
+                symbol,
+                event_time_ns,
+                book_update_id,
+                bids,
+                asks,
+            } => {
+                let symbol = normalize_symbol(&symbol);
+                let Some(market) = self.markets.get_mut(&symbol) else {
+                    return Ok(());
+                };
+                market.append_event(BinanceEvent {
+                    timestamp_ns: event_time_ns,
+                    event_timestamp_ns: Some(event_time_ns),
+                    received_timestamp_ns,
+                    category: self.category,
+                    symbol,
+                    source_sequence: Some(book_update_id),
+                    first_update_id: None,
+                    previous_final_update_id: None,
+                    st: None,
+                    fast_depth: false,
+                    payload: BinancePayload::Snapshot { bids, asks },
+                })
+            }
+            SbeStreamEvent::Trades {
+                symbol,
+                event_time_ns,
+                transact_time_ns,
+                trades,
+            } => {
+                if transact_time_ns < self.min_event_timestamp_ns {
+                    return Ok(());
+                }
+                let symbol = normalize_symbol(&symbol);
+                let Some(market) = self.markets.get_mut(&symbol) else {
+                    return Ok(());
+                };
+                for trade in trades {
+                    market.append_event(BinanceEvent {
+                        timestamp_ns: transact_time_ns,
+                        event_timestamp_ns: Some(event_time_ns),
+                        received_timestamp_ns,
+                        category: self.category,
+                        symbol: symbol.clone(),
+                        source_sequence: Some(trade.id),
+                        first_update_id: None,
+                        previous_final_update_id: None,
+                        st: None,
+                        fast_depth: false,
+                        payload: BinancePayload::Trade {
+                            side: side_from_buyer_is_maker(trade.is_buyer_maker),
+                            price: trade.price,
+                            size: trade.qty,
+                            trade_id: trade.id.to_string(),
+                            extra: BinanceTradeExtra {
+                                buyer_is_maker: trade.is_buyer_maker,
+                                trade_type: None,
+                                ignore: Some(true),
+                            },
+                        },
+                    })?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -469,6 +714,78 @@ impl CategoryApp {
         }
     }
 
+    fn handle_book_ticker(&mut self, data: &str, received_timestamp_ns: i64) -> Result<()> {
+        let tick: WsBookTicker<'_> = serde_json::from_str(data)
+            .context("failed to decode Binance bookTicker message")?;
+        let symbol = normalize_symbol(&tick.symbol);
+        let event_timestamp_ns = tick
+            .event_time_ms
+            .map(|value| timestamp_ms_to_ns(VENUE, value))
+            .transpose()?;
+        let timestamp_ns = tick
+            .transaction_time_ms
+            .map(|value| timestamp_ms_to_ns(VENUE, value))
+            .transpose()?
+            .or(event_timestamp_ns)
+            .unwrap_or(received_timestamp_ns);
+        let bid_price = parse_decimal_f64(VENUE, &tick.bid_price, "bookTicker bid price")?;
+        let bid_size = parse_decimal_f64(VENUE, &tick.bid_qty, "bookTicker bid qty")?;
+        let ask_price = parse_decimal_f64(VENUE, &tick.ask_price, "bookTicker ask price")?;
+        let ask_size = parse_decimal_f64(VENUE, &tick.ask_qty, "bookTicker ask qty")?;
+        self.handle_bbo_values(
+            symbol,
+            Some(tick.update_id),
+            event_timestamp_ns,
+            timestamp_ns,
+            received_timestamp_ns,
+            tick.st,
+            bid_price,
+            bid_size,
+            ask_price,
+            ask_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_bbo_values(
+        &mut self,
+        symbol: String,
+        source_sequence: Option<i64>,
+        event_timestamp_ns: Option<i64>,
+        timestamp_ns: i64,
+        received_timestamp_ns: i64,
+        st: Option<i32>,
+        bid_price: f64,
+        bid_size: f64,
+        ask_price: f64,
+        ask_size: f64,
+    ) -> Result<()> {
+        let Some(market) = self.markets.get_mut(&symbol) else {
+            return Ok(());
+        };
+        if !is_valid_bbo(bid_price, bid_size, ask_price, ask_size) {
+            return Ok(());
+        }
+        market.append_event(BinanceEvent {
+            timestamp_ns,
+            event_timestamp_ns,
+            received_timestamp_ns,
+            category: self.category,
+            symbol,
+            source_sequence,
+            first_update_id: None,
+            previous_final_update_id: None,
+            st,
+            fast_depth: false,
+            payload: BinancePayload::Bbo {
+                bid_price,
+                bid_size,
+                ask_price,
+                ask_size,
+            },
+        })
+    }
+
     fn handle_depth(
         &mut self,
         stream: String,
@@ -479,6 +796,9 @@ impl CategoryApp {
         let data: WsDepth =
             serde_json::from_str(data).context("failed to decode Binance depth message")?;
         if self.book_stream == BookStream::Diff {
+            if self.usdm_fast_depth && stream.ends_with("@depth@0ms") {
+                return self.handle_fast_depth_diff(symbol, data, received_timestamp_ns);
+            }
             return self.handle_depth_diff(symbol, data, received_timestamp_ns);
         }
         let timestamp_ns = data
@@ -509,6 +829,7 @@ impl CategoryApp {
             first_update_id: data.update_id,
             previous_final_update_id: data.previous_final_update_id,
             st: data.st,
+            fast_depth: false,
             payload: BinancePayload::Snapshot {
                 bids: levels_from_ws(data.bids, "depth bid")?,
                 asks: levels_from_ws(data.asks, "depth ask")?,
@@ -529,8 +850,7 @@ impl CategoryApp {
         }
         // Every trade is archived and numbered, including the ones that did
         // not print on the book: the filter lives where replay can apply it
-        // too (`LevelPayload::live_updates`), so a recording outlives a
-        // change to it.
+        // too, so a recording outlives a change to it.
         market.append_event(BinanceEvent {
             timestamp_ns,
             event_timestamp_ns: trade
@@ -544,6 +864,7 @@ impl CategoryApp {
             first_update_id: None,
             previous_final_update_id: None,
             st: trade.st,
+            fast_depth: false,
             payload: BinancePayload::Trade {
                 side: side_from_buyer_is_maker(trade.buyer_is_maker),
                 price: parse_decimal_f64(VENUE, &trade.price, "trade price")?,
@@ -562,6 +883,9 @@ impl CategoryApp {
 struct MarketRuntime {
     /// The live envelope the events of the current socket read gather in.
     live: LiveBatcher,
+    /// Shared book normalizer for BBO overlay, fast-depth arbitration, and
+    /// canonical minute-image snapshots.
+    book_state: BinanceBookState,
     writer: BackgroundAvroWriter,
 }
 
@@ -571,12 +895,104 @@ impl MarketRuntime {
         self.archive(event, sequence_number)
     }
 
-    /// Add `event` to the live envelope of its socket read, before anything
-    /// else is done with it: the live stream should not wait on the local
-    /// book or the archive. Returns the envelope's sequence number, which
-    /// [`Self::archive`] takes.
+    /// Publish and archive an arbitrated USD-M `@depth@0ms` fast-path diff.
+    fn append_fast_l2_event(&mut self, update_id: i64, event: BinanceEvent) -> Result<()> {
+        let updates = match &event.payload {
+            BinancePayload::L2Update { changes } => {
+                self.book_state.apply_fast_l2_update_live(
+                    update_id,
+                    event.previous_final_update_id,
+                    changes,
+                )
+            }
+            _ => Vec::new(),
+        };
+        let sequence_number = self.live.add(
+            event.timestamp_ns,
+            event.received_timestamp_ns,
+            event.source_sequence,
+            updates,
+        );
+        self.archive(event, sequence_number)
+    }
+
+    /// Publish a synthetic minute book image stamped with the receive time of
+    /// the last venue book message applied to it, while archiving it at `event`'s
+    /// wall-clock `received_timestamp_ns` so segment rotation and replay ordering
+    /// stay monotonic. Uses [`BinanceBookState::minute_image_live`] so active
+    /// `@depth@0ms` / `@bookTicker` overlays are preserved and `raw_book` is not
+    /// redundantly rebuilt.
+    fn append_minute_image(&mut self, event: BinanceEvent, live_received_ns: i64) -> Result<()> {
+        let updates = self.book_state.minute_image_live(
+            monte_core::Timestamp::try_from(live_received_ns).unwrap_or(0),
+            self.live.instrument_id().clone(),
+        );
+        let sequence_number = self.live.add(
+            live_received_ns,
+            live_received_ns,
+            event.source_sequence,
+            updates,
+        );
+        self.archive(event, sequence_number)
+    }
+
+    /// Normalize `event` through [`BinanceBookState`] and add it to the live
+    /// envelope of its socket read. Returns the envelope's sequence number,
+    /// which [`Self::archive`] takes.
     fn publish(&mut self, event: &BinanceEvent) -> i64 {
-        let updates = event.payload.live_updates(ArchivedTradeSide::Aggressor);
+        let updates = match &event.payload {
+            BinancePayload::Snapshot { bids, asks } => {
+                self.book_state
+                    .apply_snapshot_live(event.source_sequence, bids, asks)
+            }
+            BinancePayload::L2Update { changes } => {
+                self.book_state
+                    .apply_l2_update_live(event.source_sequence, changes)
+            }
+            BinancePayload::Bbo {
+                bid_price,
+                bid_size,
+                ask_price,
+                ask_size,
+            } => self.book_state.apply_bbo_live(
+                event.source_sequence,
+                *bid_price,
+                *bid_size,
+                *ask_price,
+                *ask_size,
+            ),
+            BinancePayload::Trade {
+                side,
+                price,
+                size,
+                extra,
+                ..
+            } => {
+                if crate::level_events::is_print(*price, *size)
+                    && (extra.is_book_trade() || extra.is_rpi_trade())
+                {
+                    let ts =
+                        monte_core::Timestamp::try_from(event.received_timestamp_ns).unwrap_or(0);
+                    let venue_ts =
+                        crate::replay::venue_time(event.timestamp_ns, event.received_timestamp_ns);
+                    let mut updates = vec![monte_engine::MarketDataUpdate::public_trade_update(
+                        self.live.instrument_id().clone(),
+                        crate::replay::binance::public_trade(
+                            monte_feed::TradeUpdate::new(ts, *side, *price, *size),
+                            Some(extra.buyer_is_maker),
+                            extra.is_rpi_trade(),
+                        ),
+                    )];
+                    crate::replay::mark_venue_time(&mut updates, venue_ts);
+                    updates
+                        .into_iter()
+                        .map(|u| LiveMarketDataUpdate::Update(Box::new(u)))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        };
         self.live.add(
             event.timestamp_ns,
             event.received_timestamp_ns,
@@ -599,240 +1015,41 @@ impl MarketRuntime {
     }
 }
 
-#[derive(Clone)]
-struct Config {
-    spot_ws_url: String,
-    usdm_ws_url: String,
-    data_dir: PathBuf,
-    run_seconds: Option<Duration>,
-    segment_duration: Option<Duration>,
-    initial_lookback: Duration,
-    avro_codec: AvroCodecChoice,
-    book_stream: BookStream,
-    depth_levels: u16,
-    depth_interval: String,
-    spot_rest_url: String,
-    usdm_rest_url: String,
-    snapshot_limit: u16,
-    /// The one category this process records (`BINANCE_CATEGORY`), or every
-    /// category when unset. Production runs one process per category, so a
-    /// connection lost in one cannot hide behind the other keeping the process
-    /// alive.
-    category: Option<BinanceCategory>,
-    markets: Vec<MarketConfig>,
-}
-
-impl Config {
-    /// The recorder's settings, with the definition of every market its
-    /// recorded instruments file lists, looked up on `exchangeInfo`. The
-    /// config watcher re-runs this whenever that file changes.
-    async fn from_env() -> Result<Self> {
-        crate::avro_files::require_segment_spool()?;
-        let category = env_var_any(&["BINANCE_CATEGORY"])
-            .map(|value| BinanceCategory::parse(&value))
-            .transpose()?;
-        let recorded = recorded_markets(category)?;
-        let ws_url = env_var_any(&["BINANCE_WS_URL", "WS_URL"]);
-        let spot_ws_url = env_var_any(&["BINANCE_SPOT_WS_URL"])
-            .or_else(|| ws_url.clone())
-            .unwrap_or_else(|| DEFAULT_SPOT_WS_URL.to_string());
-        let usdm_ws_url = env_var_any(&["BINANCE_USDM_WS_URL", "BINANCE_PERP_WS_URL"])
-            .or(ws_url)
-            .unwrap_or_else(|| DEFAULT_USDM_WS_URL.to_string());
-        let market_data_root = market_data_root_env();
-        let data_dir = market_data_root.join(BINANCE_DATA_DIR_NAME);
-        let run_seconds = run_seconds_env()?;
-        let segment_duration = parse_segment_duration_env()?;
-        let avro_codec = AvroCodecChoice::from_env()?;
-        let initial_lookback = initial_lookback_env()?;
-        let depth_levels = env::var("BINANCE_DEPTH_LEVELS")
-            .ok()
-            .map(|value| value.parse::<u16>().context("invalid BINANCE_DEPTH_LEVELS"))
-            .transpose()?
-            .unwrap_or(DEFAULT_DEPTH_LEVELS);
-        let depth_interval = env_var_any(&["BINANCE_DEPTH_INTERVAL"])
-            .unwrap_or_else(|| DEFAULT_DEPTH_INTERVAL.to_string());
-        let book_stream = env_var_any(&["BINANCE_BOOK_STREAM"])
-            .map(|value| BookStream::parse(&value))
-            .transpose()?
-            .unwrap_or(BookStream::Diff);
-        let spot_rest_url = env_var_any(&["BINANCE_SPOT_REST_URL"])
-            .unwrap_or_else(|| depth_snapshot::DEFAULT_SPOT_REST_URL.to_string());
-        let usdm_rest_url = env_var_any(&["BINANCE_USDM_REST_URL"])
-            .unwrap_or_else(|| depth_snapshot::DEFAULT_USDM_REST_URL.to_string());
-        let snapshot_limit = env::var("BINANCE_DEPTH_SNAPSHOT_LIMIT")
-            .ok()
-            .map(|value| {
-                value
-                    .parse::<u16>()
-                    .context("invalid BINANCE_DEPTH_SNAPSHOT_LIMIT")
-            })
-            .transpose()?
-            .unwrap_or(depth_snapshot::DEFAULT_SNAPSHOT_LIMIT);
-        let http = depth_snapshot::http_client()?;
-        let markets = binance::fetch_definitions(&http, &spot_rest_url, &usdm_rest_url, &recorded)
-            .await
-            .map_err(|error| anyhow!(error))
-            .context("failed to resolve the recorded Binance markets")?
-            .into_iter()
-            .map(MarketConfig::new)
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            spot_ws_url,
-            usdm_ws_url,
-            data_dir,
-            run_seconds,
-            segment_duration,
-            initial_lookback,
-            avro_codec,
-            book_stream,
-            depth_levels,
-            depth_interval,
-            spot_rest_url,
-            usdm_rest_url,
-            snapshot_limit,
-            category,
-            markets,
-        })
+/// Inspect a JSON text control frame on a Spot SBE session: bail on either
+/// top-level or nested `serverShutdown` so the recorder reconnects at once, and
+/// warn on `SUBSCRIBE` error frames.
+fn check_sbe_control_text(text: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct SbeControlFrame<'a> {
+        #[serde(rename = "e", default, borrow)]
+        kind: Option<WsStr<'a>>,
+        #[serde(default, borrow)]
+        event: Option<SbeControlEvent<'a>>,
+        #[serde(default, borrow)]
+        error: Option<&'a RawValue>,
+        #[serde(default)]
+        code: Option<i64>,
     }
-
-    fn ws_url_for<'a>(
-        &self,
-        category: BinanceCategory,
-        symbols: impl IntoIterator<Item = &'a String>,
-    ) -> Result<String> {
-        let streams = symbols
-            .into_iter()
-            .flat_map(|symbol| {
-                market_streams(
-                    self.book_stream,
-                    self.depth_levels,
-                    &self.depth_interval,
-                    symbol,
-                )
-            })
-            .collect::<Vec<_>>();
-        if streams.is_empty() {
-            bail!("cannot build Binance websocket URL without streams");
+    #[derive(Deserialize)]
+    struct SbeControlEvent<'a> {
+        #[serde(rename = "e", default, borrow)]
+        kind: Option<WsStr<'a>>,
+    }
+    if let Ok(frame) = serde_json::from_str::<SbeControlFrame>(text) {
+        let is_shutdown = frame.kind.as_deref() == Some("serverShutdown")
+            || frame
+                .event
+                .and_then(|e| e.kind)
+                .as_deref()
+                == Some("serverShutdown");
+        if is_shutdown {
+            bail_lost!("Binance spot SBE serverShutdown received; reconnecting");
         }
-        Ok(format!(
-            "{}/stream?streams={}",
-            self.base_ws_url(category).trim_end_matches('/'),
-            streams.join("/")
-        ))
-    }
-
-    fn base_ws_url(&self, category: BinanceCategory) -> &str {
-        match category {
-            BinanceCategory::Spot => &self.spot_ws_url,
-            BinanceCategory::Usdm => &self.usdm_ws_url,
+        if frame.error.is_some() || frame.code.is_some() {
+            eprintln!("Binance spot SBE control error frame: {text}");
         }
     }
-
-    fn rest_url(&self, category: BinanceCategory) -> &str {
-        match category {
-            BinanceCategory::Spot => &self.spot_rest_url,
-            BinanceCategory::Usdm => &self.usdm_rest_url,
-        }
-    }
-}
-
-/// The streams one market subscribes to.
-fn market_streams(
-    book_stream: BookStream,
-    depth_levels: u16,
-    depth_interval: &str,
-    symbol: &str,
-) -> Vec<String> {
-    let symbol = symbol.to_ascii_lowercase();
-    let book = match book_stream {
-        BookStream::Diff => format!("{symbol}@depth@{depth_interval}"),
-        BookStream::Partial => format!("{symbol}@depth{depth_levels}@{depth_interval}"),
-    };
-    vec![book, format!("{symbol}@trade")]
-}
-
-/// The entries of the recorded instruments file: category and symbol, each
-/// market once, all of `category` when this process records only one.
-fn recorded_markets(category: Option<BinanceCategory>) -> Result<Vec<binance::MarketId>> {
-    let mut markets: Vec<binance::MarketId> = Vec::new();
-    for market in load_recorded::<binance::MarketId>()? {
-        ensure!(
-            !markets.contains(&market),
-            "Binance {} {} is listed twice",
-            market.category.as_str(),
-            market.symbol
-        );
-        let kind = BinanceCategory::of(market.category);
-        if let Some(category) = category {
-            ensure!(
-                kind == category,
-                "BINANCE_CATEGORY={} records no {} market {}; list it in the {} unit's \
-                 recorded instruments",
-                category.as_str(),
-                market.category.as_str(),
-                market.symbol,
-                market.category.as_str()
-            );
-        }
-        markets.push(market);
-    }
-    Ok(markets)
-}
-
-#[derive(Clone)]
-struct MarketConfig {
-    category: BinanceCategory,
-    symbol: String,
-    /// The part of the instrument ID after the dot: `BTCUSDTP`.
-    instrument_symbol: String,
-    /// The market's definition, as each segment's `market_definition` header
-    /// holds it.
-    definition_json: String,
-}
-
-impl MarketConfig {
-    fn new(definition: binance::MarketDefinition) -> Result<Self> {
-        Ok(Self {
-            category: BinanceCategory::of(definition.category),
-            symbol: definition.symbol.clone(),
-            instrument_symbol: definition.instrument_symbol().to_owned(),
-            definition_json: serde_json::to_string(&definition)
-                .context("failed to encode a Binance market definition")?,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum BinanceCategory {
-    Spot,
-    Usdm,
-}
-
-impl BinanceCategory {
-    fn parse(value: &str) -> Result<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "spot" => Ok(Self::Spot),
-            "usdm" | "usd-m" | "linear" | "perp" | "perps" | "perpetual" | "perpetuals" => {
-                Ok(Self::Usdm)
-            }
-            other => bail!("unsupported Binance category {other}"),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Spot => "spot",
-            Self::Usdm => "usdm",
-        }
-    }
-
-    fn of(category: binance::Category) -> Self {
-        match category {
-            binance::Category::Spot => Self::Spot,
-            binance::Category::Perp => Self::Usdm,
-        }
-    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -846,6 +1063,7 @@ struct BinanceEvent {
     first_update_id: Option<i64>,
     previous_final_update_id: Option<i64>,
     st: Option<i32>,
+    fast_depth: bool,
     payload: BinancePayload,
 }
 
@@ -883,12 +1101,110 @@ impl BinanceEvent {
                 optional_long_value(self.previous_final_update_id),
             ),
             ("st".to_string(), optional_value(self.st.map(Value::Int))),
+            (
+                "fastDepth".to_string(),
+                optional_value(self.fast_depth.then_some(Value::Boolean(true))),
+            ),
             ("payload".to_string(), payload),
         ])
     }
 }
 
-type BinancePayload = LevelPayload<BinanceTradeExtra>;
+#[derive(Clone)]
+enum BinancePayload {
+    Snapshot {
+        bids: Vec<Level>,
+        asks: Vec<Level>,
+    },
+    L2Update {
+        changes: Vec<LevelChange>,
+    },
+    Trade {
+        side: Side,
+        price: f64,
+        size: f64,
+        trade_id: String,
+        extra: BinanceTradeExtra,
+    },
+    Bbo {
+        bid_price: f64,
+        bid_size: f64,
+        ask_price: f64,
+        ask_size: f64,
+    },
+}
+
+impl BinancePayload {
+    fn event_type(&self) -> Value {
+        match self {
+            Self::Snapshot { .. } => Value::Enum(1, "Snapshot".to_string()),
+            Self::L2Update { .. } => Value::Enum(2, "L2Update".to_string()),
+            Self::Trade { .. } => Value::Enum(3, "Trade".to_string()),
+            Self::Bbo { .. } => Value::Enum(4, "Bbo".to_string()),
+        }
+    }
+
+    fn to_avro(self) -> Value {
+        match self {
+            Self::Snapshot { bids, asks } => {
+                LevelPayload::<BinanceTradeExtra>::Snapshot { bids, asks }.to_avro()
+            }
+            Self::L2Update { changes } => {
+                LevelPayload::<BinanceTradeExtra>::L2Update { changes }.to_avro()
+            }
+            Self::Trade {
+                side,
+                price,
+                size,
+                trade_id,
+                extra,
+            } => LevelPayload::Trade {
+                side,
+                price,
+                size,
+                trade_id,
+                extra,
+            }
+            .to_avro(),
+            Self::Bbo {
+                bid_price,
+                bid_size,
+                ask_price,
+                ask_size,
+            } => Value::Union(
+                3,
+                Box::new(Value::Record(vec![
+                    ("bidPrice".to_string(), Value::Double(bid_price)),
+                    ("bidSize".to_string(), Value::Double(bid_size)),
+                    ("askPrice".to_string(), Value::Double(ask_price)),
+                    ("askSize".to_string(), Value::Double(ask_size)),
+                ])),
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WsBookTicker<'a> {
+    #[serde(rename = "u")]
+    update_id: i64,
+    #[serde(rename = "s", borrow)]
+    symbol: WsStr<'a>,
+    #[serde(rename = "b", borrow)]
+    bid_price: WsStr<'a>,
+    #[serde(rename = "B", borrow)]
+    bid_qty: WsStr<'a>,
+    #[serde(rename = "a", borrow)]
+    ask_price: WsStr<'a>,
+    #[serde(rename = "A", borrow)]
+    ask_qty: WsStr<'a>,
+    #[serde(rename = "E", default)]
+    event_time_ms: Option<i64>,
+    #[serde(rename = "T", default)]
+    transaction_time_ms: Option<i64>,
+    #[serde(rename = "st", default)]
+    st: Option<i32>,
+}
 
 #[derive(Clone)]
 struct BinanceTradeExtra {
@@ -897,6 +1213,12 @@ struct BinanceTradeExtra {
     trade_type: Option<String>,
     /// Spot `M`; `None` on USD-M, which does not send it.
     ignore: Option<bool>,
+}
+
+impl BinanceTradeExtra {
+    fn is_rpi_trade(&self) -> bool {
+        self.trade_type.as_deref() == Some(RPI_TRADE_TYPE)
+    }
 }
 
 impl TradeExtra for BinanceTradeExtra {
@@ -928,6 +1250,13 @@ struct WsCombinedEnvelope<'a> {
     /// Decoded once the stream says what it holds.
     #[serde(borrow)]
     data: &'a RawValue,
+}
+
+/// The reply to a hot-added market's SUBSCRIBE, `{"result":null,"id":1}`.
+#[derive(Deserialize)]
+struct WsAck {
+    #[serde(rename = "result")]
+    _result: (),
 }
 
 #[derive(Deserialize)]
@@ -1115,27 +1444,10 @@ mod tests {
                 first_update_id: Some(40),
                 previous_final_update_id: Some(39),
                 st: Some(1),
+                fast_depth: false,
                 payload: BinancePayload::Snapshot {
-                    bids: vec![
-                        Level {
-                            price: 100.0,
-                            size: 2.0,
-                        },
-                        Level {
-                            price: 99.5,
-                            size: 0.25,
-                        },
-                    ],
-                    asks: vec![
-                        Level {
-                            price: 100.0,
-                            size: 2.0,
-                        },
-                        Level {
-                            price: 99.5,
-                            size: 0.25,
-                        },
-                    ],
+                    bids: crate::test_env::sample_levels(),
+                    asks: crate::test_env::sample_levels(),
                 },
             },
             BinanceEvent {
@@ -1148,6 +1460,7 @@ mod tests {
                 first_update_id: None,
                 previous_final_update_id: None,
                 st: Some(1),
+                fast_depth: false,
                 payload: BinancePayload::Trade {
                     side: Side::Sell,
                     price: 100.5,
@@ -1171,6 +1484,7 @@ mod tests {
                 first_update_id: None,
                 previous_final_update_id: None,
                 st: Some(1),
+                fast_depth: false,
                 payload: BinancePayload::Trade {
                     side: Side::Buy,
                     price: 0.0,
@@ -1195,6 +1509,7 @@ mod tests {
                 first_update_id: None,
                 previous_final_update_id: None,
                 st: Some(1),
+                fast_depth: false,
                 payload: BinancePayload::Trade {
                     side: Side::Buy,
                     price: 99.0,
@@ -1203,6 +1518,30 @@ mod tests {
                     extra: BinanceTradeExtra {
                         buyer_is_maker: false,
                         trade_type: Some("INSURANCE_FUND".to_string()),
+                        ignore: None,
+                    },
+                },
+            },
+            // An RPI trade: real, but the depth streams never showed the order.
+            BinanceEvent {
+                timestamp_ns: 1_000,
+                event_timestamp_ns: Some(1_500),
+                received_timestamp_ns: 2_000,
+                category: BinanceCategory::Usdm,
+                symbol: "MONUSDT".to_string(),
+                source_sequence: Some(45),
+                first_update_id: None,
+                previous_final_update_id: None,
+                st: Some(1),
+                fast_depth: false,
+                payload: BinancePayload::Trade {
+                    side: Side::Sell,
+                    price: 100.2,
+                    size: 3.0,
+                    trade_id: "t5".to_string(),
+                    extra: BinanceTradeExtra {
+                        buyer_is_maker: true,
+                        trade_type: Some("RPI".to_string()),
                         ignore: None,
                     },
                 },
@@ -1218,6 +1557,7 @@ mod tests {
                 first_update_id: None,
                 previous_final_update_id: None,
                 st: None,
+                fast_depth: false,
                 payload: BinancePayload::Trade {
                     side: Side::Buy,
                     price: 100.5,
@@ -1256,6 +1596,8 @@ mod tests {
         assert!(!usdm("NA").is_book_trade());
         assert!(!usdm("INSURANCE_FUND").is_book_trade());
         assert!(!usdm("ADL").is_book_trade());
+        assert!(!usdm("RPI").is_book_trade());
+        assert!(usdm("RPI").is_rpi_trade() && !usdm("MARKET").is_rpi_trade());
         // Spot trades carry no trade type, so they all print.
         let spot = trade_extra(ws_trade(
             r#"{"e":"trade","E":1,"s":"BTCUSDT","t":7,"p":"1","q":"1","T":1,"m":false,"M":true}"#,
@@ -1313,9 +1655,36 @@ mod tests {
                 "{json}"
             );
         }
+        for json in [
+            r#"{"u":123,"s":"BTCUSDT","b":"100.0","B":"1.0","a":"101.0","A":"2.0"}"#,
+            r#"{"e":"bookTicker","u":123,"E":1,"T":1,"s":"BTCUSDT","ps":"BTCUSDT","b":"100.0","B":"1.0","a":"101.0","A":"2.0","st":1}"#,
+        ] {
+            assert!(
+                unknown_fields(message(json), BOOK_TICKER_FIELDS).is_empty(),
+                "{json}"
+            );
+        }
         assert_eq!(
             unknown_fields(message(r#"{"e":"trade","zz":1}"#), TRADE_FIELDS),
             vec!["zz"]
+        );
+    }
+
+    #[test]
+    fn sbe_control_text_detects_both_shutdown_shapes_and_allows_acks() {
+        assert!(check_sbe_control_text(r#"{"result":null,"id":1}"#).is_ok());
+        assert!(check_sbe_control_text(r#"{"error":{"code":-1,"msg":"bad"},"id":1}"#).is_ok());
+        assert!(
+            check_sbe_control_text(r#"{"e":"serverShutdown","E":1700000000000}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("serverShutdown")
+        );
+        assert!(
+            check_sbe_control_text(r#"{"event":{"e":"serverShutdown","E":1700000000000}}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("serverShutdown")
         );
     }
 
@@ -1363,15 +1732,20 @@ mod tests {
         .unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
-        // The snapshot, the `MARKET` trade and the spot trade; the `NA` and
+        // The snapshot, the `MARKET`, `RPI` and spot trades; the `NA` and
         // `INSURANCE_FUND` trades print nothing.
-        assert_eq!(updates.len(), 3, "{updates:?}");
+        assert_eq!(updates.len(), 4, "{updates:?}");
         assert!(updates[0].as_book_snapshot().is_some());
         let prices = updates[1..]
             .iter()
             .map(|update| update.as_trade_update().unwrap().price)
             .collect::<Vec<_>>();
-        assert_eq!(prices, vec![100.5, 100.5]);
+        assert_eq!(prices, vec![100.5, 100.2, 100.5]);
+        let rpi = updates.iter().map(|update| match &update.payload {
+            monte_engine::MarketDataUpdatePayload::PublicTrade(trade) => trade.is_rpi_trade(),
+            _ => false,
+        });
+        assert_eq!(rpi.collect::<Vec<_>>(), [false, false, true, false]);
         // Replayed on receive time, with the venue's time beside it for a
         // simulator on venue time.
         for update in &updates {
@@ -1392,6 +1766,7 @@ mod tests {
             first_update_id: None,
             previous_final_update_id: None,
             st: None,
+            fast_depth: false,
             payload,
         }
     }
@@ -1526,6 +1901,93 @@ mod tests {
         );
         // Before any snapshot, replay starts where it was asked to.
         assert_eq!(times(load(segment + 5 * SECOND, false))[..2], [10, 20]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A minute image holds only the canonical book, so a replay seeded from it
+    /// lacks the fast diffs the recorder had already applied. It must wait for
+    /// the canonical stream rather than apply the fast diffs that follow.
+    #[test]
+    fn a_replay_seeded_behind_the_fast_stream_waits_for_canonical_depth() {
+        const SECOND: i64 = 1_000_000_000;
+        let segment = 1_792_972_800 * SECOND;
+        let root = std::env::temp_dir().join(format!(
+            "binance-seed-fast-{}-{}",
+            std::process::id(),
+            now_timestamp_ns().unwrap()
+        ));
+        let book = |second: i64| {
+            let level = |price, size| Level { price, size };
+            let mut event = event_at(
+                segment + second * SECOND,
+                BinancePayload::Snapshot {
+                    bids: vec![level(100.0, 5.0), level(99.0, 1.0)],
+                    asks: vec![level(101.0, 6.0)],
+                },
+            );
+            event.source_sequence = Some(105);
+            event
+        };
+        let diff = |second: i64, fast: bool, pu: i64, u: i64, bids: &[(f64, f64)]| {
+            let changes = bids
+                .iter()
+                .map(|&(price, size)| LevelChange { side: Side::Buy, price, size })
+                .collect();
+            let mut event =
+                event_at(segment + second * SECOND, BinancePayload::L2Update { changes });
+            event.source_sequence = Some(u);
+            event.previous_final_update_id = Some(pu);
+            event.fast_depth = fast;
+            event
+        };
+        write_segment(
+            &root,
+            segment,
+            segment + 900 * SECOND,
+            vec![
+                book(10),
+                // The fast stream removes 100 before the image at 20 s is written.
+                diff(15, true, 105, 110, &[(100.0, 0.0)]),
+                book(20),
+                diff(31, true, 110, 112, &[(99.0, 2.0)]),
+                // Ends on the same id as the last fast diff.
+                diff(32, false, 105, 112, &[(100.0, 0.0), (99.0, 2.0)]),
+                // The fast stream continues from there.
+                diff(33, true, 112, 114, &[(99.0, 3.0)]),
+            ],
+        );
+        let instrument = monte_core::InstrumentId::from("BINANCE.MONUSDTP");
+        let best_bid = |start: i64, end: i64| {
+            let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
+                &[],
+                vec![instrument.clone()],
+                &monte_signals::SignalRegistry::new(),
+            )
+            .unwrap();
+            let packets = crate::replay::load_binance_test_packets(
+                &root,
+                &instrument,
+                (segment + start * SECOND) as u64,
+                (segment + end * SECOND) as u64,
+                false,
+            )
+            .unwrap();
+            for update in packets.into_iter().flat_map(|packet| packet.into_updates()) {
+                engine.on_update(update);
+            }
+            let bid = engine.feeds[&instrument].best_bid().unwrap();
+            (bid.price, bid.quantity)
+        };
+
+        // Seeded at 20 s: the image until canonical depth catches up at 32 s,
+        // then fast diffs apply again.
+        assert_eq!(best_bid(25, 32), (100.0, 5.0));
+        assert_eq!(best_bid(25, 33), (99.0, 2.0));
+        assert_eq!(best_bid(25, 34), (99.0, 3.0));
+        // Seeded at 10 s, a replay sees every fast diff and never waits.
+        assert_eq!(best_bid(12, 31), (99.0, 1.0));
+        assert_eq!(best_bid(12, 32), (99.0, 2.0));
+        assert_eq!(best_bid(12, 34), (99.0, 3.0));
         fs::remove_dir_all(&root).unwrap();
     }
 }

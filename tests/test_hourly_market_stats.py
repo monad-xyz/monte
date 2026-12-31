@@ -13,19 +13,16 @@ from unittest import mock
 
 from monte.market_stats.hourly_market_stats import (
     DEFAULT_WARMUP_SECONDS,
-    default_catalog_root,
-    default_market_data_root,
     HOUR_NS,
     MIDPOINT_EXPRESSION,
     SPREAD_BPS_EXPRESSION,
     STAT_NAMES,
-    arg_parser,
     compute_daily_hourly_market_stats,
     main,
-    remote_hourly_market_stats_command,
     render_csv,
 )
 from monte.signal_sampling.historical_research import HistoricalResearchClient
+from tests.market_data_fixture import write_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 DAY = date(2026, 6, 21)
@@ -211,6 +208,55 @@ class HourlyMarketStatsTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 compute(root, fake, ["BYBIT.BTCUSDT", "KURU1.MONUSDC"])
 
+    def test_keep_going_skips_an_instrument_whose_fetch_failed(self) -> None:
+        def prefetch(_client, instruments, **_kwargs):
+            if "BYBIT.BTCUSDT" in instruments:
+                raise ValueError("downloaded checksum mismatch for 1783185300000000000.avro")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(HistoricalResearchClient, "prefetch", prefetch):
+                result = compute(
+                    root,
+                    write_fake_signal_sampling(root),
+                    ["BYBIT.BTCUSDT", "KURU1.MONUSDC"],
+                    fetch=True,
+                    keep_going=True,
+                )
+
+            self.assertEqual([row.instrument for row in result.rows], ["KURU1.MONUSDC"] * 24)
+            self.assertEqual(
+                [(f.instrument, f.hour) for f in result.failures], [("BYBIT.BTCUSDT", None)]
+            )
+            self.assertIn("1783185300000000000.avro", result.failures[0].error)
+
+    def test_fetch_needs_the_day_but_not_the_day_before(self) -> None:
+        def not_in_the_bucket(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            raise subprocess.CalledProcessError(3, argv, stderr="directory not found")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = write_fake_signal_sampling(root)
+            fetch = {"fetch": True, "remote": "bucket:monte", "fetch_runner": not_in_the_bucket}
+            # BYBIT.BTCUSDT was first recorded on DAY.
+            write_manifest(
+                root / f"catalog/BYBIT/BTCUSDT/default/{DAY.isoformat()}/manifest.json", []
+            )
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(len(compute(root, fake, ["BYBIT.BTCUSDT"], **fetch).rows), 24)
+            self.assertIn("no manifest for BYBIT/BTCUSDT/default/2026-06-20", stderr.getvalue())
+
+            write_manifest(root / "catalog/BYBIT/BTCUSDT/default/2026-06-20/manifest.json", [])
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(len(compute(root, fake, ["BYBIT.BTCUSDT"], **fetch).rows), 24)
+            self.assertEqual(stderr.getvalue(), "")
+
+            with self.assertRaises(subprocess.CalledProcessError):
+                compute(root, fake, ["KURU1.MONUSDC"], **fetch)
+
     def test_fetch_prefetches_each_day_once_with_its_warmup(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -222,21 +268,24 @@ class HourlyMarketStatsTests(unittest.TestCase):
                     fetch=True,
                 )
 
-            prefetch.assert_called_once()
-            self.assertEqual(prefetch.call_args.args[0], ["KURU1.MONUSDC", "BYBIT.BTCUSDT"])
-            seed_window_ns = 900 * 1_000_000_000
+            warmup_start_ns = DAY_START_NS - WARMUP_NS - 900 * 1_000_000_000
+            day_end_ns = DAY_START_NS + 24 * HOUR_NS
             self.assertEqual(
-                prefetch.call_args.kwargs["start"], DAY_START_NS - WARMUP_NS - seed_window_ns
+                [
+                    (call.args[0], call.kwargs["start"], call.kwargs["end"])
+                    for call in prefetch.call_args_list
+                ],
+                [
+                    (["KURU1.MONUSDC"], warmup_start_ns, DAY_START_NS),
+                    (["KURU1.MONUSDC"], DAY_START_NS, day_end_ns),
+                    (["BYBIT.BTCUSDT"], warmup_start_ns, DAY_START_NS),
+                    (["BYBIT.BTCUSDT"], DAY_START_NS, day_end_ns),
+                ],
             )
-            self.assertEqual(prefetch.call_args.kwargs["end"], DAY_START_NS + 24 * HOUR_NS)
             # Only the segments the replays read, not the whole previous day.
-            self.assertEqual(
-                prefetch.call_args.kwargs["segment_window_start"],
-                DAY_START_NS - WARMUP_NS - seed_window_ns,
-            )
-            self.assertEqual(
-                prefetch.call_args.kwargs["segment_window_end"], DAY_START_NS + 24 * HOUR_NS
-            )
+            for call in prefetch.call_args_list:
+                self.assertEqual(call.kwargs["segment_window_start"], warmup_start_ns)
+                self.assertEqual(call.kwargs["segment_window_end"], day_end_ns)
 
     def test_main_writes_computed_rows_and_exits_nonzero_on_a_skip(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -274,8 +323,46 @@ class HourlyMarketStatsTests(unittest.TestCase):
             lines = output.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 25)
             self.assertTrue(all(line.startswith("KURU1.MONUSDC,") for line in lines[1:]))
+            row = dict(zip(lines[0].split(","), lines[1].split(",")))
+            self.assertEqual(float(row["base_volume"]), 3.5)
             self.assertIn("skipped BYBIT.BTCUSDT hour 0", stderr.getvalue())
             self.assertIn("Failed to read header", stderr.getvalue())
+
+    def test_main_preserves_csv_price_precision_by_default(self) -> None:
+        prices = {
+            "start_price": "0.000003271250",
+            "min_trade_price": "12345.12345678",
+            "max_trade_price": "12345.12345679",
+        }
+        with TemporaryDirectory() as tmp, mock.patch.dict(FAKE_ROW, prices):
+            root = Path(tmp)
+            output = root / "stats.csv"
+            rc = main(
+                [
+                    "--colo",
+                    "fal",
+                    "--date",
+                    "2026-06-21",
+                    "--instrument",
+                    "BYBIT.1000SATSUSDT",
+                    "--market-data-root",
+                    str(root / "market_data"),
+                    "--catalog-root",
+                    str(root / "catalog"),
+                    "--signal-sampling-binary",
+                    str(write_fake_signal_sampling(root)),
+                    "--format",
+                    "csv",
+                    "--output",
+                    str(output),
+                ]
+            )
+
+            self.assertEqual(rc, 0)
+            lines = output.read_text(encoding="utf-8").splitlines()
+            row = dict(zip(lines[0].split(","), lines[1].split(",")))
+            for name, price in prices.items():
+                self.assertEqual(float(row[name]), float(price))
 
     def test_main_reports_signal_sampling_stderr_when_it_aborts(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -329,68 +416,6 @@ class HourlyMarketStatsTests(unittest.TestCase):
                 text,
             )
 
-    def test_remote_command_runs_hourly_market_stats_on_ssh_host(self) -> None:
-        args = arg_parser().parse_args(
-            [
-                "--remote-host",
-                "hetzner",
-                "--colo",
-                "fal",
-                "--date",
-                "2026-06-21",
-                "--instrument",
-                "KURU1.MONUSDC",
-                "--format",
-                "csv",
-            ]
-        )
-        # As main does: without --market-data-root, the colo's default trees.
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("MARKET_DATA_ROOT", None)
-            os.environ.pop("CATALOG_ROOT", None)
-            args.market_data_root = default_market_data_root(args.colo)
-            args.catalog_root = default_catalog_root(args.colo)
-
-        command = remote_hourly_market_stats_command(args, DAY)
-
-        self.assertEqual(command[:2], ["ssh", "hetzner"])
-        remote = command[-1]
-        self.assertIn("cd /srv/monte", remote)
-        self.assertIn("PYTHONPATH=src python3 scripts/market_data/hourly_market_stats.py", remote)
-        # Defaults to the colo's trees, and the remote run replays the same colo.
-        self.assertIn("--market-data-root /data/market_data/fal", remote)
-        self.assertIn("--catalog-root /data/monte-catalog/fal", remote)
-        self.assertIn("--colo fal", remote)
-        self.assertIn("--signal-sampling-binary target/release/signal_sampling", remote)
-        self.assertIn("--instrument KURU1.MONUSDC", remote)
-        self.assertIn("--format csv", remote)
-        self.assertNotIn("--keep-going", remote)
-        self.assertNotIn("--jobs", remote)
-        self.assertNotIn("--warmup-seconds", remote)
-
-    def test_remote_command_forwards_keep_going_jobs_and_warmup(self) -> None:
-        args = arg_parser().parse_args(
-            [
-                "--remote-host",
-                "hetzner",
-                "--colo",
-                "fal",
-                "--date",
-                "2026-06-21",
-                "--keep-going",
-                "--jobs",
-                "2",
-                "--warmup-seconds",
-                "60",
-            ]
-        )
-
-        remote = remote_hourly_market_stats_command(args, DAY)[-1]
-
-        self.assertIn("--keep-going", remote)
-        self.assertIn("--jobs 2", remote)
-        self.assertIn("--warmup-seconds 60", remote)
-
 
 class HourlyMarketStatsReplayTests(unittest.TestCase):
     """The job end to end, on the checked-in BINANCE.MONUSDTP recording of
@@ -398,7 +423,7 @@ class HourlyMarketStatsReplayTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        binary = os.environ.get("KURU2_TEST_SIGNAL_SAMPLING_BINARY")
+        binary = os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY")
         if binary is None:
             subprocess.run(
                 ["cargo", "build", "-q", "-p", "monte-signal-sampling", "--bin", "signal_sampling"],
@@ -440,6 +465,34 @@ class HourlyMarketStatsReplayTests(unittest.TestCase):
             self.assertIsNone(row.start_price)
             self.assertIsNone(row.min_trade_price)
             self.assertIsNone(row.avg_bbo_spread_bps)
+
+
+class RunRemoteCommandTest(unittest.TestCase):
+    def test_run_remote_command_handles_output_and_partial_exit(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        from monte.market_stats._common import run_remote_command
+
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.json"
+            partial_result = subprocess.CompletedProcess(
+                ["ssh"], returncode=1, stdout='{"rows": []}\n', stderr="warn\n"
+            )
+            with mock.patch("subprocess.run", return_value=partial_result):
+                self.assertEqual(
+                    run_remote_command(["ssh"], output_path=out, allow_partial=True),
+                    1,
+                )
+            self.assertEqual(out.read_text(encoding="utf-8"), '{"rows": []}\n')
+
+            out_fail = Path(tmp) / "fail.json"
+            with mock.patch("subprocess.run", return_value=partial_result):
+                self.assertEqual(
+                    run_remote_command(["ssh"], output_path=out_fail, allow_partial=False),
+                    1,
+                )
+            self.assertFalse(out_fail.exists())
 
 
 if __name__ == "__main__":

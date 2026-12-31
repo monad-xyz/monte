@@ -3,8 +3,7 @@
  * Build the static interactive LiveViewer demo in `demo/live-viewer/`.
  *
  * Assembles `demo/live-viewer/index.html` directly from the production Rust
- * LiveViewer UI sources (`crates/live_viewer/src/ui/*` and
- * `apps/live-viewer/market-filters.*`) plus an in-browser EventSource/fetch
+ * LiveViewer UI sources (`crates/live_viewer/src/ui/*`) plus an in-browser EventSource/fetch
  * replay & strategy simulator shim, and generates `demo/live-viewer/data.json`
  * with 15 seconds of real market data across 6 representative instruments and
  * initial configs for 6 strategies trading them.
@@ -22,7 +21,6 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const UI_DIR = path.join(REPO_ROOT, "crates/live_viewer/src/ui");
-const SHARED_DIR = path.join(REPO_ROOT, "apps/live-viewer");
 const OUT_DIR = path.join(REPO_ROOT, "demo/live-viewer");
 
 const INSTRUMENTS = [
@@ -462,7 +460,7 @@ async function captureMarketData() {
 
   connect(
     "OKX.ZECUSDTP",
-    "wss://ws.okx.com:8443/ws/v5/public",
+    "wss://ws.okx.com/ws/v5/public",
     (ws) => {
       ws.send(JSON.stringify({
         op: "subscribe",
@@ -1477,16 +1475,15 @@ const DEMO_SHIM_JS = `
 function buildHtml() {
   const fontsCss = fs.readFileSync(path.join(UI_DIR, "fonts.css"), "utf8");
   const viewerCss = fs.readFileSync(path.join(UI_DIR, "viewer.css"), "utf8");
-  const marketFiltersCss = fs.readFileSync(path.join(SHARED_DIR, "market-filters.css"), "utf8");
   // Keep .read-only-tag hidden so interactive strategy controls are enabled.
   const bodyHtml = fs
     .readFileSync(path.join(UI_DIR, "body.html"), "utf8")
     .replace("<body>\n", `<body>\n${DEMO_BANNER_HTML}`);
 
-  const marketFiltersJs = fs.readFileSync(path.join(SHARED_DIR, "market-filters.js"), "utf8");
   const strategyChartJs = fs.readFileSync(path.join(UI_DIR, "strategy_chart.js"), "utf8");
   const strategyFiltersJs = fs.readFileSync(path.join(UI_DIR, "strategy_filters.js"), "utf8");
   const ladderMotionJs = fs.readFileSync(path.join(UI_DIR, "ladder_motion.js"), "utf8");
+  const orderLogJs = fs.readFileSync(path.join(UI_DIR, "order_log.js"), "utf8");
   const viewerJs = fs.readFileSync(path.join(UI_DIR, "viewer.js"), "utf8");
 
   return `<!doctype html>
@@ -1495,6 +1492,7 @@ function buildHtml() {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>monte — LiveViewer Demo</title>
+<link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABE0lEQVR4AexUsQqCUBS9CjVUEP1AQy0tNbSUEE19QHu/V3N9QGN/0OLiFoQgRKtS9o4pPF/P1EF0uOLRe73n3Xs44DX3x1dYJ0yq+WIB7AA70GwHRkOi3dbMBOryGlnOjRR3vTDksjbOdADNrXlmOWqGOnhIlmL4eJge2G6h8h/aCd0OkSUNd72QVPhBGHUGb7MyqCfOqBz0mU4MArLEaAWgWdRdPGwnpPPlF7YjivHteqTl3O5EMyEAGPRjsvLSCpA5fiBn5eIiZ3MFlBtZns0C2AF2oJkOFFkgQbyK8efLMfIy0DrweBIdTu8IV/u789WmWMUJB7FaR46zCQfrGt9UaAWopCpzFsAOsAOVO5D3C38AAAD//7CYR9cAAAAGSURBVAMAZiTbIbnOIQcAAAAASUVORK5CYII=">
 <script>
 try {
   const theme = localStorage.getItem("live-viewer-theme") ?? localStorage.getItem("market-data-viewer-theme");
@@ -1504,7 +1502,6 @@ try {
 <style>
 ${fontsCss}
 ${viewerCss}
-${marketFiltersCss}
 ${DEMO_BANNER_CSS}
 </style>
 </head>
@@ -1512,13 +1509,13 @@ ${bodyHtml}
 <script>
 ${DEMO_SHIM_JS}
 
-${marketFiltersJs}
-
 ${strategyChartJs}
 
 ${strategyFiltersJs}
 
 ${ladderMotionJs}
+
+${orderLogJs}
 
 ${viewerJs}
 </script>

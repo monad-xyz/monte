@@ -50,6 +50,7 @@ pub(super) fn submit(side: Side) -> SubmitOrderRequest {
         price: 0.02,
         quantity: 300.0,
         post_only: true,
+        reference_price: None,
     }
 }
 fn packed(kind: u8, price: u128, size: u128) -> [u8; 32] {
@@ -149,6 +150,8 @@ fn ids(events: &[OrderEvent]) -> Vec<(&'static str, &str)> {
                 OrderEvent::CancelRejected { .. } => "cancel_rejected",
                 OrderEvent::Filled { .. } => "filled",
                 OrderEvent::Expired { .. } => "expired",
+                OrderEvent::FillReversed { .. } => "fill_reversed",
+                OrderEvent::GroupFill { .. } => "group_fill",
             };
             (kind, event.internal_order_id().as_str())
         })
@@ -481,6 +484,67 @@ fn ioc_partial_fill_expires_unfilled_remainder() {
 }
 
 #[test]
+fn a_full_ioc_fill_ends_the_order_whatever_its_float_size() {
+    // raw / 1e18 comes back above 19,000 and below 12,500.
+    for (quantity, raw, paid) in [
+        (19_000.0, 19_000_000_000_000_000_000_000, 380_000_000),
+        (12_500.0, 12_500_000_000_000_000_000_000, 250_000_000),
+    ] {
+        let mut v = venue();
+        let mut r = submit(Side::Buy);
+        r.order_type = OrderType::Ioc;
+        r.time_in_force = TimeInForce::Ioc;
+        r.post_only = false;
+        r.quantity = quantity;
+        v.submit(r).unwrap();
+        let data = [
+            uint(1),
+            uint(paid),
+            uint(raw),
+            uint(PRICE),
+            uint(PRICE),
+        ]
+        .concat();
+        v.transport_mut()
+            .receipts
+            .push_back(receipt(1, vec![log(TRADE, data, 0)]));
+        let events = v.poll();
+        assert!(
+            matches!(events.as_slice(),
+                [OrderEvent::Accepted { .. }, OrderEvent::Filled { quantity: filled, .. }]
+                    if *filled == quantity),
+            "{quantity}: {events:?} {:?}",
+            v.check_health()
+        );
+        assert!(v.check_health().is_ok());
+    }
+}
+
+#[test]
+fn a_trade_after_a_full_ioc_fill_stops_the_venue() {
+    let mut v = venue();
+    let mut r = submit(Side::Buy);
+    r.order_type = OrderType::Ioc;
+    r.time_in_force = TimeInForce::Ioc;
+    r.post_only = false;
+    r.quantity = 150.0;
+    v.submit(r).unwrap();
+    let trade = |paid: u128, raw: u128, index| {
+        let data = [uint(1), uint(paid), uint(raw), uint(PRICE), uint(PRICE)].concat();
+        log(TRADE, data, index)
+    };
+    // As a float, one raw unit less than 150 is already all of it.
+    let raw = 150_000_000_000_000_000_000;
+    v.transport_mut().receipts.push_back(receipt(
+        1,
+        vec![trade(3_000_000, raw - 1, 0), trade(1, 1, 1)],
+    ));
+    let events = v.poll();
+    assert!(events.is_empty(), "{events:?}");
+    assert!(v.check_health().is_err());
+}
+
+#[test]
 fn malformed_receipt_and_poll_failure_stop_the_venue() {
     let mut v = venue();
     v.submit(submit(Side::Buy)).unwrap();
@@ -724,4 +788,73 @@ fn the_parent_of_a_pending_replace_cannot_be_canceled() {
     accept(&mut v, Side::Buy);
     v.replace(replace(0.021, 300.0)).unwrap();
     assert!(v.cancel(cancel("test-order")).is_err());
+}
+
+#[test]
+fn successful_cancel_or_replace_of_live_order_with_no_events_is_fatal() {
+    let check = |action: &str, send: fn(&mut CrystalExecutionVenue<Mock>)| {
+        let mut v = venue();
+        accept(&mut v, Side::Buy);
+        send(&mut v);
+        v.transport_mut().receipts.push_back(receipt(2, vec![]));
+        assert!(v.poll().is_empty(), "{action}");
+        let err = v.check_health().unwrap_err();
+        assert!(
+            err.to_string().contains("no matching order change"),
+            "{action}: {err}"
+        );
+    };
+    check("cancel", |v| v.cancel(cancel("test-order")).unwrap());
+    check("replace", |v| v.replace(replace(0.021, 300.0)).unwrap());
+}
+
+#[test]
+fn placement_only_replace_while_parent_is_live_is_fatal() {
+    let mut v = venue();
+    accept(&mut v, Side::Buy);
+    v.replace(replace(0.021, 300.0)).unwrap();
+    // Missing cancel log while parent is still locally live would mask a missed fill.
+    v.transport_mut()
+        .receipts
+        .push_back(receipt(2, vec![order_log(2, CHILD_PRICE, CHILD_QUOTE, 0)]));
+    assert!(v.poll().is_empty());
+    assert!(v.check_health().is_err());
+}
+
+#[test]
+fn cancel_before_ack_after_reverted_replace_with_no_events_is_fatal() {
+    let mut v = venue();
+    accept(&mut v, Side::Buy);
+    v.replace(replace(0.021, 300.0)).unwrap();
+    v.cancel(cancel_before_ack(CHILD)).unwrap();
+    let mut reverted = receipt(2, vec![]);
+    reverted.success = false;
+    // Replace reverts so parent stays live on cloid 1; cancel then succeeds
+    // with no events, proving local state missed parent's removal.
+    v.transport_mut()
+        .receipts
+        .extend([reverted, receipt(3, vec![])]);
+    let events = v.poll();
+    assert_eq!(
+        ids(&events),
+        [("cancel_rejected", "test-order"), ("rejected", CHILD)]
+    );
+    let err = v.check_health().unwrap_err();
+    assert!(err.to_string().contains("no matching order change"), "{err}");
+}
+
+#[test]
+fn cancel_after_full_fill_with_no_events_accepts_and_stays_healthy() {
+    let mut v = venue();
+    accept(&mut v, Side::Buy);
+    v.cancel(cancel("test-order")).unwrap();
+    v.transport_mut()
+        .receipts
+        .extend([full_fill(), receipt(2, vec![])]);
+    let events = v.poll();
+    assert_eq!(
+        ids(&events),
+        [("filled", "test-order"), ("cancel_accepted", "test-order")]
+    );
+    assert!(v.check_health().is_ok());
 }

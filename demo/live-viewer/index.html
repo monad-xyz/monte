@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>monte — LiveViewer Demo</title>
+<link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABE0lEQVR4AexUsQqCUBS9CjVUEP1AQy0tNbSUEE19QHu/V3N9QGN/0OLiFoQgRKtS9o4pPF/P1EF0uOLRe73n3Xs44DX3x1dYJ0yq+WIB7AA70GwHRkOi3dbMBOryGlnOjRR3vTDksjbOdADNrXlmOWqGOnhIlmL4eJge2G6h8h/aCd0OkSUNd72QVPhBGHUGb7MyqCfOqBz0mU4MArLEaAWgWdRdPGwnpPPlF7YjivHteqTl3O5EMyEAGPRjsvLSCpA5fiBn5eIiZ3MFlBtZns0C2AF2oJkOFFkgQbyK8efLMfIy0DrweBIdTu8IV/u789WmWMUJB7FaR46zCQfrGt9UaAWopCpzFsAOsAOVO5D3C38AAAD//7CYR9cAAAAGSURBVAMAZiTbIbnOIQcAAAAASUVORK5CYII=">
 <script>
 try {
   const theme = localStorage.getItem("live-viewer-theme") ?? localStorage.getItem("market-data-viewer-theme");
@@ -422,11 +423,6 @@ main {
   top: 12px;
 }
 .log-body { height: 70vh; }
-.available {
-  display: grid;
-  gap: 4px;
-  margin-bottom: 12px;
-}
 .strategy-grid-scroll {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -735,36 +731,6 @@ button.active {
 .actor-table th:first-child,
 .actor-table td:first-child {
   text-align: left;
-}
-.asset-selector, .feed-selector {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.asset-chip {
-  background: var(--button-bg);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 500;
-  height: 28px;
-  min-width: 58px;
-}
-.asset-chip.selected {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-}
-.feed-chip {
-  background: var(--nav-bg);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  height: 25px;
-  padding: 0 8px;
 }
 .ladders {
   align-items: start;
@@ -1203,16 +1169,22 @@ canvas.market-price-canvas {
 .book-table td.price { color: var(--text); }
 .ask-row .qty { color: var(--ask); }
 .bid-row .qty { color: var(--bid); }
+.book-table tr.spacer-row td {
+  border-bottom-color: transparent;
+  user-select: none;
+}
 .mid-row td {
   background: var(--nav-bg);
   color: var(--muted);
-  font-family: var(--font-sans);
-  font-size: 11px;
   height: 28px;
-  text-align: center;
 }
 /* Keep the center label out of intrinsic table column sizing. */
-.mid-label { position: relative; }
+.book-table .mid-row td.mid-label {
+  font: 500 11px/16px var(--font-sans);
+  letter-spacing: 0;
+  position: relative;
+  text-align: left;
+}
 .mid-label-text {
   position: absolute;
   left: 8px;
@@ -1494,6 +1466,7 @@ input:disabled, select:disabled { background: var(--nav-bg); color: var(--tertia
 
 .remembered-qty { opacity: 0.65; }
 
+/* Strategy filters and the instrument picker. */
 .market-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .market-filter { position: relative; }
 .filter-trigger { display: flex; border: 1px solid var(--line); border-radius: 6px; background: var(--button-bg); }
@@ -1666,7 +1639,7 @@ input:disabled, select:disabled { background: var(--nav-bg); color: var(--tertia
           <div class="filter-menu" id="instrument-menu" hidden>
             <div id="instrument-options"></div>
             <div class="instrument-menu-footer">
-              <a class="instrument-menu-link" href="https://monte-docs.vercel.app/operations/deployment#services-config" target="_blank" rel="noopener noreferrer">How to add instruments</a>
+              <a class="instrument-menu-link" href="https://monte.trade/operations/deployment#services-config" target="_blank" rel="noopener noreferrer">How to add instruments</a>
             </div>
           </div>
         </div>
@@ -2521,201 +2494,6 @@ input:disabled, select:disabled { background: var(--nav-bg); color: var(--tertia
     }
   });
 })();
-
-
-/* Shared by the static frontend and the Rust server's embedded UI. */
-window.MarketFilters = class MarketFilters {
-  static families = [
-    { key: "BTC", aliases: ["BTC", "CBBTC"] },
-    { key: "ETH", aliases: ["ETH", "WETH"] },
-    { key: "MON", aliases: ["MON"] },
-    { key: "SOL", aliases: ["SOL"] },
-    { key: "HYPE", aliases: ["HYPE"] },
-    { key: "GOLD", aliases: ["GOLD", "XAU"] },
-  ];
-
-  constructor(root) {
-    this.root = root;
-    this.instruments = [];
-    this.key = null;
-    this.readUrl();
-    root.innerHTML = `<div class="market-filters" aria-label="Market filters">
-      ${["exchange", "family"].map(key => `<div class="market-filter" data-filter="${key}">
-        <div class="filter-trigger"><button type="button" data-toggle aria-expanded="false" aria-controls="${key}-menu"></button><button type="button" data-clear aria-label="Clear ${key}" hidden>×</button></div>
-        <div class="filter-menu" id="${key}-menu" hidden>
-          <input type="search" aria-label="Search ${key === "exchange" ? "exchanges" : "product families"}" placeholder="Search ${key === "exchange" ? "exchanges" : "product families"}">
-          <div class="filter-actions"><button type="button" data-bulk="none">Deselect All</button><button type="button" data-bulk="all">Select All</button></div>
-          <div class="filter-options"></div>
-        </div>
-      </div>`).join("")}
-      <button type="button" data-reset>Reset</button>
-    </div><div class="feed-selector"></div>`;
-    root.addEventListener("click", event => this.click(event));
-    root.addEventListener("change", event => {
-      const input = event.target.closest("input[data-value]");
-      if (!input) return;
-      const key = input.closest("[data-filter]").dataset.filter;
-      if (input.checked) this.selected[key].add(input.dataset.value);
-      else this.selected[key].delete(input.dataset.value);
-      this.changed();
-    });
-    root.addEventListener("input", event => {
-      if (event.target.type === "search") this.renderOptions(event.target.closest("[data-filter]"));
-    });
-    document.addEventListener("click", event => {
-      if (!event.composedPath().includes(root)) this.close();
-    });
-    document.addEventListener("keydown", event => {
-      if (event.key !== "Escape") return;
-      const filter = this.root.querySelector('[aria-expanded="true"]')?.closest("[data-filter]");
-      this.close();
-      filter?.querySelector("[data-toggle]").focus();
-    });
-    window.addEventListener("popstate", () => { this.readUrl(); this.render(); });
-    window.addEventListener("resize", () => this.position());
-    this.render();
-  }
-
-  readUrl() {
-    const params = new URLSearchParams(window.location.search);
-    this.selected = Object.fromEntries(["exchange", "family"].map(key => [key, new Set(params.getAll(key).filter(Boolean))]));
-  }
-
-  classify(instrument) {
-    const [exchange, symbol = ""] = instrument.toUpperCase().split(".");
-    const family = window.MarketFilters.families.find(group => group.aliases.some(alias => symbol.startsWith(alias)))?.key || "Other";
-    return { instrument, exchange, family };
-  }
-
-  update(instruments) {
-    const key = instruments.join("\n");
-    if (this.key === key) return;
-    this.key = key;
-    this.instruments = instruments.map(instrument => this.classify(instrument));
-    this.render();
-  }
-
-  matches(key, value) {
-    return this.selected[key].size === 0 || this.selected[key].has(value);
-  }
-
-  options(key) {
-    const other = key === "exchange" ? "family" : "exchange";
-    const values = new Set([...this.instruments.map(item => item[key]), ...this.selected[key]]);
-    if (key === "family") {
-      window.MarketFilters.families.forEach(group => values.add(group.key));
-      values.add("Other");
-    }
-    return [...values].map(value => ({ value, count: this.instruments.filter(item => item[key] === value && this.matches(other, item[other])).length }))
-      .sort((a, b) => (key !== "exchange" && values.size < 20 ? b.count - a.count : 0) || a.value.localeCompare(b.value, undefined, { numeric: true }));
-  }
-
-  click(event) {
-    if (event.target.closest("[data-reset]")) {
-      this.selected.exchange.clear();
-      this.selected.family.clear();
-      const url = new URL(window.location.href);
-      url.searchParams.delete("exchange");
-      url.searchParams.delete("family");
-      window.history.replaceState(null, "", url);
-      this.close();
-      this.render();
-      return;
-    }
-    const filter = event.target.closest("[data-filter]");
-    if (!filter) { this.close(); return; }
-    const key = filter.dataset.filter;
-    if (event.target.closest("[data-toggle]")) {
-      const menu = filter.querySelector(".filter-menu");
-      const opening = menu.hidden;
-      this.close();
-      if (opening) {
-        menu.hidden = false;
-        filter.querySelector("[data-toggle]").setAttribute("aria-expanded", "true");
-        this.position();
-        menu.querySelector("input").focus();
-      }
-      return;
-    }
-    const clear = event.target.closest("[data-clear]");
-    const bulk = event.target.closest("[data-bulk]");
-    const only = event.target.closest("[data-only]");
-    if (clear || bulk || only) {
-      this.selected[key] = new Set(only ? [only.dataset.only] : bulk?.dataset.bulk === "all" ? this.options(key).map(item => item.value) : []);
-      this.changed();
-    }
-  }
-
-  changed() {
-    const url = new URL(window.location.href);
-    for (const key of ["exchange", "family"]) {
-      url.searchParams.delete(key);
-      for (const value of this.selected[key].size ? [...this.selected[key]].sort() : [""]) url.searchParams.append(key, value);
-    }
-    window.history.replaceState(null, "", url);
-    this.render();
-  }
-
-  close() {
-    for (const filter of this.root.querySelectorAll("[data-filter]")) {
-      filter.querySelector(".filter-menu").hidden = true;
-      filter.querySelector("[data-toggle]").setAttribute("aria-expanded", "false");
-      filter.querySelector("input[type=search]").value = "";
-      this.renderOptions(filter);
-    }
-  }
-
-  position() {
-    for (const menu of this.root.querySelectorAll(".filter-menu:not([hidden])")) {
-      menu.style.left = "0px";
-      const rect = menu.getBoundingClientRect();
-      menu.style.left = `${Math.min(0, window.innerWidth - rect.right - 12)}px`;
-      menu.style.maxHeight = `${Math.max(120, window.innerHeight - rect.top - 12)}px`;
-    }
-  }
-
-  renderOptions(filter) {
-    const key = filter.dataset.filter;
-    const search = filter.querySelector("input[type=search]").value.toLowerCase();
-    const rows = this.options(key).filter(item => item.value.toLowerCase().includes(search));
-    const focused = document.activeElement;
-    const focusValue = filter.contains(focused) ? focused.dataset.value : undefined;
-    const focusOnly = filter.contains(focused) ? focused.dataset.only : undefined;
-    const escape = window.MarketFilters.escape;
-    filter.querySelector(".filter-options").innerHTML = rows.map(({ value, count }) => `<div class="filter-option">
-      <label><input type="checkbox" data-value="${escape(value)}" ${this.selected[key].has(value) ? "checked" : ""}><span>${escape(value)}</span><span class="filter-count">${count}</span></label>
-      <button type="button" data-only="${escape(value)}" aria-label="Only ${escape(value)}">Only</button>
-    </div>`).join("") || '<div class="filter-no-matches">No matches</div>';
-    if (focusValue !== undefined || focusOnly !== undefined) {
-      [...filter.querySelectorAll('[data-value], [data-only]')].find(element =>
-        focusValue !== undefined ? element.dataset.value === focusValue : element.dataset.only === focusOnly
-      )?.focus({ preventScroll: true });
-    }
-  }
-
-  render() {
-    for (const filter of this.root.querySelectorAll("[data-filter]")) {
-      const key = filter.dataset.filter;
-      const selected = [...this.selected[key]];
-      const plural = key === "exchange" ? "exchanges" : "product families";
-      filter.querySelector("[data-toggle]").textContent = `${selected.length === 0 ? `All ${plural}` : selected.length === 1 ? selected[0] : `${selected.length} ${plural}`} ▾`;
-      filter.querySelector("[data-toggle]").setAttribute("aria-label", `${key === "exchange" ? "Exchange" : "Product family"}: ${selected.join(", ") || "all"}`);
-      filter.querySelector("[data-clear]").hidden = !selected.length;
-      filter.querySelector(".filter-trigger").classList.toggle("active", !!selected.length);
-      this.renderOptions(filter);
-    }
-    const escape = window.MarketFilters.escape;
-    this.root.querySelector(".feed-selector").innerHTML = this.instruments
-      .filter(item => (this.selected.exchange.size > 0 || this.selected.family.size > 0)
-        && this.matches("exchange", item.exchange) && this.matches("family", item.family))
-      .map(item => `<button class="feed-chip" type="button" data-feed="${escape(item.instrument)}">${escape(item.instrument)}</button>`).join("");
-    this.position();
-  }
-
-  static escape(value) {
-    return String(value).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
-  }
-};
 
 
 // Strategy PnL and markout charts: pure SVG rendering from the history the
@@ -3676,10 +3454,9 @@ window.StrategyFilters = class StrategyFilters {
     const focused = document.activeElement;
     const focusValue = filter.contains(focused) ? focused.dataset.value : undefined;
     const focusOnly = filter.contains(focused) ? focused.dataset.only : undefined;
-    const escape = window.MarketFilters.escape;
     filter.querySelector(".filter-options").innerHTML = rows.map(({ value, count }) => `<div class="filter-option">
-      <label><input type="checkbox" data-value="${escape(value)}" ${(this.selected[key] === null || this.selected[key].has(value)) ? "checked" : ""}><span>${escape(value)}</span><span class="filter-count">${count}</span></label>
-      <button type="button" data-only="${escape(value)}" aria-label="Only ${escape(value)}">Only</button>
+      <label><input type="checkbox" data-value="${escapeHtml(value)}" ${(this.selected[key] === null || this.selected[key].has(value)) ? "checked" : ""}><span>${escapeHtml(value)}</span><span class="filter-count">${count}</span></label>
+      <button type="button" data-only="${escapeHtml(value)}" aria-label="Only ${escapeHtml(value)}">Only</button>
     </div>`).join("") || '<div class="filter-no-matches">No matches</div>';
     if (focusValue !== undefined || focusOnly !== undefined) {
       [...filter.querySelectorAll('[data-value], [data-only]')].find(element =>
@@ -4180,8 +3957,10 @@ window.LadderMotion = class LadderMotion {
 
 
 const URL_PARAM_LEVELS = "levels";
-// The server shows this tag only when --read-only is active.
+// The server shows this tag only when --read-only / LIVE_VIEWER_READ_ONLY is active.
 const viewerReadOnly = document.querySelector(".read-only-tag")?.hidden === false;
+// Present only on loopback launches with an auto-generated per-launch token.
+const viewerControlToken = document.querySelector('meta[name="live-viewer-control-token"]')?.content || "";
 const URL_PARAM_MARKETS = "markets";
 const URL_PARAM_STRATEGIES = "strategies";
 const URL_PARAM_LOG = "log";
@@ -4291,14 +4070,12 @@ const els = {
   chartTitle: document.getElementById("chart-title"),
   chartBody: document.getElementById("chart-body"),
   chartClose: document.getElementById("chart-close"),
-  available: document.getElementById("available"),
   ladders: document.getElementById("ladders"),
   statusText: document.getElementById("status-text"),
   statusDot: document.getElementById("status-dot"),
   themeToggle: document.getElementById("theme-toggle"),
 };
 
-const marketFilters = els.available ? new window.MarketFilters(els.available) : null;
 const strategyFilters = new window.StrategyFilters(document.getElementById("strategy-filters"),
   () => renderStrategyPanel({ force: true }));
 
@@ -4445,7 +4222,6 @@ function updateInstrumentShortcutVisibility() {
 }
 
 function openInstrumentMenu() {
-  if (marketFilters) marketFilters.close();
   if (marketChartHover.size > 0) {
     marketChartHover.clear();
     drawVisibleMarketCharts();
@@ -4537,16 +4313,6 @@ els.instrumentPicker.addEventListener("focusout", event => {
   if (!els.instrumentPicker.contains(event.relatedTarget)) closeInstrumentMenu();
 });
 window.addEventListener("resize", positionInstrumentMenu);
-
-if (els.available) {
-  els.available.addEventListener("click", event => {
-    const button = event.target.closest("button[data-feed]");
-    if (!button) return;
-    ladders.add(button.dataset.feed);
-    syncUrlParams();
-    renderLadders();
-  });
-}
 
 els.strategyPanel.addEventListener("input", event => {
   const control = event.target.closest("[data-strategy-control]");
@@ -4957,7 +4723,7 @@ function render() {
   if (els.strategiesPanel.open) {
     renderStrategyPanel();
   }
-  renderAvailable();
+  renderInstrumentOptions();
   renderLadders();
 }
 
@@ -5771,9 +5537,13 @@ async function sendStrategyControl(strategyId, payload) {
   renderStrategyPanel();
   const appliedFields = strategyControlFieldsForPayload(payload);
   try {
+    const headers = { "Content-Type": "application/json" };
+    if (viewerControlToken) {
+      headers["X-Control-Token"] = viewerControlToken;
+    }
     const response = await fetch("/strategy-control", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ strategy_id: strategyId, ...payload }),
     });
     const body = await parseControlResponse(response);
@@ -5830,13 +5600,6 @@ function renderStatus() {
   const label = latestStatus.connection || "unknown";
   els.statusText.textContent = `${label}: ${latestStatus.message || ""}`;
   els.statusDot.classList.toggle("connected", label === "connected");
-}
-
-function renderAvailable() {
-  const instruments = Array.from(feeds.keys()).sort();
-  renderInstrumentOptions();
-
-  if (marketFilters) marketFilters.update(instruments);
 }
 
 const ladderMotion = new window.LadderMotion();
@@ -6012,8 +5775,8 @@ function renderLadder(instrument) {
   const meta = [
     channel && channel.toLowerCase() !== "default" ? channel : null,
     book?.publisher_sequence != null ? `seq ${book.publisher_sequence}` : null,
-    book?.spread_bps != null ? `${formatNumber(book.spread_bps, 2)} bps` : null,
     book?.mid != null ? `mid ${formatPrice(book.mid)}` : null,
+    book?.spread_bps != null ? `${formatNumber(book.spread_bps, 2)} bps` : null,
   ].filter(Boolean).join(" · ");
   // Until a snapshot arrives the ladder holds only what was published since
   // this viewer connected, so it reads as a thin book rather than the market.
@@ -6187,20 +5950,28 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
       orderFractionDigits, orderLevels, hasOrders, tradeLevels);
   };
   // Share one center row so trades in the spread do not increase ladder height.
+  // Span the mid label across unused trailing columns so the mid price is not
+  // clipped to the price/qty columns when there are no spread trades or fills.
+  const hasSpreadFills = hasOrders && spreadFills.length > 0;
+  const totalCols = hasOrders ? 5 : 4;
+  const midLabelColspan = spreadTrades ? 2 : hasSpreadFills ? 3 : totalCols;
   const spreadRow = omitSpreadRow
     ? spreadTicks.map(row).join("")
     : `<tr class="spread-row mid-row" title="Trades and fills inside the spread">
-    <td colspan="2" class="mid-label" title="${escapeHtml(midLabel(book) + rangeNote)}"><span class="mid-label-text">${midLabel(book)}${escapeHtml(rangeNote)}</span></td>
-    <td class="trades">${spreadTrades ? renderTradeLevel(spreadTrades) : ""}</td>
-    ${hasOrders ? `<td class="orders">${spreadFills.map(level => renderOrderLevel(level, orderFractionDigits)).join("")}</td>` : ""}
-    <td class="depth"></td>
+    <td colspan="${midLabelColspan}" class="mid-label" title="${escapeHtml(midLabel(book) + rangeNote)}"><span class="mid-label-text">${midLabel(book)}${escapeHtml(rangeNote)}</span></td>
+    ${spreadTrades ? `<td class="trades">${renderTradeLevel(spreadTrades)}</td>` : ""}
+    ${hasOrders && (spreadTrades || hasSpreadFills) ? `<td class="orders">${spreadFills.map(level => renderOrderLevel(level, orderFractionDigits)).join("")}</td>` : ""}
+    ${spreadTrades || hasSpreadFills ? `<td class="depth"></td>` : ""}
   </tr>`;
+  const spacerRow = `<tr class="spacer-row" aria-hidden="true"><td colspan="${totalCols}">&nbsp;</td></tr>`;
+  const upperSpacers = spacerRow.repeat(Math.max(0, depth - upper.length));
+  const lowerSpacers = spacerRow.repeat(Math.max(0, depth - lower.length));
   return `<div class="book-scroll"><table class="book-table${hasOrders ? " has-orders" : ""}" style="--price-stack-width:${priceCharacters}ch">
     <thead><tr><th class="price">Price</th><th class="qty">Qty</th><th class="trades" title="Market trades at each price in the last ${TRADE_FADE_MS / 1000} seconds, buys in blue and sells in orange; each trade adds to its side's total and restarts its fade, and a trade on the other side replaces it. Trades inside the spread share the midpoint row.">Trades</th>${hasOrders ? `<th class="orders">Orders</th>` : ""}<th class="depth">Depth</th></tr></thead>
     <tbody>
-      ${upper.map(row).join("")}
+      ${upperSpacers}${upper.map(row).join("")}
       ${spreadRow}
-      ${lower.map(row).join("")}
+      ${lower.map(row).join("")}${lowerSpacers}
     </tbody>
   </table></div>`;
 }
@@ -6428,8 +6199,8 @@ function orderKey(side, price) {
 
 function midLabel(book) {
   const parts = [];
-  if (book.spread_bps != null) parts.push(`${formatNumber(book.spread_bps, 2)} bps`);
   if (book.mid != null) parts.push(`mid ${formatPrice(book.mid)}`);
+  if (book.spread_bps != null) parts.push(`${formatNumber(book.spread_bps, 2)} bps`);
   return escapeHtml(parts.join(" · ") || "spread");
 }
 

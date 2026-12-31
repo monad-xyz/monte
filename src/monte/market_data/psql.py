@@ -8,11 +8,15 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Callable
+import tempfile
+from typing import Callable, TypeVar
 from urllib.parse import parse_qsl
 from urllib.parse import unquote
 from urllib.parse import urlsplit
 
+from monte._subprocess import run_checked
+
+_T = TypeVar("_T")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PsqlRunner = Callable[..., subprocess.CompletedProcess[str]]
 LIBPQ_QUERY_ENV = {
@@ -82,7 +86,7 @@ def run_psql_checked(
     *,
     env: dict[str, str],
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, text=True, capture_output=True, check=True, env=env)
+    return run_checked(argv, env=env)
 
 
 def require_database_url(parser: argparse.ArgumentParser, env_name: str) -> str:
@@ -112,3 +116,33 @@ def psql_copy_path(path: str | Path) -> str:
 
 def sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+def sql_in_list(values: tuple[str, ...] | list[str]) -> str:
+    return ", ".join(sql_literal(value) for value in values)
+
+
+def psql_copy_to_csv_script(query: str, csv_path: str | Path) -> str:
+    return f"\\copy ({query}) TO '{psql_copy_path(csv_path)}' WITH (FORMAT csv, HEADER true)\n"
+
+
+def run_psql_copy_to_csv(
+    *,
+    build_script: Callable[[Path], str],
+    parse_csv: Callable[[Path], _T],
+    database_url: str,
+    psql_bin: str = "psql",
+    runner: PsqlRunner | None = None,
+    prefix: str = "monte-psql-copy-",
+    script_name: str = "query.sql",
+) -> _T:
+    """Run a `\\copy (...) TO '<csv>'` psql script in a temp dir and parse the CSV."""
+    active_runner = runner or run_psql_checked
+    env = psql_env(database_url)
+    with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+        tmp_path = Path(tmp)
+        csv_path = tmp_path / "segments.csv"
+        script_path = tmp_path / script_name
+        script_path.write_text(build_script(csv_path), encoding="utf-8")
+        run_psql_file(active_runner, psql_bin=psql_bin, script_path=script_path, env=env)
+        return parse_csv(csv_path)

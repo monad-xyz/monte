@@ -5,10 +5,32 @@
 - When creating git commits, use Conventional Commits format for the first line:
   `type(scope): concise summary`
 - Use common types such as `feat`, `fix`, `docs`, `test`, `refactor`, `chore`, `perf`, `ci`, and `build`.
+- To choose the scope for a commit or PR title, follow
+  [Choosing a commit scope](docs/checklists/choosing-a-commit-scope.md).
+  `feat`, `fix`, and `perf` PR titles must have one.
 - Include extra detail in the commit body when useful.
 - Favor bullet points on subsequent lines.
 - Explain both what changed and why when the context is not obvious.
 - Bias toward brevity. Less-important changes should be more brief.
+
+## Changelog
+
+- Before updating `docs/changelog.md`, read and follow the
+  [changelog checklist](docs/checklists/updating-the-changelog.md).
+
+## Writing Documentation
+
+- Write all documentation for a software engineer who knows crypto but is new
+  to high-frequency and quant trading. Do not explain crypto basics, such as
+  perpetuals, stablecoins, gas, nonces, or transaction receipts. Do explain the
+  trading concepts and Monte terminology needed to follow the page.
+- Start with what the reader is trying to do or understand and why it
+  matters. Use a small, concrete example when it makes the behavior clearer.
+- Define trading terms and expand unfamiliar acronyms on first use. Link to
+  `docs/trading-primer.md` or `docs/glossary.md` for deeper background.
+- Explain the common case before implementation details and exceptions.
+  Keep summaries and tables accurate about defaults, overrides, and any
+  conditions that change the outcome.
 
 ## Terminology
 
@@ -26,12 +48,29 @@
   case instead, such as "a Quoter in `modify` mode on KURU2" rather than
   "strategy N".
 
+## Disk Space And Build Speed
+
+- Before a `cargo` build or test, run
+  `python3 scripts/prune_target.py --if-below 25`. When less than 25 GB is
+  free, it deletes builds of older Monte versions, extra copies of current ones,
+  and old test files in the temp directory. Claude Code does this through a
+  hook, and `scripts/test_rust.sh` and `scripts/test_python.sh` do it
+  themselves, so skip it there.
+- Do not delete `target/debug/incremental` or set `CARGO_INCREMENTAL=0`
+  locally: rebuilding the tests after an edit then takes about 4x as long.
+- If space is still short, delete `target/perf`, then `target/release`, before
+  `target/debug`. Keep `target/release` if services run from this checkout: they
+  use its binaries.
+
 ## Running Tests
 
 - Before opening a PR, run the full Rust and Python suites sequentially (never
   in parallel), whatever the change touches:
-  `cargo test --workspace` first, then
-  `PYTHONPATH=src python3 -m unittest discover -s tests`.
+  `scripts/test_rust.sh` first, then `scripts/test_python.sh`. The first is
+  `cargo test --workspace` with more threads for the `monte-venues` tests, which
+  mostly wait. The second builds the Rust binaries the tests use once, then
+  runs the tests on every core if `pytest-xdist` is installed; otherwise it
+  prints how to install it. Pass test files to run only those.
   The Python signal replay tests build and run the recorder and
   `signal_sampling` binaries, so a Rust-only change can break them, and
   running both suites concurrently contends on Cargo's `target/` lock (and on
@@ -47,12 +86,19 @@
 - The Python suite needs Python 3.10 or newer. Where `python3` is older, use a
   newer interpreter such as `python3.12`.
 - CI runs both suites on every PR (`.github/workflows/tests.yml`).
+- While iterating, run only the affected crate's tests, such as
+  `scripts/test_rust.sh -p monte-venues --lib`.
 
 ## Python And Rust Module Size
 
 - Try to avoid creating long Python or Rust files (>1000 LOC). If a file grows
   this large, consider whether it should be broken up into smaller modules that
   are logically organized.
+- Do not split an existing oversized production file inside a feature PR (especially
+  shared dispatch hubs) just to stay under the 1,000-LOC guideline. Do structural
+  splits in their own standalone refactor PR so concurrent feature PRs do not
+  collide on moved code; apply the guideline when designing new modules or during
+  dedicated refactors.
 - This applies to production code. Test files are expected to be much longer,
   and length alone is not a reason to split one: a long test file is usually
   just thorough coverage plus the fakes it drives, which is what we want. Split
@@ -74,20 +120,32 @@
 - When adding a new trading (order-entry) venue, read and follow
   `docs/checklists/new-trading-venue.md` before writing code.
 
+## Exchange Simulator
+
+- Simulating strategies together in a batch must give each the same result as
+  simulating it alone with the same settings. Treat any difference as a bug.
+- When enabling a venue in strategy simulation, changing the exchange
+  simulator's fill rules, or changing what batch cases share, read and follow
+  `docs/checklists/simulator-invariants.md` before writing code. Use
+  "Which checks apply?" to scope testing. A venue using an unchanged
+  queue model can rely on shared tests for behavior they already cover.
+
 ## Markouts
 
 - Markouts are a common way to compare and select strategies, configs, and
-  fill rules, so every markout must use the same mark: the instrument's
-  `Microprice` with `exclude_own_orders: true` (the markout mark in
-  `docs/glossary.md`). This holds live, in simulation analysis, and in
-  one-off research scripts. Do not mark to a midpoint, which reads a fill on
-  the book's thin side as a loss before the market moves, nor to the
-  strategy's PnL mark signal, which is often a midpoint.
+  fill rules. Mark every fill to the strategy's PnL mark: its
+  `pnl_mark_signal`, or when unset the traded instrument's `Microprice` with
+  `exclude_own_orders: true`. This holds live, in simulation analysis, and in
+  one-off research scripts. A script with no strategy uses the `Microprice`.
+- Only compare markouts that use the same mark, and name the mark wherever it
+  is not that `Microprice`. Compare strategies with different PnL marks by
+  rescoring their fills against one mark.
+- Prefer leaving `pnl_mark_signal` unset. A midpoint of the traded book reads
+  a fill on its thin side as a loss before the market moves, and a mark on
+  another venue adds the price gap between the venues to every markout.
 - Replayed books never show our own orders, so offline a plain `Microprice`
   gives the same value; set `exclude_own_orders` anyway, so the same code is
   right live.
-- A markout number computed against any other mark is not comparable with the
-  rest; say so wherever it is reported.
 
 ## Signal And Venue Parser Changes
 
@@ -126,6 +184,10 @@
 - Run signal sampling and strategy simulations over real market data with
   `MONTE_CARGO_PROFILE=release`, so the Python wrappers build and run
   release binaries: identical output, 5-7x faster.
+- While optimizing, build only the binary you are measuring. The `perf` profile
+  (`cargo build --profile perf -p monte-signal-sampling --bin signal_sampling`)
+  rebuilds faster than `release` after an edit; confirm the result with
+  `release`. A change to timeouts or event order needs only `dev` tests.
 - Leave it unset (`dev`) for tests, locally and in CI: `dev` compiles faster
   and keeps overflow checks and `debug_assert!`s.
 - Follow `docs/core-workflow/signal-research-best-practices.md` when
@@ -142,10 +204,11 @@
 
 ## Signal Sampling Test Diffs
 
-- Signal sampling tests rewrite any fixture whose output changed and then
-  fail; there is no variable to set. Review the rewritten fixtures with
-  `git diff tests/fixtures`, and compare new tests' output with
-  `assert_matches_fixture` from `tests/signal_sampling_fixture.py`.
+- Signal sampling tests fail without modifying checked-in fixtures on normal
+  runs. Re-run with `REGENERATE_SIGNAL_FIXTURES=1` when intentionally updating
+  or creating fixtures, review the diffs with `git diff tests/fixtures`, and
+  compare new tests' output with `assert_matches_fixture` from
+  `tests/signal_sampling_fixture.py`.
 - When changing or regenerating signal sampling tests, review the fixture diffs
   from the perspective of an independent reviewer.
 - Confirm that every changed row, column, timestamp, and value is explained by

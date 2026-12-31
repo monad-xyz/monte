@@ -14,14 +14,17 @@
 //!
 //! - a pool with hooks, whose hooks can change what a swap does, and so make
 //!   its curve a poor picture of what it trades;
-//! - a pool with a dynamic fee, which only hooks can set;
-//! - a pool `crate::clmm` refuses to name, whose `currency0` is a quote
-//!   currency and `currency1` is not.
+//! - a pool with a dynamic fee, which only hooks can set.
+//!
+//! A pool whose `currency0` has strictly higher quote priority than
+//! `currency1` (USD stables above `MON`, above other tokens) is named with
+//! `currency1` as the base. The pool key stays in address order, and both the
+//! book and order entry invert the price.
 
 use super::{DYNAMIC_FEE_FLAG, PIPS_DENOMINATOR, PoolKey, Slot0, address_string, state_slot};
-use crate::clmm::pair_name;
+use crate::clmm::orient_pair;
 use crate::evm::hex::hash_hex;
-use crate::evm::market_definition::{MarketKind, Token, ViewCall, fetch_token, view};
+use crate::evm::market_definition::{MarketKind, Token, ViewCall, view};
 use serde::{Deserialize, Serialize};
 
 /// The instrument ID prefix.
@@ -44,13 +47,18 @@ pub struct MarketDefinition {
     /// The pool ID, lowercase hex.
     pub pool_id: String,
     pub kind: MarketKind,
-    /// `currency0`'s symbol, or `MON` for the native token or WMON.
+    /// The named base's symbol, or `MON` for the native token or WMON:
+    /// `currency0`'s, or `currency1`'s when `inverted`.
     pub base: String,
-    /// `currency0`: the zero address for the native token.
+    /// `currency0`, in key order whatever `inverted` says: the zero address
+    /// for the native token.
     pub base_token: String,
-    /// `currency1`'s symbol.
+    /// The named quote's symbol: `currency1`'s, or `currency0`'s when
+    /// `inverted`.
     pub quote: String,
+    /// `currency1`, in key order whatever `inverted` says.
     pub quote_token: String,
+    /// `base_token`'s and `quote_token`'s decimals, in key order.
     pub base_decimals: u32,
     pub quote_decimals: u32,
     /// The LP fee, in pips.
@@ -59,6 +67,17 @@ pub struct MarketDefinition {
     pub tick_spacing: i32,
     /// Always the zero address: a pool with hooks is refused.
     pub hooks: String,
+    /// `currency0` has strictly higher quote priority than `currency1`.
+    /// `base_token` is still `currency0`, so the pool key hashes, and both
+    /// the book and order entry invert the price. Omitted when false, so a
+    /// straight pool's header still reads in older readers, which deny
+    /// unknown fields.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inverted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl MarketDefinition {
@@ -111,7 +130,7 @@ pub fn resolve(
             key.tick_spacing
         ));
     }
-    let name = pair_name(VENUE, chain_id, &id, currency0, currency1, key.fee)?;
+    let name = orient_pair(VENUE, chain_id, currency0, currency1, key.fee)?;
     Ok(MarketDefinition {
         schema_version: DEFINITION_SCHEMA_VERSION,
         instrument: name.instrument,
@@ -128,6 +147,7 @@ pub fn resolve(
         fee: key.fee,
         tick_spacing: key.tick_spacing,
         hooks: address_string(&key.hooks),
+        inverted: name.inverted,
     })
 }
 
@@ -153,6 +173,19 @@ pub async fn fetch_definition(
     pool_manager: &str,
     key: &PoolKey,
 ) -> Result<MarketDefinition, String> {
+    fetch_definition_with_slot0(call, chain_id, pool_manager, key)
+        .await
+        .map(|(definition, _)| definition)
+}
+
+/// Order entry also needs the directional fees from the initialization check.
+pub(super) async fn fetch_definition_with_slot0(
+    call: &impl ViewCall,
+    chain_id: u64,
+    pool_manager: &str,
+    key: &PoolKey,
+) -> Result<(MarketDefinition, Slot0), String> {
+    let chain = crate::clmm::require_chain(VENUE, chain_id)?;
     let slot0 = fetch_slot0(call, pool_manager, &key.id()).await?;
     if !slot0.is_initialized() {
         return Err(format!(
@@ -160,9 +193,22 @@ pub async fn fetch_definition(
             hash_hex(&key.id())
         ));
     }
-    let currency0 = fetch_token(call, key.currency0).await?;
-    let currency1 = fetch_token(call, key.currency1).await?;
-    resolve(chain_id, pool_manager, key, &currency0, &currency1)
+    let currency0 = crate::evm::market_definition::fetch_token_with_native(
+        call,
+        key.currency0,
+        chain.native_symbol,
+        chain.native_decimals,
+    )
+    .await?;
+    let currency1 = crate::evm::market_definition::fetch_token_with_native(
+        call,
+        key.currency1,
+        chain.native_symbol,
+        chain.native_decimals,
+    )
+    .await?;
+    let definition = resolve(chain_id, pool_manager, key, &currency0, &currency1)?;
+    Ok((definition, slot0))
 }
 
 #[cfg(test)]

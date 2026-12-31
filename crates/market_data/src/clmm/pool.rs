@@ -4,6 +4,7 @@
 use anyhow::{Result, bail, ensure};
 use num_bigint::BigUint;
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PoolState {
@@ -17,6 +18,10 @@ pub(crate) struct PoolState {
     /// The protocol's cut, zero-for-one in the low 12 bits and one-for-zero
     /// in the next 12.
     pub protocol_fee: u32,
+    /// Dynamic swap fee in pips for Slipstream pools (`None` for fixed-fee v3/v4).
+    pub dynamic_fee_pips: Option<u32>,
+    /// Unstaked LP fee skim in pips for Slipstream pools (`None` for v3/v4).
+    pub unstaked_fee_pips: Option<u32>,
     /// `liquidityNet` by tick: what crossing the tick upwards adds to the
     /// active liquidity. Only nonzero entries are kept.
     pub net: BTreeMap<i32, i128>,
@@ -31,6 +36,8 @@ impl PoolState {
             tick: 0,
             liquidity: 0,
             protocol_fee: 0,
+            dynamic_fee_pips: None,
+            unstaked_fee_pips: None,
             net: BTreeMap::new(),
         }
     }
@@ -93,7 +100,11 @@ impl PoolState {
         }
         // Down: leaving tick `t + 1` downwards takes its net away.
         let mut liquidity = self.liquidity;
-        let mut nets = self.net.range(from + 1..=self.tick).rev().peekable();
+        let mut nets = self
+            .net
+            .range((Bound::Excluded(from), Bound::Included(self.tick)))
+            .rev()
+            .peekable();
         for tick in (from..self.tick).rev() {
             if let Some((_, net)) = nets.next_if(|(at, _)| **at == tick + 1) {
                 let removed = net.checked_neg().unwrap_or(i128::MAX);
@@ -102,6 +113,21 @@ impl PoolState {
             by_tick[at(tick)] = liquidity;
         }
         Ok(by_tick)
+    }
+
+    /// Whether `self` and `other` agree on the pool header and on every
+    /// initialized tick within `other.tick ± half_width`.
+    pub(crate) fn matches_window(&self, other: &Self, half_width: i32) -> bool {
+        if self.sqrt_price_x96 != other.sqrt_price_x96
+            || self.tick != other.tick
+            || self.liquidity != other.liquidity
+            || self.protocol_fee != other.protocol_fee
+        {
+            return false;
+        }
+        let lo = other.tick.saturating_sub(half_width);
+        let hi = other.tick.saturating_add(half_width);
+        self.net.range(lo..=hi).eq(other.net.range(lo..=hi))
     }
 
     fn checked(&self, liquidity: Option<u128>, tick: i32) -> Result<u128> {
@@ -137,6 +163,7 @@ fn apply_delta(liquidity: u128, delta: i128) -> Option<u128> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::math::{MAX_TICK, MIN_TICK};
     use super::*;
 
     fn pool(tick: i32, liquidity: u128) -> PoolState {
@@ -145,6 +172,8 @@ mod tests {
             tick,
             liquidity,
             protocol_fee: 0,
+            dynamic_fee_pips: None,
+            unstaked_fee_pips: None,
             net: BTreeMap::new(),
         }
     }
@@ -197,5 +226,71 @@ mod tests {
         assert_eq!(state.net.len(), 2);
         let by_tick = state.liquidity_by_tick(0, 13).unwrap();
         assert_eq!((by_tick[0], by_tick[9], by_tick[10]), (100, 100, 0));
+    }
+
+    #[test]
+    fn liquidity_by_tick_at_min_tick_does_not_panic() {
+        let mut state = pool(MIN_TICK, 0);
+        state.modify(MIN_TICK, MIN_TICK + 10, 100).unwrap();
+        let by_tick = state.liquidity_by_tick(MIN_TICK, MIN_TICK + 12).unwrap();
+        assert_eq!(by_tick.len(), 12);
+        assert_eq!(
+            (by_tick[0], by_tick[9], by_tick[10], by_tick[11]),
+            (100, 100, 0, 0)
+        );
+    }
+
+    #[test]
+    fn liquidity_by_tick_at_upper_and_single_tick_bounds() {
+        let mut state = pool(MAX_TICK - 1, 0);
+        state.modify(MAX_TICK - 10, MAX_TICK, 100).unwrap();
+        let by_tick = state.liquidity_by_tick(MAX_TICK - 12, MAX_TICK).unwrap();
+        assert_eq!(by_tick.len(), 12);
+        assert_eq!(
+            (by_tick[0], by_tick[1], by_tick[2], by_tick[11]),
+            (0, 0, 100, 100)
+        );
+        // Single-tick window hits both `from == self.tick` and `self.tick + 1 == to`.
+        assert_eq!(
+            state.liquidity_by_tick(MAX_TICK - 1, MAX_TICK).unwrap(),
+            vec![100]
+        );
+    }
+
+    #[test]
+    fn matches_window_checks_headers_and_exact_tick_boundaries() {
+        let mut local = pool(0, 0);
+        local.modify(-500, 500, 50).unwrap();
+        local.modify(-501, 501, 25).unwrap();
+
+        let mut chain = pool(0, 25);
+        chain.modify(-500, 500, 50).unwrap();
+        assert!(local.matches_window(&chain, 500));
+
+        // Exact boundary ticks (±half_width) ARE compared.
+        let mut diff_boundary = chain.clone();
+        diff_boundary.net.insert(500, -49);
+        assert!(!local.matches_window(&diff_boundary, 500));
+
+        let mut diff_neg_boundary = chain.clone();
+        diff_neg_boundary.net.insert(-500, 51);
+        assert!(!local.matches_window(&diff_neg_boundary, 500));
+
+        // Header mismatches are detected.
+        let mut diff_price = chain.clone();
+        diff_price.sqrt_price_x96 += 1u8;
+        assert!(!local.matches_window(&diff_price, 500));
+
+        let mut diff_tick = chain.clone();
+        diff_tick.tick = 1;
+        assert!(!local.matches_window(&diff_tick, 500));
+
+        let mut diff_liq = chain.clone();
+        diff_liq.liquidity += 1;
+        assert!(!local.matches_window(&diff_liq, 500));
+
+        let mut diff_fee = chain.clone();
+        diff_fee.protocol_fee = 1;
+        assert!(!local.matches_window(&diff_fee, 500));
     }
 }

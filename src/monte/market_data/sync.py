@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import csv
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
 import subprocess
 import sys
@@ -13,12 +15,14 @@ import time
 from typing import Any, Callable
 
 from monte.market_data.psql import (
-    psql_copy_path,
+    psql_copy_to_csv_script,
     psql_env,
     quote_table_name,
     require_database_url,
     run_psql_checked as _run_db_checked,
+    run_psql_copy_to_csv,
     run_psql_file,
+    sql_in_list,
     sql_literal as _sql_literal,
 )
 from monte.market_data.fetch_batch import download_segment_batch, segment_batches
@@ -28,10 +32,19 @@ from monte.market_data.metadata_db import (
     DEFAULT_TABLE_NAME,
     SEGMENT_COLUMNS,
 )
+from monte.market_data.segment_paths import (
+    resolve_contained_path,
+    segment_market_dir_relative,
+    validate_local_segment_file,
+    validate_relative_local_segment,
+    validate_relative_segment_path,
+)
 from monte._hashing import file_sha256
 from monte._subprocess import run_checked as _run_checked
 from monte._config import read_json as _read_json
 from monte.market_data import colo as colo_layout
+
+logger = logging.getLogger(__name__)
 
 JsonObject = dict[str, Any]
 DEFAULT_UPLOAD_STATUSES = ("closed_local", "upload_pending", "uploading")
@@ -40,6 +53,12 @@ DEFAULT_UPLOAD_STATUSES = ("closed_local", "upload_pending", "uploading")
 # parallel; one at a time it managed about 2,000 files an hour.
 DEFAULT_UPLOAD_BATCH_SIZE = 500
 DEFAULT_UPLOAD_CONCURRENCY = 16
+DEFAULT_UPLOAD_STATE_FLUSH_INTERVAL = 64
+# A copy that never ends would hold up every other upload, and rclone's own
+# limits have missed one that retried for half an hour. Large segments get
+# longer, at a rate far below any working link's.
+MIN_COPY_TIMEOUT_SECONDS = 600
+MIN_COPY_BYTES_PER_SECOND = 100_000
 
 
 @dataclass(frozen=True)
@@ -202,18 +221,25 @@ class UploadState:
                 for remote_path, segment in sorted(self.segments.items())
             },
         }
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            tmp_path = Path(handle.name)
-        tmp_path.replace(path)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                json.dump(payload, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+            tmp_path.replace(path)
+        except BaseException:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+            raise
 
 
 @dataclass(frozen=True)
@@ -270,6 +296,8 @@ class DatabaseUploadPlan:
 @dataclass(frozen=True)
 class ManifestUploadPlan:
     actions: tuple[SyncAction, ...]
+    catalog_root: str
+    remote_root: str
 
     def to_dict(self) -> JsonObject:
         return {"actions": [action.to_dict() for action in self.actions]}
@@ -309,15 +337,16 @@ def build_upload_plan(
             if not closed and not include_active:
                 skipped_active_segments += 1
                 continue
-            relative_path = str(segment["path"])
-            local_path = market_data_root / relative_path
-            if not local_path.exists():
-                raise FileNotFoundError(f"missing segment file {local_path}")
+            local_path, relative_path, byte_size = validate_relative_local_segment(
+                market_data_root=market_data_root,
+                relative_path=str(segment["path"]),
+                data_prefix=store.data_prefix,
+            )
             action = SyncAction(
                 kind="upload_segment",
                 local_path=str(local_path),
                 remote_path=store.data_path(relative_path),
-                byte_size=local_path.stat().st_size,
+                byte_size=byte_size,
                 sha256=str(segment.get("sha256") or file_sha256(local_path)),
                 partition=partition,
                 source_path=relative_path,
@@ -361,6 +390,18 @@ def build_upload_plan(
     )
 
 
+def _copy_segment(
+    action: SyncAction, *, rclone_bin: str, runner: Runner | None
+) -> subprocess.CompletedProcess[str]:
+    argv = [rclone_bin, "copyto", action.local_path, action.remote_path]
+    if runner is not None:
+        return runner(argv)
+    timeout = max(
+        MIN_COPY_TIMEOUT_SECONDS, (action.byte_size or 0) / MIN_COPY_BYTES_PER_SECOND
+    )
+    return _run_checked(argv, timeout=timeout)
+
+
 def execute_upload_plan(
     plan: UploadPlan,
     *,
@@ -368,56 +409,154 @@ def execute_upload_plan(
     runner: Runner | None = None,
     upload_state: UploadState | None = None,
     upload_state_path: str | Path | None = None,
+    flush_interval: int = DEFAULT_UPLOAD_STATE_FLUSH_INTERVAL,
+    keep_published: bool = False,
 ) -> list[subprocess.CompletedProcess[str]]:
+    """Execute upload actions, checkpointing upload_state every `flush_interval` segments.
+
+    With `keep_published`, a manifest keeps the segments the remote one lists by then.
+
+    Python exceptions flush pending state in `finally:` without masking the primary
+    error. Hard termination (`SIGTERM`/`SIGKILL`) can lose up to `flush_interval - 1`
+    checkpoints, which are safely re-uploaded on the next run since `rclone copyto`
+    is idempotent for immutable closed segments.
+    """
+    if flush_interval < 1:
+        raise ValueError("flush_interval must be >= 1")
+    copy_runner = runner
     runner = runner or _run_checked
     results: list[subprocess.CompletedProcess[str]] = []
-    state_dirty = False
-    with tempfile.TemporaryDirectory(prefix="monte-upload-manifests-") as tmpdir:
-        tmp_root = Path(tmpdir)
-        for action in plan.actions:
-            if action.kind == "upload_segment":
-                results.append(
-                    runner([rclone_bin, "copyto", action.local_path, action.remote_path])
-                )
-                if upload_state is not None:
-                    upload_state.mark_uploaded(action)
-                    state_dirty = True
-                    if upload_state_path is not None:
-                        upload_state.write(upload_state_path)
-                        state_dirty = False
-            elif action.kind == "upload_manifest":
-                if action.partition is None:
-                    raise ValueError("manifest action missing partition")
-                tmp_path = tmp_root / action.partition / "manifest.json"
-                tmp_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path.write_bytes(_manifest_bytes(plan.manifest_payloads[action.partition]))
-                results.append(
-                    runner([rclone_bin, "copyto", str(tmp_path), action.remote_path])
-                )
+    dirty_since_flush = 0
+    in_flight_error = False
+    flush_failed = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="monte-upload-manifests-") as tmpdir:
+            tmp_root = Path(tmpdir)
+            for action in plan.actions:
+                if action.kind == "upload_segment":
+                    results.append(
+                        _copy_segment(action, rclone_bin=rclone_bin, runner=copy_runner)
+                    )
+                    if upload_state is not None:
+                        upload_state.mark_uploaded(action)
+                        if action.byte_size is not None and action.sha256 is not None:
+                            dirty_since_flush += 1
+                            if (
+                                upload_state_path is not None
+                                and dirty_since_flush >= flush_interval
+                            ):
+                                try:
+                                    upload_state.write(upload_state_path)
+                                except BaseException:
+                                    flush_failed = True
+                                    raise
+                                dirty_since_flush = 0
+                elif action.kind == "upload_manifest":
+                    if action.partition is None:
+                        raise ValueError("manifest action missing partition")
+                    tmp_path = resolve_contained_path(tmp_root, f"{action.partition}/manifest.json")
+                    tmp_path.parent.mkdir(parents=True, exist_ok=True)
+                    payload = plan.manifest_payloads[action.partition]
+                    if keep_published:
+                        remote = read_remote_manifest(
+                            action.remote_path, rclone_bin=rclone_bin, runner=runner
+                        )
+                        payload = merge_manifest(remote, payload)
+                    tmp_path.write_bytes(_manifest_bytes(payload))
+                    results.append(
+                        runner([rclone_bin, "copyto", str(tmp_path), action.remote_path])
+                    )
+                else:
+                    raise ValueError(f"unsupported upload action {action.kind}")
+    except BaseException:
+        in_flight_error = True
+        raise
+    finally:
+        if (
+            dirty_since_flush > 0
+            and not flush_failed
+            and upload_state is not None
+            and upload_state_path is not None
+        ):
+            if in_flight_error:
+                try:
+                    upload_state.write(upload_state_path)
+                except Exception as exc:
+                    logger.warning(
+                        "failed to flush upload state to %s after upload error: %s",
+                        upload_state_path,
+                        exc,
+                    )
             else:
-                raise ValueError(f"unsupported upload action {action.kind}")
-    if state_dirty and upload_state is not None and upload_state_path is not None:
-        upload_state.write(upload_state_path)
+                upload_state.write(upload_state_path)
     return results
+
+
+def read_remote_manifest(
+    remote_path: str, *, rclone_bin: str = "rclone", runner: Runner | None = None
+) -> JsonObject | None:
+    """The manifest at `remote_path`, or None when the store has none there."""
+    runner = runner or _run_checked
+    try:
+        text = runner([rclone_bin, "cat", remote_path]).stdout
+    except subprocess.CalledProcessError as error:
+        if error.returncode not in (3, 4):
+            raise
+        return None
+    return json.loads(text) if text else None
+
+
+def merge_manifest(previous: JsonObject | None, added: JsonObject) -> JsonObject:
+    """`added` with the segments only `previous` lists. Raise if one overlaps
+    an added segment of its stream: replay would read those events twice."""
+    if previous is None:
+        return added
+    if previous["instrument_id"] != added["instrument_id"]:
+        raise ValueError("remote manifest instrument mismatch")
+    paths = {segment["path"] for segment in added["segments"]}
+    kept = [segment for segment in previous["segments"] if segment["path"] not in paths]
+    for segment in added["segments"]:
+        for other in kept:
+            if (
+                other["path"].rpartition("/")[0] == segment["path"].rpartition("/")[0]
+                and other["start_ns"] < segment["end_ns"]
+                and (other.get("end_ns") is None or other["end_ns"] > segment["start_ns"])
+            ):
+                raise ValueError(f"overlapping remote segment: {other['path']}")
+    segments = sorted(kept + added["segments"], key=lambda row: row["start_ns"])
+    closed = sum(bool(row.get("closed")) for row in segments)
+    return previous | dict(
+        segments=segments,
+        segment_count=len(segments),
+        closed_segment_count=closed,
+        active_segment_count=len(segments) - closed,
+        generated_at=added["generated_at"],
+    )
 
 
 def build_database_upload_plan(
     *,
     rows: list[DatabaseSegmentRow],
     store: ObjectStore,
+    market_data_root: str | Path,
     max_segment_uploads: int | None = None,
-    verify_local_sha256: bool = False,
+    verify_local_sha256: bool = True,
 ) -> DatabaseUploadPlan:
     actions: list[SyncAction] = []
     skipped_missing_files = 0
     skipped_size_mismatch = 0
     skipped_hash_mismatch = 0
     for row in rows:
-        local_path = Path(row.local_path)
-        if not local_path.exists():
+        try:
+            local_path, relative_path, actual_size = validate_local_segment_file(
+                local_path=row.local_path,
+                market_data_root=market_data_root,
+                data_prefix=store.data_prefix,
+                object_key=row.object_key,
+            )
+        except FileNotFoundError:
             skipped_missing_files += 1
             continue
-        actual_size = local_path.stat().st_size
         if actual_size != row.byte_size:
             skipped_size_mismatch += 1
             continue
@@ -433,7 +572,7 @@ def build_database_upload_plan(
                 remote_path=store.remote_path(row.object_key),
                 byte_size=row.byte_size,
                 sha256=row.sha256,
-                source_path=_object_key_source_path(row.object_key, store.data_prefix),
+                source_path=relative_path,
                 object_key=row.object_key,
             )
         )
@@ -460,19 +599,20 @@ def execute_database_upload_plan(
     """Upload `plan` a batch at a time: mark the batch uploading, copy its files
     in parallel, then mark the files that copied as uploaded.
 
-    Every failed copy in a batch is reported and the first is raised, after the
-    rest of the batch is recorded; the failed rows stay `uploading`, which the
-    next run selects again.
+    Every failed copy in a batch, including one that ran out of time, is reported
+    and the first is raised, after the rest of the batch is recorded; the failed
+    rows stay `uploading`, which the next run selects again. A row whose segment
+    was replaced meanwhile has another hash, keeps its status, and is uploaded
+    by the next run.
     """
     if batch_size < 1 or concurrency < 1:
         raise ValueError("batch_size and concurrency must be positive")
-    runner = runner or _run_checked
     db_runner = db_runner or _run_db_checked
     env = psql_env(database_url)
 
-    def set_status(object_keys: list[str], status: str) -> None:
+    def set_status(segments: list[tuple[str, str]], status: str) -> None:
         update_segment_status(
-            object_keys=object_keys,
+            segments=segments,
             status=status,
             database_env=env,
             table_name=table_name,
@@ -484,32 +624,30 @@ def execute_database_upload_plan(
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         for start in range(0, len(plan.actions), batch_size):
             batch = plan.actions[start : start + batch_size]
-            object_keys: list[str] = []
+            segments: list[tuple[str, str]] = []
             for action in batch:
-                if action.object_key is None:
-                    raise ValueError("database upload action is missing object_key")
-                object_keys.append(action.object_key)
-            set_status(object_keys, "uploading")
+                if action.object_key is None or action.sha256 is None:
+                    raise ValueError("database upload action is missing object_key or sha256")
+                segments.append((action.object_key, action.sha256))
+            set_status(segments, "uploading")
             futures = [
-                pool.submit(runner, [rclone_bin, "copyto", action.local_path, action.remote_path])
+                pool.submit(_copy_segment, action, rclone_bin=rclone_bin, runner=runner)
                 for action in batch
             ]
-            uploaded: list[str] = []
+            uploaded: list[tuple[str, str]] = []
             failures: list[tuple[str, BaseException]] = []
-            for object_key, future in zip(object_keys, futures):
+            for segment, future in zip(segments, futures):
                 try:
                     results.append(future.result())
                 except Exception as error:
-                    failures.append((object_key, error))
+                    failures.append((segment[0], error))
                 else:
-                    uploaded.append(object_key)
+                    uploaded.append(segment)
             if uploaded:
                 set_status(uploaded, "uploaded")
             if failures:
                 for object_key, error in failures:
                     print(f"copy failed: {object_key}: {error}", file=sys.stderr)
-                    if getattr(error, "stderr", None):
-                        print(error.stderr, end="", file=sys.stderr)
                 print(f"{len(failures)} of {len(batch)} copies failed", file=sys.stderr)
                 raise failures[0][1]
     return results
@@ -530,7 +668,11 @@ def build_manifest_upload_plan(
         )
         for path in sorted(catalog_root.rglob("manifest.json"))
     ]
-    return ManifestUploadPlan(actions=tuple(actions))
+    return ManifestUploadPlan(
+        actions=tuple(actions),
+        catalog_root=str(catalog_root),
+        remote_root=store.remote_path(store.catalog_prefix),
+    )
 
 
 def execute_manifest_upload_plan(
@@ -538,12 +680,29 @@ def execute_manifest_upload_plan(
     *,
     rclone_bin: str = "rclone",
     runner: Runner | None = None,
-) -> list[subprocess.CompletedProcess[str]]:
+) -> None:
+    """Upload the manifests that differ from the remote ones.
+
+    A catalog holds every past day, so one rclone lists the remote catalog and
+    compares checksums instead of copying each manifest again.
+    """
+    if not plan.actions:
+        return
     runner = runner or _run_checked
-    return [
-        runner([rclone_bin, "copyto", action.local_path, action.remote_path])
-        for action in plan.actions
-    ]
+    runner(
+        [
+            rclone_bin,
+            "copy",
+            "--checksum",
+            "--fast-list",
+            "--transfers",
+            "16",
+            "--include",
+            "manifest.json",
+            plan.catalog_root,
+            plan.remote_root,
+        ]
+    )
 
 
 def query_database_upload_rows(
@@ -556,24 +715,21 @@ def query_database_upload_rows(
     psql_bin: str = "psql",
     runner: DbRunner | None = None,
 ) -> list[DatabaseSegmentRow]:
-    runner = runner or _run_db_checked
-    env = psql_env(database_url)
-    with tempfile.TemporaryDirectory(prefix="monte-db-upload-") as tmp:
-        tmp_path = Path(tmp)
-        csv_path = tmp_path / "segments.csv"
-        script_path = tmp_path / "select-upload.sql"
-        script_path.write_text(
-            build_upload_candidate_query_script(
-                csv_path=csv_path,
-                table_name=table_name,
-                colo=colo,
-                statuses=statuses,
-                limit=limit,
-            ),
-            encoding="utf-8",
-        )
-        run_psql_file(runner, psql_bin=psql_bin, script_path=script_path, env=env)
-        return read_database_segment_rows(csv_path)
+    return run_psql_copy_to_csv(
+        build_script=lambda csv_path: build_upload_candidate_query_script(
+            csv_path=csv_path,
+            table_name=table_name,
+            colo=colo,
+            statuses=statuses,
+            limit=limit,
+        ),
+        parse_csv=read_database_segment_rows,
+        database_url=database_url,
+        psql_bin=psql_bin,
+        runner=runner,
+        prefix="monte-db-upload-",
+        script_name="select-upload.sql",
+    )
 
 
 def build_upload_candidate_query_script(
@@ -587,16 +743,15 @@ def build_upload_candidate_query_script(
     """Select this colo's segments waiting for upload: only its own host has
     their files."""
     table = quote_table_name(table_name)
-    status_values = ", ".join(_sql_literal(status) for status in statuses)
     limit_clause = f" LIMIT {limit}" if limit is not None else ""
     query = (
         f"SELECT {', '.join(SEGMENT_COLUMNS)} "
         f"FROM {table} "
         f"WHERE colo = {_sql_literal(colo_layout.require_colo(colo))} "
-        f"AND status IN ({status_values}) "
+        f"AND status IN ({sql_in_list(statuses)}) "
         f"ORDER BY updated_at, segment_start_ns, object_key{limit_clause}"
     )
-    return f"\\copy ({query}) TO '{psql_copy_path(csv_path)}' WITH (FORMAT csv, HEADER true)\n"
+    return psql_copy_to_csv_script(query, csv_path)
 
 
 def read_database_segment_rows(csv_path: str | Path) -> list[DatabaseSegmentRow]:
@@ -617,7 +772,7 @@ def read_database_segment_rows(csv_path: str | Path) -> list[DatabaseSegmentRow]
 
 def update_segment_status(
     *,
-    object_keys: list[str],
+    segments: list[tuple[str, str]],
     status: str,
     database_env: dict[str, str],
     table_name: str,
@@ -628,7 +783,7 @@ def update_segment_status(
         script_path = Path(tmp) / "update-status.sql"
         script_path.write_text(
             build_status_update_script(
-                object_keys=object_keys,
+                segments=segments,
                 status=status,
                 table_name=table_name,
             ),
@@ -641,11 +796,13 @@ def update_segment_status(
 
 def build_status_update_script(
     *,
-    object_keys: list[str],
+    segments: list[tuple[str, str]],
     status: str,
     table_name: str,
 ) -> str:
+    """Set the status of the rows that still have these object keys and SHA-256s."""
     table = quote_table_name(table_name)
+    values = ", ".join(f"({_sql_literal(key)}, {_sql_literal(sha256)})" for key, sha256 in segments)
     timestamp_update = ""
     if status == "uploaded":
         timestamp_update = ",\n    uploaded_at = now()"
@@ -654,7 +811,7 @@ def build_status_update_script(
     return f"""UPDATE {table}
 SET status = {_sql_literal(status)}{timestamp_update},
     updated_at = now()
-WHERE object_key IN ({", ".join(_sql_literal(key) for key in object_keys)});
+WHERE (object_key, sha256) IN (VALUES {values});
 """
 
 
@@ -665,14 +822,16 @@ def build_fetch_partition_plan(
     store: ObjectStore,
     partition: str,
     refresh_manifest: bool = False,
+    defer_segments_until_download: bool = False,
 ) -> FetchPlan:
     market_data_root = Path(market_data_root)
     catalog_root = Path(catalog_root)
     partition = _clean_partition(partition)
-    manifest_path = catalog_root / partition / "manifest.json"
+    manifest_path = resolve_contained_path(catalog_root, f"{partition}/manifest.json")
     actions: list[SyncAction] = []
 
-    if refresh_manifest or not manifest_path.exists():
+    missing = not manifest_path.exists()
+    if refresh_manifest or missing:
         actions.append(
             SyncAction(
                 kind="download_manifest",
@@ -681,31 +840,38 @@ def build_fetch_partition_plan(
                 partition=partition,
             )
         )
-        if not manifest_path.exists():
-            return FetchPlan(actions=tuple(actions), needs_remote_manifest=True)
+        # Only previews need segment estimates from a manifest being replaced.
+        if missing or defer_segments_until_download:
+            return FetchPlan(actions=tuple(actions), needs_remote_manifest=missing)
 
     manifest = _read_json(manifest_path)
     sidecar_dirs: list[str] = []
     for segment in manifest.get("segments", []):
         if not isinstance(segment, dict):
             continue
-        relative_path = str(segment["path"])
-        local_path = market_data_root / relative_path
+        relative_path = validate_relative_segment_path(str(segment["path"]))
+        local_path = resolve_contained_path(market_data_root, relative_path)
         expected_hash = str(segment.get("sha256") or "")
-        if local_path.exists() and (not expected_hash or file_sha256(local_path) == expected_hash):
-            continue
-        market_dir = Path(relative_path).parents[3].as_posix()
-        if (
-            market_dir not in sidecar_dirs
-            and not (market_data_root / market_dir / LEGACY_MARKET_FILE).exists()
-        ):
+        expected_size = segment.get("byte_size")
+        if local_path.exists():
+            size_matches = (
+                not isinstance(expected_size, int)
+                or local_path.stat().st_size == expected_size
+            )
+            if size_matches and (not expected_hash or file_sha256(local_path) == expected_hash):
+                continue
+        market_dir = segment_market_dir_relative(relative_path)
+        sidecar_local_path = resolve_contained_path(
+            market_data_root, f"{market_dir}/{LEGACY_MARKET_FILE}"
+        )
+        if market_dir not in sidecar_dirs and not sidecar_local_path.exists():
             # Older segments name their market only in their market
             # directory's sidecar; replay and the catalog need it beside them.
             sidecar_dirs.append(market_dir)
             actions.append(
                 SyncAction(
                     kind="download_sidecar",
-                    local_path=str(market_data_root / market_dir / LEGACY_MARKET_FILE),
+                    local_path=str(sidecar_local_path),
                     remote_path=store.data_path(market_dir),
                     partition=partition,
                     source_path=f"{market_dir}/{LEGACY_MARKET_FILE}",
@@ -831,6 +997,7 @@ def main(argv: list[str] | None = None) -> int:
         plan = build_database_upload_plan(
             rows=rows,
             store=store,
+            market_data_root=args.market_data_root,
             max_segment_uploads=args.max_segment_uploads,
             verify_local_sha256=args.verify_local_sha256,
         )
@@ -867,7 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.execute:
             execute_manifest_upload_plan(plan, rclone_bin=args.rclone_bin)
-            print(json.dumps({"completed_actions": len(plan.actions)}, indent=2))
+            print(json.dumps({"checked_manifests": len(plan.actions)}, indent=2))
         else:
             print(json.dumps(plan.to_dict(), indent=2))
         return 0
@@ -879,10 +1046,22 @@ def main(argv: list[str] | None = None) -> int:
             store=store,
             partition=args.partition,
             refresh_manifest=args.refresh_manifest,
+            defer_segments_until_download=args.execute,
         )
         if args.execute:
+            completed = 0
+            if plan.needs_remote_manifest or args.refresh_manifest:
+                execute_fetch_plan(plan, rclone_bin=args.rclone_bin)
+                completed += len(plan.actions)
+                plan = build_fetch_partition_plan(
+                    market_data_root=args.market_data_root,
+                    catalog_root=args.catalog_root,
+                    store=store,
+                    partition=args.partition,
+                )
             execute_fetch_plan(plan, rclone_bin=args.rclone_bin)
-            print(json.dumps({"completed_actions": len(plan.actions)}, indent=2))
+            completed += len(plan.actions)
+            print(json.dumps({"completed_actions": completed}, indent=2))
         else:
             print(json.dumps(plan.to_dict(), indent=2))
         return 0
@@ -929,6 +1108,7 @@ def _arg_parser() -> argparse.ArgumentParser:
         help="upload segment files selected from the segment index",
     )
     _add_common_storage_args(upload_db)
+    upload_db.add_argument("--market-data-root", required=True)
     upload_db.add_argument("--database-url-env", default=DEFAULT_DATABASE_URL_ENV)
     upload_db.add_argument("--table-name", default=DEFAULT_TABLE_NAME)
     upload_db.add_argument(
@@ -945,7 +1125,8 @@ def _arg_parser() -> argparse.ArgumentParser:
     upload_db.add_argument(
         "--verify-local-sha256",
         action="store_true",
-        help="hash each local file before upload and skip mismatches",
+        default=True,
+        help="hash each local file before upload and skip mismatches (always enabled)",
     )
     upload_db.add_argument(
         "--upload-batch-size",
@@ -964,7 +1145,7 @@ def _arg_parser() -> argparse.ArgumentParser:
 
     upload_manifests = subparsers.add_parser(
         "upload-manifests",
-        help="upload local manifest files without uploading segment files",
+        help="upload new and changed manifests without uploading segment files",
     )
     _add_common_storage_args(upload_manifests)
     upload_manifests.add_argument("--catalog-root", required=True)
@@ -1004,14 +1185,6 @@ def _clean_partition(partition: str) -> str:
     if len(parts) != 4:
         raise ValueError("partition must have shape EXCHANGE/INSTRUMENT/CHANNEL/DATE")
     return "/".join(parts)
-
-
-def _object_key_source_path(object_key: str, data_prefix: str) -> str:
-    key = object_key.strip("/")
-    prefix = data_prefix.strip("/")
-    if key.startswith(f"{prefix}/"):
-        return key[len(prefix) + 1 :]
-    return key
 
 
 if __name__ == "__main__":

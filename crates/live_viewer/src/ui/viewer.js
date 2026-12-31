@@ -1,6 +1,8 @@
 const URL_PARAM_LEVELS = "levels";
-// The server shows this tag only when --read-only is active.
+// The server shows this tag only when --read-only / LIVE_VIEWER_READ_ONLY is active.
 const viewerReadOnly = document.querySelector(".read-only-tag")?.hidden === false;
+// Present only on loopback launches with an auto-generated per-launch token.
+const viewerControlToken = document.querySelector('meta[name="live-viewer-control-token"]')?.content || "";
 const URL_PARAM_MARKETS = "markets";
 const URL_PARAM_STRATEGIES = "strategies";
 const URL_PARAM_LOG = "log";
@@ -33,8 +35,24 @@ function initialListParam(name) {
   return raw.split(",").map(v => String(v || "").trim().toUpperCase()).filter(Boolean);
 }
 const LOG_LINE_LIMIT = 2000;
-// Every venue that reports a transaction hash is on Monad mainnet.
-const TX_EXPLORER_URL = "https://monadvision.com/tx/";
+// Gas token and explorers by EVM chain ID.
+const CHAINS = {
+  1: { gas: "ETH", address: "https://etherscan.io/address/", tx: "https://etherscan.io/tx/" },
+  137: { gas: "POL", address: "https://polygonscan.com/address/", tx: "https://polygonscan.com/tx/" },
+  143: { gas: "MON", address: "https://monadscan.com/address/", tx: "https://monadvision.com/tx/" },
+  999: { gas: "HYPE", address: "https://hyperevmscan.io/address/", tx: "https://hyperevmscan.io/tx/" },
+  8453: { gas: "ETH", address: "https://basescan.org/address/", tx: "https://basescan.org/tx/" },
+  42161: { gas: "ETH", address: "https://arbiscan.io/address/", tx: "https://arbiscan.io/tx/" },
+  99901: { gas: "HYPE" },
+};
+// Venues whose instrument IDs carry no chain ID.
+const VENUE_CHAINS = { KURU2: 143, CRYSTAL: 143, HELLOTRADE: 143, TRAVIX: 143, POLYMARKET: 137 };
+
+/// The chain an instrument such as UNIV3.8453.ETHUSDC_500 trades on.
+function instrumentChain(instrument) {
+  const [venue, chainId] = String(instrument ?? "").split(".");
+  return CHAINS[VENUE_CHAINS[venue] ?? chainId] ?? { gas: "Native" };
+}
 const books = new Map();
 const fairValueMidpointEmas = new Map();
 const FAIR_VALUE_MIDPOINT_HALF_LIFE_MS = 10000;
@@ -48,10 +66,51 @@ const strategyErrorCounts = new Map();
 // parent had already left the book is one where the fill won.
 const FILL_RACE_KINDS = new Set(["cancel_reject", "modify_reject"]);
 const FILL_RACE_REASONS = new Set(["order_already_filled", "replaced_order_gone"]);
+// Nor is a post-only submit or modify refused because the market moved to its
+// price first: the venue did what post-only asks.
+const POST_ONLY_KINDS = new Set(["reject", "modify_reject"]);
 
-function countsAsError(line) {
-  if (line.level !== "error") return false;
-  return !(FILL_RACE_KINDS.has(line.kind) && FILL_RACE_REASONS.has(line.reject_reason));
+function isExpectedReject(line) {
+  return (FILL_RACE_KINDS.has(line.kind) && FILL_RACE_REASONS.has(line.reject_reason))
+    || (POST_ONLY_KINDS.has(line.kind) && line.reject_reason === "post_only_would_cross");
+}
+
+// A refused modify can leave the parent resting. Its rolled-back cancel and
+// the modify reject share an event time but can arrive in separate updates.
+// Count a rollback immediately, then undo it once both halves are known.
+const pendingRejects = new Map();
+
+function errorCountDelta(strategyId, lines) {
+  let delta = 0;
+  let pending = pendingRejects.get(strategyId);
+  for (const line of lines) {
+    if (line.kind === "new_session") pending?.clear();
+    if (line.level !== "error") continue;
+    const expected = isExpectedReject(line);
+    if (!expected) delta++;
+
+    const rollback = line.kind === "cancel_reject" && line.reject_reason === "batch_rolled_back";
+    const benignModify = line.kind === "modify_reject" && expected;
+    if (!rollback && !benignModify) continue;
+    const parent = rollback ? line.internal_order_id : line.replaces_order_id;
+    if (!parent) continue;
+
+    if (!pending) {
+      pending = new Map();
+      pendingRejects.set(strategyId, pending);
+    }
+    const key = JSON.stringify([parent, line.timestamp_ns]);
+    const previous = pending.get(key);
+    if (previous && previous !== line.kind) {
+      pending.delete(key);
+      delta--;
+    } else {
+      pending.set(key, line.kind);
+      // Some rejects have no counterpart. Bound their history like the log.
+      if (pending.size > LOG_LINE_LIMIT) pending.delete(pending.keys().next().value);
+    }
+  }
+  return delta;
 }
 const strategyControlDrafts = new Map();
 const strategyControlBusy = new Set();
@@ -110,14 +169,12 @@ const els = {
   chartTitle: document.getElementById("chart-title"),
   chartBody: document.getElementById("chart-body"),
   chartClose: document.getElementById("chart-close"),
-  available: document.getElementById("available"),
   ladders: document.getElementById("ladders"),
   statusText: document.getElementById("status-text"),
   statusDot: document.getElementById("status-dot"),
   themeToggle: document.getElementById("theme-toggle"),
 };
 
-const marketFilters = els.available ? new window.MarketFilters(els.available) : null;
 const strategyFilters = new window.StrategyFilters(document.getElementById("strategy-filters"),
   () => renderStrategyPanel({ force: true }));
 
@@ -264,7 +321,6 @@ function updateInstrumentShortcutVisibility() {
 }
 
 function openInstrumentMenu() {
-  if (marketFilters) marketFilters.close();
   if (marketChartHover.size > 0) {
     marketChartHover.clear();
     drawVisibleMarketCharts();
@@ -357,16 +413,6 @@ els.instrumentPicker.addEventListener("focusout", event => {
 });
 window.addEventListener("resize", positionInstrumentMenu);
 
-if (els.available) {
-  els.available.addEventListener("click", event => {
-    const button = event.target.closest("button[data-feed]");
-    if (!button) return;
-    ladders.add(button.dataset.feed);
-    syncUrlParams();
-    renderLadders();
-  });
-}
-
 els.strategyPanel.addEventListener("input", event => {
   const control = event.target.closest("[data-strategy-control]");
   if (!control) return;
@@ -430,11 +476,12 @@ els.strategyPanel.addEventListener("click", event => {
   markStrategyPanelInteraction();
   const draft = draftForStrategy(strategyId);
   if (action === "set-drawdown") {
-    sendStrategyControl(strategyId, {
-      command: "set_drawdown_params",
-      drawdown_reduce: Number(draft.drawdown_reduce),
-      drawdown_shutdown: Number(draft.drawdown_shutdown),
-    });
+    const params = drawdownParamsFromDraft(draft);
+    if (!params) {
+      window.alert("Enter a number in both drawdown fields; 0 turns a limit off.");
+      return;
+    }
+    sendStrategyControl(strategyId, { command: "set_drawdown_params", ...params });
   } else if (action === "reset-hwm") {
     sendStrategyControl(strategyId, { command: "reset_high_water_mark" });
   }
@@ -776,7 +823,7 @@ function render() {
   if (els.strategiesPanel.open) {
     renderStrategyPanel();
   }
-  renderAvailable();
+  renderInstrumentOptions();
   renderLadders();
 }
 
@@ -816,7 +863,7 @@ function markStrategyPanelInteraction() {
   strategyPanelInteractionUntil = Date.now() + 1000;
 }
 
-const MARKOUT_HORIZONS_SECONDS = [0, 1, 2, 4, 8, 16];
+const MARKOUT_HORIZONS_SECONDS = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256];
 
 const STRATEGY_GRID_COLUMNS = 18 + MARKOUT_HORIZONS_SECONDS.length;
 
@@ -933,15 +980,15 @@ function renderStrategyRow(strategy) {
   const pnl = Number(strategy.pnl);
   const pnlClass = !Number.isFinite(pnl) || pnl === 0 ? "" : pnl > 0 ? " pnl-positive" : " pnl-negative";
   const fairValue = strategy.pnl_mark_valid
-    ? escapeHtml(formatMaybeNumber(strategy.fair_value))
+    ? escapeHtml(formatMaybePrice(strategy.fair_value))
     : `<span class="muted" title="PnL mark invalid">invalid</span>`;
-  // A strategy holds every Actor while any of its feeds is invalid: not yet
-  // seeded, stale (its data arriving too old), crossed (best bid above best
-  // ask), or gapped (messages lost on the way here). Name the feeds holding it.
-  const crossedFeeds = (strategy.feeds || []).filter(feed => feed.crossed === true).map(feed => feed.instrument);
+  // Staleness and gaps always hold the strategy. Only required books
+  // can hold it while crossed or unseeded. Older publishers require all books.
+  const requiredBooks = (strategy.feeds || []).filter(feed => feed.requires_book !== false);
+  const crossedFeeds = requiredBooks.filter(feed => feed.crossed === true).map(feed => feed.instrument);
   const staleFeeds = (strategy.feeds || []).filter(feed => feed.stale === true).map(feed => feed.instrument);
   const gappedFeeds = (strategy.feeds || []).filter(feed => feed.gapped === true).map(feed => feed.instrument);
-  const unseededFeeds = (strategy.feeds || [])
+  const unseededFeeds = requiredBooks
     .filter(feed => feed.valid === false && feed.stale !== true && feed.crossed !== true && feed.gapped !== true)
     .map(feed => feed.instrument);
   const feedsBadge = strategy.feeds_valid === false
@@ -1047,9 +1094,15 @@ function renderWalletRisk(strategy) {
 }
 
 function renderWallet(wallet) {
-  if (!wallet || !/^0x[0-9a-fA-F]{40}$/.test(wallet.address || "")) {
+  if (!wallet || !wallet.address) {
     return '<div class="wallet-risk muted">Wallet information unavailable</div>';
   }
+  const chain = instrumentChain(wallet.instrument);
+  // Exchanges report an account label rather than an on-chain address.
+  const address = escapeHtml(wallet.address);
+  const account = chain.address && /^0x[0-9a-fA-F]{40}$/.test(wallet.address)
+    ? `<a class="wallet-address" href="${chain.address}${address}" target="_blank" rel="noopener noreferrer">${address}</a>`
+    : `<span class="metric-value">${address}</span>`;
   const sampled = Number(wallet.updated_unix_ms);
   const stale = !sampled || currentViewerUnixMs() - sampled > 90000;
   const unavailable = Boolean(wallet.error) || stale;
@@ -1059,7 +1112,7 @@ function renderWallet(wallet) {
   </div>`).join("");
   return `<div class="wallet-risk">
     <div class="metric"><span class="metric-label">Wallet${wallet.instrument ? " · " + escapeHtml(wallet.instrument) : ""}</span>
-      <a class="wallet-address" href="https://monadscan.com/address/${wallet.address}" target="_blank" rel="noopener noreferrer">${wallet.address}</a>
+      ${account}
     </div>
     ${balances}
     ${wallet.deposit_value ? `<div class="metric">
@@ -1067,7 +1120,7 @@ function renderWallet(wallet) {
       <span class="metric-value">${unavailable || !Number.isFinite(wallet.deposit_value.amount) ? "unavailable" : escapeHtml(formatMaybeNumber(wallet.deposit_value.amount))}</span>
     </div>` : ""}
     ${wallet.native_balance != null ? `<div class="metric">
-      <span class="metric-label">MON balance (gas)</span>
+      <span class="metric-label">${chain.gas} balance (gas)</span>
       <span class="metric-value">${unavailable ? "unavailable" : escapeHtml(formatMaybeNumber(wallet.native_balance))}</span>
     </div>` : ""}
     <span class="muted wallet-update">${unavailable ? (sampled ? "Balances unavailable · last update " + new Date(sampled).toISOString() : wallet.error ? "Balances unavailable" : "Waiting for balances")
@@ -1081,7 +1134,7 @@ function renderStrategyDetailRow(strategy, draft, telemetry, busy) {
     <td>${escapeHtml(actor.actor_id)}</td>
     <td>${escapeHtml(actor.instrument)}</td>
     <td>${escapeHtml(actor.valuation)}</td>
-    <td>${actor.fair_value_is_valid ? formatMaybeNumber(actor.fair_value_number) : "invalid"}</td>
+    <td>${actor.fair_value_is_valid ? formatMaybePrice(actor.fair_value_number) : "invalid"}</td>
   </tr>`).join("");
   return `<tr class="strategy-detail-row">
     <td colspan="${STRATEGY_GRID_COLUMNS}">
@@ -1158,7 +1211,10 @@ function toggleStrategyLadders(strategyId) {
 /// Pressing Log on the strategy already showing collapses the viewer.
 async function selectLogStrategy(strategyId) {
   logStrategyId = strategyId === logStrategyId ? "" : strategyId;
-  if (logStrategyId) strategyErrorCounts.delete(logStrategyId);
+  if (logStrategyId) {
+    strategyErrorCounts.delete(logStrategyId);
+    pendingRejects.delete(logStrategyId);
+  }
   logLines = [];
   // A stale request must not repopulate a viewer the user just closed.
   logRequestToken += 1;
@@ -1168,7 +1224,9 @@ async function selectLogStrategy(strategyId) {
   await loadLogHistory();
 }
 
-async function loadLogHistory() {
+/// `stale` holds the lines shown before a reconnect. The viewer may have
+/// restarted, and a new process numbers its lines from 1 again.
+async function loadLogHistory(stale = new Set()) {
   if (!logStrategyId) return;
   const strategyId = logStrategyId;
   const token = ++logRequestToken;
@@ -1180,7 +1238,7 @@ async function loadLogHistory() {
     // Lines that streamed in while the request was out are newer than its last line.
     const history = body.lines || [];
     const lastId = history.length > 0 ? history[history.length - 1].id : 0;
-    logLines = history.concat(logLines.filter(line => line.id > lastId)).slice(-LOG_LINE_LIMIT);
+    logLines = history.concat(logLines.filter(line => !stale.has(line) && line.id > lastId)).slice(-LOG_LINE_LIMIT);
     renderLog();
   } catch (error) {
     if (token !== logRequestToken) return;
@@ -1223,6 +1281,20 @@ async function loadChartHistory() {
     if (token !== chartRequestToken) return;
     els.chartBody.innerHTML = `<div class="chart-empty">Failed to load history: ${escapeHtml(String(error))}</div>`;
   }
+}
+
+/// What the strategy's markouts are marked to, as the bot reports it: each
+/// signal once, with its instruments when there are several signals. Empty
+/// from a bot that predates reporting it.
+function markoutMarkLabel(strategy) {
+  const instrumentsBySignal = new Map();
+  for (const [instrument, signal] of Object.entries(strategy?.pnl_mark_signals || {})) {
+    instrumentsBySignal.set(signal, [...(instrumentsBySignal.get(signal) || []), instrument]);
+  }
+  if (instrumentsBySignal.size === 0) return "";
+  const marks = [...instrumentsBySignal].map(([signal, instruments]) =>
+    (instrumentsBySignal.size === 1 ? signal : `${signal} (${instruments.join(", ")})`));
+  return `marked to ${marks.join("; ")}`;
 }
 
 function chartPointFromStatus(strategy, horizons) {
@@ -1338,7 +1410,7 @@ function renderChartPanel() {
       ${pnlSvg}
     </div>
     <div class="chart-block">
-      <div class="chart-heading"><span>Cumulative markout, net of fees</span><div class="chart-legend">${legend}</div></div>
+      <div class="chart-heading"><span>Cumulative markout, net of fees</span><span class="muted">${escapeHtml(markoutMarkLabel(strategies.get(chartStrategyId)))}</span><div class="chart-legend">${legend}</div></div>
       ${markoutSvg}
     </div>
     <div class="chart-tooltip" hidden></div>`;
@@ -1405,10 +1477,10 @@ window.addEventListener("resize", () => {
 function applyStrategyLog(update) {
   const lines = update.lines || [];
   if (update.strategy_id !== logStrategyId) {
-    const errors = lines.filter(countsAsError).length;
-    if (errors > 0) {
+    const delta = errorCountDelta(update.strategy_id, lines);
+    if (delta !== 0) {
       strategyErrorCounts.set(update.strategy_id,
-        (strategyErrorCounts.get(update.strategy_id) || 0) + errors);
+        (strategyErrorCounts.get(update.strategy_id) || 0) + delta);
       if (els.strategiesPanel.open) renderStrategyPanel();
     }
     return;
@@ -1440,7 +1512,24 @@ function renderLog() {
 }
 
 function logLineVisible(line) {
+  if (line.feed_status && !feedStatusShown(line)) return false;
   return !els.logErrorsOnly.checked || line.level === "error" || line.level === "warn";
+}
+
+/// Most feed problems have a line of their own that says more, so their
+/// statuses are left out. A missing book often has none: show when a feed
+/// loses its book, and when it is next valid.
+function feedStatusShown(line) {
+  if (!line.feed_status.valid) return line.feed_status.problems.includes("unseeded");
+  for (let index = logLines.lastIndexOf(line) - 1; index >= 0; index -= 1) {
+    const before = logLines[index];
+    // Every feed starts a session without a book.
+    if (before.kind === "new_session") return true;
+    if (!before.feed_status || before.instrument !== line.instrument) continue;
+    if (before.feed_status.valid) return false;
+    if (before.feed_status.problems.includes("unseeded")) return true;
+  }
+  return true;
 }
 
 // Order actions take the book's own side colours, so a bid reads the same in
@@ -1453,6 +1542,8 @@ const LOG_SIDE_CLASS = {
   "cancel_ack:sell": "log-ask",
   "modify_ack:buy": "log-bid",
   "modify_ack:sell": "log-ask",
+  "expired:buy": "log-bid",
+  "expired:sell": "log-ask",
   "submit:buy": "log-bid",
   "submit:sell": "log-ask",
   "cancel:buy": "log-bid",
@@ -1471,13 +1562,14 @@ function renderLogLine(line) {
   ].filter(Boolean).join("\n");
   const classes = `log-line log-${escapeHtml(line.level)}${kindClass ? ` ${kindClass}` : ""}`;
   return `<div class="${classes}"${title ? ` title="${escapeHtml(title)}"` : ""}>
-    <span class="log-time">${escapeHtml(formatLogTime(line.timestamp_ns))}</span><span class="log-text">${escapeHtml(line.text)}</span>${renderLogTx(line.transaction_hash)}
+    <span class="log-time">${escapeHtml(formatLogTime(line.timestamp_ns))}</span><span class="log-text">${escapeHtml(OrderLog.text(line))}</span>${renderLogTx(line.transaction_hash, line.instrument)}
   </div>`;
 }
 
-function renderLogTx(hash) {
-  if (!/^0x[0-9a-fA-F]{64}$/.test(hash ?? "")) return `<span class="log-tx"></span>`;
-  return `<a class="log-tx" href="${TX_EXPLORER_URL}${hash}" target="_blank" rel="noopener noreferrer">${hash.slice(0, 10)}…</a>`;
+function renderLogTx(hash, instrument) {
+  const explorer = instrumentChain(instrument).tx;
+  if (!explorer || !/^0x[0-9a-fA-F]{64}$/.test(hash ?? "")) return `<span class="log-tx"></span>`;
+  return `<a class="log-tx" href="${explorer}${hash}" target="_blank" rel="noopener noreferrer">${hash.slice(0, 10)}…</a>`;
 }
 
 function formatLogTime(timestampNs) {
@@ -1584,15 +1676,27 @@ function settableMode(mode) {
   return "Normal";
 }
 
+/// null when a field is blank or not a number, since Number("") is 0 and 0 turns a limit off.
+function drawdownParamsFromDraft(draft) {
+  const values = [draft.drawdown_reduce, draft.drawdown_shutdown].map(value => String(value ?? "").trim());
+  if (values.some(value => value === "" || !Number.isFinite(Number(value)))) return null;
+  return { drawdown_reduce: Number(values[0]), drawdown_shutdown: Number(values[1]) };
+}
+
 async function sendStrategyControl(strategyId, payload) {
   if (strategyControlBusy.has(strategyId)) return;
   strategyControlBusy.add(strategyId);
   renderStrategyPanel();
   const appliedFields = strategyControlFieldsForPayload(payload);
+  let accepted = false;
   try {
+    const headers = { "Content-Type": "application/json" };
+    if (viewerControlToken) {
+      headers["X-Control-Token"] = viewerControlToken;
+    }
     const response = await fetch("/strategy-control", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ strategy_id: strategyId, ...payload }),
     });
     const body = await parseControlResponse(response);
@@ -1600,7 +1704,8 @@ async function sendStrategyControl(strategyId, payload) {
       body.status.received_unix_ms = currentViewerUnixMs();
       strategies.set(body.status.strategy_id, body.status);
     }
-    if (!response.ok || !body.accepted) {
+    accepted = response.ok && body.accepted;
+    if (!accepted) {
       window.alert(body.message || "strategy control rejected");
     } else {
       clearStrategyDraftDirtyFields(strategyId, appliedFields);
@@ -1612,6 +1717,15 @@ async function sendStrategyControl(strategyId, payload) {
     window.alert(String(error));
   } finally {
     strategyControlBusy.delete(strategyId);
+    if (!accepted && payload.command === "set_mode") {
+      // The menu only sends when its value changes, so it has to go back to
+      // the strategy's own mode before the same one can be picked again.
+      clearStrategyDraftDirtyFields(strategyId, ["mode"]);
+      syncStrategyDraft(strategies.get(strategyId));
+      // In place, because a redraw waits while any input has the focus.
+      const menu = els.strategyPanel.querySelector(`select[data-strategy-id="${CSS.escape(strategyId)}"]`);
+      if (menu) menu.value = draftForStrategy(strategyId).mode;
+    }
     render();
   }
 }
@@ -1649,13 +1763,6 @@ function renderStatus() {
   const label = latestStatus.connection || "unknown";
   els.statusText.textContent = `${label}: ${latestStatus.message || ""}`;
   els.statusDot.classList.toggle("connected", label === "connected");
-}
-
-function renderAvailable() {
-  const instruments = Array.from(feeds.keys()).sort();
-  renderInstrumentOptions();
-
-  if (marketFilters) marketFilters.update(instruments);
 }
 
 const ladderMotion = new window.LadderMotion();
@@ -1783,6 +1890,7 @@ function drawVisibleMarketCharts() {
       compact,
       hover: marketChartHover.get(inst) || null,
       formatPrice,
+      formatQuantity,
       domMapper,
       showOrders: marketShowOrders,
     });
@@ -1831,8 +1939,8 @@ function renderLadder(instrument) {
   const meta = [
     channel && channel.toLowerCase() !== "default" ? channel : null,
     book?.publisher_sequence != null ? `seq ${book.publisher_sequence}` : null,
-    book?.spread_bps != null ? `${formatNumber(book.spread_bps, 2)} bps` : null,
     book?.mid != null ? `mid ${formatPrice(book.mid)}` : null,
+    book?.spread_bps != null ? `${formatNumber(book.spread_bps, 2)} bps` : null,
   ].filter(Boolean).join(" · ");
   // Until a snapshot arrives the ladder holds only what was published since
   // this viewer connected, so it reads as a thin book rather than the market.
@@ -1882,7 +1990,7 @@ function renderLadder(instrument) {
 function renderLadderFairValue(instrument) {
   const canonical = canonicalInstrument(instrument);
   const matching = Array.from(strategies.values()).filter(strategy =>
-    strategyInstruments(strategy).includes(canonical));
+    strategyTelemetryStatus(strategy).label !== "Offline" && strategyInstruments(strategy).includes(canonical));
   if (matching.length !== 1) return "";
   const actorsByLabel = new Map();
   for (const actor of matching[0].actors || []) {
@@ -1961,14 +2069,14 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
       const k = bestAskTick + i;
       const px = Number((k * tickSize).toPrecision(10));
       const found = askByTick.get(k);
-      upper.push(found ? { ...found, price: px, cls: "ask-row" } : { price: px, quantity: 0, cls: "emptied-row" });
+      upper.push(found ? { ...found, cls: "ask-row" } : { price: px, quantity: 0, cls: "emptied-row" });
     }
     lower = [];
     for (let i = 0; i < depth; i++) {
       const k = bestBidTick - i;
       const px = Number((k * tickSize).toPrecision(10));
       const found = bidByTick.get(k);
-      lower.push(found ? { ...found, price: px, cls: "bid-row" } : { price: px, quantity: 0, cls: "emptied-row" });
+      lower.push(found ? { ...found, cls: "bid-row" } : { price: px, quantity: 0, cls: "emptied-row" });
     }
   } else {
     const normalRows = ladderRows(asks, bids, depth, [
@@ -2006,20 +2114,28 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
       orderFractionDigits, orderLevels, hasOrders, tradeLevels);
   };
   // Share one center row so trades in the spread do not increase ladder height.
+  // Span the mid label across unused trailing columns so the mid price is not
+  // clipped to the price/qty columns when there are no spread trades or fills.
+  const hasSpreadFills = hasOrders && spreadFills.length > 0;
+  const totalCols = hasOrders ? 5 : 4;
+  const midLabelColspan = spreadTrades ? 2 : hasSpreadFills ? 3 : totalCols;
   const spreadRow = omitSpreadRow
     ? spreadTicks.map(row).join("")
     : `<tr class="spread-row mid-row" title="Trades and fills inside the spread">
-    <td colspan="2" class="mid-label" title="${escapeHtml(midLabel(book) + rangeNote)}"><span class="mid-label-text">${midLabel(book)}${escapeHtml(rangeNote)}</span></td>
-    <td class="trades">${spreadTrades ? renderTradeLevel(spreadTrades) : ""}</td>
-    ${hasOrders ? `<td class="orders">${spreadFills.map(level => renderOrderLevel(level, orderFractionDigits)).join("")}</td>` : ""}
-    <td class="depth"></td>
+    <td colspan="${midLabelColspan}" class="mid-label" title="${escapeHtml(midLabel(book) + rangeNote)}"><span class="mid-label-text">${midLabel(book)}${escapeHtml(rangeNote)}</span></td>
+    ${spreadTrades ? `<td class="trades">${renderTradeLevel(spreadTrades)}</td>` : ""}
+    ${hasOrders && (spreadTrades || hasSpreadFills) ? `<td class="orders">${spreadFills.map(level => renderOrderLevel(level, orderFractionDigits)).join("")}</td>` : ""}
+    ${spreadTrades || hasSpreadFills ? `<td class="depth"></td>` : ""}
   </tr>`;
+  const spacerRow = `<tr class="spacer-row" aria-hidden="true"><td colspan="${totalCols}">&nbsp;</td></tr>`;
+  const upperSpacers = spacerRow.repeat(Math.max(0, depth - upper.length));
+  const lowerSpacers = spacerRow.repeat(Math.max(0, depth - lower.length));
   return `<div class="book-scroll"><table class="book-table${hasOrders ? " has-orders" : ""}" style="--price-stack-width:${priceCharacters}ch">
     <thead><tr><th class="price">Price</th><th class="qty">Qty</th><th class="trades" title="Market trades at each price in the last ${TRADE_FADE_MS / 1000} seconds, buys in blue and sells in orange; each trade adds to its side's total and restarts its fade, and a trade on the other side replaces it. Trades inside the spread share the midpoint row.">Trades</th>${hasOrders ? `<th class="orders">Orders</th>` : ""}<th class="depth">Depth</th></tr></thead>
     <tbody>
-      ${upper.map(row).join("")}
+      ${upperSpacers}${upper.map(row).join("")}
       ${spreadRow}
-      ${lower.map(row).join("")}
+      ${lower.map(row).join("")}${lowerSpacers}
     </tbody>
   </table></div>`;
 }
@@ -2247,13 +2363,17 @@ function orderKey(side, price) {
 
 function midLabel(book) {
   const parts = [];
-  if (book.spread_bps != null) parts.push(`${formatNumber(book.spread_bps, 2)} bps`);
   if (book.mid != null) parts.push(`mid ${formatPrice(book.mid)}`);
+  if (book.spread_bps != null) parts.push(`${formatNumber(book.spread_bps, 2)} bps`);
   return escapeHtml(parts.join(" · ") || "spread");
 }
 
 function formatPrice(value) {
   return formatNumber(value, priceDecimals(value));
+}
+
+function formatMaybePrice(value) {
+  return value == null ? "" : formatPrice(value);
 }
 
 function formatQuantity(value) {
@@ -2313,7 +2433,8 @@ function priceDecimals(value) {
   const abs = Math.abs(Number(value));
   if (abs >= 1000) return 2;
   if (abs >= 1) return 5;
-  return 8;
+  // At least five significant digits, so neighbouring ticks stay apart.
+  return abs > 0 ? Math.min(20, Math.max(8, 4 - Math.floor(Math.log10(abs)))) : 8;
 }
 
 function quantityDecimals(value) {
@@ -2428,7 +2549,7 @@ function syncLadderSubscriptions() {
     render();
   });
   events.addEventListener("open", () => {
-    loadLogHistory();
+    loadLogHistory(new Set(logLines));
     loadChartHistory();
   });
 

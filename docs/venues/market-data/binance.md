@@ -1,224 +1,163 @@
 # Binance Market Data
 
-- **We record Binance spot and USD-M perpetuals.**
-- **Level book, diff stream.** Each market records `<symbol>@depth@100ms`,
-  the levels that changed in the last 100 ms, joined to a REST depth snapshot
-  by update id, and `<symbol>@trade`, one message per fill.
-- **The recorder adds a book image every minute,** of every level it holds,
-  so replay and a live consumer both have a complete book within a minute.
-- **Trades lead the book.** A trade usually arrives before the book message
-  that shows it, so the Engine applies each trade to its book on arrival.
-- **Not every trade printed on the book.** USD-M sends about 8 trades a
-  minute per symbol with trade type `X: NA` and zero price and size; they are
-  archived but never reach a consumer.
-- **Live-only.** Binance cannot be backfilled: a stopped recorder leaves a gap.
+Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
 
-Order entry: [Binance Order Entry](../order-entry/binance.md).
+| | |
+| --- | --- |
+| **Products & IDs** | Spot (`BINANCE.BTCUSDT`) and USD-M perpetuals (`BINANCE.BTCUSDTP`) |
+| **Book** | Level diffs (`@depth@100ms`, or Spot SBE `@depth` at 20 ms → 10 ms) seeded from a 1,000-level REST snapshot + 1-minute full book images, overlaid with real-time `@bookTicker` / SBE `@bestBidAsk` and (on USD-M) arbitrated `@depth@0ms`; capped at `max_book_depth_bps` (200 bps default) |
+| **Trades vs. book** | **Book leads** on spot and on BTC and several other large perpetuals (`@bookTicker` shows the fill first); trades lead on some perpetuals, such as MON — the Engine does not subtract trades from the book. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): USD-M trades are flagged and leave the book alone, and the recorded book leaves RPI orders out. Spot trades carry no trade type, so whether spot has them is unknown |
+| **Per-event updates** | **No** for full book (`@depth@100ms` JSON / 10–20 ms Spot SBE `@depth` are time-conflated; USD-M `@depth@0ms` fast diffs still batch `[U, u]` ranges; `@bookTicker` / SBE `@bestBidAsk` only fire on BBO changes, with server auto-culling on SBE); **Yes** for trades (`@trade` / SBE `Trades` emit one row per fill). |
+| **Same-event correlation** | **Partial (book vs. book only)** — book diffs, `@depth@0ms`, and `Bbo` share Binance's book `updateId` (`sourceSequence = u`, plus `firstUpdateId = U` and USD-M `previousFinalUpdateId = pu` on diffs), linking a `Bbo` or fast diff to its containing canonical diff; **No** for trade vs. trade or trade vs. book (`tradeId` and book `updateId` are disjoint, with no order/match ID). |
+| **Venue time ⇒ distinct event** | **No** — Spot book rows use publish `E`/`eventTime` (or `receivedTimestampNs` on JSON `@bookTicker` / legacy `@depth20`) while trades use `T`/`transactTime`; USD-M batched diffs carry one `T` for multiple events (and synthetic minute images use `receivedTimestampNs`). |
+| **Clock** | Replay on `receivedTimestampNs`; venue `T` and `E` preserved (`supports_venue_time`: **yes** for USD-M perps and spot) |
+| **Seeding & backfill** | Seeds from 1-minute book images (live ≤ 60 s, replay ≤ 15 min lookback); **live-only** (no backfill) |
+| **Simulation & trading** | `Levels` queue model (10 ms book lead) · [Binance Order Entry](../order-entry/binance.md) |
+| **Units** | Base units (no `instrument-metadata.json` entry needed) |
+| **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
-## Contents
+::: warning Watch out
+- **Zero-price `X: NA` trades (USD-M):** ~8 trades/min per symbol arrive with `X: NA` and zero price and size (likely real fills whose price/size Binance withholds). They are archived but dropped by the normalizer so consumers and the simulator never see them.
+- **Pre-2026-10-28 recordings used a shallow partial book:** recordings before the diff-stream cutover subscribed to `@depth20@100ms` (20 levels/side, ~1 bp on BTC/ETH perp). On `BINANCE.BTCUSDTP`, one side of the book was empty on ~⅓ of trade rows.
+- **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
+:::
 
-- [Instruments](#instruments)
-- [Book and Trades](#book-and-trades)
-- [Gaps and Validity](#gaps-and-validity)
-- [Recording and Development](#recording-and-development)
+## How the Feed Works
 
-## Instruments
+### Instruments
 
-- **Native ID: category and symbol.** Spot and USD-M list the same symbols,
-  so each market is named by both: `{"category": "spot", "symbol":
-  "BTCUSDT"}` or `{"category": "perp", "symbol": "BTCUSDT"}`. `perp` is the
-  USD-M (quote-margined) perpetual.
-- **Instrument ID:** spot is the symbol (`BINANCE.BTCUSDT`), a perpetual the
-  symbol and `P` (`BINANCE.BTCUSDTP`), from `crates/venues/src/binance.rs`,
-  with no exceptions.
-- **Market definition:** each segment's header carries instrument, category,
-  symbol, base, quote, tick size, and step size under `market_definition`.
-  Older segments name their market through their market directory's sidecar;
-  see [Market Definitions](../../architecture/market-definitions.md).
-- **Units:** quantities are base units, so no `instrument-metadata.json`
-  entry is needed.
-- **Which markets can be recorded:** the recorder refuses a symbol the venue
-  does not list, or a USD-M symbol that is not a quote-margined perpetual.
+- **Native ID:** `{"category": "spot" | "perp", "symbol": "BTCUSDT"}`. Spot and USD-M list the same symbols, so `category` is required (`perp` means USD-M quote-margined perpetual).
+- **Instrument ID:** spot is the symbol (`BINANCE.BTCUSDT`); a perpetual appends `P` (`BINANCE.BTCUSDTP`), defined in `crates/venues/src/binance.rs` with no exceptions.
+- **Validation:** at startup (and on config refresh), the recorder looks each market up on `exchangeInfo` and refuses unlisted symbols or non-quote-margined USD-M contracts.
+- **Market definitions:** each segment header carries instrument, category, symbol, base, quote, tick size, and step size under `market_definition`. Older segments fall back to their market directory's sidecar; see [Market Definitions](../../architecture/market-definitions.md).
 
-## Book and Trades
+### Book
 
-| | Spot | USD-M |
-| --- | --- | --- |
-| Endpoint | `wss://stream.binance.com:9443` | `wss://fstream.binance.com/public` |
-| Streams | `<symbol>@depth@100ms` (or `<symbol>@depth20@100ms`), `<symbol>@trade` | `<symbol>@depth@100ms` (or `<symbol>@depth20@100ms`), `<symbol>@trade` |
-| REST snapshot | `https://api.binance.com/api/v3/depth` | `https://fapi.binance.com/fapi/v1/depth` |
-
-### The book
-
-- **Diff depth is the default** (`<symbol>@depth@100ms`). Each message
-  carries the levels that changed in the last 100 ms, each with its absolute
-  quantity; zero removes the level. A REST depth snapshot, 1,000 levels a
-  side by default, seeds the book they apply to. How the recorder joins them
-  is in [Diff-stream sequencing](#diff-stream-sequencing).
-- **Book images:** on start, after a lost diff, and on every round UTC minute
-  while in sync, the recorder archives and publishes its whole book. A venue
-  snapshot is applied whenever it arrives, so the minute image also replaces
-  a consumer's book with the recorder's.
-- **Rate:** at most 10 book messages a second per market. On the partial
-  stream that was about 9 a second on ETH perp and 3 on MON perp (2026-10-24).
-- **The partial stream** (`<symbol>@depth20@100ms`, with
-  `BINANCE_BOOK_STREAM=partial`, and every recording until 2026-10-28) is a
-  venue snapshot of the top 20 levels a side, up to every 100 ms. Each message
-  replays as a whole book, so nothing links one message to the next. Twenty
-  levels can be a small fraction of a basis point of BTC: about 1 bp on BTC
-  and ETH perp and 90 bps on MON perp, and about $4 of a BTCUSDT book either
-  side. Sampled at `BINANCE.BTCUSDTP` trades over an hour of 2026-10-20, a
-  side of its book was empty on a third of the rows.
-
-### How far the book reaches
-
-From the recorder's minute images, 22:00 to 22:30 UTC on 2026-10-28. Past
-the REST snapshot's 1,000 levels an image holds only levels a diff has set
-since, so counts and reach there are lower bounds.
-
-| | BTC | ETH | MON |
+| | Spot (JSON) | Spot (SBE) | USD-M (JSON) |
 | --- | --- | --- | --- |
-| Perp | 5,900 to 9,900 levels a side; the 1,000th about 16 bps; bids reach near zero | 4,900 to 8,700; the 1,000th about 47 bps; bids reach near zero | 660 bids and 1,000 asks; bids reach near zero |
-| Spot | 1,100 to 1,800; the 1,000th about 25 to 130 bps; bids reach about 4,500 bps | 1,100 to 2,000; the 1,000th about 80 to 140 bps; bids reach about 4,500 bps | Not recorded |
+| WebSocket | `wss://stream.binance.com:9443` | `wss://stream-sbe.binance.com:9443` (`X-MBX-APIKEY` Ed25519) | `wss://fstream.binance.com/public` |
+| Streams | `<symbol>@depth@100ms`, `<symbol>@trade`, `<symbol>@bookTicker` | `<symbol>@depth`, `<symbol>@trade`, `<symbol>@bestBidAsk` | `<symbol>@depth@100ms`, `<symbol>@trade`, `<symbol>@bookTicker`, `<symbol>@depth@0ms` |
+| REST snapshot | `https://api.binance.com/api/v3/depth` | `https://api.binance.com/api/v3/depth` | `https://fapi.binance.com/fapi/v1/depth` |
 
-- **The Engine keeps much less.** Replay and the strategy keep a Binance
-  book only within `max_book_depth_bps` of the midpoint, 200 bps by default;
-  see [Feed settings](../../concepts/strategies/config.md#feed-settings) and
-  [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
+- **Diff depth (`@depth@100ms`, default):** sends levels that changed in the last 100 ms (at most 10 msg/s per market) with absolute quantities (`0` removes the level). A 1,000-level-per-side REST snapshot seeds the book and bridges to the diff stream by update ID.
+- **Real-time BBO overlay (`@bookTicker` / SBE `@bestBidAsk`, default on):** archived verbatim as `Bbo` rows and merged over the multi-level book by the shared [`BinanceBookState`](../../../crates/market_data/src/replay/binance_book.rs) normalizer (used by both live publishing and replay). Freshness is gated on Binance's shared monotonic order-book `updateId` (`u`), because Spot JSON `@bookTicker` carries no venue timestamp. Stale BBOs (`u <= latest`) are dropped; older depth frames update L2+ without reverting a fresher BBO; and caught-up depth frames reconcile all overlaid prices back to the canonical raw book so no phantom levels linger.
+- **USD-M `@depth@0ms` arbitrated fast path (default on in `diff` mode):** subscribes to the undocumented `<symbol>@depth@0ms` stream alongside canonical `@depth@100ms`. A frame is emitted ahead of `@depth@100ms` when it starts at or before the last update held and ends after it (`pu <= expected_u < u`). The two streams split updates at different IDs, so frames often overlap; quantities are absolute, so applying an overlap is safe. Any `@depth@0ms` gap (`pu > expected_u`) or stall falls back seamlessly to `@depth@100ms` without clearing the book or requesting a REST snapshot. Archived minute images hold only the `@depth@100ms` book, so a replay that starts from one ignores fast frames until `@depth@100ms` catches up to them.
+- **Spot SBE (Simple Binary Encoding) binary streams (auto-enabled when `BINANCE_SBE_API_KEY` is set):** connects to `wss://stream-sbe.binance.com:9443` with an Ed25519 API key in `X-MBX-APIKEY` and decodes `stream_1_0.xml` binary frames (`@bestBidAsk` with server-side auto-culling — dropping superseded intermediate BBO updates during bursts so consumers stay at the latest touch — and microsecond `eventTime`, `@depth` at 20 ms → 10 ms, and `@trade`).
+- **Minute book images** — In diff mode, the recorder publishes a venue snapshot at startup and after recovering from a lost diff. While in sync, it archives a full book image every UTC minute and publishes a `RecorderBookSnapshot` with the last book receive time. Late subscribers can seed from this image. Valid live feeds skip it unless reseeding, so an older book timestamp does not trigger an out-of-order venue snapshot warning.
+- **NATS payload size** — A tagged image with 25,000 levels can exceed the default 1 MB limit. The [NATS server configuration](../../operations/nats-server.md) sets `max_payload` to 8 MB for local and deployed servers.
+- **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default); see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
+- **Observed archive book reach** (from minute images, 22:00–22:30 UTC on 2026-10-28; beyond the initial 1,000-level snapshot, counts reflect levels touched by subsequent diffs):
 
-### Trades
+  | | BTC | ETH | MON |
+  | --- | --- | --- | --- |
+  | **Perp** | 5,900–9,900 levels/side (1,000th ≈ 16 bps; bids near zero) | 4,900–8,700 (1,000th ≈ 47 bps; bids near zero) | 660 bids / 1,000 asks (bids near zero) |
+  | **Spot** | 1,100–1,800 (1,000th ≈ 25–130 bps; bids ≈ 4,500 bps) | 1,100–2,000 (1,000th ≈ 80–140 bps; bids ≈ 4,500 bps) | Not recorded |
 
-- **One message per fill** on `@trade`, with Binance's trade id, consecutive
-  per symbol. The aggressor side comes from `m` (buyer is maker): `Sell` when
-  true.
-- **Only `X: MARKET` trades printed on the order book,** so only they reach
-  a consumer (`level_events::is_book_trade_type`, run by both replay and the
-  live stream). Any other trade is still archived and still takes a
-  `publisher_sequence`; its envelope goes out with no updates, so the feed
-  sees no gap.
-- **`X: NA` trades** are about 8 a minute per USD-M symbol. In the sample
-  every `NA` trade had zero price and size, while every `MARKET` trade had
-  positive price and size. Some `NA` trade ids fall between the fills of one taker order, so
-  they look like real fills whose price and size Binance withholds, not
-  noise. In the perpetual simulation fixture's minute, 9 of 12,644 trades
-  were zero prints; the exchange simulator ignores them rather than read one
-  as a print through everything better, which is a whole side of the book.
-- **`ADL` and `INSURANCE_FUND`** are documented for options. Neither appeared
-  on USD-M and neither is an order-book trade, so both normalize to no
-  updates too.
-- **Recordings from before 2026-10-26 have no trade type.** Replay drops any
-  trade without a positive price and size (`level_events::is_print`, which
-  applies on every level venue), which in the sample is exactly the `NA`
-  trades. An `ADL` or `INSURANCE_FUND` trade in those recordings carries a
-  price and size, so it still replays as a print: nothing archived tells it
-  from a `MARKET` trade.
-- **`@trade`, not `@aggTrade`.** `@trade` keeps each fill's own time and an
-  unbroken run of trade ids, and only it carries `X`; see
-  [Aggregate trades](#aggregate-trades-aggtrade-not-subscribed).
+- **Partial depth (`@depth20@100ms`, legacy / optional):** enabled with `BINANCE_BOOK_STREAM=partial` (and used in all recordings before 2026-10-28). Emits a 20-level venue snapshot up to every 100 ms (~9 msg/s on ETH perp, ~3 msg/s on MON perp on 2026-10-24). Twenty levels cover only ~1 bp on BTC/ETH perp (~$4 on BTCUSDT) and ~90 bps on MON perp.
 
-### Trades against the book
+### Trades and book alignment
 
-- **Trades first, on both markets.** A perpetual's book message carries the
-  venue's transaction time in milliseconds, as its trades do. In 30 minutes
-  of BTCUSDT perp on 2026-10-22 (partial stream), no image stamped after a
-  trade arrived before it, out of 218,780 trades; 470 (0.21%) arrived after
-  an image stamped in the same millisecond. Spot images carry no venue time;
-  in 30 minutes of spot BTCUSDT on 2026-10-25, 21,213 trades that cleared a
-  level came before the image without it.
-- **The Engine applies each trade to the book on arrival**
-  (`SourceExchange::trades_lead_the_book`); see
-  [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades)
-  and the examples in
-  [Handling Leading Trades](../../analysis/leading-trades.md#binance-exact-batch-examples).
-- **In simulation,** Binance has a `Levels` queue model with no book lead
-  (`QueueModel::for_instrument`). Trades often print at a level posted and
-  traded between two images; the model fills an order of ours resting there
-  first, as it was there first. On the partial stream an order of ours
-  0.25 bp from the midpoint was in view in 99% of images; at 0.5 bp, about a
-  third. See
-  [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#binance-spot-and-perpetual).
+- **One message per fill (`@trade`):** carries consecutive per-symbol trade IDs and `m` (buyer is maker → `Sell` aggressor when `true`). We subscribe to `@trade` rather than `@aggTrade` to preserve per-fill timestamps, unbroken trade IDs, and the `X` trade-type field.
+- **RPI trades:** on USD-M, `X: RPI` marks a trade that filled a Retail Price Improvement (RPI) order, which the depth streams leave out. It reaches consumers as `PublicTradeUpdate::Rpi`: trade signals see it, the visible book and queues do not change, and it fills only simulated orders [priced better than it](../../concepts/simulator-fill-model/level-venues.md#off-book-trades). Only some symbols have them: in seven minutes on 2026-12-27, 11 of 474 `MONUSDT` trades and 2 of 1,845 `DOGEUSDT` trades were RPI, and none on `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `XRPUSDT` or `HYPEUSDT`. Recordings from before 2026-10-26 hold no trade type, so their RPI trades replay as ordinary ones.
+- **Non-book trade filtering:** apart from RPI trades, only `X: MARKET` trades printed on the book reach consumers (`level_events::is_book_trade_type`, shared by replay and live). `X: NA`, `ADL` (auto-deleveraging), and `INSURANCE_FUND` (insolvency/liquidation closeouts settled outside the public order book) trades are archived and consume a `publisher_sequence` (published as an empty envelope so feeds see no gap), but emit no updates.
+  - On USD-M, `X: NA` trades appear ~8 times/min per symbol with `price = 0, size = 0` (some with trade IDs interleaved between fills of one taker order). In the perpetual simulation fixture's minute, 9 of 12,644 trades were zero prints.
+  - `ADL` and `INSURANCE_FUND` are documented for options and have not appeared on USD-M.
+- **The book leads on most volume:** `@bookTicker` shows most spot and BTC perpetual trades before they arrive, so the Engine does not subtract them again. Some perpetuals differ: on MON, 99% of matched trades come first. Others change by day, such as ETH, so the setting stays off for the whole venue. See the [December 2026 recheck](../../analysis/leading-trades.md#december-2026-recheck). Monte's own recordings from before 2026-12-13, and any made with `BINANCE_BOOK_TICKER=false`, have no `@bookTicker`, and trades lead. Set `trades_lead_the_book: true` in `feed_settings` to replay them. This changes only the Engine's book: the simulator keeps its 10 ms book lead. The setting covers a whole run, so split a date range that spans 2026-12-13 into two runs. [Tardis](tardis.md) recordings can include `book_ticker` before that date. See [Handling Leading Trades](../../analysis/leading-trades.md#binance-exact-batch-examples).
 
-### Clock
+### Clock and latency
 
-- **Replay runs on `receivedTimestampNs`,** the recorder's clock when the
-  message arrived; live runs on the strategy's receive time. See
-  [Which Clock A Packet Runs On](../../concepts/market-data.md#which-clock-a-packet-runs-on).
-- **Venue times are kept** as `timestampNs` (trade time `T`, or a book's
-  transaction time `T`) and `eventTimestampNs` (event time `E`, when Binance
-  sent the message). Observed `E - T`: trades p50 1 ms, p99 28 ms on spot and
-  p50 0 ms, p99 6 ms on USD-M; USD-M partial depth p50 2 ms, p99 22 ms.
-- **Spot sends no venue time on its partial book,** so a spot partial book
-  record's `timestampNs` is the recorder's receive time.
+- **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Live runs on the strategy's receive time; see [Which Clock A Packet Runs On](../../concepts/market-data.md#which-clock-a-packet-runs-on).
+- **Venue timestamps:** `T` (trade/transaction time) is archived as `timestampNs` and `E` (event publish time) as `eventTimestampNs`. Observed `E - T`:
+  - Trades: p50 1 ms / p99 28 ms on spot; p50 0 ms / p99 6 ms on USD-M.
+  - USD-M partial depth: p50 2 ms / p99 22 ms.
+- **Spot partial book exception:** spot `@depth20@100ms` carries no venue timestamp, so `timestampNs` falls back to `receivedTimestampNs` and the simulator uses the preceding venue time when available; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 
-- **A lost diff empties the book.** A diff that breaks the update-id
-  sequence means one was lost. The recorder archives and publishes an empty
-  `Snapshot`, so a consumer sees no book rather than a wrong one; holds the
-  diffs from there on, applying nothing to a book known to be wrong; and
-  fetches a new REST snapshot, retrying from 0.5 s and backing off to 30 s. A
-  snapshot too old to bridge the held diffs is fetched again the same way.
-- **Seeding:** replay seeds from the newest archived snapshot within 15
-  minutes before its start (`replay::level_archive`), then applies the events
-  after it, so its book is complete from the first packet. A live feed waits
-  for a book image rather than seeding from level updates, so it is complete
-  within 60 seconds. On the partial stream every message is a whole book. See
-  [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
-- **On the partial stream,** a `previousFinalUpdateId` that is not the
-  previous record's `sourceSequence` means a book message was lost. Nothing
-  acts on that: the next message is a whole book.
-- **A disconnect or restart is a gap.** Binance is live-only: a stopped
-  recorder leaves a gap only an independent recording can fill. The recorder
-  exits when the connection ends, the service manager restarts it, and the
-  restart resubscribes and fetches a new snapshot.
-- **Feed validity** (unseeded, stale, crossed, gapped) is common to every
-  venue; see [Feed Validity](../../architecture/feed-validity.md).
+- **Lost diff:** if an incoming diff breaks the update-ID sequence, the recorder archives and publishes an **empty `Snapshot`** (unseeding consumers rather than leaving a stale book), buffers subsequent diffs, and fetches a new REST snapshot (retrying from 0.5 s up to 30 s backoff) until one bridges the buffered diffs.
+- **Seeding:**
+  - **Replay** seeds from the newest archived `Snapshot` within 15 minutes before the requested start (`replay::binance`) and replays events forward, giving a complete book from the first packet.
+  - **Live** waits for a `Snapshot` (arriving at least every 60 s) before marking the feed valid. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
+- **Partial stream gaps:** on `@depth20@100ms`, a `previousFinalUpdateId` mismatch indicates a dropped frame, but no resync is needed because the next message is a full image.
+- **Disconnects & backfill:** Binance is live-only with no backfill. The recorder [reconnects in process](../../operations/recorder-setup/README.md#reconnects) when the venue closes or resets the connection (or sends `serverShutdown` on Spot SBE): it unseeds every book with an empty `Snapshot`, resubscribes every market, re-seeds each diff-depth book from a new REST snapshot, and keeps writing the open segments. It pings every 20 s and also treats a connection as lost when it goes silent without closing: no frame of any kind for 60 s, or no data message for 120 s while pongs still arrive.
+- **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+### Recording history
+
+| Before | Difference in archived segments |
+| --- | --- |
+| **2026-10-28** | Recorded `@depth20@100ms` (20-level partial snapshots) instead of `@depth@100ms` diffs. |
+| **2026-10-26** | Trade records had no `tradeType` (`X`) field. Replay drops non-positive price/size prints (`level_events::is_print`), which filters out `X: NA` trades, though any hypothetical `ADL`/`INSURANCE_FUND` print with positive price/size would replay as a normal print. |
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 10 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained book reductions as
+cancels, estimating how much canceled size was ahead. A trade within the lead that
+explains the reduction replaces that estimate.
+
+The model reads partial depth as images until the first diff. A price can appear and
+trade between images, leaving a simulated order first in line. Spot partial images
+lack venue timestamps and generally inherit the preceding venue time. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#binance-spot-and-perpetual).
 
 ## Recording and Development
 
-### Recorder
+Shared recorder runtime settings, supervision, and spool rules: [Live Recording Setup](../../operations/recorder-setup/README.md).
 
-- **Binary:** `binance_recorder` (`crates/market_data/src/binance/`), run as
-  `monte-recorder-binance-spot` and `monte-recorder-binance-perp`, one
-  unit per category, generated from the production services config. Shared
-  settings are in
-  [Live Recording Setup](../../operations/recorder-setup/README.md).
-- **Recorded instruments:** the file `MARKET_DATA_RECORDED_INSTRUMENTS`
-  names lists each market by category and Binance symbol:
+### Configuration
+
+- **Binary:** `binance_recorder` (`crates/market_data/src/binance/`), run as one systemd unit per category (`monte-recorder-binance-spot` and `monte-recorder-binance-perp`). A unit with `BINANCE_CATEGORY` set refuses entries of the other category.
+- **`production-services.json` recorder entry:**
 
   ```json
   {
+    "name": "binance-perp",
+    "binary": "binance_recorder",
+    "extra_env": {
+      "BINANCE_CATEGORY": "perp"
+    },
     "instruments": [
-      { "category": "spot", "symbol": "BTCUSDT" },
-      { "category": "perp", "symbol": "BTCUSDT" }
+      { "category": "perp", "symbol": "BTCUSDT" },
+      { "category": "perp", "symbol": "ETHUSDT" }
     ]
   }
   ```
 
-  A unit with `BINANCE_CATEGORY` set refuses an entry of the other category.
-- **Lookup:** at startup and whenever the file changes, the recorder looks
-  each market up on `exchangeInfo` (spot `/api/v3`, USD-M `/fapi/v1`, under
-  the REST URLs below).
+  For spot, use `"name": "binance-spot"`, `"BINANCE_CATEGORY": "spot"`, and `"category": "spot"` entries. For manual/smoke-test runs, pass the same `{"instruments": [...]}` object via `MARKET_DATA_RECORDED_INSTRUMENTS`. Adding instruments hot-reloads within 60 s without a restart.
 
-| Variable | Default |
-| --- | --- |
-| `BINANCE_CATEGORY` | |
-| `BINANCE_WS_URL` | |
-| `BINANCE_SPOT_WS_URL` | `wss://stream.binance.com:9443` |
-| `BINANCE_USDM_WS_URL` | `wss://fstream.binance.com/public` |
-| `BINANCE_PERP_WS_URL` | |
-| `BINANCE_BOOK_STREAM` | `diff` |
-| `BINANCE_DEPTH_LEVELS` | `20` |
-| `BINANCE_DEPTH_INTERVAL` | `100ms` |
-| `BINANCE_SPOT_REST_URL` | `https://api.binance.com` |
-| `BINANCE_USDM_REST_URL` | `https://fapi.binance.com` |
-| `BINANCE_DEPTH_SNAPSHOT_LIMIT` | `1000` |
+- **Strategy `feed_settings` (optional):** Binance books are depth-capped by default (`200` bps). Override per instrument in your Strategy JSON if you need deeper levels in memory (see [Feed settings](../../concepts/strategies/config.md#feed-settings)):
 
-- **`BINANCE_BOOK_STREAM`** is `diff` or `partial`.
-- **`BINANCE_DEPTH_LEVELS`** applies to the partial stream.
-- **The REST URLs** also serve the diff stream's depth snapshots.
-- **`BINANCE_WS_URL`** is a fallback for both websocket URLs;
-  `BINANCE_PERP_WS_URL` is an alias for `BINANCE_USDM_WS_URL`.
+  ```json
+  {
+    "feed_settings": {
+      "BINANCE.BTCUSDTP": { "max_book_depth_bps": 500 }
+    }
+  }
+  ```
+
+- **Environment variables:**
+
+  | Variable | Default | Notes |
+  | --- | --- | --- |
+  | `BINANCE_CATEGORY` | *(none)* | `spot` or `perp`; required per production unit |
+  | `BINANCE_BOOK_STREAM` | `diff` | `diff` (`@depth@100ms`) or `partial` (`@depth20@100ms`) |
+  | `BINANCE_DEPTH_SNAPSHOT_LIMIT` | `1000` | Levels per side for diff-stream REST snapshots |
+  | `BINANCE_DEPTH_LEVELS` | `20` | Levels per side for `partial` stream |
+  | `BINANCE_DEPTH_INTERVAL` | `100ms` | Depth stream push interval |
+  | `BINANCE_BOOK_TICKER` | `true` | Subscribe to `<symbol>@bookTicker` (or SBE `<symbol>@bestBidAsk`) and overlay real-time BBO over the multi-level book |
+  | `BINANCE_USDM_FAST_DEPTH` | `true` | Subscribe to USD-M `<symbol>@depth@0ms` as an arbitrated fast path alongside `@depth@100ms` in `diff` mode |
+  | `BINANCE_SPOT_SBE` | *(auto)* | `true`/`false` to force Spot SBE binary streams; defaults to `true` when `BINANCE_SBE_API_KEY` is set |
+  | `BINANCE_SBE_API_KEY` | *(none)* | Ed25519 API key sent in `X-MBX-APIKEY` for Spot SBE streams (no special permissions needed; falls back to `BINANCE_API_KEY` when `BINANCE_SPOT_SBE=true`) |
+  | `BINANCE_SPOT_SBE_WS_URL` | `wss://stream-sbe.binance.com:9443` | Spot SBE WebSocket URL |
+  | `BINANCE_SPOT_WS_URL` | `wss://stream.binance.com:9443` | Spot JSON WebSocket URL |
+  | `BINANCE_USDM_WS_URL` | `wss://fstream.binance.com/public` | USD-M WebSocket URL (`BINANCE_PERP_WS_URL` alias) |
+  | `BINANCE_WS_URL` | *(none)* | Fallback for both WebSocket URLs |
+  | `BINANCE_SPOT_REST_URL` | `https://api.binance.com` | Spot `exchangeInfo` and depth snapshots |
+  | `BINANCE_USDM_REST_URL` | `https://fapi.binance.com` | USD-M `exchangeInfo` and depth snapshots |
 
 ### Output
 
@@ -226,138 +165,94 @@ since, so counts and reach there are lower bounds.
 MARKET_DATA_ROOT/binance/<category>/events/<symbol>/YYYY/MM/DD/START_STOP.avro
 ```
 
-`<category>` is `spot` or `usdm`: a `perp` entry records under `usdm`.
+- `<category>` is `spot` or `usdm` (a `perp` entry records under `usdm`).
+- **Schema:** [binance_market_event.avsc](../../../crates/market_data/schemas/binance_market_event.avsc).
+- **Archiving principle:** every parseable message and field is archived verbatim (only three reconstructible fields are dropped), and any newly observed Binance field is logged once per category/stream rather than silently ignored. Normalization happens in the shared replay/live normalizer.
 
-### Connection and archiving
-
-- **Connection.** Each market subscribes to two streams on one combined
-  connection (`/stream?streams=...`), which wraps every message as
-  `{"stream": "<name>", "data": {...}}`. The book stream is the diff-depth
-  stream unless `book_stream` is `partial`.
-- **"Archived"** below means written to the segment under the named record
-  field, from `crates/market_data/schemas/binance_market_event.avsc`. Every
-  record also archives `receivedTimestampNs`, the recorder's clock when the
-  message arrived, which replay runs on.
-- **Nothing is filtered on the way in.** The recorder archives every message
-  it can parse, and every field the record does not already carry (the three
-  it drops are each reconstructible from what it keeps), so a decision about
-  what a message means can be revisited against the recording. Only the
-  normalizer decides what reaches a consumer, and replay and the live stream
-  run the same one.
-- **New fields surface.** A field Binance starts sending that is not in the
-  tables below is reported once per category and stream rather than silently
-  dropped.
-- **Source of the field lists.** Trade and partial-depth fields and observed
-  values come from 150 seconds of BTCUSDT, ETHUSDT and SOLUSDT on both
-  markets, recorded from Hetzner on 2026-10-26 with the recorder's own
-  endpoints and subscriptions. Binance does not document the USD-M `@trade`
-  stream, and documents `X` only for options.
-
-### Trade fields (`@trade`)
-
-| Field | Spot | USD-M | Meaning | Observed | Recorder |
-| --- | --- | --- | --- | --- | --- |
-| `e` | yes | yes | Event type | Always `trade` | Dropped: the record's `eventType` says which stream it came from |
-| `E` | yes | yes | Event time: when Binance sent the message | `E - T` p50 1 ms, p99 28 ms on spot; p50 0 ms, p99 6 ms on USD-M | Archived as `eventTimestampNs` |
-| `T` | yes | yes | Trade time | | Archived as `timestampNs` |
-| `s` | yes | yes | Symbol | | Archived as `symbol` |
-| `t` | yes | yes | Trade id, consecutive per symbol | | Archived as `sourceSequence` and `tradeId` |
-| `p` | yes | yes | Price | `0` on every `X: NA` trade | Archived as `price` |
-| `q` | yes | yes | Quantity | `0` on every `X: NA` trade | Archived as `size` |
-| `m` | yes | yes | Whether the buyer was the maker | | Archived as `buyerIsMaker`, and as the aggressor `side` (`Sell` when true) |
-| `M` | yes | no | Documented as "Ignore" | Always `true` | Archived as `ignore` |
-| `X` | no | yes | Trade type | `MARKET` or `NA` | Archived as `tradeType`; a trade whose type is not `MARKET` normalizes to no updates |
-| `st` | no | yes | Undocumented | Always `1` | Archived as `st` |
-
-### Diff-stream sequencing
-
-The recorder joins the diffs to the REST snapshot by Binance's "How to manage
-a local order book correctly"
-([spot](https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams),
-[USD-M](https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams/How-to-manage-a-local-order-book-correctly)),
-as `binance::book_sync` implements it:
+::: details Diff-stream sequencing & archive rows
+The recorder joins diffs to the REST snapshot per Binance's local-book algorithm ([spot](https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams), [USD-M](https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams/How-to-manage-a-local-order-book-correctly)), implemented in `binance::book_sync`:
 
 | | Spot | USD-M |
 | --- | --- | --- |
-| Diffs the snapshot already holds | `u <= lastUpdateId` | `u < lastUpdateId`, and the one with `u == lastUpdateId` |
+| Diffs already covered by snapshot | `u <= lastUpdateId` | `u <= lastUpdateId` |
 | First diff applied | `U <= lastUpdateId + 1` and `u > lastUpdateId` | `U <= lastUpdateId <= u` |
-| Each later diff | `U <= previous u + 1` | `pu == previous u` |
+| Each subsequent diff | `U <= previous u + 1` | `pu == previous u` |
 
-What the archive holds, as `binance::diff_book` writes it:
+Rows written by `binance::diff_book` (diffs before the first bridged snapshot or already covered by it are not archived):
 
 | Record | Payload | `sourceSequence` | `receivedTimestampNs` |
 | --- | --- | --- | --- |
-| A REST snapshot that bridged | `Snapshot`, the snapshot's levels | `lastUpdateId` | When it was accepted |
-| The diffs held for it that follow it | `L2Update` | `u` | When the snapshot was accepted, so they replay in its packet. Their own `E` and `T` are kept |
-| Each diff that continues the book | `L2Update` | `u` | When it arrived |
-| A lost diff | `Snapshot`, empty | null | When the diff that showed the loss arrived |
-| Every round UTC minute in sync | `Snapshot`, the recorder's whole book | The last `u` it holds | When it was written |
+| Bridged REST snapshot | `Snapshot` (snapshot levels) | `lastUpdateId` | Acceptance time |
+| Buffered diffs following snapshot | `L2Update` | `u` | Snapshot acceptance time (so they replay in its packet; own `E`/`T` preserved) |
+| Subsequent in-sync diff | `L2Update` | `u` | Arrival time |
+| Lost diff | `Snapshot` (empty) | `null` | Arrival time of diff revealing the gap |
+| Round UTC minute while in sync | `Snapshot` (full local book) | Latest `u` | Write time |
+:::
 
-- **Diffs the snapshot already holds,** and diffs that arrive before the
-  first snapshot bridges, are not archived on their own: the archive and the
-  live stream carry the book only as it is in sync.
-- **The minute image** lets a replay start from the newest one at or before
-  its start (`replay::level_archive`) and a live consumer seed within a
-  minute.
+::: details Wire field tables (`@trade`, `@depth@100ms`, `@depth20@100ms`, `@aggTrade`)
+Combined streams (`/stream?streams=...`) wrap each message as `{"stream": "<name>", "data": {...}}`. Observed values below come from 150 s of `BTCUSDT`, `ETHUSDT`, and `SOLUSDT` recorded on 2026-10-26 (Binance does not document USD-M `@trade`, and documents `X` only for options).
 
-### Diff depth fields (`@depth@100ms`)
-
-| Field | Spot | USD-M | Meaning | Recorder |
-| --- | --- | --- | --- | --- |
-| `e` | yes | yes | Event type, always `depthUpdate` | Dropped |
-| `E` | yes | yes | Event time | Archived as `eventTimestampNs`, and as `timestampNs` if `T` is missing |
-| `T` | no | yes | Transaction time | Archived as `timestampNs` |
-| `s`, `ps` | `s` | both | Symbol, pair | Dropped: the recorder takes the symbol from the stream name |
-| `U` | yes | yes | First update id in the diff | Archived as `firstUpdateId` |
-| `u` | yes | yes | Final update id in the diff | Archived as `sourceSequence` |
-| `pu` | no | yes | The previous diff's `u` | Archived as `previousFinalUpdateId` |
-| `b`, `a` | yes | yes | `[price, quantity]` levels that changed | Archived as `payload.changes`, bids then asks |
-| `st` | no | yes | Undocumented | Archived as `st` |
-
-### Partial depth fields (`@depth20@100ms`)
-
-Used with `book_stream` `partial`, and in recordings before the diff stream.
+#### Trade fields (`@trade`)
 
 | Field | Spot | USD-M | Meaning | Observed | Recorder |
 | --- | --- | --- | --- | --- | --- |
-| `lastUpdateId` | yes | no | Book update id the snapshot reflects | | Archived as `sourceSequence` |
+| `e` | yes | yes | Event type | Always `trade` | Dropped (implied by `eventType`) |
+| `E` | yes | yes | Event time (publish) | `E - T` p50 1 ms / p99 28 ms (spot); p50 0 ms / p99 6 ms (USD-M) | Archived as `eventTimestampNs` |
+| `T` | yes | yes | Trade time | | Archived as `timestampNs` |
+| `s` | yes | yes | Symbol | | Archived as `symbol` |
+| `t` | yes | yes | Trade ID (consecutive per symbol) | | Archived as `sourceSequence` and `tradeId` |
+| `p` | yes | yes | Price | `0` on every `X: NA` trade | Archived as `price` |
+| `q` | yes | yes | Quantity | `0` on every `X: NA` trade | Archived as `size` |
+| `m` | yes | yes | Buyer is maker | | Archived as `buyerIsMaker` and aggressor `side` (`Sell` when `true`) |
+| `M` | yes | no | Documented as "Ignore" | Always `true` | Archived as `ignore` |
+| `X` | no | yes | Trade type | `MARKET`, `RPI` or `NA` | Archived as `tradeType`; other values than `MARKET` and `RPI` normalize to no updates |
+| `st` | no | yes | Undocumented | Always `1` | Archived as `st` |
+
+#### Diff depth fields (`@depth@100ms`)
+
+| Field | Spot | USD-M | Meaning | Recorder |
+| --- | --- | --- | --- | --- |
+| `e` | yes | yes | Event type (`depthUpdate`) | Dropped |
+| `E` | yes | yes | Event time | Archived as `eventTimestampNs` (and `timestampNs` if `T` missing) |
+| `T` | no | yes | Transaction time | Archived as `timestampNs` |
+| `s`, `ps` | `s` | both | Symbol, pair | Dropped (taken from stream name) |
+| `U` | yes | yes | First update ID in diff | Archived as `firstUpdateId` |
+| `u` | yes | yes | Final update ID in diff | Archived as `sourceSequence` |
+| `pu` | no | yes | Previous diff's `u` | Archived as `previousFinalUpdateId` |
+| `b`, `a` | yes | yes | `[price, quantity]` changes | Archived as `payload.changes`, bids then asks |
+| `st` | no | yes | Undocumented | Archived as `st` |
+
+#### Partial depth fields (`@depth20@100ms`, legacy / optional)
+
+| Field | Spot | USD-M | Meaning | Observed | Recorder |
+| --- | --- | --- | --- | --- | --- |
+| `lastUpdateId` | yes | no | Snapshot update ID | | Archived as `sourceSequence` |
 | `bids`, `asks` | yes | no | `[price, quantity]` levels, best first | | Archived as `payload.bids`, `payload.asks` |
-| `e` | no | yes | Event type | Always `depthUpdate` | Dropped: the record's `eventType` says which stream it came from |
-| `E` | no | yes | Event time | `E - T` p50 2 ms, p99 22 ms | Archived as `eventTimestampNs`, and as `timestampNs` only if `T` is missing |
+| `e` | no | yes | Event type | Always `depthUpdate` | Dropped |
+| `E` | no | yes | Event time | `E - T` p50 2 ms / p99 22 ms | Archived as `eventTimestampNs` (and `timestampNs` if `T` missing) |
 | `T` | no | yes | Transaction time | | Archived as `timestampNs` |
-| `s` | no | yes | Symbol | | Dropped: the recorder takes the symbol from the stream name |
-| `ps` | no | yes | Pair | Always equal to `s` | Dropped: it says nothing `s` does not |
-| `U` | no | yes | First book update id the snapshot covers | | Archived as `firstUpdateId`, and as `sourceSequence` only if `u` is missing |
-| `u` | no | yes | Last book update id the snapshot covers | | Archived as `sourceSequence` |
-| `pu` | no | yes | The previous message's `u` | Equal to the previous `u` in all 4,272 messages checked | Archived as `previousFinalUpdateId` |
+| `s` | no | yes | Symbol | | Dropped (taken from stream name) |
+| `ps` | no | yes | Pair | Always equals `s` | Dropped |
+| `U` | no | yes | First update ID covered | | Archived as `firstUpdateId` (and `sourceSequence` if `u` missing) |
+| `u` | no | yes | Last update ID covered | | Archived as `sourceSequence` |
+| `pu` | no | yes | Previous message's `u` | Equal to prior `u` in all 4,272 messages checked | Archived as `previousFinalUpdateId` |
 | `b`, `a` | no | yes | `[price, quantity]` levels, best first | | Archived as `payload.bids`, `payload.asks` |
 | `st` | no | yes | Undocumented | Always `1` | Archived as `st` |
 
-### Aggregate trades (`@aggTrade`, not subscribed)
+#### Aggregate trades (`@aggTrade`, not subscribed)
 
-Not recorded; kept here for comparison. It merges one taker order's fills at
-one price into a message. On USD-M it is served from
-`wss://fstream.binance.com/market`, not `/public` where `@trade` is.
+Kept for comparison only. Merges one taker order's fills at one price into a single message (served from `wss://fstream.binance.com/market` on USD-M). Over 90 s it carried ⅓–⅛ as many messages as `@trade` on USD-M and ⅕–⅙ on spot; every `q` equaled the sum of `@trade` fills, `nq` always equaled `q`, and no `X: NA` trade contributed.
 
 | Field | Spot | USD-M | Meaning |
 | --- | --- | --- | --- |
-| `e`, `E`, `s`, `p`, `T`, `m` | yes | yes | As on `@trade` |
-| `a` | yes | yes | Aggregate trade id |
+| `e`, `E`, `s`, `p`, `T`, `m` | yes | yes | Same as `@trade` |
+| `a` | yes | yes | Aggregate trade ID |
 | `q` | yes | yes | Total quantity |
-| `f`, `l` | yes | yes | First and last `@trade` ids merged |
-| `nq` | no | yes | `q` without fills against RPI (Retail Price Improvement) orders (from 2025-12-31) |
-| `M` | yes | no | As on `@trade` |
-| `st` | no | yes | As on `@trade` |
-
-- Over 90 seconds it carried a third to an eighth as many messages as
-  `@trade` on USD-M, and a fifth to a sixth on spot.
-- Every aggregate's `q` equalled the sum of its `@trade` fills, `nq` always
-  equalled `q`, and no `X: NA` trade added to an aggregate.
-
-### Backfill
-
-None: Binance is live-only. See
-[Data Backfill](../../operations/data-backfill/README.md).
+| `f`, `l` | yes | yes | First and last `@trade` IDs merged |
+| `nq` | no | yes | `q` excluding RPI (Retail Price Improvement) fills (from 2025-12-31) |
+| `M` | yes | no | Same as `@trade` |
+| `st` | no | yes | Same as `@trade` |
+:::
 
 ### Venue documentation
 

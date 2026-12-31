@@ -1,6 +1,6 @@
 """Sample the level books the centralized-exchange replay parsers build.
 
-Binance, Bybit, OKX, Coinbase, Lighter and Kraken archive absolute level changes, and
+ATLAS, Binance, Bybit, OKX, Coinbase, Lighter and Kraken archive absolute level changes, and
 replay passes them on as the live stream does, for the feed to build the book
 from. These fixtures pin that book below the top level, the BBO changes
 BookSampler's quantity mode samples on, including those a trade makes by
@@ -18,8 +18,9 @@ from monte.signal_sampling import (
     SignalSamplingSpec,
     TradeSampler,
 )
-from monte.signals import BookField, PriceForNotional, TradeAttrImpulse
+from monte.signals import PriceForNotional
 from tests.signal_sampling_fixture import assert_matches_fixture
+from tests.venue_sampling import book_level_fields, trade_fields
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -85,6 +86,14 @@ CASES = [
         'LIGHTER.MONUSDCP',
         '2026-06-23T14:36:09 GMT', '2026-06-23T14:36:15 GMT', '2026-06-23T14:38:09 GMT',
     ),
+    # ATLAS snapshots its book on subscribe (22:42:43) and then sends
+    # absolute level changes, each naming the message before it. The
+    # recording crosses the 22:45 segment boundary.
+    (
+        'atlas_btcusdtp_level_book_2026-12-09_224250_224810',
+        'ATLAS.BTCUSDTP',
+        '2026-12-09T22:42:43 GMT', '2026-12-09T22:42:50 GMT', '2026-12-09T22:48:10 GMT',
+    ),
     # Upbit sends a full top-30 orderbook snapshot on every book message and
     # real-time trades with aggressor side; replay seeds from the newest
     # snapshot at or before start and does not apply trades to the book.
@@ -98,20 +107,10 @@ CASES = [
 
 def level_book_signals(instrument: str):
     return [
-        BookField(instrument, 'bid', 'price', 0),
-        BookField(instrument, 'bid', 'quantity', 0),
-        BookField(instrument, 'ask', 'quantity', 0),
-        BookField(instrument, 'ask', 'price', 0),
-        TradeAttrImpulse(instrument, 'signed_quantity'),
-        TradeAttrImpulse(instrument, 'price'),
-        BookField(instrument, 'bid', 'price', 1),
-        BookField(instrument, 'bid', 'quantity', 1),
-        BookField(instrument, 'ask', 'quantity', 1),
-        BookField(instrument, 'ask', 'price', 1),
-        BookField(instrument, 'bid', 'price', 4),
-        BookField(instrument, 'bid', 'quantity', 4),
-        BookField(instrument, 'ask', 'quantity', 4),
-        BookField(instrument, 'ask', 'price', 4),
+        *book_level_fields(instrument),
+        *trade_fields(instrument),
+        *book_level_fields(instrument, level=1),
+        *book_level_fields(instrument, level=4),
         PriceForNotional(instrument, 10_000, 'mean', invalid_if_out_of_size=False),
     ]
 
@@ -127,6 +126,13 @@ def sample_level_book(output_path: Path, instrument, init_ts, start_ts, end_ts) 
         ],
         init_ts=init_ts, start_ts=start_ts, end_ts=end_ts,
         output_path=str(output_path), output_format='csv',
+        feed_settings={instrument: {
+            # The notional walk has no depth limit.
+            'max_book_depth_bps': 0,
+            # Recorded before `@bookTicker` and `ticker`, when trades led the book.
+            **({'trades_lead_the_book': True}
+               if instrument in ('BINANCE.MONUSDTP', 'LIGHTER.MONUSDCP') else {}),
+        }},
     )
     SignalSampling.run(spec, env={'MARKET_DATA_ROOT': FIXTURES / 'market_data'})
 

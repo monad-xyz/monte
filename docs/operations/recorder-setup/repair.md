@@ -30,9 +30,12 @@ restarting it, or for a venue that is not running, use `--unfinalized-only`:
   the finalizer renames every file whose stop does not match its last row,
   including finalized files already registered and uploaded. Use the
   unrestricted mode only on an unregistered staging tree.
+- **Set `MARKET_DATA_SEGMENT_SPOOL`** to the recorder's spool, so the repaired
+  segments are registered and uploaded, or to `none` for an unregistered tree.
 - **Check with `--dry-run` first**, then apply:
 
 ```sh
+MARKET_DATA_SEGMENT_SPOOL=/data/monte-segment-spool \
 cargo run -q -p monte-market-data-backfill --bin finalize_market_data_files -- \
   --apply \
   --unfinalized-only \
@@ -41,19 +44,28 @@ cargo run -q -p monte-market-data-backfill --bin finalize_market_data_files -- \
 
 ## Recorders still running
 
-Build a skip list of open segments and pass it to the finalizer:
+Build a skip list of the segments the recorder has open and pass it to the
+finalizer, so it leaves the files still being written alone. Run this as `root`
+or the recorder's user, since `lsof` cannot list another user's open files:
 
 ```sh
-lsof -Fn -c hyperliquid_recorder \
+pids="$(pgrep -d, -f '(recorder hyperliquid|/hyperliquid_recorder)$')" &&
+lsof -Fn -a -p "$pids" \
   | awk '/^n.*\.avro$/ {print substr($0,2)}' \
-  > /tmp/open-avro.txt
-
+  > /tmp/open-avro.txt &&
+test -s /tmp/open-avro.txt &&
+MARKET_DATA_SEGMENT_SPOOL=/data/monte-segment-spool \
 cargo run -q -p monte-market-data-backfill --bin finalize_market_data_files -- \
   --apply \
   --unfinalized-only \
   --root "$MARKET_DATA_ROOT/hyperliquid" \
   --skip-open-list /tmp/open-avro.txt
 ```
+
+The pattern also matches `hyperliquid_recorder`, the separate program that
+units written by older versions start. If no recorder or open segment is found,
+the command stops without running the finalizer. Check that the recorder is
+running and that you can see its files before trying again.
 
 ## Older files with rounded starts
 

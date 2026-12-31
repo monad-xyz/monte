@@ -26,13 +26,13 @@ impl EvmLocalSigner {
     pub(crate) fn from_private_key_hex(private_key_hex: &str) -> Result<Self, EvmError> {
         // Never quote the key in an error.
         let private_key = decode_secret_hex(private_key_hex)?;
-        let bytes: [u8; 32] = private_key.as_slice().try_into().map_err(|_| {
+        let bytes: &[u8; 32] = private_key.as_slice().try_into().map_err(|_| {
             EvmError::new(format!(
                 "invalid EVM private key: {} bytes, not 32",
                 private_key.len()
             ))
         })?;
-        let secret_key = SecretKey::from_byte_array(bytes)
+        let secret_key = SecretKey::from_byte_array(*bytes)
             .map_err(|error| EvmError::new(format!("invalid EVM private key: {error}")))?;
         let point = PublicKey::from_secret_key(SECP256K1, &secret_key).serialize_uncompressed();
         let hash = Keccak256::digest(&point[1..]);
@@ -52,6 +52,18 @@ impl EvmLocalSigner {
         self.address
     }
 
+    pub(crate) fn secret_key(&self) -> &SecretKey {
+        &self.secret_key
+    }
+
+    /// The public key's `x ‖ y`.
+    pub(crate) fn public_key(&self) -> [u8; 64] {
+        let point = PublicKey::from_secret_key(SECP256K1, &self.secret_key);
+        let mut key = [0u8; 64];
+        key.copy_from_slice(&point.serialize_uncompressed()[1..]);
+        key
+    }
+
     /// A 65-byte `r ‖ s ‖ v` signature over `digest`, with low `s` and `v`
     /// 27 or 28, as `eth_sign`, `personal_sign`, and `eth_signTypedData` return.
     pub(crate) fn sign_digest(&self, digest: &[u8; 32]) -> Result<[u8; 65], EvmError> {
@@ -63,7 +75,7 @@ impl EvmLocalSigner {
     }
 
     /// The `y` parity and the 64-byte `r ‖ s` of a signature over `digest`.
-    fn sign(&self, digest: &[u8; 32]) -> (u8, [u8; 64]) {
+    pub(crate) fn sign(&self, digest: &[u8; 32]) -> (u8, [u8; 64]) {
         let (recovery_id, signature) = SECP256K1
             .sign_ecdsa_recoverable(Message::from_digest(*digest), &self.secret_key)
             .serialize_compact();

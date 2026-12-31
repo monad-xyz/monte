@@ -3,6 +3,12 @@
 Packet-local [impulse](../concepts/signals.md#impulses) Signal that aggregates
 all trades for an instrument within a single market-data packet.
 
+When a single market-data packet or on-chain block carries multiple trades,
+[`TradeAttrImpulse`](trade-attr-impulse.md) overwrites its value on each trade
+so end-of-packet consumers (such as [`Accumulator`](accumulator.md) or
+`EOPSignalSampler`) only see the last print. `TradePacketAccumulatorImpulse`
+sums every trade inside the packet so nothing is dropped at the packet boundary.
+
 - **Feed subscription:** trade updates for `instrument`
 - **Impulse:** yes (resets during after-packet cleanup)
 
@@ -19,11 +25,15 @@ Aggregates every trade for `instrument` observed within the current packet:
 
 - `count`: number of trades in the packet.
 - `quantity`: total base quantity traded.
-- `signed_quantity`: sum of `side * quantity` (`+1` for buys, `-1` for sells).
+- `signed_quantity`: sum of `side * quantity`, where `side` is the
+  aggressor/taker direction (`+1` for buyer-initiated trades lifting the ask,
+  `-1` for seller-initiated trades hitting the bid).
 - `average_price`: quantity-weighted average trade price in the packet.
 - `notional`: sum of `price * quantity` across all trades in the packet.
-- `buy_notional`: sum of `price * quantity` over buyer-initiated trades.
-- `sell_notional`: sum of `price * quantity` over seller-initiated trades.
+- `buy_notional`: sum of `price * quantity` over buyer-initiated (taker-buy)
+  trades.
+- `sell_notional`: sum of `price * quantity` over seller-initiated (taker-sell)
+  trades.
 - `min_price`, `max_price`: minimum and maximum trade price in the packet.
 
 **Reset and validity:**
@@ -57,6 +67,8 @@ drives:
 
 - [`TradeAttrImpulse`](trade-attr-impulse.md): emits each individual trade
   separately instead of aggregating per packet.
+- [`AggressorTradeImpulse`](aggressor-trade-impulse.md): groups multi-print
+  taker sweeps by aggressor identity rather than stopping at packet boundaries.
 - [`Accumulator`](accumulator.md): accumulates packet-local values across
   packets.
 - [`Aggregate`](aggregate.md): computes run-wide statistics over a window.

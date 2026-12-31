@@ -33,6 +33,7 @@ pub(crate) struct Univ4Market {
     /// `UNIV4.<symbol>`.
     pub instrument: String,
     pub symbol: String,
+    pub chain_id: u64,
     pub pool_manager: String,
     /// The pool ID, lowercase hex: the market's directory in the archive.
     pub pool_id: String,
@@ -42,6 +43,8 @@ pub(crate) struct Univ4Market {
     /// The LP fee, in pips.
     pub lp_fee: u32,
     pub tick_spacing: i32,
+    /// The named base is `currency1`. Decimals stay in key order; the book flips.
+    pub inverted: bool,
 }
 
 impl Univ4Market {
@@ -54,6 +57,7 @@ impl Univ4Market {
         Ok(Self {
             instrument: definition.instrument.clone(),
             symbol: definition.symbol().to_owned(),
+            chain_id: definition.chain_id,
             pool_manager: definition.pool_manager.to_ascii_lowercase(),
             pool_id: definition.pool_id.to_ascii_lowercase(),
             pool: parse_hash32(&definition.pool_id)
@@ -62,6 +66,7 @@ impl Univ4Market {
             quote_decimals: definition.quote_decimals,
             lp_fee: definition.fee,
             tick_spacing: definition.tick_spacing,
+            inverted: definition.inverted,
         })
     }
 
@@ -71,9 +76,11 @@ impl Univ4Market {
             instrument: self.instrument.clone(),
             base_decimals: self.base_decimals,
             quote_decimals: self.quote_decimals,
+            tick_spacing: self.tick_spacing,
             fees: Fees::Univ4 {
                 lp_fee: self.lp_fee,
             },
+            inverted: self.inverted,
         }
     }
 }

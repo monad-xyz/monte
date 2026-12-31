@@ -1,8 +1,7 @@
 use super::continuation::ReplayContinuation;
-use super::level_archive::{LevelArchive, load_level_packets};
-use super::recorded_markets::market_dir_name;
+use super::level_archive::{LevelArchive, load_venue_events_packets};
 use crate::level_events::ArchivedTradeSide;
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::MarketDataPacket;
 use std::path::Path;
@@ -32,16 +31,11 @@ impl CdcHistoricalSource {
         continuation: Option<&mut ReplayContinuation>,
         #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
     ) -> Result<Vec<MarketDataPacket>> {
-        let events = market_data_root.join("cdc").join("events");
-        let dir = market_dir_name(&events, instrument.as_str())?.ok_or_else(|| {
-            anyhow!(
-                "no CDC market recorded under {} for instrument {instrument}",
-                events.display()
-            )
-        })?;
-        load_level_packets(
+        load_venue_events_packets(
             &ARCHIVE,
-            &events.join(dir),
+            market_data_root,
+            "cdc",
+            "CDC",
             instrument,
             start_ns,
             end_ns,

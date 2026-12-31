@@ -68,6 +68,7 @@ fn mon_usdc() -> Univ4Market {
     Univ4Market {
         instrument: "UNIV4.143.MONUSDC_500".to_owned(),
         symbol: "143.MONUSDC_500".to_owned(),
+        chain_id: 143,
         pool_manager: monte_venues::univ4::MONAD_POOL_MANAGER.to_owned(),
         pool_id: POOL.to_owned(),
         pool: monte_venues::evm::hex::parse_hash32(POOL).unwrap(),
@@ -75,12 +76,13 @@ fn mon_usdc() -> Univ4Market {
         quote_decimals: 6,
         lp_fee: 500,
         tick_spacing: 10,
+        inverted: false,
     }
 }
 
 fn venue() -> PoolVenue<Univ4> {
     let rpc = EvmRpcClient::new("http://127.0.0.1:1".to_owned(), None, 1).unwrap();
-    PoolVenue::<Univ4>::new(vec![mon_usdc()], vec!["{}".to_owned()], rpc)
+    PoolVenue::<Univ4>::new(143, vec![mon_usdc()], vec!["{}".to_owned()], rpc)
 }
 
 fn seeded() -> PoolStates {
@@ -108,7 +110,8 @@ fn logs() -> Vec<RpcLog> {
         log(swap_topic(), OTHER_POOL, "0x".to_owned(), 3),
         swap(TICK - 5, -3_000_000_000_000_000_000_000, 27_000_000, 4),
         modify(TICK - 40, TICK + 40, -2_000_000_000_000_000_000, 5),
-        swap(TICK - 5, -1, 1, 6),
+        // Two raw units in, one goes to the rounded-up input fee.
+        swap(TICK - 5, -2, 1, 6),
     ]
 }
 
@@ -123,12 +126,14 @@ fn replaying_the_archive_publishes_what_recording_did() {
     // The other pool's swap is neither archived nor published.
     assert_eq!(output.rows.len(), 5);
     let live: Vec<MarketDataUpdate> = output.live.into_iter().map(|(_, update)| update).collect();
-    assert!(
-        live.iter()
-            .filter(|update| update.as_trade_update().is_some())
-            .count()
-            == 3
-    );
+    let trades: Vec<_> = live
+        .iter()
+        .filter_map(MarketDataUpdate::as_trade_update)
+        .collect();
+    assert_eq!(trades.len(), 3);
+    assert!((trades[0].price - 0.009 * 0.9995).abs() < 1e-12);
+    assert!((trades[1].price - 0.009 / 0.9995).abs() < 1e-12);
+    assert!((trades[2].price / 1e12 - 1.0).abs() < 1e-12);
 
     let mut from_archive = Vec::new();
     for (_, row) in output.rows {
@@ -209,4 +214,283 @@ fn a_listed_key_must_hash_to_its_pool_id() {
     assert_eq!(recorded_entry(500).key().unwrap().id_hex(), POOL);
     let error = recorded_entry(3000).key().unwrap_err().to_string();
     assert!(error.contains("hashes to"), "{error}");
+}
+
+fn other_market() -> Univ4Market {
+    Univ4Market {
+        instrument: "UNIV4.143.OTHER_500".to_owned(),
+        symbol: "143.OTHER_500".to_owned(),
+        pool_id: OTHER_POOL.to_owned(),
+        pool: monte_venues::evm::hex::parse_hash32(OTHER_POOL).unwrap(),
+        ..mon_usdc()
+    }
+}
+
+fn swap_on(pool: &str, tick: i32, amount0: i128, amount1: i128, index: u64) -> RpcLog {
+    let mut rpc_log = swap(tick, amount0, amount1, index);
+    rpc_log.topics[1] = pool.to_owned();
+    rpc_log
+}
+
+/// An error applying a log to one pool holds that pool without failing the
+/// block or interrupting other pools in the same recorder.
+#[test]
+fn a_failing_pool_is_held_while_other_pools_keep_recording() {
+    let rpc = EvmRpcClient::new("http://127.0.0.1:1".to_owned(), None, 1).unwrap();
+    let mut venue = PoolVenue::<Univ4>::new(
+        143,
+        vec![mon_usdc(), other_market()],
+        vec!["{}".to_owned(), "{}".to_owned()],
+        rpc,
+    );
+    let mut pool0 = PoolState::empty();
+    pool0.sqrt_price_x96 = sqrt_price_x96_at_tick(TICK);
+    pool0.tick = TICK;
+    pool0.modify(TICK - 1_000, TICK + 1_000, L).unwrap();
+    let pool1 = pool0.clone();
+    let mut state = PoolStates::new(vec![
+        PoolBook::new(mon_usdc().clmm(), pool0).unwrap(),
+        PoolBook::new(other_market().clmm(), pool1).unwrap(),
+    ]);
+
+    // Pool 0 receives a liquidity removal larger than active liquidity, then a
+    // valid swap in the same block; pool 1 receives two valid swaps.
+    let block_logs = vec![
+        swap_on(OTHER_POOL, TICK + 1, 1_000, -1_000, 1),
+        modify(TICK - 10, TICK + 10, -(L + 1), 2),
+        swap_on(POOL, TICK + 1, 1_000, -1_000, 3),
+        swap_on(OTHER_POOL, TICK + 2, 1_000, -1_000, 4),
+    ];
+    let output = venue
+        .apply_block(&mut state, &block(), &block_logs, &HeldMarkets::default())
+        .unwrap();
+
+    assert!(state.is_held(0));
+    assert!(!state.is_held(1));
+    // Only pool 1's two swaps are archived and published.
+    assert_eq!(output.rows.len(), 2);
+    assert!(output.rows.iter().all(|(index, _)| *index == 1));
+    assert!(!output.live.is_empty());
+    assert!(output.live.iter().all(|(index, _)| *index == 1));
+    // Held pool declines snapshots; healthy pool still snapshots normally.
+    assert!(venue.snapshot(&state, 0, &block(), 9).unwrap().is_none());
+    assert!(venue.live_snapshot(&state, 0, 9).is_none());
+    assert!(venue.snapshot(&state, 1, &block(), 9).unwrap().is_some());
+    assert!(venue.live_snapshot(&state, 1, 9).is_some());
+
+    // Subsequent blocks continue skipping pool 0 while recording pool 1.
+    let next_logs = vec![
+        swap_on(POOL, TICK + 2, 1_000, -1_000, 1),
+        swap_on(OTHER_POOL, TICK + 3, 1_000, -1_000, 2),
+    ];
+    let next = venue
+        .apply_block(&mut state, &block(), &next_logs, &HeldMarkets::default())
+        .unwrap();
+    assert_eq!(next.rows.len(), 1);
+    assert_eq!(next.rows[0].0, 1);
+    assert!(next.live.iter().all(|(index, _)| *index == 1));
+}
+
+#[test]
+fn reconcile_pool_recovers_held_pool_and_holds_on_reset_error() {
+    let market = mon_usdc();
+    let mut book = seeded().books()[0].clone();
+
+    // A held pool recovers when chain state resets cleanly.
+    let mut chain = PoolState::empty();
+    chain.sqrt_price_x96 = sqrt_price_x96_at_tick(TICK + 5);
+    chain.tick = TICK + 5;
+    chain.modify(TICK - 1_000, TICK + 1_000, L).unwrap();
+    assert!(!PoolVenue::<Univ4>::reconcile_pool(
+        &market,
+        &mut book,
+        chain.clone(),
+        true,
+        17
+    ));
+    assert_eq!(*book.pool(), chain);
+
+    // An inconsistent chain state whose reset fails keeps the pool held instead
+    // of propagating an error.
+    let mut bad_chain = chain;
+    bad_chain.tick = monte_venues::univ4::MAX_TICK;
+    assert!(PoolVenue::<Univ4>::reconcile_pool(
+        &market, &mut book, bad_chain, false, 18
+    ));
+}
+
+#[test]
+fn expected_instrument_is_parsed_and_enforced() {
+    let json = format!(
+        r#"{{
+            "chain_id": 143,
+            "pool_id": "{POOL}",
+            "currency0": "0x0000000000000000000000000000000000000000",
+            "currency1": "0x754704bc059f8c67012fed69bc8a327a5aafb603",
+            "fee": 500,
+            "tick_spacing": 10,
+            "hooks": "0x0000000000000000000000000000000000000000",
+            "expected_instrument": "UNIV4.143.MONUSDC_500"
+        }}"#
+    );
+    let entry: RecordedPool = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        entry.expected_instrument.as_deref(),
+        Some("UNIV4.143.MONUSDC_500")
+    );
+    check_expected_instrument(
+        "UNIV4",
+        POOL,
+        "UNIV4.143.MONUSDC_500",
+        entry.expected_instrument.as_deref(),
+    )
+    .unwrap();
+    check_expected_instrument("UNIV4", POOL, "UNIV4.143.MONUSDC_500", None).unwrap();
+
+    let mismatch = check_expected_instrument(
+        "UNIV4",
+        POOL,
+        "UNIV4.143.CBBTCUSDC_500",
+        Some("UNIV4.143.USDCCBBTC_500"),
+    )
+    .unwrap_err();
+    assert!(mismatch.to_string().contains("not expected_instrument"), "{mismatch}");
+
+    assert!(check_expected_instrument("UNIV4", POOL, "UNIV4.143.MONUSDC_500", Some("")).is_err());
+    assert!(
+        check_expected_instrument(
+            "UNIV4",
+            POOL,
+            "UNIV4.143.MONUSDC_500",
+            Some(" UNIV4.143.MONUSDC_500"),
+        )
+        .is_err()
+    );
+
+    let null_json = format!(
+        r#"{{
+            "chain_id": 143,
+            "pool_id": "{POOL}",
+            "currency0": "0x0000000000000000000000000000000000000000",
+            "currency1": "0x754704bc059f8c67012fed69bc8a327a5aafb603",
+            "fee": 500,
+            "tick_spacing": 10,
+            "hooks": "0x0000000000000000000000000000000000000000",
+            "expected_instrument": null
+        }}"#
+    );
+    assert!(serde_json::from_str::<RecordedPool>(&null_json).is_err());
+}
+
+#[test]
+fn pool_manager_address_override_parses_rejects_null_and_groups_log_filters() {
+    let custom_manager = "0x9999999999999999999999999999999999999999";
+    let json = format!(
+        r#"{{
+            "chain_id": 143,
+            "pool_id": "{POOL}",
+            "currency0": "0x0000000000000000000000000000000000000000",
+            "currency1": "0x754704bc059f8c67012fed69bc8a327a5aafb603",
+            "fee": 500,
+            "tick_spacing": 10,
+            "hooks": "0x0000000000000000000000000000000000000000",
+            "pool_manager_address": "{custom_manager}"
+        }}"#
+    );
+    let entry: RecordedPool = serde_json::from_str(&json).unwrap();
+    assert_eq!(entry.pool_manager_address.as_deref(), Some(custom_manager));
+
+    let null_json = format!(
+        r#"{{
+            "chain_id": 143,
+            "pool_id": "{POOL}",
+            "currency0": "0x0000000000000000000000000000000000000000",
+            "currency1": "0x754704bc059f8c67012fed69bc8a327a5aafb603",
+            "fee": 500,
+            "tick_spacing": 10,
+            "hooks": "0x0000000000000000000000000000000000000000",
+            "pool_manager_address": null
+        }}"#
+    );
+    assert!(serde_json::from_str::<RecordedPool>(&null_json).is_err());
+
+    let mut other = mon_usdc();
+    other.pool_id = OTHER_POOL.to_owned();
+    other.pool_manager = custom_manager.to_owned();
+    let filters = Univ4::log_filters(&[other, mon_usdc()]);
+    assert_eq!(filters.len(), 2);
+    assert_eq!(filters[0]["address"], monte_venues::univ4::MONAD_POOL_MANAGER);
+    assert_eq!(filters[0]["topics"][1], serde_json::json!([POOL]));
+    assert_eq!(filters[1]["address"], custom_manager);
+    assert_eq!(filters[1]["topics"][1], serde_json::json!([OTHER_POOL]));
+}
+
+#[test]
+fn from_definition_propagates_inverted_flag() {
+    let usdc = "0x754704bc059f8c67012fed69bc8a327a5aafb603";
+    let cbbtc = "0xd18b7ec58cdf4876f6afebd3ed1730e4ce10414b";
+    let key = PoolKey {
+        currency0: parse_address(usdc).unwrap(),
+        currency1: parse_address(cbbtc).unwrap(),
+        fee: 500,
+        tick_spacing: 10,
+        hooks: [0; 20],
+    };
+    let def = definition::resolve(
+        143,
+        monte_venues::univ4::MONAD_POOL_MANAGER,
+        &key,
+        &monte_venues::evm::market_definition::Token {
+            address: usdc.to_owned(),
+            symbol: "USDC".to_owned(),
+            decimals: 6,
+        },
+        &monte_venues::evm::market_definition::Token {
+            address: cbbtc.to_owned(),
+            symbol: "cbBTC".to_owned(),
+            decimals: 8,
+        },
+    )
+    .unwrap();
+    assert!(def.inverted);
+    let market = Univ4Market::from_definition(&def).unwrap();
+    assert!(market.inverted);
+    assert!(market.clmm().inverted);
+    assert_eq!(market.instrument, "UNIV4.143.CBBTCUSDC_500");
+    assert_eq!((market.base_decimals, market.quote_decimals), (6, 8));
+}
+
+#[test]
+fn pool_of_requires_matching_pool_manager_address() {
+    let pools = vec![mon_usdc()];
+    let mut matching = swap(TICK + 2, 1_000, -1_000, 1);
+    assert_eq!(Univ4::pool_of(&pools, &matching), Some(0));
+
+    matching.address = Some("0x498581ff718922c3f8e6a244956af099b2652b2b".to_owned());
+    assert_eq!(Univ4::pool_of(&pools, &matching), None);
+
+    matching.address = None;
+    assert_eq!(Univ4::pool_of(&pools, &matching), None);
+}
+
+#[test]
+fn pool_venue_scopes_archive_root_and_lock_by_chain() {
+    let rpc = EvmRpcClient::new("http://127.0.0.1:1".to_owned(), None, 1).unwrap();
+    let monad = PoolVenue::<Univ4>::new(143, vec![mon_usdc()], vec!["{}".to_owned()], rpc.clone());
+    let base = PoolVenue::<Univ4>::new(8453, vec![mon_usdc()], vec!["{}".to_owned()], rpc);
+    assert_eq!(monad.archive_category().as_deref(), Some("143"));
+    assert_eq!(base.archive_category().as_deref(), Some("8453"));
+    assert_eq!(
+        monad.archive_root(std::path::Path::new("/data")),
+        std::path::PathBuf::from("/data/univ4/143")
+    );
+    assert_eq!(
+        base.archive_root(std::path::Path::new("/data")),
+        std::path::PathBuf::from("/data/univ4/8453")
+    );
+    assert_eq!(
+        monad.legacy_archive_root(std::path::Path::new("/data")),
+        Some(std::path::PathBuf::from("/data/univ4"))
+    );
+    assert_eq!(base.legacy_archive_root(std::path::Path::new("/data")), None);
 }

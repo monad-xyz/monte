@@ -1,0 +1,120 @@
+{
+  "type": "record",
+  "name": "AftermathPerpsFundingRecord",
+  "namespace": "io.aftermath.perps.funding.v1",
+  "doc": "Market-scoped Aftermath Perpetuals funding snapshot or Move event row from a finalized Sui checkpoint.",
+  "fields": [
+    {
+      "name": "checkpoint",
+      "type": "long",
+      "doc": "Finalized Sui checkpoint sequence number."
+    },
+    {
+      "name": "tx_digest",
+      "type": "string",
+      "doc": "Transaction digest for on-chain events; empty string for SegmentSeed rows."
+    },
+    {
+      "name": "event_index",
+      "type": "long",
+      "doc": "Checkpoint-wide Move event index (0 for SegmentSeed rows)."
+    },
+    {
+      "name": "timestamp_ns",
+      "type": "long",
+      "doc": "Checkpoint or segment-boundary timestamp in Unix nanoseconds."
+    },
+    {
+      "name": "clearing_house_id",
+      "type": "string",
+      "doc": "ClearingHouse object ID (0x-prefixed, 64 lowercase hex digits)."
+    },
+    {
+      "name": "instrument",
+      "type": "string",
+      "doc": "Canonical Fathom instrument ID (e.g. AFPERPS.BTCUSDCP)."
+    },
+    {
+      "name": "cum_funding_rate_long_ifixed",
+      "type": "string",
+      "doc": "Exact signed 18-decimal IFixed cumulative long funding index (base-10 integer string, USD per 1 base unit * 1e18)."
+    },
+    {
+      "name": "cum_funding_rate_short_ifixed",
+      "type": "string",
+      "doc": "Exact signed 18-decimal IFixed cumulative short funding index (base-10 integer string, USD per 1 base unit * 1e18)."
+    },
+    {
+      "name": "index_price_e9",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "Optional 9-decimal index price when captured alongside the funding update or seed."
+    },
+    {
+      "name": "mark_price_e9",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "Optional 9-decimal mark price when captured alongside the funding update or seed."
+    },
+    {
+      "name": "collateral_decimals",
+      "type": "int",
+      "doc": "Native decimal precision of the clearing house collateral coin (e.g. 6 for USDC, 9 for SUI)."
+    },
+    {
+      "name": "event_kind",
+      "type": {
+        "type": "enum",
+        "name": "AftermathPerpsFundingEventKind",
+        "symbols": [
+          "SegmentSeed",
+          "UpdatedFunding",
+          "SettledFunding"
+        ]
+      },
+      "doc": "Origin of this funding record: segment boundary carry-over seed, market UpdatedFunding, or account SettledFunding."
+    },
+    {
+      "name": "funding_last_upd_ms",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "On-chain funding_last_upd_ms clock timestamp from UpdatedFunding (or carried in SegmentSeed)."
+    },
+    {
+      "name": "account_id",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "Perpetuals numeric account_id for SettledFunding rows; null otherwise."
+    },
+    {
+      "name": "collateral_change_usd_ifixed",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Exact signed 18-decimal IFixed USD collateral delta from SettledFunding (negative = paid, positive = received)."
+    },
+    {
+      "name": "collateral_after_ifixed",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Exact signed 18-decimal IFixed collateral balance after settlement from SettledFunding."
+    }
+  ]
+}

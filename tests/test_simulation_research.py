@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from monte.simulation_research import SimulationResearch
+from monte.strategy.latency_model import ConstantReceive
 from monte.strategy.simulation import (
     SimulationCase,
     SimulationOutput,
@@ -18,6 +19,7 @@ from monte.strategy.simulation import (
 )
 
 MARKET = "KURU1.MONUSDC"
+LATENCY = ConstantReceive(alo_submit_ms=0, non_alo_submit_ms=0, cancel_ms=0)
 CASE = {"pnl": 1, "instr_stats": {MARKET: {
     "volume": 2, "pass_volume": 1, "num_submit_attempts": 2,
     "num_submit_rejects": 0, "num_fills": 2,
@@ -52,6 +54,22 @@ class SimulationResearchTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             SimulationResearch(self.review, "Check volume", "Second trial")
 
+    def test_review_keeps_every_setting_that_changes_pnl(self) -> None:
+        settings = dict(include_funding=True, include_yield=True, yield_fee_rate=0.1, ignore_drawdown_limits=True)
+        simulators = [SimulatorConfig(MARKET, LATENCY).to_dict()]
+        research = SimulationResearch(self.review, "Question", "Trial")
+        research.publish(
+            dict(self.spec, **settings, funding_root="private",
+                 strategy_cases=[{"name": "A"}, {"name": "B", "simulators": simulators}]),
+            {"strategies": {"A": CASE, "B": CASE}},
+        )
+        text = (self.review / "simulation.json").read_text()
+        review = json.loads(text)
+        self.assertEqual({key: review[key] for key in settings}, settings)
+        self.assertEqual(review["strategy_cases"], [{"name": "A"}, {"name": "B", "simulators": simulators}])
+        self.assertIn("funding_digest", review)
+        self.assertNotIn("private", text)
+
     def test_rejects_invalid_experiments_before_writing(self) -> None:
         for options in [
             {"phase": "training", "training_end_ns": START + 9},
@@ -73,7 +91,7 @@ class SimulationResearchTests(unittest.TestCase):
     def test_local_single_and_batch_export_only_on_success(self, binary: Mock) -> None:
         strategy = Mock()
         strategy.to_json.return_value = "{}"
-        options = dict(self.spec, market_data_root=self.root, simulator=SimulatorConfig(MARKET))
+        options = dict(self.spec, market_data_root=self.root, simulator=SimulatorConfig(MARKET, LATENCY))
         simulation = StrategySimulation(strategy, output=SimulationOutput(self.root / "single"), **options)
         research = SimulationResearch(self.review, "Question", "Trial")
         invalid = SimulationResearch(self.review, "Question", "Test", baseline="No such case")

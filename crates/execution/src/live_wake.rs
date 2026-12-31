@@ -104,9 +104,16 @@ impl LiveWake {
     }
 
     fn wake(&self) {
+        self.wake_with(|| {});
+    }
+
+    /// [`Self::wake`], running `between` after setting the flag and before
+    /// writing the fd, so a test can take there.
+    fn wake_with(&self, between: impl FnOnce()) {
         if self.pending.swap(true, Ordering::AcqRel) {
             return;
         }
+        between();
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -124,8 +131,9 @@ impl LiveWake {
         self.pending.load(Ordering::Acquire)
     }
 
-    /// Clear a pending wake, returning whether there was one. Call it before
-    /// draining the venue; see the module docs.
+    /// Clear a pending wake and drain the fd, returning whether a wake was
+    /// pending or a delayed fd write was drained. Call it before draining the
+    /// venue; see the module docs.
     pub fn take(&self) -> bool {
         self.take_with(|| {})
     }
@@ -133,26 +141,34 @@ impl LiveWake {
     /// [`Self::take`], running `between` after the fd is read and before the
     /// flag clears, so a test can wake there.
     ///
+    /// The fd is always read, even when the flag is already clear: a wake that
+    /// sets the flag and is delayed before writing the fd can land its write
+    /// after an earlier take cleared the flag, leaving the fd readable with
+    /// the flag clear. Skipping the read when the flag is clear would leave
+    /// the fd readable forever and spin a loop waiting in `poll` while market
+    /// data goes unread.
+    ///
     /// The fd is read before the flag clears, never after. Only a wake that
-    /// sets the flag writes the fd, so none can write between the read and
-    /// the clear: a wake there finds the flag set and skips the write, and its
-    /// event is drained after this take. Clearing first would let a wake write
-    /// the fd just before the read consumed it, leaving the flag set with the
-    /// fd empty, and every later wake would skip its write while a sleeping
-    /// loop waits on that fd.
+    /// sets the flag writes the fd, so no new wake can write between the read
+    /// and the clear while the flag is set: a new wake there finds the flag
+    /// set and skips the write, and its event is drained after this take (any
+    /// delayed write from an earlier wake is drained by the next take).
+    /// Clearing first would let a wake write the fd just before the read
+    /// consumed it, leaving the flag set with the fd empty, and every later
+    /// wake would skip its write while a sleeping loop waits on that fd.
     fn take_with(&self, between: impl FnOnce()) -> bool {
-        if !self.pending.load(Ordering::Acquire) {
-            return false;
-        }
         #[cfg(target_os = "linux")]
-        {
+        let drained = {
             use std::os::fd::AsRawFd;
             let mut count: u64 = 0;
             // SAFETY: reads 8 bytes into a live u64 from an eventfd this value
             // owns; non-blocking, so an empty counter returns at once.
-            unsafe {
-                libc::read(self.fd.as_raw_fd(), (&raw mut count).cast(), 8);
-            }
+            unsafe { libc::read(self.fd.as_raw_fd(), (&raw mut count).cast(), 8) == 8 }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let drained = false;
+        if !self.pending.load(Ordering::Acquire) {
+            return drained;
         }
         between();
         // A swap, not a store: it synchronizes with the swap of any wake that
@@ -210,6 +226,24 @@ mod tests {
         assert!(wake.take_with(|| wake.wake()));
         assert_eq!(wake.is_pending(), readable(wake.fd()));
         wake.take();
+        wake.wake();
+        assert!(wake.is_pending() && readable(wake.fd()));
+    }
+
+    /// A take that runs after a wake sets the flag and before it writes the fd
+    /// leaves the fd readable with the flag cleared; the next take must still
+    /// drain the fd so a sleeping loop does not spin in `poll` without reading
+    /// market data.
+    #[test]
+    fn a_take_drains_an_fd_written_after_the_flag_cleared() {
+        let wake = LiveWake::new().unwrap();
+        wake.wake_with(|| {
+            assert!(wake.take());
+        });
+        assert!(!wake.is_pending() && readable(wake.fd()));
+        assert!(wake.take());
+        assert!(!wake.is_pending() && !readable(wake.fd()));
+        assert!(!wake.take());
         wake.wake();
         assert!(wake.is_pending() && readable(wake.fd()));
     }

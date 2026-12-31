@@ -1,0 +1,37 @@
+{
+  "actors": [
+    {
+      "id": "Quoter:extended_btc",
+      "type": "Quoter",
+      "valuation": "Midpoint:extended_btc",
+      "instrument": "EXTENDED.BTCUSDCP",
+      "quantity": 0.001,
+      "iterations_widen": 5,
+      "iterations_max": 5,
+      "baseline_edge_bps": 0.1,
+      "prop_skew_entry": 0,
+      "prop_skew_exit": 0,
+      "prop_maintain": 0.5,
+      "price_change_mode": "modify",
+      "post_only": true
+    }
+  ],
+  "signals": [
+    {
+      "id": "Midpoint:extended_btc",
+      "type": "Midpoint",
+      "instrument": "EXTENDED.BTCUSDCP"
+    }
+  ],
+  "feeds": [
+    {
+      "instrument": "EXTENDED.BTCUSDCP"
+    }
+  ],
+  "pnl_monitor_params": {
+    "drawdown_reduce": 50,
+    "drawdown_shutdown": 100,
+    "pnl_mark_resume_delay_seconds": 0
+  },
+  "max_short_position": 0.005
+}

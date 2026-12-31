@@ -133,10 +133,13 @@ class DeploymentHostsTests(unittest.TestCase):
         )
         bootstrap = plan.actions[0].argv[-1]
         self.assertIn("apt-get update", bootstrap)
-        self.assertIn("apt-get install -y", bootstrap)
+        # Upgrading nats-server would restart it under live strategies.
+        self.assertIn("apt-get install -y --no-upgrade ", bootstrap)
         self.assertIn("postgresql-client", bootstrap)
         self.assertIn("/data/hourly-market-stats", bootstrap)
-        self.assertIn("chown -R monte:monte", bootstrap)
+        self.assertIn("/data/historical_outputs", bootstrap)
+        for command in ("install -d -m 0755", "chown -R monte:monte"):
+            self.assertRegex(bootstrap, rf"{command} [^&]*/data/monte-stats-catalog\b")
         # The service user owns the checkout, even when root deploys, and the
         # toolchain lives in that user's home, which older users may lack.
         self.assertIn("chown -R monte:monte /srv/monte", bootstrap)
@@ -157,8 +160,9 @@ class DeploymentHostsTests(unittest.TestCase):
         )
         self.assertIn("/data/catalog", bootstrap)
         self.assertIn("/data/monte-segment-spool", bootstrap)
-        # Package upgrades never restart monte services: a strategy would come
-        # back up Stopped, and a recorder would split its segments.
+        # needrestart leaves monte services and NATS alone: a strategy would
+        # come back up Stopped, or shut down without NATS, and a recorder
+        # would split its segments.
         self.assertIn(
             "if [ -d /etc/needrestart/conf.d ]; then printf %s "
             + shlex.quote(
@@ -166,6 +170,8 @@ class DeploymentHostsTests(unittest.TestCase):
                 "# Strategies come back up Stopped, and recording splits segments mid-window;\n"
                 "# restart what a rebuild replaced yourself instead.\n"
                 "$nrconf{override_rc}->{qr(^monte-)} = 0;\n"
+                "# Restarting NATS shuts down every live strategy.\n"
+                "$nrconf{override_rc}->{qr(^nats-server)} = 0;\n"
             )
             + " | tee /etc/needrestart/conf.d/monte.conf >/dev/null; fi",
             bootstrap,
@@ -174,6 +180,8 @@ class DeploymentHostsTests(unittest.TestCase):
         # where there is none, and its config only while it is the package's
         # stock file, so a re-run never restarts a running server.
         self.assertIn("nats-server", bootstrap.split("apt-get install -y", 1)[1].split(")", 1)[0])
+        from monte.deployment.nats_server import NATS_SERVER_CONF
+
         self.assertIn(
             "dpkg -s nats-server >/dev/null && "
             "if [ ! -e /etc/systemd/system/nats-server.service.d/gomaxprocs.conf ]; then "
@@ -182,8 +190,10 @@ class DeploymentHostsTests(unittest.TestCase):
             "tee /etc/systemd/system/nats-server.service.d/gomaxprocs.conf >/dev/null && "
             "systemctl daemon-reload; fi && "
             "if ! dpkg -V nats-server | grep -q ' /etc/nats-server.conf$'; then "
-            "printf %s 'host: 127.0.0.1\nport: 4222\nmax_payload: 8MB\nhttp: 127.0.0.1:8222\n' | "
+            f"printf %s {shlex.quote(NATS_SERVER_CONF)} | "
             "tee /etc/nats-server.conf >/dev/null && "
+            "chown root:nats /etc/nats-server.conf && "
+            "chmod 0640 /etc/nats-server.conf && "
             "systemctl restart nats-server; fi && systemctl enable --now nats-server",
             bootstrap,
         )
@@ -229,6 +239,18 @@ class DeploymentHostsTests(unittest.TestCase):
                 install.index(command),
                 install.index("systemctl daemon-reload", install.index(command)),
             )
+        tmpfiles_install = (
+            f"install -D -m 0644 {BUNDLE}/etc/tmpfiles.d/monte-wallets.conf "
+            "/etc/tmpfiles.d/monte-wallets.conf"
+        )
+        tmpfiles_create = "systemd-tmpfiles --create /etc/tmpfiles.d/monte-wallets.conf"
+        self.assertIn(tmpfiles_install, install)
+        self.assertIn(tmpfiles_create, install)
+        self.assertLess(install.index(tmpfiles_install), install.index(tmpfiles_create))
+        self.assertLess(
+            install.index(tmpfiles_create),
+            install.index("systemctl daemon-reload", install.index(tmpfiles_create)),
+        )
         self.assertIn("systemctl enable --now monte-spool-ingest.timer", install)
         self.assertIn(f"install -m 0755 {BUNDLE}/bin/monte-spool-ingest.sh /opt/monte/bin/monte-spool-ingest.sh", install)
         self.assertIn("systemctl enable --now monte-catalog-upload.timer", install)
@@ -440,9 +462,23 @@ class DeploymentHostsTests(unittest.TestCase):
                 description,
             )
 
+        self.assertIn(
+            f"install -m 0600 -o monte -g monte {stage}/rclone.conf /etc/monte/rclone.conf",
+            actions["install rclone config"].argv[-1],
+        )
+
         install = actions["install systemd services"].argv[-1]
         self.assertTrue(install.startswith(f"((chown -R root:root {stage}) && "))
         self.assertTrue(install.endswith(f"; status=$?; rm -rf {stage}; exit $status"))
+        self.assertIn(
+            f"test -f /etc/monte/monte.env || install -m 0600 -o root -g root "
+            f"{stage}/bundle/etc/monte.env.example /etc/monte/monte.env",
+            install,
+        )
+        self.assertIn(
+            "chown root:root /etc/monte/monte.env && chmod 0600 /etc/monte/monte.env",
+            install,
+        )
         # Every file is named exactly; nothing is globbed.
         self.assertEqual(re.findall(r"\S*\*\S*", install), [])
         self.assertIn(
@@ -537,6 +573,31 @@ class DeploymentHostsTests(unittest.TestCase):
             "check host checkout is at the bundle's commit",
             [action.description for action in unchecked.actions],
         )
+
+    def test_checkout_follows_a_changed_repo_url(self) -> None:
+        with TemporaryDirectory() as tmp:
+            old, new, checkout = (Path(tmp) / name for name in ("old", "new", "checkout"))
+            author = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+            old.mkdir()
+            _git(old, "init", "-q", "-b", "main")
+            _git(old, *author, "commit", "-q", "--allow-empty", "-m", "old")
+            _git(old, "clone", "-q", ".", str(new))
+            _git(new, *author, "commit", "-q", "--allow-empty", "-m", "new")
+            for repo in (old, new):
+                plan = build_host_deploy_plan(
+                    host_config=HostDeployConfig.from_dict(
+                        {"host": "research.example.com", "repo_url": str(repo), "install_services": False}
+                    ),
+                    services_config=DeploymentConfig.from_dict({"repo_path": str(checkout), "colo": "fal"}),
+                    services_config_path="services.json",
+                )
+                command = next(
+                    action.argv[-1]
+                    for action in plan.actions
+                    if action.description == "checkout monte repository"
+                )
+                subprocess.run(["sh", "-c", _as_service_user(command)], check=True, capture_output=True)
+            self.assertEqual(_git(checkout, "log", "-1", "--format=%s").strip(), "new")
 
     def test_cli_can_allow_a_commit_mismatch(self) -> None:
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"MONTE_CONTROL_REPO": tmp}):
@@ -657,6 +718,10 @@ class DeploymentHostsTests(unittest.TestCase):
         # directory, whether or not it succeeds.
         self.assertRegex(
             plan.actions[4].argv[-1],
+            r"install -m 0600 -o monte -g monte /tmp/monte-deploy-[0-9a-f]{32}/rclone\.conf /etc/monte/rclone\.conf",
+        )
+        self.assertRegex(
+            plan.actions[4].argv[-1],
             r"; status=\$\?; rm -rf /tmp/monte-deploy-[0-9a-f]{32}; exit \$status$",
         )
         commands = "\n".join(" ".join(action.argv) for action in plan.actions)
@@ -719,9 +784,13 @@ class DeploymentHostsTests(unittest.TestCase):
         self.assertEqual(generate[-2:], ("--market-stats-job", "fetch"))
         install = plan.actions[-1].argv[-1]
         self.assertIn(
-            "test -f /etc/monte/monte.env || install -m 0640 -o root -g monte "
+            "test -f /etc/monte/monte.env || install -m 0600 -o root -g root "
             f"{BUNDLE}/etc/monte-market-stats.env.example "
             "/etc/monte/monte.env",
+            install,
+        )
+        self.assertIn(
+            "chown root:root /etc/monte/monte.env && chmod 0600 /etc/monte/monte.env",
             install,
         )
         self.assertIn("systemctl enable --now monte-hourly-market-stats.timer", install)
@@ -800,6 +869,7 @@ class DeploymentHostsTests(unittest.TestCase):
                 "host": "host.example.com",
                 "ssh_user": "deployer",
                 "ssh_port": 2222,
+                "local_rclone_config_path": "/tmp/rclone.conf",
                 "bootstrap": False,
                 "build_release": False,
                 "enable_recorders": False,
@@ -823,10 +893,23 @@ class DeploymentHostsTests(unittest.TestCase):
         self.assertEqual(install_config[:3], ("ssh", "-p", "2222"))
         self.assertIn("deployer@host.example.com", install_config)
         self.assertIn("sudo install", install_config[-1])
+        self.assertRegex(
+            actions["install rclone config"][-1],
+            r"sudo install -m 0600 -o monte -g monte /tmp/monte-deploy-[0-9a-f]{32}/rclone\.conf /etc/monte/rclone\.conf",
+        )
         # The SSH user made the staging directory, but root takes it before
         # installing from it, and removes it after.
         install = actions["install systemd services"][-1]
         self.assertTrue(install.startswith("((sudo chown -R root:root /tmp/monte-deploy-"))
+        self.assertRegex(
+            install,
+            r"sudo test -f /etc/monte/monte\.env \|\| sudo install -m 0600 -o root -g root "
+            r"/tmp/monte-deploy-[0-9a-f]{32}/bundle/etc/monte\.env\.example /etc/monte/monte\.env",
+        )
+        self.assertIn(
+            "sudo chown root:root /etc/monte/monte.env && sudo chmod 0600 /etc/monte/monte.env",
+            install,
+        )
         self.assertRegex(install, r"; sudo rm -rf /tmp/monte-deploy-[0-9a-f]{32}; exit \$status$")
 
         bootstrap_host = HostDeployConfig.from_dict(
@@ -843,6 +926,73 @@ class DeploymentHostsTests(unittest.TestCase):
         )
         self.assertIn("sudo chown -R monte:monte /srv/monte", bootstrap_plan.actions[0].argv[-1])
         _as_service_user(bootstrap_plan.actions[1].argv[-1])
+
+    def test_custom_service_user_and_group_and_stats_sudo_permissions(self) -> None:
+        services = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "user": "svcuser",
+                "group": "svcgroup",
+                "rclone_remote": "hetzner:team-bucket",
+                "rclone_config_path": "/etc/monte/rclone.conf",
+                "market_stats_job": {"enabled": True, "database_upload": True},
+            }
+        )
+        host = HostDeployConfig.from_dict(
+            {
+                "host": "prod.example.com",
+                "local_rclone_config_path": "/tmp/rclone.conf",
+                "bootstrap": False,
+                "build_release": False,
+                "enable_recorders": False,
+            }
+        )
+        plan = build_host_deploy_plan(
+            host_config=host,
+            services_config=services,
+            services_config_path="services.json",
+        )
+        actions = {action.description: action.argv[-1] for action in plan.actions}
+        self.assertRegex(
+            actions["install rclone config"],
+            r"install -m 0600 -o svcuser -g svcgroup /tmp/monte-deploy-[0-9a-f]{32}/rclone\.conf /etc/monte/rclone\.conf",
+        )
+        self.assertRegex(
+            actions["install systemd services"],
+            r"test -f /etc/monte/monte\.env \|\| install -m 0600 -o root -g root "
+            r"/tmp/monte-deploy-[0-9a-f]{32}/bundle/etc/monte\.env\.example /etc/monte/monte\.env",
+        )
+        self.assertIn(
+            "chown root:root /etc/monte/monte.env && chmod 0600 /etc/monte/monte.env",
+            actions["install systemd services"],
+        )
+
+        stats_host = HostDeployConfig.from_dict(
+            {
+                "host": "research.example.com",
+                "ssh_user": "deployer",
+                "install_services": False,
+                "market_stats_job": True,
+                "bootstrap": False,
+                "build_release": False,
+            }
+        )
+        stats_plan = build_host_deploy_plan(
+            host_config=stats_host,
+            services_config=services,
+            services_config_path="services.json",
+        )
+        stats_install = stats_plan.actions[-1].argv[-1]
+        self.assertRegex(
+            stats_install,
+            r"sudo test -f /etc/monte/monte\.env \|\| sudo install -m 0600 -o root -g root "
+            r"/tmp/monte-deploy-[0-9a-f]{32}/bundle/etc/monte-market-stats\.env\.example /etc/monte/monte\.env",
+        )
+        self.assertIn(
+            "sudo chown root:root /etc/monte/monte.env && sudo chmod 0600 /etc/monte/monte.env",
+            stats_install,
+        )
 
     def test_build_release_script_builds_every_service_binary_package(self) -> None:
         script = REPO_ROOT / "scripts" / "deployment" / "build-release.sh"
@@ -1033,7 +1183,7 @@ class EnvFileRootsCheckTests(unittest.TestCase):
     """The env file overrides a unit's own MARKET_DATA_ROOT, so an install
     refuses one left pointing outside the colo's tree."""
 
-    def _check(self, content: str) -> subprocess.CompletedProcess[str]:
+    def _check(self, content: str, **services: object) -> subprocess.CompletedProcess[str]:
         from monte.deployment.services import DeploymentConfig
         # Joined as the install joins it: `((` there once read as arithmetic.
         from monte.deployment.hosts import _join_remote_commands
@@ -1043,7 +1193,7 @@ class EnvFileRootsCheckTests(unittest.TestCase):
             env_file = Path(tmp) / "monte.env"
             env_file.write_text(content, encoding="utf-8")
             config = DeploymentConfig.from_dict(
-                {"repo_path": "/srv/monte", "colo": "fal", "env_file": str(env_file)}
+                {"repo_path": "/srv/monte", "colo": "fal", "env_file": str(env_file), **services}
             )
             return subprocess.run(
                 ["bash", "-c", _join_remote_commands([env_file_roots_check(config, ""), "echo next"])], capture_output=True, text=True
@@ -1067,6 +1217,169 @@ class EnvFileRootsCheckTests(unittest.TestCase):
         unset = self._check("AVRO_CODEC=zstandard\n")
         self.assertEqual(unset.returncode, 0)
         self.assertEqual(unset.stdout, "next\n")
+
+    def test_the_last_line_that_sets_a_root_counts(self) -> None:
+        old = "MARKET_DATA_ROOT=/data/market_data\n"
+        new = "MARKET_DATA_ROOT=/data/market_data/fal\n"
+        self.assertEqual(self._check(old + new).stdout, "next\n")
+        self.assertEqual(self._check(new + old).returncode, 1)
+
+    def test_refuses_a_spool_the_config_has_moved(self) -> None:
+        for key, setting in (
+            ("MARKET_DATA_SEGMENT_SPOOL", "segment_spool_root"),
+            ("MARKET_DATA_DIAGNOSTIC_SPOOL", "diagnostic_spool_root"),
+        ):
+            with self.subTest(key=key):
+                line = f"{key}=/data/spool\n"
+                self.assertEqual(self._check(line, **{setting: "/data/spool"}).stdout, "next\n")
+                moved = self._check(line, **{setting: "/fast/spool"})
+                self.assertEqual(moved.returncode, 1)
+                self.assertIn(f"{key} to another root than /fast/spool", moved.stderr)
+
+    def test_accepts_a_missing_env_file(self) -> None:
+        # A first install runs the check before it writes the env file.
+        result = self._check("", env_file="/nonexistent/monte.env")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual((result.stdout, result.stderr), ("next\n", ""))
+
+    def test_runs_before_anything_is_installed(self) -> None:
+        # The ingest script carries the config's spools, and its timer may
+        # already be running, so a refused install must not have replaced it.
+        from monte.deployment.services import DeploymentConfig
+        from monte.deployment.staging import (
+            BundleFiles,
+            env_file_roots_check,
+            install_services_commands,
+        )
+
+        config = DeploymentConfig.from_dict({"repo_path": "/srv/monte", "colo": "fal"})
+        commands = install_services_commands(
+            services_config=config,
+            become="",
+            enable_recorders=True,
+            runs_market_stats_job=False,
+            bundle_dir="/tmp/bundle",
+            bundle=BundleFiles(units=(), recorded_instruments=()),
+        )
+        check = commands.index(env_file_roots_check(config, ""))
+        first_install = next(
+            index for index, command in enumerate(commands) if command.startswith("install ")
+        )
+        self.assertLess(check, first_install)
+
+    def test_refuses_the_settings_segment_compaction_owns(self) -> None:
+        for line in ("MARKET_DATA_SEGMENT_SPOOL=/data/monte-segment-spool", "AVRO_ZSTD_LEVEL=19"):
+            with self.subTest(line=line):
+                self.assertEqual(self._check(f"{line}\n").stdout, "next\n")
+                result = self._check(f"{line}\n", segment_compaction={"enabled": True})
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("next", result.stdout)
+                self.assertIn(line.split("=")[0], result.stderr)
+
+    def test_reads_lines_with_blanks_around_the_name_as_systemd_does(self) -> None:
+        for blanks in (" {}=", "\t{}=", "{} =", " {} = "):
+            with self.subTest(blanks=blanks):
+                root = blanks.format("MARKET_DATA_ROOT")
+                self.assertEqual(self._check(f"{root}/data/market_data\n").returncode, 1)
+                right = self._check(f"{root}/data/market_data/fal\n")
+                self.assertEqual((right.stdout, right.stderr), ("next\n", ""))
+                level = blanks.format("AVRO_ZSTD_LEVEL") + "19\n"
+                owned = self._check(level, segment_compaction={"enabled": True})
+                self.assertEqual(owned.returncode, 1)
+                socket = blanks.format("MARKET_DATA_DIRECT_SOCKET") + "/tmp/md.sock\n"
+                self.assertEqual(self._check(socket).returncode, 1)
+                self.assertEqual(self._check(f"#{socket}").stdout, "next\n")
+
+    def test_refuses_a_direct_socket_shared_by_every_recorder(self) -> None:
+        # Refused whether or not a recorder has direct_socket: either way, all
+        # of them would try to serve this one path.
+        recorder = {
+            "name": "atlas",
+            "binary": "atlas_recorder",
+            "instruments": [{"market_id": 0}],
+            "direct_socket": True,
+        }
+        for overrides in ({}, {"recorders": [recorder]}):
+            with self.subTest(overrides=overrides):
+                result = self._check("MARKET_DATA_DIRECT_SOCKET=/tmp/md.sock\n", **overrides)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("next", result.stdout)
+                self.assertIn("MARKET_DATA_DIRECT_SOCKET", result.stderr)
+
+    def test_refuses_other_direct_settings_shared_by_every_recorder(self) -> None:
+        for key, value in (
+            ("MARKET_DATA_DIRECT_RING_MIB", "4"),
+            ("MARKET_DATA_DIRECT_RING_MIB_OVERRIDES", "BINANCE.BTCUSDTP=16"),
+            ("MARKET_DATA_DIRECT_WAKER", "/tmp/waker.sock"),
+        ):
+            with self.subTest(key=key):
+                result = self._check(f"{key}={value}\n")
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("next", result.stdout)
+                self.assertIn(f"sets {key},", result.stderr)
+
+
+class RecorderProgramCheckTests(unittest.TestCase):
+    """An install must not restart recorders into a program nobody built."""
+
+    @staticmethod
+    def _commands(repo_path: str, *, enable_recorders: bool = True) -> list[str]:
+        from monte.deployment.services import DeploymentConfig
+        from monte.deployment.staging import BundleFiles, install_services_commands
+
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": repo_path,
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "coinbase",
+                        "binary": "coinbase_recorder",
+                        "instruments": [{"product_id": "MON-USD"}],
+                    }
+                ],
+            }
+        )
+        return install_services_commands(
+            services_config=config,
+            become="",
+            enable_recorders=enable_recorders,
+            runs_market_stats_job=False,
+            bundle_dir="/tmp/bundle",
+            bundle=BundleFiles(units=(), recorded_instruments=()),
+        )
+
+    def test_refuses_until_the_program_is_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as repo:
+            check = next(c for c in self._commands(repo) if "test -x" in c)
+            program = Path(repo) / "target/release/recorder"
+
+            def run() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", "-c", f"({check}) && (echo next)"], capture_output=True, text=True
+                )
+
+            missing = run()
+            self.assertEqual((missing.returncode, missing.stdout), (1, ""))
+            self.assertIn(f"{program} is missing or not executable", missing.stderr)
+
+            program.parent.mkdir(parents=True)
+            program.touch(mode=0o644)
+            self.assertEqual(run().returncode, 1)
+
+            program.chmod(0o755)
+            built = run()
+            self.assertEqual((built.returncode, built.stdout, built.stderr), (0, "next\n", ""))
+
+    def test_runs_before_anything_is_installed(self) -> None:
+        commands = self._commands("/srv/monte")
+        check = next(i for i, c in enumerate(commands) if "test -x" in c)
+        first_install = next(i for i, c in enumerate(commands) if c.startswith("install "))
+        self.assertLess(check, first_install)
+
+    def test_skipped_when_the_install_starts_no_recorder(self) -> None:
+        commands = self._commands("/srv/monte", enable_recorders=False)
+        self.assertFalse(any("test -x" in c for c in commands))
 
 
 if __name__ == "__main__":

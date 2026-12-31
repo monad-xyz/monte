@@ -10,13 +10,24 @@ use monte_engine::{
     AddOrderUpdate, BookSnapshot, CancelOrderUpdate, MarketDataUpdate, MarketDataUpdatePayload,
     OrderUpdate, TradeOrderUpdate,
 };
-use monte_feed::FeedBookLevel;
+use monte_feed::{BookUpdate, FeedBookLevel};
+
+const MAX_DISPLAYED_LEVEL_UPDATES: usize = 20;
+const LEVEL_UPDATE_INDEX_WIDTH: usize = 2;
 
 pub(crate) fn update_to_string(update: &MarketDataUpdate) -> String {
     let mut fields = Vec::new();
     fields.push(("update_type", update_type(update).to_owned()));
     fields.push(("instrument", update.instrument().to_string()));
     fields.push(("timestamp", format_timestamp_pair(update.timestamp())));
+    fields.push((
+        "venue_timestamp",
+        update
+            .header
+            .venue_timestamp_ns
+            .map(format_timestamp_pair)
+            .unwrap_or_else(|| "-".to_owned()),
+    ));
     fields.push((
         "source_event_type",
         format!("{:?}", update.header.source_event_type),
@@ -64,16 +75,50 @@ pub(crate) fn update_to_string(update: &MarketDataUpdate) -> String {
         fields.push(("trade_price", format_quantity(update.price)));
         fields.push(("trade_size", format_quantity(update.size)));
     }
+    if let Some(update) = update.as_scalar_update() {
+        fields.push(("scalar_key", update.key.clone()));
+        fields.push(("scalar_value", optional_quantity(update.value)));
+    }
     append_source_leaf_fields(&mut fields, update);
 
-    fields
+    let mut lines: Vec<String> = fields
         .into_iter()
         .map(|(name, value)| {
             let label = format!("{name}:");
             format!("  {label:<FIELD_NAME_WIDTH$} {value}")
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+
+    if let Some(multi) = update.as_multi_level_book_update()
+        && !multi.updates.is_empty()
+    {
+        append_multi_level_update_lines(&mut lines, &multi.updates);
+    }
+
+    lines.join("\n")
+}
+
+fn append_multi_level_update_lines(lines: &mut Vec<String>, updates: &[BookUpdate]) {
+    lines.push("  level_updates:".to_owned());
+    for (idx, entry) in updates.iter().take(MAX_DISPLAYED_LEVEL_UPDATES).enumerate() {
+        let mut line = format!(
+            "    {:>width$} side={:<4} price={} qty_before={} qty_after={}",
+            idx,
+            side_label(entry.side),
+            format_quantity(entry.price),
+            format_quantity(entry.qty_before),
+            format_quantity(entry.qty_after),
+            width = LEVEL_UPDATE_INDEX_WIDTH,
+        );
+        if let Some(level) = entry.level {
+            line.push_str(&format!(" level={level}"));
+        }
+        lines.push(line);
+    }
+    if updates.len() > MAX_DISPLAYED_LEVEL_UPDATES {
+        let omitted = updates.len() - MAX_DISPLAYED_LEVEL_UPDATES;
+        lines.push(format!("    ... ({omitted} more)"));
+    }
 }
 
 fn update_type(update: &MarketDataUpdate) -> &'static str {
@@ -87,12 +132,25 @@ fn update_type(update: &MarketDataUpdate) -> &'static str {
         MarketDataUpdatePayload::TradeOrder(_) => "TradeOrderUpdate",
         MarketDataUpdatePayload::PublicTrade(_) => "PublicTradeUpdate",
         MarketDataUpdatePayload::AccountTrade(_) => "AccountTradeUpdate",
+        MarketDataUpdatePayload::Scalar(_) => "ScalarUpdate",
         MarketDataUpdatePayload::OrderLifecycle(_) => "OrderLifecycleUpdate",
     }
 }
 
 fn append_source_leaf_fields(fields: &mut Vec<(&'static str, String)>, update: &MarketDataUpdate) {
     match &update.payload {
+        MarketDataUpdatePayload::PublicTrade(monte_feed::PublicTradeUpdate::Gum(fill)) => {
+            fields.push(("trade_id", fill.trade_id.clone()));
+            fields.push(("buyer", fill.buyer.clone()));
+            fields.push(("seller", fill.seller.clone()));
+        }
+        MarketDataUpdatePayload::PublicTrade(monte_feed::PublicTradeUpdate::Bulk(fill)) => {
+            fields.push(("maker", fill.maker.clone()));
+            fields.push(("taker", fill.taker.clone()));
+            fields.push(("maker_fee", fill.maker_fee.to_string()));
+            fields.push(("taker_fee", fill.taker_fee.to_string()));
+            fields.push(("reason_code", fill.reason_code.to_string()));
+        }
         MarketDataUpdatePayload::Order(OrderUpdate::Add(AddOrderUpdate::Kuru(update))) => {
             fields.push(("owner", update.owner.clone()));
             fields.push(("price_raw", update.price_raw.to_string()));
@@ -130,13 +188,18 @@ fn append_source_leaf_fields(fields: &mut Vec<(&'static str, String)>, update: &
             fields.push(("notional", format_quantity(update.notional)));
             fields.push(("maker_fee_quote", format_quantity(update.maker_fee_quote)));
         }
-        MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Perpl(update)) => {
-            fields.push(("account_id", update.account_id.to_string()));
+        MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::AftermathPerps(update)) => {
+            fields.push(("fill_index", update.fill_index.to_string()));
+            fields.push(("maker_account_id", update.maker_account_id.to_string()));
+            fields.push(("taker_account_id", update.taker_account_id.to_string()));
             fields.push(("maker_side", side_label(update.maker_side).to_owned()));
             fields.push(("taker_side", side_label(update.taker_side).to_owned()));
-            fields.push(("price_raw", update.price_raw.clone()));
-            fields.push(("filled_lot_raw", update.filled_lot_raw.clone()));
-            fields.push(("remaining_lot", optional_quantity(update.remaining_lot)));
+            fields.push(("price_raw", update.price_raw.to_string()));
+            fields.push(("filled_size_raw", update.filled_size_raw.to_string()));
+            fields.push(("remaining_size_raw", update.remaining_size_raw.to_string()));
+            fields.push(("remaining_size", format_quantity(update.remaining_size)));
+            fields.push(("notional", format_quantity(update.notional)));
+            fields.push(("maker_fee_quote", format_quantity(update.maker_fee_quote)));
         }
         MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Crystal(update)) => {
             fields.push(("maker", update.maker.clone()));
@@ -213,5 +276,78 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("best_ask_quantity:       3.000000"), "{text}");
+        assert!(text.contains("venue_timestamp:         -"), "{text}");
+    }
+
+    #[test]
+    fn update_to_string_prints_venue_timestamp_when_present() {
+        let mut update = MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            1_700_000_000_000_000_000,
+            "COINBASE.A",
+            vec![FeedBookLevel::aggregate(10.0, 2.0)],
+            vec![FeedBookLevel::aggregate(11.0, 3.0)],
+        ));
+        update.header.venue_timestamp_ns = Some(1_700_000_000_123_456_789);
+
+        let text = update_to_string(&update);
+
+        assert!(
+            text.contains(
+                "venue_timestamp:         1700000000123456789 [2023-11-14T22:13:20.123456789Z]"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn update_to_string_prints_multi_level_update_entries() {
+        use monte_feed::MultiLevelBookUpdate;
+
+        let mut second = BookUpdate::new(100, Side::Sell, 0.65, 10.78, 0.0);
+        second.level = Some(0);
+        let update = MarketDataUpdate::multi_level_book_update(
+            "COINBASE.A",
+            MultiLevelBookUpdate::new(
+                100,
+                vec![BookUpdate::new(100, Side::Buy, 0.64, 0.0, 2209.98), second],
+            ),
+        );
+
+        let text = update_to_string(&update);
+
+        assert!(text.contains("level_update_count:      2"), "{text}");
+        assert!(text.contains("  level_updates:"), "{text}");
+        assert!(
+            text.contains(
+                "     0 side=Buy  price=0.640000 qty_before=0.000000 qty_after=2209.980000"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "     1 side=Sell price=0.650000 qty_before=10.780000 qty_after=0.000000 level=0"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn update_to_string_truncates_large_multi_level_updates() {
+        use monte_feed::MultiLevelBookUpdate;
+
+        let entries = (0..25)
+            .map(|i| BookUpdate::new(100, Side::Buy, 1.0 + i as f64, 0.0, 5.0))
+            .collect();
+        let update = MarketDataUpdate::multi_level_book_update(
+            "COINBASE.A",
+            MultiLevelBookUpdate::new(100, entries),
+        );
+
+        let text = update_to_string(&update);
+
+        assert!(text.contains("level_update_count:      25"), "{text}");
+        assert!(text.contains("    19 side=Buy"), "{text}");
+        assert!(!text.contains("    20 side=Buy"), "{text}");
+        assert!(text.contains("    ... (5 more)"), "{text}");
     }
 }

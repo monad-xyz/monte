@@ -17,8 +17,9 @@ selected attribute for each trade on an instrument.
 
 - Starts valid at `0.0`.
 - On each trade callback for `instrument`, emits the requested attribute:
-  - `side`: `+1.0` for buyer-initiated trades (buys) and `-1.0` for
-    seller-initiated trades (sells).
+  - `side`: direction of the aggressor/taker who crossed the spread—`+1.0` for
+    buyer-initiated trades (a taker lifting the resting ask) and `-1.0` for
+    seller-initiated trades (a taker hitting the resting bid).
   - `price`: trade execution price.
   - `quantity`: trade base quantity.
   - `signed_quantity`: `side * quantity`.
@@ -53,6 +54,8 @@ fitting metadata and a stable feature name.
 
 - [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md):
   aggregates all trades within one packet.
+- [`AggressorTradeImpulse`](aggressor-trade-impulse.md): combines multi-print
+  taker sweeps across fills and packets using venue aggressor keys.
 - [`Hold`](hold.md), [`WeightedEMA`](weighted-ema.md),
   [`VolumeClockedEMA`](volume-clocked-ema.md): common consumers of trade
   impulses.

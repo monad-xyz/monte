@@ -27,6 +27,9 @@ pub enum RejectReason {
     // What a market that moved does to an order: routine for a market maker.
     /// A post-only order that would have crossed the book.
     PostOnlyWouldCross(String),
+    /// The venue is taking only post-only orders for now, as around a restart
+    /// of its matching engine, so it refused one that could trade at once.
+    PostOnlyMode(String),
     /// A cancel of an order that had already filled; its fill is on the
     /// way. The order waits for it in `OrderStatus::PendingFill`.
     OrderAlreadyFilled,
@@ -36,8 +39,13 @@ pub enum RejectReason {
     ReplacedOrderGone,
     /// A cancel rolled back with the batch it was in, as when a replace's
     /// new order is refused: the order rests untouched and needs a cancel of
-    /// its own.
+    /// its own. Also a new order refused only because another order in its
+    /// atomic batch was, which carries the batch's real reason.
     BatchRolledBack,
+    /// A pipelined modify ran last and its order is still resting.
+    ModifyOvertaken,
+    /// A canceled version of a shared client order ID still owes fills.
+    ModifyFillPending,
     /// No free order slot or client order ID right now, while earlier
     /// orders are still leaving the book.
     NoFreeSlot(String),
@@ -58,6 +66,10 @@ pub enum RejectReason {
     /// The request was not sent, or not known to have run: a lost
     /// connection, a reconnect, an intent that expired unsent.
     NotSent(String),
+    /// Recovery refused the request locally or confirmed that it cannot
+    /// execute, for example by consuming its nonce. Keep retry cooldowns
+    /// without advancing the strategy's stop counters.
+    Reconnecting(String),
 }
 
 /// How much of a reject the strategy tolerates.
@@ -84,15 +96,18 @@ impl RejectReason {
             | Self::BelowMinimumValue(_)
             | Self::InvalidOrder(_) => RejectKind::LocalCheck,
             Self::PostOnlyWouldCross(_)
+            | Self::PostOnlyMode(_)
             | Self::OrderAlreadyFilled
             | Self::OrderNotLive(_)
             | Self::ReplacedOrderGone
+            | Self::ModifyOvertaken
+            | Self::ModifyFillPending
             | Self::BatchRolledBack
             | Self::NoFreeSlot(_) => RejectKind::Expected,
             Self::Reverted(_) | Self::RateLimited(_) | Self::VenueError(_) => {
                 RejectKind::Unexpected
             }
-            Self::NotSent(_) => RejectKind::UnknownOutcome,
+            Self::Reconnecting(_) | Self::NotSent(_) => RejectKind::UnknownOutcome,
         }
     }
 
@@ -105,15 +120,19 @@ impl RejectReason {
             Self::BelowMinimumValue(_) => "below_minimum_value",
             Self::InvalidOrder(_) => "invalid_order",
             Self::PostOnlyWouldCross(_) => "post_only_would_cross",
+            Self::PostOnlyMode(_) => "post_only_mode",
             Self::OrderAlreadyFilled => "order_already_filled",
             Self::OrderNotLive(_) => "order_not_live",
             Self::ReplacedOrderGone => "replaced_order_gone",
+            Self::ModifyOvertaken => "modify_overtaken",
+            Self::ModifyFillPending => "modify_fill_pending",
             Self::BatchRolledBack => "batch_rolled_back",
             Self::NoFreeSlot(_) => "no_free_slot",
             Self::Reverted(_) => "reverted",
             Self::RateLimited(_) => "rate_limited",
             Self::VenueError(_) => "venue_error",
             Self::NotSent(_) => "not_sent",
+            Self::Reconnecting(_) => "reconnecting",
         }
     }
 
@@ -122,17 +141,21 @@ impl RejectReason {
         match self {
             Self::OrderAlreadyFilled => ORDER_ALREADY_FILLED_REASON,
             Self::ReplacedOrderGone => REPLACED_ORDER_GONE_REASON,
+            Self::ModifyFillPending => "canceled modify version awaiting fills",
+            Self::ModifyOvertaken => "pipelined modify executed out of order",
             Self::BatchRolledBack => CANCEL_BATCH_ROLLBACK_REASON,
             Self::InvalidPrice(message)
             | Self::InvalidSize(message)
             | Self::BelowMinimumValue(message)
             | Self::InvalidOrder(message)
             | Self::PostOnlyWouldCross(message)
+            | Self::PostOnlyMode(message)
             | Self::OrderNotLive(message)
             | Self::NoFreeSlot(message)
             | Self::RateLimited(message)
             | Self::Reverted(message)
             | Self::VenueError(message)
+            | Self::Reconnecting(message)
             | Self::NotSent(message) => message,
         }
     }
@@ -208,6 +231,7 @@ mod tests {
                 RejectReason::PostOnlyWouldCross(text()),
                 RejectKind::Expected,
             ),
+            (RejectReason::PostOnlyMode(text()), RejectKind::Expected),
             (RejectReason::OrderAlreadyFilled, RejectKind::Expected),
             (RejectReason::OrderNotLive(text()), RejectKind::Expected),
             (RejectReason::ReplacedOrderGone, RejectKind::Expected),
@@ -217,6 +241,10 @@ mod tests {
             (RejectReason::RateLimited(text()), RejectKind::Unexpected),
             (RejectReason::VenueError(text()), RejectKind::Unexpected),
             (RejectReason::NotSent(text()), RejectKind::UnknownOutcome),
+            (
+                RejectReason::Reconnecting(text()),
+                RejectKind::UnknownOutcome,
+            ),
         ] {
             assert_eq!(reason.kind(), kind, "{reason:?}");
         }
@@ -232,6 +260,7 @@ mod tests {
             RejectReason::BelowMinimumValue(text()),
             RejectReason::InvalidOrder(text()),
             RejectReason::PostOnlyWouldCross(text()),
+            RejectReason::PostOnlyMode(text()),
             RejectReason::OrderAlreadyFilled,
             RejectReason::OrderNotLive(text()),
             RejectReason::ReplacedOrderGone,
@@ -241,6 +270,7 @@ mod tests {
             RejectReason::RateLimited(text()),
             RejectReason::VenueError(text()),
             RejectReason::NotSent(text()),
+            RejectReason::Reconnecting(text()),
         ]
         .iter()
         .map(RejectReason::code)
@@ -253,6 +283,7 @@ mod tests {
                 "below_minimum_value",
                 "invalid_order",
                 "post_only_would_cross",
+                "post_only_mode",
                 "order_already_filled",
                 "order_not_live",
                 "replaced_order_gone",
@@ -262,6 +293,7 @@ mod tests {
                 "rate_limited",
                 "venue_error",
                 "not_sent",
+                "reconnecting",
             ]
         );
     }

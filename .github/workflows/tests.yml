@@ -13,19 +13,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    name: Rust and Python tests
+  lint-and-js:
+    name: Python lint, JS tests & repo invariants
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nextest,mold
-      - uses: Swatinem/rust-cache@v2
       - id: setup-python
         uses: actions/setup-python@v5
         with:
@@ -34,31 +27,236 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.venv-ci
-          key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-pandas-pytest-xdist
-      # The suite needs only the standard library; pandas un-skips the one
-      # regression test that builds a DataFrame, and pytest-xdist runs the
-      # unittest suite across all runner cores.
+          key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-ci.txt') }}
       - name: Create Python test venv
         if: steps.venv-cache.outputs.cache-hit != 'true'
         run: |
           python -m venv ~/.venv-ci
-          ~/.venv-ci/bin/python -m pip install --quiet pandas pytest pytest-xdist
-      - name: Rust tests
+          ~/.venv-ci/bin/python -m pip install --quiet -r requirements-ci.txt
+      - name: Python lint
+        run: ~/.venv-ci/bin/ruff check src tests scripts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: JavaScript tests
         run: |
-          cargo nextest run --workspace --locked
-          cargo test --workspace --doc --locked
-      # Signal replay and simulation tests invoke these binaries; pre-building
-      # them once and exporting their paths avoids every test spawning `cargo`
-      # and contending on Cargo's build-directory lock across pytest workers.
-      - name: Build binaries for Python tests
+          for file in crates/live_viewer/src/ui/*.js; do node --check "$file"; done
+          node --test crates/live_viewer/tests/*.test.mjs
+          npm --prefix data-dashboard test
+          npm ci --ignore-scripts --no-audit --no-fund --prefix scripts/release
+          npm --prefix scripts/release test
+      - name: Repository invariants & docs link check
         run: |
-          cargo build --locked \
-            -p monte-signal-sampling --bin signal_sampling \
-            -p monte-runtime --bin strategy_simulation \
-            -p monte-market-data-recorder --bin perpl_recorder
-      - name: Python tests
-        run: ~/.venv-ci/bin/python -m pytest -n auto --dist worksteal tests
+          python3 scripts/check_repo_invariants.py
+          python3 scripts/docs/check_links.py
+
+  rust-checks:
+    name: Rust clippy, profiling & doctests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mold,sccache
+      # Restore the cache before configuring sccache: rust-cache hashes
+      # RUSTC_WRAPPER into its key, and fork PRs (no secrets, no sccache)
+      # must compute the same key as main to restore its cache.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-checks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Configure shared sccache
+        if: ${{ env.HAS_SCCACHE_CREDS == 'true' }}
         env:
-          PYTHONPATH: src
-          MONTE_SIGNAL_SAMPLING_BINARY: ${{ github.workspace }}/target/debug/signal_sampling
-          MONTE_STRATEGY_SIMULATION_BINARY: ${{ github.workspace }}/target/debug/strategy_simulation
+          HAS_SCCACHE_CREDS: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+        run: |
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "SCCACHE_BUCKET=monte-artifacts"
+            echo "SCCACHE_ENDPOINT=https://nbg1.your-objectstorage.com"
+            echo "SCCACHE_REGION=nbg1"
+            echo "SCCACHE_S3_KEY_PREFIX=monte-x86_64-linux"
+          } >> "$GITHUB_ENV"
+      - name: Rust clippy
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Profiling feature check
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: cargo check --workspace --all-targets --features profiling --locked
+      - name: Rust doctests
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: cargo test --workspace --doc --locked
+
+  rust-tests:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,mold,sccache
+      # Before sccache is configured, so fork PRs share main's cache key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Configure shared sccache
+        if: ${{ env.HAS_SCCACHE_CREDS == 'true' }}
+        env:
+          HAS_SCCACHE_CREDS: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+        run: |
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "SCCACHE_BUCKET=monte-artifacts"
+            echo "SCCACHE_ENDPOINT=https://nbg1.your-objectstorage.com"
+            echo "SCCACHE_REGION=nbg1"
+            echo "SCCACHE_S3_KEY_PREFIX=monte-x86_64-linux"
+          } >> "$GITHUB_ENV"
+      - name: Rust tests
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: cargo nextest run --workspace --locked
+      # Run with --workspace via nextest so Cargo reuses the workspace-unified
+      # test build from the step above instead of recompiling monte-venues,
+      # monte-market-data, and monte-runtime under a different feature set.
+      - name: Live-bot deterministic simulation tests
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          for plan in crates/runtime/src/bot/simulation_test/scenarios/*.json; do
+            PLAN="$PWD/$plan" CHECK_DETERMINISM=1 \
+              cargo nextest run --workspace --locked --run-ignored ignored-only \
+                -E 'package(monte-runtime) and test(simulation_test)'
+          done
+          SEEDS=1..21 CHECK_DETERMINISM=1 \
+            cargo nextest run --workspace --locked --run-ignored ignored-only \
+              -E 'package(monte-runtime) and test(simulation_test)'
+
+  # Its own job, in parallel with the Rust tests: `cargo build --bin` resolves
+  # features without dev-dependencies, so after nextest it rebuilds several
+  # workspace crates; on its own runner that is off the critical path.
+  python-tests:
+    name: Python tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mold,sccache
+      # Before sccache is configured, so fork PRs share main's cache key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Configure shared sccache
+        if: ${{ env.HAS_SCCACHE_CREDS == 'true' }}
+        env:
+          HAS_SCCACHE_CREDS: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+        run: |
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "SCCACHE_BUCKET=monte-artifacts"
+            echo "SCCACHE_ENDPOINT=https://nbg1.your-objectstorage.com"
+            echo "SCCACHE_REGION=nbg1"
+            echo "SCCACHE_S3_KEY_PREFIX=monte-x86_64-linux"
+          } >> "$GITHUB_ENV"
+      - id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.venv-ci
+          key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-ci.txt') }}
+      # A few tests need pandas and numpy (which pandas installs), and
+      # pytest-xdist runs the unittest suite across all runner cores.
+      - name: Create Python test venv
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv ~/.venv-ci
+          ~/.venv-ci/bin/python -m pip install --quiet -r requirements-ci.txt
+      # A separate step, so only the build gets the sccache credentials.
+      - name: Build binaries for Python tests
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: scripts/test_python.sh --build-only
+      - name: Python tests
+        run: PYTHON=~/.venv-ci/bin/python scripts/test_python.sh
+
+  contracts:
+    name: Contract Foundry & Halmos tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: changes
+        name: Check contract-related changes
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            # HEAD is GitHub's test merge of the PR into main. base.sha can be
+            # older than the main commit it merged, which would count other
+            # PRs' changes as this one's.
+            CHANGED=$(git diff --name-only HEAD^1 HEAD -- contracts/ crates/venues/src/clmm/ .github/workflows/tests.yml)
+          else
+            CHANGED=$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" -- contracts/ crates/venues/src/clmm/ .github/workflows/tests.yml 2>/dev/null || echo "run")
+          fi
+          if [ -n "$CHANGED" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install Foundry
+        if: steps.changes.outputs.run == 'true'
+        uses: foundry-rs/foundry-toolchain@v1
+        # Normally takes seconds; fail fast when a download hangs.
+        timeout-minutes: 2
+      - name: Foundry unit, fuzz, and invariant tests
+        if: steps.changes.outputs.run == 'true'
+        run: forge test --root contracts --fuzz-seed 42045
+      - id: setup-python
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: halmos-cache
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.venv-halmos
+          key: halmos-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-0.2.6-rich13
+      - name: Install Halmos
+        if: steps.changes.outputs.run == 'true' && steps.halmos-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv ~/.venv-halmos
+          ~/.venv-halmos/bin/python -m pip install --quiet "halmos==0.2.6" "rich<14"
+      - name: Halmos symbolic proofs
+        if: steps.changes.outputs.run == 'true'
+        # Symbolic wide-take cases need two iterations; the third proves termination.
+        run: ~/.venv-halmos/bin/halmos --root contracts --contract MonteClmmExecutorSymbolic --loop 3 --no-status

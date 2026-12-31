@@ -18,13 +18,21 @@ from monte.deployment import control_repo
 from monte.deployment import cpu_isolation
 from monte.deployment.services import DeploymentConfig, colo_errors
 from monte.deployment.staging import Staging
-from monte._subprocess import run_checked as _run_checked
+from monte._subprocess import (
+    as_service_user,
+    join_remote_commands as _join_remote_commands,
+    join_remote_commands_in_dir as _join_remote_commands_in_dir,
+    run_checked as _run_checked,
+    scp_to_argv as _subprocess_scp_to_argv,
+    ssh_argv as _subprocess_ssh_argv,
+)
 from monte._config import optional_str as _optional_str
 
 JsonObject = dict[str, Any]
 Runner = Callable[[list[str]], subprocess.CompletedProcess[str]]
 DEFAULT_REMOTE_SERVICES_CONFIG = "/etc/monte/production-services.json"
 DEFAULT_REMOTE_RCLONE_CONFIG = "/etc/monte/rclone.conf"
+DEFAULT_HISTORICAL_OUTPUT_ROOT = "/data/historical_outputs"
 DEFAULT_RUST_TOOLCHAIN = "1.95.0"
 # Builds the release binaries services run; see the script for why it refuses root.
 BUILD_RELEASE_SCRIPT = "scripts/deployment/build-release.sh"
@@ -39,6 +47,7 @@ DEFAULT_PACKAGES = (
     "pkg-config",
     "postgresql-client",
     "python3",
+    "python3-bcrypt",
     "rclone",
     "sudo",
 )
@@ -353,8 +362,8 @@ def build_host_deploy_plan(
                         host_config,
                         staged_rclone,
                         host_config.remote_rclone_config_path,
-                        mode="0640",
-                        owner="root",
+                        mode="0600",
+                        owner=services_config.user,
                         group=services_config.group,
                     ),
                     cleanup,
@@ -407,7 +416,6 @@ def build_host_deploy_plan(
                 become=become,
                 bundle_dir=bundle_dir,
                 env_file=shlex.quote(services_config.env_file),
-                group=shlex.quote(services_config.group),
             )
         # Root takes the directory before installing from it, so the SSH
         # user's later writes cannot reach what root installs either.
@@ -551,7 +559,8 @@ def _bootstrap_command(
     packages = [
         package
         for package in host_config.package_names
-        if host_config.install_services or package != "nats-server"
+        if host_config.install_services
+        or package not in ("nats-server", "python3-bcrypt")
     ]
     package_list = " ".join(shlex.quote(package) for package in packages)
     dirs = " ".join(
@@ -566,7 +575,9 @@ def _bootstrap_command(
     )
     commands = [
         f"{become}apt-get update",
-        f"{env_become}DEBIAN_FRONTEND=noninteractive apt-get install -y {package_list}",
+        # Install only what is missing. Upgrading nats-server restarts it, which
+        # shuts down every live strategy, and a routine deploy also runs this.
+        f"{env_become}DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade {package_list}",
         f"{become}groupadd --system {shlex.quote(services_config.group)} 2>/dev/null || true",
         (
             f"id -u {shlex.quote(services_config.user)} >/dev/null 2>&1 || "
@@ -583,7 +594,7 @@ def _bootstrap_command(
         _service_user_home_command(become, services_config),
         _repo_owner_command(host_config, services_config, repo_path),
         _as_service_user(services_config, _rustup_command(host_config.rust_toolchain)),
-        needrestart_exclusion_command(become),
+        needrestart_exclusion_command(become, nats=host_config.install_services),
     ]
     if host_config.install_services:
         commands.append(nats_server_command(become))
@@ -597,10 +608,7 @@ def _as_service_user(services_config: DeploymentConfig, command: str) -> str:
     and the deploy key, so a pull or build by whoever SSHed in, root
     included, never leaves files only root can replace.
     """
-    return (
-        f"sudo -u {shlex.quote(services_config.user)} -H "
-        f"sh -c {shlex.quote(command)}"
-    )
+    return as_service_user(command, user=services_config.user)
 
 
 def _service_user_home_command(become: str, services_config: DeploymentConfig) -> str:
@@ -631,11 +639,11 @@ def _repo_checkout_command(
                 (
                     f"if [ ! -d {repo_path_q}/.git ]; then "
                     f"{git} clone --branch {branch} {repo_url} {repo_path_q}; "
-                    f"else cd {repo_path_q} && {git} fetch origin {branch} "
+                    f"else cd {repo_path_q} && git remote set-url origin {repo_url} "
+                    f"&& {git} fetch origin {branch} "
                     f"&& git checkout {branch} && {git} pull --ff-only origin {branch}; "
                     "fi"
                 ),
-                f"cd {repo_path_q} && git remote set-url origin {repo_url}",
                 (
                     f"cd {repo_path_q} && git config core.sshCommand "
                     f"{shlex.quote(host_config.git_ssh_command)}"
@@ -666,12 +674,11 @@ def _build_release_command(
     rust_toolchain: str,
     build_args: tuple[str, ...] = (),
 ) -> str:
-    repo_path_q = shlex.quote(repo_path)
     toolchain = shlex.quote(rust_toolchain)
     return _as_service_user(
         services_config,
         _join_remote_commands_in_dir(
-            repo_path_q,
+            repo_path,
             [
                 f"$HOME/.cargo/bin/rustup default {toolchain}",
                 shlex.join((BUILD_RELEASE_SCRIPT, *build_args)),
@@ -691,18 +698,12 @@ def _bootstrap_dirs(
     services_config: DeploymentConfig,
     repo_path: str,
 ) -> set[str]:
-    dirs = {
+    return {
         "/etc/monte",
         "/opt/monte/bin",
-        services_config.market_data_root,
-        services_config.catalog_root,
-        services_config.segment_spool_root,
-        services_config.diagnostic_spool_root,
         repo_path,
+        *_service_writable_dirs(services_config),
     }
-    if services_config.market_stats_job.enabled:
-        dirs.add(services_config.market_stats_job.output_root)
-    return dirs
 
 
 def _service_writable_dirs(services_config: DeploymentConfig) -> set[str]:
@@ -711,9 +712,11 @@ def _service_writable_dirs(services_config: DeploymentConfig) -> set[str]:
         services_config.catalog_root,
         services_config.segment_spool_root,
         services_config.diagnostic_spool_root,
+        DEFAULT_HISTORICAL_OUTPUT_ROOT,
     }
-    if services_config.market_stats_job.enabled:
-        dirs.add(services_config.market_stats_job.output_root)
+    job = services_config.market_stats_job
+    if job.enabled:
+        dirs.update((job.output_root, job.catalog_root))
     return dirs
 
 
@@ -782,11 +785,12 @@ def _upload_action(
 
 
 def _ssh_argv(host_config: HostDeployConfig, command: str) -> list[str]:
-    argv = ["ssh", *host_config.ssh_args]
-    if host_config.ssh_port != 22:
-        argv.extend(["-p", str(host_config.ssh_port)])
-    argv.extend([host_config.ssh_target, command])
-    return argv
+    return _subprocess_ssh_argv(
+        host_config.ssh_target,
+        command,
+        ssh_args=host_config.ssh_args,
+        ssh_port=host_config.ssh_port,
+    )
 
 
 def _scp_argv(
@@ -796,21 +800,15 @@ def _scp_argv(
     *,
     recursive: bool = False,
 ) -> list[str]:
-    argv = ["scp", *host_config.ssh_args]
-    if host_config.ssh_port != 22:
-        argv.extend(["-P", str(host_config.ssh_port)])
-    if recursive:
-        argv.append("-r")
-    argv.extend([str(local_path), f"{host_config.ssh_target}:{remote_path}"])
-    return argv
-
-
-def _join_remote_commands(commands: list[str]) -> str:
-    return " && ".join(f"({command})" for command in commands)
-
-
-def _join_remote_commands_in_dir(directory: str, commands: list[str]) -> str:
-    return f"cd {directory} && " + _join_remote_commands(commands)
+    return _subprocess_scp_to_argv(
+        local_path,
+        host_config.ssh_target,
+        remote_path,
+        ssh_args=host_config.ssh_args,
+        ssh_port=host_config.ssh_port,
+        compress=False,
+        recursive=recursive,
+    )
 
 
 def _arg_parser() -> argparse.ArgumentParser:

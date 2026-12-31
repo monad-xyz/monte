@@ -6,6 +6,7 @@
 //! otherwise be printed nearly whole.
 
 use super::EvmError;
+use zeroize::Zeroizing;
 
 /// The digits after an optional `0x`/`0X` prefix.
 pub fn hex_body(value: &str) -> &str {
@@ -15,13 +16,29 @@ pub fn hex_body(value: &str) -> &str {
         .unwrap_or(value)
 }
 
+/// The digits after a required `0x`/`0X` prefix, as JSON-RPC hex quantities
+/// must carry. Rejecting unprefixed strings prevents a decimal number (such as
+/// `"100000000000"`) from being silently parsed as hex.
+fn prefixed_hex_body<'a>(kind: &str, value: &'a str) -> Result<&'a str, EvmError> {
+    let body = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .ok_or_else(|| EvmError::new(format!("invalid {kind} {value}: missing 0x prefix")))?;
+    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(EvmError::new(format!("invalid {kind} {value}")));
+    }
+    Ok(body)
+}
+
 pub fn parse_hex_u64(value: &str) -> Result<u64, EvmError> {
-    u64::from_str_radix(hex_body(value), 16)
+    let body = prefixed_hex_body("hex u64", value)?;
+    u64::from_str_radix(body, 16)
         .map_err(|error| EvmError::new(format!("invalid hex u64 {value}: {error}")))
 }
 
 pub fn parse_hex_u128(value: &str) -> Result<u128, EvmError> {
-    u128::from_str_radix(hex_body(value), 16)
+    let body = prefixed_hex_body("hex u128", value)?;
+    u128::from_str_radix(body, 16)
         .map_err(|error| EvmError::new(format!("invalid hex u128 {value}: {error}")))
 }
 
@@ -36,8 +53,10 @@ pub fn decode_hex_data(value: &str) -> Result<Vec<u8>, EvmError> {
 }
 
 /// [`decode_hex_data`] for secret input, such as a private key: an error
-/// gives the problem and the length, never any of the input.
-pub(crate) fn decode_secret_hex(value: &str) -> Result<Vec<u8>, EvmError> {
+/// gives the problem and the length, never any of the input. The bytes are
+/// erased on drop, and decoded in place: `hex::decode` grows its buffer, which
+/// would leave part of the secret in the memory it frees.
+pub(crate) fn decode_secret_hex(value: &str) -> Result<Zeroizing<Vec<u8>>, EvmError> {
     let body = hex_body(value);
     if !body.len().is_multiple_of(2) {
         return Err(EvmError::new(format!(
@@ -45,7 +64,8 @@ pub(crate) fn decode_secret_hex(value: &str) -> Result<Vec<u8>, EvmError> {
             body.len()
         )));
     }
-    hex::decode(body).map_err(|error| {
+    let mut bytes = Zeroizing::new(vec![0u8; body.len() / 2]);
+    hex::decode_to_slice(body, &mut bytes).map_err(|error| {
         EvmError::new(match error {
             // The hex crate's own message quotes the offending character.
             hex::FromHexError::InvalidHexCharacter { index, .. } => format!(
@@ -54,7 +74,8 @@ pub(crate) fn decode_secret_hex(value: &str) -> Result<Vec<u8>, EvmError> {
             ),
             other => format!("invalid hex data ({} digits): {other}", body.len()),
         })
-    })
+    })?;
+    Ok(bytes)
 }
 
 pub fn hex_data(bytes: impl AsRef<[u8]>) -> String {
@@ -220,6 +241,20 @@ mod tests {
         ] {
             let address = parse_address(expected).unwrap();
             assert_eq!(checksum_address_hex(&address), expected);
+        }
+    }
+
+    #[test]
+    fn hex_quantities_require_0x_prefix_and_plain_hex_digits() {
+        assert_eq!(parse_hex_u64("0x64").unwrap(), 100);
+        assert_eq!(parse_hex_u64("0X64").unwrap(), 100);
+        assert_eq!(parse_hex_u128("0x174876e800").unwrap(), 100_000_000_000);
+        for bad in ["100000000000", "64", "0x", "0x+64", "0x-1", " 0x64"] {
+            assert!(parse_hex_u64(bad).is_err(), "expected u64 error for {bad}");
+            assert!(
+                parse_hex_u128(bad).is_err(),
+                "expected u128 error for {bad}"
+            );
         }
     }
 }

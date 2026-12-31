@@ -2,11 +2,12 @@
 
 - **Correct means internally consistent, not perfect.** Venues throttle,
   batch, hide liquidity, and report trades before the book update; a correct
-  parser still keeps source order and produces book, trade, and packet
+  parser respects source order and produces book, trade, and packet
   semantics that agree with each other.
 - **A trade's side is the aggressor's.** A buy trades against asks, a sell
-  against bids; a source that reports the maker side is flipped in
-  normalization. A flipped side is a common bug.
+  against bids; a source that reports the maker side (the resting
+  counterparty's side) is flipped in normalization. A flipped side is a common
+  bug.
 - **Events atomic in the source stay in one packet,** live as in replay, and
   replaying the same segments is deterministic. A recorder publishes the
   frames of one socket read as one envelope per market, the packet replay
@@ -22,7 +23,9 @@
 
 How each venue maps onto updates: [Market Update Types](market-update-types.md).
 Inspecting a book: [Feed Replay](../core-workflow/feed-replay.md). Before
-accepting a new feed: the [Review Checklist](#review-checklist).
+accepting a new feed: the [Review Checklist](#review-checklist). Terminology:
+[Glossary](../glossary.md) and
+[Trading & Market-Making Primer](../trading-primer.md).
 
 ## Contents
 
@@ -70,15 +73,36 @@ See [Live recording setup](../operations/recorder-setup/README.md).
 - Displayed book quantities are non-negative.
 - Trade sizes are strictly positive.
 - Price and quantity precision does not silently round source values across
-  tick or lot boundaries.
+  tick (minimum price increment) or lot (minimum quantity step) boundaries.
 
 ### Ordering
+
+Prefer to preserve exchange semantics in the recorder. Keep the original
+order, identifiers, timestamps and flags in both the archive and live stream
+so a parser can interpret the same evidence now and after a correction.
+For example, if the exchange lists trades 12, 11 and 10 newest first, keep
+that sequence in the recording. If consumers need chronological order,
+apply 10, 11 and 12 in the live and replay parsers so the market ends
+on trade 12.
+
+When feeds overlap, preserve each feed independently in the archive and
+live stream. For example, a fast best bid and offer feed may report a new
+best bid before a slower depth feed reports the same price and quantity.
+Keep both messages with their source channels and any exchange sequence
+numbers. Arbitrate between feeds in the shared live and replay parser,
+where we decide which updates to apply to the book. Keeping both inputs
+lets us test a different arbitration rule against the original messages.
+
+Packet boundaries follow the socket read. Several messages for the same
+market can share a packet. Preserve any message boundaries needed to
+interpret the events, and never sort across those boundaries.
 
 - Packet timestamps are monotonic per instrument.
 - Update timestamps are monotonic within a packet stream (equal timestamps
   allowed when the source batches events).
 - Sequence numbers, block numbers, transaction indexes, log indexes, and venue
-  update ids never move backward.
+  update ids never move backward within a feed. Check each feed separately
+  because a slower feed can report an earlier update after a faster one.
 - A detected source gap causes an explicit reset, snapshot reload, or
   validation failure. Silent gap recovery is not acceptable.
 
@@ -93,7 +117,8 @@ After every book-affecting update:
 - Aggregate quantity at each price is non-negative.
 - An order-level book has no negative order quantity, no duplicate resting
   order id, and no level total that disagrees with its orders.
-- Once both sides are initialized, the book is never locked or crossed:
+- Once both sides are initialized, the book is never locked
+  (`best_bid == best_ask`) or crossed (`best_bid > best_ask`):
   `best_bid < best_ask`.
 
 A locked or crossed book is usually a parser bug: side inversion,
@@ -104,7 +129,8 @@ document when, and have validation report the rate and examples.
 ### Packet Semantics
 
 - All updates in a packet share the intended source boundary.
-- Updates inside a packet are applied in source order.
+- Apply messages in arrival order. Within each message, apply updates in
+  the order defined by the venue's semantics.
 - End-of-packet state is what Signals, samplers, and simulation observe after
   every update in the packet is applied.
 - Combined trade/order events keep both halves: the trade print and the book
@@ -120,6 +146,10 @@ A live consumer must see exactly the updates replay does.
 - `every_update_round_trips_through_the_live_envelope` requires each update,
   header and all, to come back exactly as it went in. A new update shape is
   not done until it has a case there with every optional field set.
+- `recorded_packets_round_trip_through_the_live_envelope` checks every update
+  in recorded Coinbase and Kuru packets using the full `MarketDataUpdate`
+  wire format. Keep `serde_json`'s `float_roundtrip` enabled so decoding
+  a serialized quantity recovers the original `f64`.
 - Raw on-chain amounts wider than `u64` serialize as decimal strings
   (`decimal_string`), since a JSON number would round them.
 - A consumer that cannot parse an envelope drops it, leaving a sequence gap
@@ -154,15 +184,16 @@ produced.
 
 **Heuristic check**, where trades and book arrive on separate streams:
 
-- With both sides present, a buy prints at or above the best ask and a sell at
-  or below the best bid.
-- A buy at the bid or a sell at the offer is strong evidence of a flipped
-  sign.
-- Trades inside the spread, far through the book, or outside displayed depth
-  are counted and sampled for inspection, not assumed wrong.
+- With both sides present, a buy prints (executes) at or above the best ask and
+  a sell at or below the best bid.
+- A buy at the bid or a sell at the ask is strong evidence of a flipped sign.
+- Trades inside the spread (between best bid and best ask), far through the
+  book (past multiple resting levels), or outside displayed depth are counted
+  and sampled for inspection, not assumed wrong.
 - Report mismatch rates by instrument and window. A few may be stream
-  latency, hidden liquidity, aggregation, or throttled books; a systematic
-  mismatch is a parser bug until proven otherwise.
+  latency, hidden liquidity (unshown resting orders such as iceberg or
+  non-displayed orders), aggregation, or throttled books; a systematic mismatch
+  is a parser bug until proven otherwise.
 
 ## Statistical Sanity Checks
 
@@ -208,7 +239,7 @@ window, emit:
 - **Invariant failures**: counts and first examples for invalid numbers,
   non-monotonic ordering, sequence gaps, duplicate levels, negative
   quantities, locked books, and crossed books.
-- **Trade direction**: counts of buy-at-offer, sell-at-bid, inside-spread,
+- **Trade direction**: counts of buy-at-ask, sell-at-bid, inside-spread,
   through-book, outside-depth, and side-mismatch examples.
 - **Book health**: time to first valid book, percent of packets with a valid
   BBO, and spread, midpoint-jump, and top-level quantity distributions.
@@ -225,6 +256,9 @@ feed review.
 Before accepting a new feed:
 
 - [ ] Source side convention confirmed and mapped to aggressor side.
+- [ ] Retail Price Improvement (RPI) trades checked for, handled as described in
+      [RPI trades](../checklists/new-market-data-source.md#rpi-trades), and the
+      answer recorded on the venue's market-data page, even if "none".
 - [ ] All venue timestamps preserved and mapped to `receivedTimestampNs`,
       `timestampNs`, and `eventTimestampNs` (where reported separately), and
       added to the clock-field table in
@@ -235,6 +269,19 @@ Before accepting a new feed:
       changes, or periodic snapshots.
 - [ ] Snapshot and sequence-gap recovery behavior confirmed.
 - [ ] Hard invariants run on an active fixture window.
+- [ ] `feed_replay` run on a few seconds of data and output inspected against
+      expectations: level books do not print `orders=[...]` while
+      order-by-order books print real order IDs summing to `total`;
+      `timestamp` and `venue_timestamp` are populated (where the venue
+      provides them) and monotonic in nanoseconds; both sides populate
+      promptly without locked/crossed books or lingering zero-quantity levels;
+      `qty_before`/`qty_after` match book transitions; prices and quantities
+      use the right quote/base units; `trade_side` matches aggressor direction
+      against the book (and opposite-side reduction in the same packet for
+      combined feeds); `update_type`, `source_event_type`, and venue-specific
+      metadata fields are populated; and atomic events stay grouped in one
+      packet. Include a few packets of `feed_replay` output when reporting back
+      to the user on the integration.
 - [ ] Locked/crossed examples, if any, inspected with `feed_replay`.
 - [ ] Trade-direction mismatches inspected against the pre-trade book.
 - [ ] Volume and update-rate statistics compared with source expectations.
@@ -243,6 +290,19 @@ Before accepting a new feed:
       exactly (see [Live Stream](#live-stream)).
 - [ ] Signal sampling tests added or updated so the feed behavior is
       reviewable.
+- [ ] Live frame parser avoids `serde_json::Value` DOM parsing on the hot path
+      (uses single-pass routing, typed structs with borrowed strings, and
+      deferred Avro construction inside `BackgroundAvroWriter::hold_with`).
+- [ ] Profiled a 5-minute `signal_sampling` job on a live recording with
+      standard Signals (`Midpoint`, `Microprice`, `TopOfBookImbalanceFitSignal`,
+      `PriceForNotionalFitSignal`, `PassiveOFIImpulse`,
+      `TradeFlowImbalanceFitSignal`, `EventWeightedEMATradePriceFitSignal`)
+      using both callgrind (`Ir`) and wall-clock + `MONTE_PROFILE=1` counters,
+      and remediated parser/replay hotspots (see
+      [Profiling](../core-workflow/profiling.md)); for high-rate feeds, also
+      spot-checked the live frame parser directly.
+- [ ] Audited new recorder, parser, and replay code against existing venues
+      for duplicated logic and refactored shared pieces into common helpers.
 
 Background: [Market Data](../concepts/market-data.md),
 [Market Update Types](market-update-types.md),

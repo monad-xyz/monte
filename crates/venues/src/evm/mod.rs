@@ -1,15 +1,17 @@
 //! EVM plumbing shared by the on-chain venues: JSON-RPC, hex and ABI encoding,
 //! transaction and typed-data signing, fees, nonce allocation, sending, and the
-//! polled transport and worker that Crystal and Perpl order entry run on. Hex
+//! polled transport and worker that Crystal order entry runs on. Hex
 //! and ABI decoding are public so market-data recording uses the same code.
 
 pub mod abi;
+pub mod chains;
 pub mod eip712;
 pub mod fees;
 pub mod gas_spent;
 pub mod hex;
 pub mod live;
 pub mod market_definition;
+pub mod multicall;
 pub(crate) mod nonce;
 pub(crate) mod rpc;
 #[cfg(test)]

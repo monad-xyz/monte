@@ -7,6 +7,12 @@ use crate::{Kuru2PassiveFill, build_kuru_execution_limits};
 use monte_strategy::OrderSizeRules;
 use monte_venues::evm::fees::FeeCaps;
 use monte_venues::kuru::KuruRpcTransactionClientConfig;
+use monte_venues::kuru::v2::{
+    Kuru2SlotConfirmer, Kuru2SlotConfirmerConfig, RpcKuru2SlotReader,
+};
+
+#[path = "kuru_reconcile.rs"]
+pub(super) mod reconcile;
 
 type KuruLiveClient = GuardedKuruExecutionClient<KuruAsyncExecutionClient>;
 pub(super) type KuruLiveVenue = KuruLiveSafetyVenue<KuruLiveClient>;
@@ -15,8 +21,12 @@ pub(super) type KuruLiveVenue = KuruLiveSafetyVenue<KuruLiveClient>;
 const KURU_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// How long a fill of ours that market data reports before the receipt naming
-/// its order is held. A receipt follows its block within about a second.
+/// its order is held, measured on the local wall clock. A receipt follows its
+/// block within about a second.
 const KURU2_HELD_FILL_NS: u64 = 30_000_000_000;
+
+/// Maximum number of unmatched fills held awaiting a receipt acceptance.
+const KURU2_MAX_HELD_FILLS: usize = 256;
 
 /// Build a KURU2 venue, sending its calls through Kuru Relay unless the
 /// venue's `order_entry` is `direct`. Startup reads the market's scales,
@@ -26,7 +36,7 @@ const KURU2_HELD_FILL_NS: u64 = 30_000_000_000;
 /// shutdown waits for its cancels.
 pub(super) fn kuru2_live_venue(
     venue: &VenueConfig,
-) -> Result<(KuruLiveVenue, OrderSizeRules, Duration), CliError> {
+) -> Result<(KuruLiveVenue, OrderSizeRules, Duration, String, u64), CliError> {
     let account_id = kuru2_account_id(venue)?;
     let tick_size = venue.tick_size();
     let order_entry = Kuru2OrderEntry::from_config(
@@ -44,13 +54,13 @@ pub(super) fn kuru2_live_venue(
         ));
     }
     let market = build_kuru_market(venue)?;
-    let mut tx_config = KuruRpcTransactionClientConfig::from_env_with_key(venue.private_key_env())?;
-    tx_config.fees = kuru2_config_fees(venue, tx_config.fees);
-    tx_config
-        .fees
-        .validate()
-        .map_err(|error| CliError::Live(error.to_string()))?;
+    let tx_config = KuruRpcTransactionClientConfig::from_env_with_key_over_fees(
+        venue.private_key_env(),
+        kuru2_config_fees(venue, FeeCaps::default()),
+    )?;
+    let primary_rpc_url = tx_config.rpc_url.clone();
     let mut tx_client = KuruRpcTransactionClient::try_new(tx_config)?;
+    let chain_id = tx_client.chain_id();
     // Claim the signer's wallet before reading anything from chain.
     crate::wallet_lock::claim(&tx_client.address_hex())?;
     let params = fetch_kuru2_params(
@@ -63,8 +73,7 @@ pub(super) fn kuru2_live_venue(
     // Other keys may trade the same account, so claim it as well as the
     // signer: two strategies on one account would net into one balance.
     crate::wallet_lock::claim_account(&format!(
-        "kuru2-{}-account-{}",
-        tx_client.chain_id(),
+        "kuru2-{chain_id}-account-{}",
         params.kuru2.account_id
     ))?;
     // Each extra trading key is a wallet like the signer: lock it too.
@@ -72,15 +81,26 @@ pub(super) fn kuru2_live_venue(
         crate::wallet_lock::claim(&wallet)?;
     }
     cancel_kuru2_resting_at_startup(&mut tx_client, &params)?;
+    let slot_reader = RpcKuru2SlotReader::from_client(&tx_client, &params)?;
+    let slot_confirmer = Kuru2SlotConfirmer::spawn(
+        slot_reader,
+        std::sync::Arc::clone(&params.kuru2),
+        Kuru2SlotConfirmerConfig::default(),
+    );
     let order_rules = kuru2_order_rules(&params);
     let client = GuardedKuruExecutionClient::new(
         KuruAsyncExecutionClient::new(tx_client, params),
         build_kuru_execution_limits(venue)?,
     );
     Ok((
-        KuruLiveSafetyVenue::new(KuruExecutionVenue::new(client, market)),
+        KuruLiveSafetyVenue::with_slot_confirmer(
+            KuruExecutionVenue::new(client, market),
+            slot_confirmer,
+        ),
         order_rules,
         KURU_SHUTDOWN_GRACE,
+        primary_rpc_url,
+        chain_id,
     ))
 }
 
@@ -104,7 +124,8 @@ fn kuru2_config_gas(venue: &VenueConfig) -> Kuru2Gas {
 
 /// Fee caps from the environment, with each one it leaves unset taken from
 /// `venue.max_fee_per_gas_gwei` / `venue.max_priority_fee_per_gas_gwei`. An
-/// unset cap still follows the network gas price.
+/// unset max-fee cap follows `eth_gasPrice` up to `DEFAULT_MAX_FEE_PER_GAS_WEI`,
+/// and an unset priority fee defaults to `DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI`.
 fn kuru2_config_fees(venue: &VenueConfig, env: FeeCaps) -> FeeCaps {
     let wei = |key: &str| {
         venue
@@ -143,57 +164,134 @@ fn check_kuru2_tick_size(
     Ok(())
 }
 
+struct HeldKuru2Fill {
+    fill: Kuru2PassiveFill,
+    /// Local wall-clock timestamp when this fill was held, used for expiry
+    /// instead of the untrusted packet timestamp.
+    held_at_ns: u64,
+}
+
 pub(super) struct KuruLiveSafetyVenue<C> {
     pub(super) inner: KuruExecutionVenue<C>,
     pub(super) live_venue_order_ids: BTreeSet<VenueOrderId>,
     client_venue_order_ids: BTreeMap<InternalOrderId, VenueOrderId>,
-    /// Orders whose fill is on its way to the strategy but has not reached
-    /// it: the current market data packet's trades, and held fills released
-    /// behind the acceptance that named their order. The strategy can still
-    /// cancel one before its own fill arrives.
+    /// Limit price recorded when each order is submitted, so held passive
+    /// fills released on acceptance undergo the same two-sided price check as
+    /// directly matched KURU2 market-data fills.
+    submitted_order_prices: BTreeMap<InternalOrderId, f64>,
+    /// Orders whose fill is on its way to the strategy (from market data or
+    /// released held fills). Used only once an order is confirmed gone from
+    /// `live_venue_order_ids` to choose `OrderAlreadyFilled` over `Expired`.
     filled_by_packet: BTreeSet<VenueOrderId>,
     pending_events: VecDeque<TimedOrderEvent>,
     pending_action_lifecycle_timestamps: VecDeque<TimedActionLifecycle>,
     /// KURU2 fills of ours market data reported before the receipt that gives
     /// their order its id: an order placed and filled in one block.
-    held_fills: Vec<Kuru2PassiveFill>,
+    held_fills: Vec<HeldKuru2Fill>,
+    /// On-demand RPC confirmation (`getOrderId`) before freeing slots or
+    /// suppressing cancels from market data.
+    slot_confirmer: Option<Kuru2SlotConfirmer>,
+    /// Periodic in-run reconciliation against an independent second RPC.
+    reconciler: Option<reconcile::Kuru2Reconciler>,
+    fatal_error: Option<ExecutionError>,
 }
 
 impl<C> KuruLiveSafetyVenue<C> {
+    #[cfg(test)]
     pub(super) fn new(inner: KuruExecutionVenue<C>) -> Self {
+        Self::build(inner, None)
+    }
+
+    pub(super) fn with_slot_confirmer(
+        inner: KuruExecutionVenue<C>,
+        slot_confirmer: Kuru2SlotConfirmer,
+    ) -> Self {
+        Self::build(inner, Some(slot_confirmer))
+    }
+
+    fn build(inner: KuruExecutionVenue<C>, slot_confirmer: Option<Kuru2SlotConfirmer>) -> Self {
         Self {
             inner,
             live_venue_order_ids: BTreeSet::new(),
             client_venue_order_ids: BTreeMap::new(),
+            submitted_order_prices: BTreeMap::new(),
             filled_by_packet: BTreeSet::new(),
             pending_events: VecDeque::new(),
             pending_action_lifecycle_timestamps: VecDeque::new(),
             held_fills: Vec::new(),
+            slot_confirmer,
+            reconciler: None,
+            fatal_error: None,
         }
     }
 
-    /// Hold `fills` until an acceptance names their order, and drop held
-    /// fills older than [`KURU2_HELD_FILL_NS`] at `now_ns`.
-    pub(super) fn hold_fills(&mut self, fills: Vec<Kuru2PassiveFill>, now_ns: u64) {
-        self.held_fills.retain(|fill| {
-            let keep = now_ns.saturating_sub(fill.timestamp) <= KURU2_HELD_FILL_NS;
+    pub(super) fn attach_reconciler(&mut self, reconciler: reconcile::Kuru2Reconciler) {
+        self.reconciler = Some(reconciler);
+    }
+
+    /// Stop and detach the reconciler when graceful shutdown begins so its
+    /// latched fatal error does not prevent healthy order-entry cancels from
+    /// going out during shutdown.
+    pub(super) fn stop_reconciler(&mut self) {
+        if let Some(reconciler) = self.reconciler.take() {
+            reconciler.stop();
+        }
+    }
+
+    pub(super) fn sync_tracked_state(
+        &mut self,
+        position: f64,
+        open_venue_order_ids: BTreeSet<u64>,
+    ) {
+        self.filled_by_packet.retain(|id| {
+            self.live_venue_order_ids.contains(id)
+                || id
+                    .as_str()
+                    .parse::<u64>()
+                    .is_ok_and(|numeric| open_venue_order_ids.contains(&numeric))
+        });
+        if let Some(reconciler) = &self.reconciler {
+            reconciler.update_state(position, open_venue_order_ids);
+        }
+    }
+
+    /// Drop held fills older than [`KURU2_HELD_FILL_NS`] on the local wall clock.
+    pub(super) fn prune_expired_held_fills(&mut self, wall_now_ns: u64) {
+        self.held_fills.retain(|entry| {
+            let keep = wall_now_ns.saturating_sub(entry.held_at_ns) <= KURU2_HELD_FILL_NS;
             if !keep {
                 eprintln!(
                     "KURU2 dropping fill {} of our order {}: no acceptance named it within {}s",
-                    fill.fill_id,
-                    fill.venue_order_id,
+                    entry.fill.fill_id,
+                    entry.fill.venue_order_id,
                     KURU2_HELD_FILL_NS / 1_000_000_000
                 );
             }
             keep
         });
-        self.held_fills.extend(fills);
+    }
+
+    /// Hold `fills` until an acceptance names their order, expiring old entries
+    /// on local wall-clock time `wall_now_ns` and capping the held list.
+    pub(super) fn hold_fills(&mut self, fills: Vec<Kuru2PassiveFill>, wall_now_ns: u64) {
+        self.prune_expired_held_fills(wall_now_ns);
+        self.held_fills.extend(fills.into_iter().map(|fill| HeldKuru2Fill {
+            fill,
+            held_at_ns: wall_now_ns,
+        }));
+        if self.held_fills.len() > KURU2_MAX_HELD_FILLS {
+            let drop_count = self.held_fills.len() - KURU2_MAX_HELD_FILLS;
+            eprintln!(
+                "KURU2 held fills exceeded cap {KURU2_MAX_HELD_FILLS}; dropping {drop_count} oldest"
+            );
+            self.held_fills.drain(..drop_count);
+        }
     }
 
     /// Follow each acceptance — after any taker fills for that order
     /// immediately following it in the same receipt — with the fills held for
-    /// its order. Returns the orders those fills emptied: market data reported
-    /// their removal before the receipt rested them, so they are gone again.
+    /// its order. Returns the orders those fills claimed left the book so the
+    /// caller can confirm their removal via RPC before freeing their slots.
     fn release_held_fills(&mut self, events: Vec<TimedOrderEvent>) -> Vec<VenueOrderId> {
         let mut gone = Vec::new();
         let mut pending_release: Option<(InternalOrderId, VenueOrderId)> = None;
@@ -234,9 +332,28 @@ impl<C> KuruLiveSafetyVenue<C> {
     ) {
         let (released, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_fills)
             .into_iter()
-            .partition(|fill| fill.venue_order_id == venue_order_id);
+            .partition(|entry| entry.fill.venue_order_id == venue_order_id);
         self.held_fills = held;
-        for fill in released {
+        let order_price = self.submitted_order_prices.get(&internal_order_id).copied();
+        for entry in released {
+            let fill = entry.fill;
+            if let Some(limit_price) = order_price
+                && (!fill.price.is_finite()
+                    || fill.price <= 0.0
+                    || (fill.price - limit_price).abs()
+                        > crate::kuru2_passive_price_slack(limit_price)
+                    || !fill.has_bounded_fee())
+            {
+                let message = format!(
+                    "KURU2 rejected held fill {} of {internal_order_id}: price {} / fee {} \
+                     inconsistent with order limit price {limit_price}",
+                    fill.fill_id, fill.price, fill.fee_quote
+                );
+                eprintln!("{message}");
+                self.fatal_error
+                    .get_or_insert_with(|| ExecutionError::new(message));
+                continue;
+            }
             eprintln!(
                 "KURU2 applying fill {} of {internal_order_id}, reported before its acceptance",
                 fill.fill_id
@@ -250,37 +367,35 @@ impl<C> KuruLiveSafetyVenue<C> {
         }
     }
 
+    /// Observe market data removals for our resting orders and ask the
+    /// strategy's own RPC to confirm them before freeing slots or suppressing
+    /// cancels. Unconfirmed market-data packets never free a slot or suppress
+    /// a cancel on their own.
     pub(super) fn apply_market_data_packet(&mut self, packet: &MarketDataPacket)
     where
         C: KuruExecutionClient,
     {
-        let mut gone = Vec::new();
-        self.filled_by_packet.clear();
         for update in packet.updates() {
             if update.instrument() != &self.inner.market().instrument {
                 continue;
             }
-            if let Some(order_update) = update.as_order_book_update() {
+            if let Some(order_update) = update.as_order_book_update()
+                && order_update.order_qty_after <= f64::EPSILON
+            {
                 let venue_order_id = VenueOrderId::from(order_update.order_id.as_str());
-                if order_update.order_qty_after > f64::EPSILON {
-                    self.live_venue_order_ids.insert(venue_order_id);
-                } else {
-                    self.live_venue_order_ids.remove(&venue_order_id);
-                    if matches!(
-                        update.payload,
-                        monte_engine::MarketDataUpdatePayload::TradeOrder(_)
-                    ) {
-                        self.filled_by_packet.insert(venue_order_id.clone());
-                    }
-                    gone.push(venue_order_id);
+                if !self.live_venue_order_ids.contains(&venue_order_id) {
+                    continue;
+                }
+                if matches!(
+                    update.payload,
+                    monte_engine::MarketDataUpdatePayload::TradeOrder(_)
+                ) {
+                    self.filled_by_packet.insert(venue_order_id.clone());
+                }
+                if let Some(confirmer) = &self.slot_confirmer {
+                    confirmer.request_slot_confirm(&venue_order_id);
                 }
             }
-        }
-        // Only an explicit removal frees a slot or forgets an order. Snapshots
-        // are ignored: market data lags our receipts, so one can predate an
-        // order a receipt has already confirmed.
-        if !gone.is_empty() {
-            self.inner.client_mut().on_venue_orders_gone(&gone);
         }
     }
 
@@ -291,6 +406,7 @@ impl<C> KuruLiveSafetyVenue<C> {
                 venue_order_id,
                 ..
             } => {
+                self.submitted_order_prices.remove(internal_order_id);
                 self.live_venue_order_ids.insert(venue_order_id.clone());
                 self.client_venue_order_ids
                     .insert(internal_order_id.clone(), venue_order_id.clone());
@@ -300,23 +416,27 @@ impl<C> KuruLiveSafetyVenue<C> {
             }
             | OrderEvent::Expired {
                 internal_order_id, ..
+            }
+            | OrderEvent::Rejected {
+                internal_order_id, ..
             } => self.forget_client_order(internal_order_id),
             _ => {}
         }
     }
 
     fn forget_client_order(&mut self, internal_order_id: &InternalOrderId) {
+        self.submitted_order_prices.remove(internal_order_id);
         if let Some(venue_order_id) = self.client_venue_order_ids.remove(internal_order_id) {
             self.live_venue_order_ids.remove(&venue_order_id);
+            self.filled_by_packet.remove(&venue_order_id);
         }
     }
 
-    /// Answer, rather than send, a cancel for an order absent from the local
-    /// order book; on chain it would revert. An order a trade in this packet
-    /// took off the book gets "already filled": its fill is still on its way
-    /// to the strategy, and a cancel reject is valid before or after it,
-    /// where an expiry after the fill is not. Any other absent order was
-    /// removed some other way and will not fill, so it expires.
+    /// Answer, rather than send, a cancel for an order already confirmed absent
+    /// from the book (never rested, ended by a receipt, or confirmed gone via
+    /// RPC). If market data reported a trade for that order, refuse the cancel
+    /// as already filled so it stays valid once the fill lands; otherwise
+    /// expire it. Orders still in `live_venue_order_ids` are sent to chain.
     fn suppress_absent_cancel(&mut self, request: &CancelOrderRequest) -> bool {
         let Some(venue_order_id) = request.venue_order_id.as_ref() else {
             return false;
@@ -328,9 +448,10 @@ impl<C> KuruLiveSafetyVenue<C> {
             "kuru suppressing cancel for {} venue_order_id={} because it is absent from the local order book",
             request.internal_order_id, venue_order_id
         );
+        let was_filled = self.filled_by_packet.remove(venue_order_id);
         self.forget_client_order(&request.internal_order_id);
         let internal_order_id = request.internal_order_id.clone();
-        let event = if self.filled_by_packet.contains(venue_order_id) {
+        let event = if was_filled {
             // The reason a receipt gives a cancel of an emptied slot, so the
             // answer here is the one the order would have got from chain.
             OrderEvent::CancelRejected {
@@ -367,7 +488,11 @@ impl<C> KuruLiveSafetyVenue<C> {
 
 impl<C: KuruExecutionClient> ExecutionVenue for KuruLiveSafetyVenue<C> {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
-        self.inner.submit(request)
+        let id = request.internal_order_id.clone();
+        let price = request.price;
+        self.inner.submit(request)?;
+        self.submitted_order_prices.insert(id, price);
+        Ok(())
     }
 
     fn cancel(&mut self, request: CancelOrderRequest) -> Result<(), ExecutionError> {
@@ -380,6 +505,10 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruLiveSafetyVenue<C> {
     /// A replace's cancel can be for an order already gone, so replaces are
     /// split here, before absent cancels are expired locally.
     fn send_batch(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
+        // Validate before splitting a replace so its parent stays live on error.
+        for request in requests {
+            request.validate_post_only()?;
+        }
         let mut completed = Vec::new();
         let requests: Vec<OrderRequest> = split_replaces(requests)
             .iter()
@@ -394,6 +523,12 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruLiveSafetyVenue<C> {
             })
             .cloned()
             .collect();
+        for request in &requests {
+            if let OrderRequest::Submit(submit) = request {
+                self.submitted_order_prices
+                    .insert(submit.internal_order_id.clone(), submit.price);
+            }
+        }
         self.inner.send_batch(&requests).map_err(|mut error| {
             error.sent_internal_order_ids.extend(completed);
             error
@@ -432,18 +567,27 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruLiveSafetyVenue<C> {
 
     fn poll_with_timing(&mut self) -> Vec<TimedOrderEvent> {
         let events = self.inner.poll_with_timing();
-        let gone = self.release_held_fills(events);
+        let held_gone = self.release_held_fills(events);
         let events = self.poll_events();
-        // After the acceptances are recorded, which mark these orders live.
-        if !gone.is_empty() {
-            for venue_order_id in &gone {
-                self.live_venue_order_ids.remove(venue_order_id);
-                // The released fill has not reached the strategy yet, so a
-                // cancel it sends for this order is refused as already
-                // filled rather than expired.
+        // After the acceptances are recorded, which mark these orders resting:
+        // ask our own RPC to confirm the held fill's removal before freeing
+        // the slot or suppressing any cancel.
+        if !held_gone.is_empty() {
+            for venue_order_id in &held_gone {
                 self.filled_by_packet.insert(venue_order_id.clone());
+                if let Some(confirmer) = &self.slot_confirmer {
+                    confirmer.request_slot_confirm(venue_order_id);
+                }
             }
-            self.inner.client_mut().on_venue_orders_gone(&gone);
+        }
+        if let Some(confirmer) = &mut self.slot_confirmer {
+            let confirmed = confirmer.drain_confirmed_gone();
+            if !confirmed.is_empty() {
+                for venue_order_id in &confirmed {
+                    self.live_venue_order_ids.remove(venue_order_id);
+                }
+                self.inner.client_mut().on_venue_orders_gone(&confirmed);
+            }
         }
         events
     }
@@ -462,6 +606,12 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruLiveSafetyVenue<C> {
     }
 
     fn check_health(&mut self) -> Result<(), ExecutionError> {
+        if let Some(error) = &self.fatal_error {
+            return Err(error.clone());
+        }
+        if let Some(reconciler) = self.reconciler.as_mut() {
+            reconciler.check_health()?;
+        }
         self.inner.check_health()
     }
 }
@@ -526,5 +676,193 @@ mod tests {
             kuru2_config_fees(&kuru2_venue(serde_json::json!({})), FeeCaps::default()),
             FeeCaps::default()
         );
+        // Priority fee above the 500 gwei default ceiling requires a matching max_fee.
+        let high_prio_only = kuru2_venue(serde_json::json!({
+            "max_priority_fee_per_gas_gwei": 600,
+        }));
+        assert!(
+            kuru2_config_fees(&high_prio_only, FeeCaps::default())
+                .validate()
+                .is_err()
+        );
+        let high_both = kuru2_venue(serde_json::json!({
+            "max_fee_per_gas_gwei": 800,
+            "max_priority_fee_per_gas_gwei": 600,
+        }));
+        assert!(
+            kuru2_config_fees(&high_both, FeeCaps::default())
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn reconciler_fatal_surfaces_in_check_health_and_detaches_on_shutdown() {
+        struct HealthyClient;
+        impl KuruExecutionClient for HealthyClient {
+            fn submit_limit(
+                &mut self,
+                _request: KuruLimitOrderRequest,
+            ) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn submit_ioc(
+                &mut self,
+                _request: KuruIocOrderRequest,
+            ) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn cancel_order(
+                &mut self,
+                _request: KuruCancelOrderRequest,
+            ) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn poll_events(&mut self) -> Vec<KuruOrderEvent> {
+                Vec::new()
+            }
+        }
+
+        let market = build_kuru_market(&kuru2_venue(serde_json::json!({}))).unwrap();
+        let mut venue = KuruLiveSafetyVenue::new(KuruExecutionVenue::new(HealthyClient, market));
+        let reconciler = reconcile::Kuru2Reconciler::for_test_fatal("balance drifted");
+        venue.attach_reconciler(reconciler);
+
+        // Fatal error from reconciler stops live trading.
+        let err = venue.check_health().unwrap_err();
+        assert!(err.message().contains("balance drifted"), "{}", err.message());
+
+        // Once shutdown begins, stop_reconciler detaches the reconciler so
+        // healthy order-entry cancels are not aborted.
+        venue.stop_reconciler();
+        assert!(venue.check_health().is_ok());
+    }
+
+    #[test]
+    fn held_fills_are_capped_at_max_and_drop_oldest() {
+        #[derive(Default)]
+        struct NoopClient;
+        impl KuruExecutionClient for NoopClient {
+            fn submit_limit(&mut self, _: KuruLimitOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn submit_ioc(&mut self, _: KuruIocOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn cancel_order(&mut self, _: KuruCancelOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn poll_events(&mut self) -> Vec<KuruOrderEvent> {
+                Vec::new()
+            }
+        }
+        let inner = KuruExecutionVenue::new(
+            NoopClient,
+            monte_venues::kuru::KuruMarket::new("KURU2.TEST", "0xmarket"),
+        );
+        let mut venue = KuruLiveSafetyVenue::new(inner);
+        let fills: Vec<Kuru2PassiveFill> = (0..KURU2_MAX_HELD_FILLS + 10)
+            .map(|i| Kuru2PassiveFill {
+                venue_order_id: VenueOrderId::from(i.to_string()),
+                timestamp: u64::MAX,
+                fill_id: format!("kuru2:{i}"),
+                side: monte_core::Side::Buy,
+                price: 100.0,
+                quantity: 1.0,
+                fee_quote: 0.0,
+                transaction_hash: None,
+                left_book: false,
+            })
+            .collect();
+        venue.hold_fills(fills, 1_000);
+        assert_eq!(venue.held_fills.len(), KURU2_MAX_HELD_FILLS);
+        assert_eq!(
+            venue.held_fills[0].fill.venue_order_id,
+            VenueOrderId::from("10")
+        );
+        // Pruning past KURU2_HELD_FILL_NS drops them all despite fill.timestamp == u64::MAX.
+        venue.prune_expired_held_fills(1_000 + KURU2_HELD_FILL_NS + 1);
+        assert!(venue.held_fills.is_empty());
+    }
+
+    #[test]
+    fn held_fill_off_limit_price_is_rejected_and_sync_prunes_filled_by_packet() {
+        #[derive(Default)]
+        struct QueuedClient {
+            events: VecDeque<KuruOrderEvent>,
+        }
+        impl KuruExecutionClient for QueuedClient {
+            fn submit_limit(&mut self, _: KuruLimitOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn submit_ioc(&mut self, _: KuruIocOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn cancel_order(&mut self, _: KuruCancelOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn poll_events(&mut self) -> Vec<KuruOrderEvent> {
+                self.events.drain(..).collect()
+            }
+        }
+        let inner = KuruExecutionVenue::new(
+            QueuedClient::default(),
+            monte_venues::kuru::KuruMarket::new("KURU2.TEST", "0xmarket"),
+        );
+        let mut venue = KuruLiveSafetyVenue::new(inner);
+
+        // Submit a Sell limit order at 100.0.
+        venue
+            .submit(SubmitOrderRequest {
+                timestamp: 1,
+                internal_order_id: "sell-1".into(),
+                actor_id: "Quoter:q".into(),
+                instrument: "KURU2.TEST".into(),
+                side: monte_core::Side::Sell,
+                order_type: monte_core::OrderType::Limit,
+                time_in_force: monte_core::TimeInForce::Gtc,
+                post_only: true,
+                price: 100.0,
+                quantity: 1.0,
+                reference_price: None,
+            })
+            .unwrap();
+
+        // Inject a forged better-than-limit held fill at price 1e9 before Accepted arrives.
+        venue.hold_fills(
+            vec![Kuru2PassiveFill {
+                venue_order_id: VenueOrderId::from("77"),
+                timestamp: 2,
+                fill_id: "kuru2:forged".to_owned(),
+                side: monte_core::Side::Sell,
+                price: 1_000_000_000.0,
+                quantity: 1.0,
+                fee_quote: 0.0,
+                transaction_hash: None,
+                left_book: true,
+            }],
+            2,
+        );
+        venue.inner.client_mut().events.push_back(KuruOrderEvent::Accepted {
+            timestamp: 3,
+            internal_order_id: "sell-1".into(),
+            venue_order_id: VenueOrderId::from("77"),
+            transaction_hash: None,
+        });
+
+        // Only Accepted is emitted; the forged held fill is dropped and check_health fails.
+        let events = venue.poll();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], OrderEvent::Accepted { .. }));
+        assert!(venue.submitted_order_prices.is_empty());
+        let err = venue.check_health().unwrap_err();
+        assert!(err.message().contains("rejected held fill"), "got {err}");
+
+        // filled_by_packet entries for closed orders are pruned on sync_tracked_state.
+        venue.filled_by_packet.insert(VenueOrderId::from("88"));
+        venue.filled_by_packet.insert(VenueOrderId::from("77"));
+        venue.sync_tracked_state(0.0, BTreeSet::new());
+        assert!(!venue.filled_by_packet.contains(&VenueOrderId::from("88")));
+        assert!(venue.filled_by_packet.contains(&VenueOrderId::from("77")));
     }
 }

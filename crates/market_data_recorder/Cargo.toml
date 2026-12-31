@@ -6,8 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 build = "../build_git_commit.rs"
 
+[features]
+mip16-backfill = ["monte-market-data/mip16-backfill"]
+
 [dependencies]
 monte-core.workspace = true
 monte-market-data.workspace = true
 anyhow.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

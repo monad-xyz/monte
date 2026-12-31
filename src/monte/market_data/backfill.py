@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -16,7 +17,16 @@ from typing import Any, Callable
 
 from monte.signal_sampling.historical_dispatch import parse_timestamp_ns
 from monte.market_data.catalog import CatalogBuildSummary, build_catalog
-from monte.market_data.sync import ObjectStore, build_upload_plan, execute_upload_plan
+from monte.market_data.segment_paths import parse_avro_window
+from monte.market_data.sync import (
+    ObjectStore,
+    UploadPlan,
+    build_upload_plan,
+    execute_upload_plan,
+    merge_manifest,
+    read_remote_manifest,
+)
+from monte._recorder import recorder_command
 from monte._subprocess import run_checked as _run_checked
 
 JsonObject = dict[str, Any]
@@ -37,8 +47,11 @@ class ExchangeBackfillDefinition:
     block_based: bool = True
     writer_finalizes_segments: bool = False
     # Cargo package that builds `binary`: on-chain venues backfill with their
-    # recorder; Databento has a separate historical-API binary.
+    # recorder; Databento and Pyth have separate historical-API binaries.
     package: str = RECORDER_PACKAGE
+    # The variable that tells the writer which archive a staged run will be
+    # promoted into, so it can check what is recorded there.
+    archive_root_env: str | None = None
 
 
 EXCHANGES: dict[str, ExchangeBackfillDefinition] = {
@@ -108,16 +121,69 @@ EXCHANGES: dict[str, ExchangeBackfillDefinition] = {
         writer_finalizes_segments=True,
         package=BACKFILL_PACKAGE,
     ),
+    # Bullet public archive (`https://data.bullet.xyz`, `v1/l2` + `v1/trades`),
+    # conflated onto Bullet's 100 ms `@depth100` schedule (max 100 levels/side)
+    # with a documented fixed synthetic receive delay.
+    "bullet": ExchangeBackfillDefinition(
+        exchange="bullet",
+        binary="bullet_backfill",
+        data_subdir="bullet",
+        extra_env={},
+        block_based=False,
+        writer_finalizes_segments=True,
+        package=BACKFILL_PACKAGE,
+    ),
+    # Phoenix Eternal flat `history/v1/` Parquet exports
+    # (`trades` + end-of-slot top-50 unified FIFO + Spline `l2_book` images).
+    "phoenix": ExchangeBackfillDefinition(
+        exchange="phoenix",
+        binary="phoenix_backfill",
+        data_subdir="phoenix",
+        extra_env={"PHOENIX_BACKFILL_STAGING": "1"},
+        block_based=False,
+        writer_finalizes_segments=True,
+        package=BACKFILL_PACKAGE,
+    ),
+    # Pyth Pro's REST history; PYTH_PRO_API_KEY comes from the caller's
+    # environment, and PYTH_PRO_CHANNEL must match the channel recorded in
+    # the archive, which the writer reads from PYTH_PRO_ARCHIVE_ROOT.
+    "pyth": ExchangeBackfillDefinition(
+        exchange="pyth",
+        binary="pyth_backfill",
+        data_subdir="pyth",
+        extra_env={},
+        block_based=False,
+        writer_finalizes_segments=True,
+        package=BACKFILL_PACKAGE,
+        archive_root_env="PYTH_PRO_ARCHIVE_ROOT",
+    ),
+    # Tardis.dev historical CSV datasets (`incremental_book_L2`, `trades`,
+    # `book_ticker`) across all 13 supported crypto venues, archived under colo
+    # `trds` with canonical monte instrument IDs.
+    "tardis": ExchangeBackfillDefinition(
+        exchange="tardis",
+        binary="tardis_backfill",
+        data_subdir="tardis",
+        extra_env={},
+        block_based=False,
+        writer_finalizes_segments=True,
+        package=BACKFILL_PACKAGE,
+    ),
+    # CryptoHFTData historical hourly Parquet files (Aster USD-M perpetuals),
+    # written in Monte's Aster archive format under a separate colo (e.g. `chft`).
+    "cryptohftdata": ExchangeBackfillDefinition(
+        exchange="cryptohftdata",
+        binary="cryptohftdata_backfill",
+        data_subdir="aster",
+        extra_env={},
+        block_based=False,
+        writer_finalizes_segments=True,
+        package=BACKFILL_PACKAGE,
+    ),
     "kuru": ExchangeBackfillDefinition(
         exchange="kuru",
         binary="kuru_recorder",
         data_subdir="kuru",
-        extra_env={},
-    ),
-    "perpl": ExchangeBackfillDefinition(
-        exchange="perpl",
-        binary="perpl_recorder",
-        data_subdir="perpl",
         extra_env={},
     ),
 }
@@ -209,6 +275,8 @@ class BackfillRequest:
                 )
         if self.remote is not None and self.catalog_root is None:
             raise ValueError("catalog_root is required when remote upload is configured")
+        if self.remote is not None and self.colo is None:
+            raise ValueError("colo is required when remote upload is configured")
 
 
 @dataclass(frozen=True)
@@ -276,22 +344,32 @@ class BackfillResult:
 
 
 class RpcClient:
-    def __init__(self, url: str, timeout_secs: int = 30) -> None:
+    def __init__(
+        self,
+        url: str,
+        timeout_secs: int = 30,
+        *,
+        user_agent: str | None = None,
+    ) -> None:
         self.url = url
         self.timeout_secs = timeout_secs
+        self._user_agent = user_agent
         self._block_timestamps: dict[int, int] = {}
 
     def call(self, method: str, params: list[Any]) -> Any:
         payload = json.dumps(
             {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         ).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if self._user_agent is not None:
+            headers["User-Agent"] = self._user_agent
         request = urllib.request.Request(
             self.url,
             data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
+            headers=headers,
             method="POST",
         )
         for attempt in range(6):
@@ -397,6 +475,11 @@ def build_backfill_plan(
         replay_start_block=replay_start_block,
         end_block=end_block,
     )
+    writer, *writer_args = (
+        recorder_command(definition.binary)
+        if definition.package == RECORDER_PACKAGE
+        else [definition.binary]
+    )
     return BackfillPlan(
         request=request,
         definition=definition,
@@ -406,10 +489,11 @@ def build_backfill_plan(
         replay_start_block=replay_start_block,
         end_block=end_block,
         writer_command=_rust_command(
-            binary=definition.binary,
+            binary=writer,
             package=definition.package,
             repo_root=repo_root,
             binary_dir=request.binary_dir,
+            args=writer_args,
         ),
         finalize_command=_rust_command(
             binary="finalize_market_data_files",
@@ -448,9 +532,19 @@ def execute_backfill_plan(
         finalizer = runner_with_env(
             runner,
             plan.finalize_command,
-            os.environ.copy(),
+            writer_env,
             cwd=plan.request.repo_root,
         )
+
+    # Refuse an overlap before promoting: a promoted segment stays in the archive.
+    upload = None
+    if (
+        plan.request.remote is not None
+        and not plan.request.skip_promote
+        and not plan.request.skip_catalog
+        and not plan.request.skip_upload
+    ):
+        upload = _build_staged_upload(plan)
 
     promotion = None
     if not plan.request.skip_promote:
@@ -469,14 +563,10 @@ def execute_backfill_plan(
             catalog_root=plan.request.catalog_root,
             closed_only=True,
         )
-        if not plan.request.skip_upload and plan.request.remote is not None:
-            upload_plan = build_upload_plan(
-                market_data_root=plan.request.market_data_root,
-                catalog_root=plan.request.catalog_root,
-                store=ObjectStore.for_colo(plan.request.remote, _upload_colo(plan.request)),
-            )
-            execute_upload_plan(upload_plan, rclone_bin=plan.request.rclone_bin)
-            uploaded_actions = len(upload_plan.actions)
+        if upload is not None:
+            # The store can list more of a day than this run wrote.
+            execute_upload_plan(upload, rclone_bin=plan.request.rclone_bin, keep_published=True)
+            uploaded_actions = len(upload.actions)
 
     return BackfillResult(
         plan=plan,
@@ -486,6 +576,34 @@ def execute_backfill_plan(
         catalog=catalog,
         uploaded_actions=uploaded_actions,
     )
+
+
+def _build_staged_upload(plan: BackfillPlan) -> UploadPlan:
+    """The upload of the segments this run staged, and no others in the archive.
+    Raise if the store lists a segment that overlaps one of them."""
+    request = plan.request
+    store = ObjectStore.for_colo(request.remote, _upload_colo(request))
+    with tempfile.TemporaryDirectory(prefix="monte-backfill-catalog-") as catalog_root:
+        summary = build_catalog(
+            market_data_root=plan.staging_market_data_root,
+            catalog_root=catalog_root,
+            closed_only=True,
+        )
+        if summary.skipped_files:
+            raise ValueError(
+                f"cannot catalog {summary.skipped_files} staged segments for upload "
+                f"in {plan.staging_market_data_root}"
+            )
+        upload = build_upload_plan(
+            market_data_root=plan.staging_market_data_root,
+            catalog_root=catalog_root,
+            store=store,
+        )
+    for partition, manifest in upload.manifest_payloads.items():
+        manifest["market_data_root"] = str(request.market_data_root)
+        remote = read_remote_manifest(store.catalog_path(partition), rclone_bin=request.rclone_bin)
+        merge_manifest(remote, manifest)
+    return upload
 
 
 def promote_closed_segments(
@@ -499,9 +617,48 @@ def promote_closed_segments(
     if not source_root.exists():
         return PromotionResult(copied=(), skipped_existing=())
 
+    sources = sorted(source_root.rglob("*.avro"))
+    if exchange_subdir != "phoenix":
+        return _publish_segments(sources, staging_market_data_root, target_market_data_root, overwrite)
+
+    # Each run has a separate staging tree. Serialize the interval check
+    # and publication across concurrent promotions to this archive.
+    import fcntl
+
+    destination = target_market_data_root / exchange_subdir
+    destination.mkdir(parents=True, exist_ok=True)
+    fd = os.open(destination, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        partitions: dict[Path, set[Path]] = {}
+        for source in sources:
+            relative = source.relative_to(source_root)
+            partition = destination.joinpath(*relative.parts[:2])
+            partitions.setdefault(partition, set()).add(destination / relative)
+        for partition, incoming in partitions.items():
+            paths = incoming.union(partition.rglob("*.avro"))
+            previous: tuple[Path, int | None] | None = None
+            windows = [
+                (window[0], path, window[1]) for path in paths if (window := parse_avro_window(path)) is not None
+            ]
+            for start, path, end in sorted(windows):
+                if previous and (previous[1] is None or start < previous[1]):
+                    if path in incoming or previous[0] in incoming:
+                        raise FileExistsError(f"overlapping Phoenix segments: {previous[0]} and {path}")
+                    if previous[1] is None or (end is not None and previous[1] >= end):
+                        continue
+                previous = path, end
+        return _publish_segments(sources, staging_market_data_root, target_market_data_root, overwrite)
+    finally:
+        os.close(fd)
+
+
+def _publish_segments(
+    sources: list[Path], staging_market_data_root: Path, target_market_data_root: Path, overwrite: bool
+) -> PromotionResult:
     copied: list[str] = []
     skipped_existing: list[str] = []
-    for source in sorted(source_root.rglob("*.avro")):
+    for source in sources:
         if not _is_closed_segment(source):
             raise ValueError(f"refusing to promote active segment: {source}")
         relative = source.relative_to(staging_market_data_root)
@@ -513,7 +670,28 @@ def promote_closed_segments(
                 continue
             if not overwrite:
                 raise FileExistsError(f"target segment already exists with different content: {target}")
-        shutil.copy2(source, target)
+        # Overlapping promotions must never write to the same temporary file.
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent, suffix=".partial", delete=False
+        ) as tmp:
+            partial = Path(tmp.name)
+        try:
+            shutil.copy2(source, partial)
+            if overwrite:
+                partial.replace(target)
+            else:
+                # A hard link publishes the complete copy only if the name is still free.
+                try:
+                    os.link(partial, target)
+                except FileExistsError:
+                    if not filecmp.cmp(partial, target, shallow=False):
+                        raise FileExistsError(
+                            f"target segment already exists with different content: {target}"
+                        ) from None
+                    skipped_existing.append(str(target))
+                    continue
+        finally:
+            partial.unlink(missing_ok=True)
         copied.append(str(target))
     return PromotionResult(copied=tuple(copied), skipped_existing=tuple(skipped_existing))
 
@@ -629,6 +807,10 @@ def _writer_env(
         env["SEGMENT_SECONDS"] = str(request.segment_seconds)
     if request.rpc_url is not None:
         env["RPC_URL"] = request.rpc_url
+    if definition.archive_root_env is not None:
+        env[definition.archive_root_env] = str(request.market_data_root)
+    if "MARKET_DATA_SEGMENT_SPOOL" not in os.environ:
+        env["MARKET_DATA_SEGMENT_SPOOL"] = "none"
     env.update(definition.extra_env)
     return env
 
@@ -669,11 +851,8 @@ def _default_rpc_client(request: BackfillRequest) -> RpcClient:
 
 
 def _is_closed_segment(path: Path) -> bool:
-    stem = path.stem
-    if "_" not in stem:
-        return False
-    start, end = stem.split("_", 1)
-    return start.isdigit() and end.isdigit()
+    window = parse_avro_window(path)
+    return window is not None and window[1] is not None
 
 
 def _arg_parser() -> argparse.ArgumentParser:

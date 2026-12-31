@@ -16,6 +16,10 @@ import tempfile
 from typing import TYPE_CHECKING, Callable, Sequence
 
 from monte._hashing import file_sha256
+from monte.market_data.segment_paths import (
+    resolve_contained_path,
+    validate_relative_segment_path,
+)
 
 if TYPE_CHECKING:
     from monte.market_data.sync import SyncAction
@@ -42,7 +46,7 @@ def segment_batches(actions: Sequence[SyncAction]) -> list[SegmentBatch]:
         relative = action.source_path
         if action.kind != "download_segment" or not relative:
             continue
-        relative = relative.strip("/")
+        relative = validate_relative_segment_path(relative)
         local = Path(action.local_path).as_posix()
         if not action.remote_path.endswith(f"/{relative}") or not local.endswith(
             f"/{relative}"
@@ -50,6 +54,9 @@ def segment_batches(actions: Sequence[SyncAction]) -> list[SegmentBatch]:
             continue
         remote_root = action.remote_path[: -len(relative) - 1]
         local_root = local[: -len(relative) - 1]
+        if not remote_root or not local_root:
+            continue
+        resolve_contained_path(local_root, relative)
         groups.setdefault((remote_root, local_root), []).append(action)
     return [
         SegmentBatch(remote_root, Path(local_root), tuple(group))
@@ -65,11 +72,17 @@ def download_segment_batch(
     runner: Runner,
 ) -> subprocess.CompletedProcess[str]:
     """Copy every segment in `batch`, then check each one's sha256."""
+    validated_paths = [
+        validate_relative_segment_path(action.source_path or "")
+        for action in batch.actions
+    ]
+    for relative in validated_paths:
+        resolve_contained_path(batch.local_root, relative)
     batch.local_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="monte-fetch-") as tmp:
         list_path = Path(tmp) / "segments.txt"
         list_path.write_text(
-            "".join(f"{action.source_path.strip('/')}\n" for action in batch.actions),
+            "".join(f"{relative}\n" for relative in validated_paths),
             encoding="utf-8",
         )
         result = runner(

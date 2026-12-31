@@ -18,6 +18,11 @@ from monte.market_data.legacy_market import (
     segment_market_dir,
     sidecar_instrument,
 )
+from monte.market_data.segment_paths import (
+    parse_avro_window as parse_avro_window,
+    resolve_contained_path,
+    validate_path_component,
+)
 from monte._hashing import file_sha256
 
 JsonObject = dict[str, Any]
@@ -39,7 +44,13 @@ class PartitionKey:
         return f"{self.exchange}.{self.instrument}"
 
     def catalog_dir(self, root: Path) -> Path:
-        return root / self.exchange / self.instrument / self.channel / self.date
+        parts = (
+            validate_path_component(self.exchange, label="partition exchange"),
+            validate_path_component(self.instrument, label="partition instrument"),
+            validate_path_component(self.channel, label="partition channel"),
+            validate_path_component(self.date, label="partition date"),
+        )
+        return resolve_contained_path(root, "/".join(parts))
 
 
 @dataclass(frozen=True)
@@ -188,31 +199,75 @@ def segment_from_path(
 # market's segments for one stream.
 MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "crystal": (frozenset({"incremental", "snapshot"}), 1, 3),
+    "afperps": (frozenset({"order_events", "orderbook_snapshots", "funding"}), 1, 3),
     "kuru": (frozenset({"incremental", "snapshot"}), 1, 3),
     "kuru2": (frozenset({"incremental", "snapshot"}), 1, 3),
-    "perpl": (frozenset({"order_events", "orderbook_snapshots"}), 1, 3),
-    "univ3": (frozenset({"incremental", "snapshot"}), 1, 3),
-    "univ4": (frozenset({"incremental", "snapshot"}), 1, 3),
+    "univ3": (frozenset({"incremental", "snapshot"}), 2, 4),
+    "univ4": (frozenset({"incremental", "snapshot"}), 2, 4),
+    "slipstream": (frozenset({"incremental", "snapshot"}), 2, 4),
+    "pendle": (frozenset({"incremental", "snapshot"}), 2, 4),
     "coinbase": (frozenset({"events"}), 1, 3),
-    "cdc": (frozenset({"events"}), 1, 3),
+    "cdc": (frozenset({"events", "funding"}), 1, 3),
     "kraken": (frozenset({"events"}), 1, 3),
-    "hellotrade": (frozenset({"events"}), 1, 3),
-    "hyperliquid": (frozenset({"events"}), 1, 3),
+    "hellotrade": (frozenset({"events", "funding"}), 1, 3),
+    "hyperliquid": (frozenset({"events", "funding"}), 1, 3),
+    "pendlelob": (frozenset({"events"}), 1, 3),
+    "phoenix": (frozenset({"events"}), 1, 3),
+    "polymarket": (frozenset({"events"}), 1, 3),
+    "qfex": (frozenset({"events", "funding"}), 1, 3),
+    "aster": (frozenset({"events"}), 1, 3),
+    "travix": (frozenset({"events", "funding"}), 1, 3),
     "upbit": (frozenset({"events"}), 1, 3),
+    "pyth": (frozenset({"events"}), 1, 3),
     "arcx": (frozenset({"events", "snapshots"}), 2, 4),
     "bats": (frozenset({"events", "snapshots"}), 2, 4),
-    "binance": (frozenset({"events"}), 2, 4),
-    "bitget": (frozenset({"events"}), 2, 4),
+    "based": (frozenset({"events", "funding"}), 2, 4),
+    "binance": (frozenset({"events", "funding"}), 2, 4),
+    "bitget": (frozenset({"events", "funding"}), 2, 4),
     "db": (frozenset({"events", "snapshots"}), 2, 4),
     "edgx": (frozenset({"events", "snapshots"}), 2, 4),
     "iexg": (frozenset({"events", "snapshots"}), 2, 4),
     "xnas": (frozenset({"events", "snapshots"}), 2, 4),
     "xnys": (frozenset({"events", "snapshots"}), 2, 4),
-    "bybit": (frozenset({"events"}), 2, 4),
-    "gate": (frozenset({"events"}), 2, 4),
-    "kucoin": (frozenset({"events"}), 2, 4),
-    "okx": (frozenset({"events"}), 2, 4),
-    "lighter": (frozenset({"events"}), 2, 4),
+    "bybit": (frozenset({"events", "funding"}), 2, 4),
+    "gate": (frozenset({"events", "funding"}), 2, 4),
+    "arcus": (frozenset({"events"}), 2, 4),
+    "bullet": (frozenset({"events"}), 2, 4),
+    "kucoin": (frozenset({"events", "funding"}), 2, 4),
+    "ondo": (frozenset({"events"}), 2, 4),
+    "gum": (frozenset({"events"}), 2, 4),
+    "bulk": (frozenset({"events"}), 2, 4),
+    "okx": (frozenset({"events", "funding"}), 2, 4),
+    "edgex": (frozenset({"events"}), 2, 4),
+    "extended": (frozenset({"events", "funding"}), 2, 4),
+    "lighter": (frozenset({"events", "funding"}), 2, 4),
+    "atlas": (frozenset({"events", "funding"}), 2, 4),
+    "kalshi": (frozenset({"events", "funding"}), 2, 4),
+    "tardis": (frozenset({"events"}), 2, 4),
+}
+
+# Tardis archives live under `tardis/<tardis_exchange>/events/<symbol>/...`
+# while their segment headers carry the underlying venue's canonical instrument ID.
+TARDIS_EXCHANGE_VENUES: dict[str, str] = {
+    "binance": "BINANCE",
+    "binance-futures": "BINANCE",
+    "bitget": "BITGET",
+    "bitget-futures": "BITGET",
+    "bybit-spot": "BYBIT",
+    "bybit": "BYBIT",
+    "coinbase": "COINBASE",
+    "crypto-com": "CDC",
+    "gate-io": "GATE",
+    "gate-io-futures": "GATE",
+    "hyperliquid": "HYPERLIQUID",
+    "kraken": "KRAKEN",
+    "kucoin": "KUCOIN",
+    "kucoin-futures": "KUCOIN",
+    "lighter": "LIGHTER",
+    "okex": "OKX",
+    "okex-swap": "OKX",
+    "polymarket": "POLYMARKET",
+    "upbit": "UPBIT",
 }
 
 
@@ -231,17 +286,30 @@ def classify_partition(
     if not prefix:
         return None
     exchange = prefix[0].lower()
+    if exchange == "external":
+        return _classify_external_partition(prefix, segment_path=segment_path)
     layout = MARKET_DIR_LAYOUTS.get(exchange)
     if layout is None:
         return None
     streams, stream_index, depth = layout
-    if len(prefix) < depth or prefix[stream_index] not in streams:
+    if len(prefix) >= depth and prefix[stream_index] in streams:
+        stream = prefix[stream_index]
+        matched_depth = depth
+    elif exchange in ("univ3", "univ4") and len(prefix) >= 3 and prefix[1] in streams:
+        # Legacy Monad CLMM archives stored at `<venue>/<stream>/<pool>/...`.
+        stream = prefix[1]
+        matched_depth = 3
+    else:
         return None
-    stream = prefix[stream_index]
-    venue = exchange.upper()
+    if exchange == "tardis":
+        venue = TARDIS_EXCHANGE_VENUES.get(prefix[1].lower())
+        if venue is None:
+            return None
+    else:
+        venue = exchange.upper()
     instrument = header_instrument(segment_path) or _sidecar_instrument(segment_path)
     if instrument is None:
-        market_dir = "/".join(prefix[:depth])
+        market_dir = "/".join(prefix[:matched_depth])
         raise UnresolvedMarketError(
             f"unresolved {venue} market directory {market_dir}: no segment header "
             f"market_definition and no {LEGACY_MARKET_FILE}"
@@ -249,10 +317,55 @@ def classify_partition(
     found_venue, _, symbol = instrument.partition(".")
     if found_venue != venue or not symbol:
         raise UnresolvedMarketError(
-            f"{venue} market directory {'/'.join(prefix[:depth])} names {instrument}, "
+            f"{venue} market directory {'/'.join(prefix[:matched_depth])} names {instrument}, "
             f"not a {venue} instrument"
         )
     return _key(venue, symbol), stream
+
+
+def _classify_external_partition(
+    prefix: tuple[str, ...],
+    *,
+    segment_path: Path | None = None,
+) -> tuple[PartitionKey, str] | None:
+    """Classify an `external/<exchange>/<instrument>/<channel>` partition."""
+    if len(prefix) != 4:
+        return None
+    _, exchange_dir, instrument_dir, channel = prefix
+    if not exchange_dir or not instrument_dir or not channel:
+        return None
+    instrument = header_instrument(segment_path) or _sidecar_instrument(segment_path)
+    if instrument is None:
+        market_dir = "/".join(prefix)
+        raise UnresolvedMarketError(
+            f"unresolved external market directory {market_dir}: no segment header "
+            f"market_definition and no {LEGACY_MARKET_FILE}"
+        )
+    found_venue, _, symbol = instrument.partition(".")
+    if found_venue.lower() != exchange_dir.lower() or not symbol:
+        raise UnresolvedMarketError(
+            f"external market directory {'/'.join(prefix)} names {instrument}, "
+            f"not a {exchange_dir.upper()} instrument"
+        )
+    return (
+        PartitionKey(
+            exchange=found_venue.upper(),
+            instrument=symbol,
+            channel=external_catalog_channel(exchange_dir, channel),
+            date="",
+        ),
+        "events",
+    )
+
+
+def external_catalog_channel(exchange_dir: str, channel: str) -> str:
+    """The catalog channel for `external/<exchange_dir>/<instrument>/<channel>`,
+    distinct from a built-in venue's native `default`."""
+    if exchange_dir.lower() in MARKET_DIR_LAYOUTS and (
+        channel == DEFAULT_CHANNEL or channel.startswith("external_")
+    ):
+        return f"external_{channel}"
+    return channel
 
 
 def _sidecar_instrument(segment_path: Path | None) -> str | None:
@@ -328,21 +441,6 @@ def header_symbol(path: Path | None) -> str | None:
     instrument = header_instrument(path)
     return None if instrument is None else instrument.split(".", 1)[1]
 
-
-def parse_avro_window(path: Path) -> tuple[int, int | None] | None:
-    if path.suffix != ".avro":
-        return None
-    stem = path.stem
-    if "_" in stem:
-        start_raw, end_raw = stem.split("_", 1)
-        try:
-            return int(start_raw), int(end_raw)
-        except ValueError:
-            return None
-    try:
-        return int(stem), None
-    except ValueError:
-        return None
 
 
 def normalize_symbol(value: str) -> str:

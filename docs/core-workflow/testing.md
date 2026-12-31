@@ -9,10 +9,11 @@
 - **Never edit a fixture by hand, or regenerate one just to pass.**
   Regenerate it, then explain every changed row, column, and value;
   unexplained churn blocks the commit.
-- **Signal sampling tests always rewrite their fixtures.** A run writes each
-  output over its fixture and fails if that changed it, so the change is in
-  the working tree for review. Simulation fixtures are regenerated with
-  `REGENERATE_SIMULATION_FIXTURES=1`.
+- **Normal test runs never modify checked-in fixtures.** A mismatch fails and
+  leaves the working tree clean; regenerate intentionally with
+  `REGENERATE_SIGNAL_FIXTURES=1` (signal sampling) or
+  `REGENERATE_SIMULATION_FIXTURES=1` (simulation), then review
+  `git diff tests/fixtures`.
 - **Before changing a signal or venue parser,** make sure a signal sampling
   test shows the current behavior, adding one in an earlier commit if not.
 - **Every input is checked in;** CI downloads no data, and tests that call
@@ -37,17 +38,36 @@ Writing a signal sampling test:
 Run both before opening a PR, whatever the change touches:
 
 ```bash
-cargo test --workspace
-PYTHONPATH=src python3 -m unittest discover -s tests
+scripts/test_rust.sh
+scripts/test_python.sh
 ```
 
+- `scripts/test_rust.sh` is `cargo test --workspace`, except that it runs 32 of
+  the `monte-venues` tests at once instead of one per core. Those tests mostly
+  wait on timers and local sockets. It takes `cargo test` arguments, so
+  `scripts/test_rust.sh -p monte-venues --lib` runs one crate.
 - The Python suite needs Python 3.10 or newer; use `python3.12` where
-  `python3` is older. It needs only the standard library; with pandas
-  installed, one DataFrame test also runs.
-- Python signal sampling and simulation tests run `cargo build` and the Rust
-  binaries themselves, so a Rust-only change can break them.
+  `python3` is older. A few tests also need numpy and pandas, and fail without
+  them.
+- Python signal sampling and simulation tests run the Rust binaries, so a
+  Rust-only change can break them. `scripts/test_python.sh` builds those
+  binaries once, then runs the tests. Running `unittest` directly also works,
+  but takes about twice as long: each test then calls `cargo` itself.
+- To install numpy and pandas, along with the `pytest` and `pytest-xdist`
+  packages that run tests on every core, use
+  `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-ci.txt`.
+  The script finds `.venv` itself. Without `pytest-xdist` it runs one test at a
+  time.
+- To set up a new cloud sandbox, have your agent harness run
+  `scripts/setup-sandbox.sh`. It installs the compilers, Rust, Python 3.12, and
+  `.venv`. It supports Amazon Linux 2023 only; on other systems, install these
+  yourself.
+- To run only some tests, pass their files:
+  `scripts/test_python.sh tests/test_strategy_simulation.py`.
 - CI (`.github/workflows/tests.yml`) runs both suites on every PR and on
-  pushes to `main`, on Python 3.12, with `cargo test --workspace --locked`.
+  pushes to `main`, as parallel jobs: Rust with
+  `cargo nextest run --workspace --locked`, Python on 3.12 with
+  `scripts/test_python.sh`.
   It downloads no data: every input is checked in.
 - Rust tests that call live venue APIs or a chain are `#[ignore]`d. Run one
   with `cargo test -p <crate> -- --ignored <test path>`.
@@ -56,11 +76,13 @@ Narrower runs while iterating:
 
 | What you changed | Fast command |
 | --- | --- |
+| Venue order entry (`crates/venues`) | `scripts/test_rust.sh -p monte-venues --lib` |
 | Rust Signal or crate logic | `cargo test -p monte-signals` (or `-p <crate>`) |
 | Signal or venue parser behavior | `PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*signal_sampling*.py'` |
 | Actor, Strategy, or Simulator logic | `PYTHONPATH=src python3 -m unittest tests.test_strategy_simulation` |
+| Live bot fault handling, startup, or shutdown | Run a focused [deterministic simulation test](../architecture/deterministic-simulation-testing.md#test-a-change-locally) for the affected path. |
 | Docs only (`*.md`) | `python3 scripts/docs/check_links.py` and `npm --prefix apps/docs run build` |
-| **Before opening any code PR** | `cargo test --workspace` **and** `PYTHONPATH=src python3 -m unittest discover -s tests` |
+| **Before opening any code PR** | `cargo test --workspace` **and** `scripts/test_python.sh` |
 
 More single-test commands are in
 [CLI Commands](../reference/cli-commands.md#fixture-checks).
@@ -72,17 +94,20 @@ The glossary separates two things that share `tests/fixtures/`:
 - **Fixture**: a checked-in expected output a test compares against: a
   sample table, or a simulation's actions, responses, states, and result.
 - **Test data**: checked-in inputs a test reads: segments under
-  `tests/fixtures/market_data/<venue>/`, raw venue messages
+  `tests/fixtures/market_data/<venue>/` and raw venue messages
   (`tests/fixtures/kraken/messages*.jsonl`,
-  `tests/fixtures/hellotrade/messages.jsonl`), and fake RPC servers
-  (`tests/perpl_rpc_fixture.py`).
+  `tests/fixtures/hellotrade/messages.jsonl`).
 
 Test data from venues whose data may not be redistributed is synthetic. The
 Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid, and Lighter segments
 and the Kraken messages come from
 `tests/fixtures/synthetic_market_data/`, the Databento segments from
-`tests/fixtures/market_data/db/generate_synthetic.py`, and the Upbit segment
-from `tests/fixtures/market_data/upbit/generate_synthetic.py`. A new recording
+`tests/fixtures/market_data/db/generate_synthetic.py`, the BULK segments
+from `tests/fixtures/market_data/bulk/generate_synthetic.py`, the Bullet
+segments from `tests/fixtures/market_data/bullet/generate_synthetic.py`, the
+Upbit segment from `tests/fixtures/market_data/upbit/generate_synthetic.py`,
+and the CryptoHFTData Parquet inputs from the in-test synthetic generator in
+`crates/market_data_backfill/src/bin/cryptohftdata_backfill/tests.rs`. A new recording
 from one of these venues goes through the generator (see its docstring);
 never check in the recording itself.
 
@@ -95,13 +120,12 @@ regenerate a fixture to make a test pass without explaining every change.
 through the production API (`SignalSampling.run` in
 `monte.signal_sampling`), which builds the `signal_sampling` binary
 with cargo, and compares the sample table to a CSV fixture. Tests that
-exercise a venue parser end to end (HelloTrade, Perpl) first run that
+exercise a venue parser end to end (HelloTrade) first run that
 venue's recorder over test data to produce segments.
 
 Fixtures are named
 `tests/fixtures/<venue>_<symbol>_<what>_<date>_<start>_<end>.csv`, with a
-few in subdirectories (`hellotrade/`, `perpl_book/`,
-`perpl_position_closed/`) that have their own READMEs.
+few in subdirectories (`hellotrade/`) that have their own READMEs.
 
 What a signal sampling test must contain is in
 [Write a New Signal](writing-a-new-signal.md): at least 200 rows, a sampler
@@ -112,19 +136,23 @@ has the equivalent for a new feed.
 ### Regenerating
 
 Every signal sampling test compares its output through
-`assert_matches_fixture` in `tests/signal_sampling_fixture.py`. Each run
-writes the output over the fixture, then fails if that changed it, naming the
-fixture and its first differing line. There is no variable to set:
+`assert_matches_fixture` in `tests/signal_sampling_fixture.py`. Normal runs
+never modify checked-in fixtures: a mismatch fails naming the fixture and its
+first differing line, leaving the working tree clean so a second run cannot
+falsely pass against a rewritten file.
 
-1. Run the tests. Each changed fixture fails its test and is left rewritten.
+1. Run the tests. If a fixture fails because of an intended change, re-run with
+   `REGENERATE_SIGNAL_FIXTURES=1` to rewrite it.
 2. Review `git diff tests/fixtures`. Every changed row, column, and value
    must be explained by the change in hand.
-3. Commit the fixtures with the change, and rerun; the tests pass.
+3. Commit the fixtures with the change, and rerun without
+   `REGENERATE_SIGNAL_FIXTURES`; the tests pass.
 
 In CI the checkout holds the committed fixtures, so an output change that was
 not committed fails the build. A new signal sampling test should compare its
-output with `assert_matches_fixture`, which also writes a fixture that does not
-exist yet.
+output with `assert_matches_fixture` (pass `min_rows=200` to enforce the
+minimum-row requirement), and write its initial fixture with
+`REGENERATE_SIGNAL_FIXTURES=1`.
 
 ## Simulation Tests
 
@@ -140,7 +168,7 @@ exist yet.
 | `responses.csv` | Every simulated venue response but fills |
 | `fills.csv` | Every simulated fill, with the position after each |
 | `states.csv` | Each Strategy mode change, with PnL, high-water mark, drawdown, and valuation at that moment |
-| `result.json` | Summary: `pnl`, `closed_usd`, and per-instrument fills, volume, positions, and attempt/reject counts |
+| `result.json` | Summary: `num_actions`, `pnl`, `closed_usd`, and per-instrument fills, volume, positions, and attempt/reject counts |
 
 A batch case (several strategies over one window) has a `summary.json` and
 one subdirectory per strategy instead.
@@ -149,7 +177,7 @@ one subdirectory per strategy instead.
   on fill counts, positions, and PnL still run against the new numbers.
 - Every result is checked for the PnL identity
   `closed_usd + sum(ending_position * ending_mark_price) == pnl` and for
-  `pass_volume + aggr_volume == volume`.
+  `pass_volume + aggr_volume == volume` (passive/maker + aggressive/taker).
 - Run the simulation tests after any actor or strategy change. A change that
   makes any case's `pnl` reach -1000 or below needs calling out in review.
 
@@ -159,20 +187,22 @@ one subdirectory per strategy instead.
 | --- | --- |
 | `every_update_round_trips_through_the_live_envelope` (`crates/market_data/src/live_publish.rs`) | Every `MarketDataUpdate` variant survives the live stream unchanged. A new field or variant needs a case with every optional field set. |
 | `markets_recorded_before_the_rule_keep_their_names` (each resolver in `crates/venues`) | The instrument names already recorded for each venue. |
-| Venue parser tests in `crates/market_data` | Parsing of checked-in raw messages and archives (Kraken, HelloTrade, Crystal, Perpl). |
+| Venue parser tests in `crates/market_data` | Parsing of checked-in raw messages and archives (Kraken, HelloTrade, Crystal). |
 | `crates/market_data/tests/simple_strategy_replay.rs` | A small replay that drives orders from a valuation, end to end in Rust. |
 
 Feed replay has unit tests only, no fixtures.
 
 ## Making Test Data
 
-On-chain test data (Kuru, Perpl) comes from
-`scripts/market_data/fixture.py`, which writes the seed book snapshot from the
-minute before the window and the events through 60 seconds after it, as
+On-chain test data for the retired `KURU1` venue (via `--exchange kuru`) comes
+from `scripts/market_data/fixture.py`, which writes the seed book snapshot from
+the minute before the window and the events through 60 seconds after it, as
 `SEGMENT_SECONDS=900` segments. Run it with `plan` first, then `run`; the full
-example is in
-[Data Backfill](../operations/data-backfill/fixtures.md). Keep windows
-short: every segment is checked in.
+example is in [Data Backfill](../operations/data-backfill/fixtures.md). Test
+data for `KURU2` (the active Kuru protocol) and other on-chain venues
+(`CRYSTAL`, `PENDLE`, `UNIV3`, `UNIV4`, `SLIPSTREAM`) is recorded directly by their
+recorders under `tests/fixtures/market_data/<venue>/`. Keep windows short:
+every segment is checked in.
 
 ## Reviewing A Fixture Diff
 

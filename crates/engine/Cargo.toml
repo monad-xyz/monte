@@ -20,3 +20,6 @@ monte-feed.workspace = true
 monte-signals.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

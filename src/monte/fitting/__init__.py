@@ -2,6 +2,7 @@
 
 from .sample_table import (
     read_labeled_sample_table,
+    read_sample_table,
     short_family_label,
     signal_sampling_timestamp,
 )
@@ -24,6 +25,7 @@ from .valuation import (
     signal_from_dict,
     signal_to_dict,
 )
+from .xgboost import xgboost_to_signal
 
 __all__ = [
     "RegressionFeatureData",
@@ -39,9 +41,11 @@ __all__ = [
     "fitted_delta_signal",
     "load_signal",
     "read_labeled_sample_table",
+    "read_sample_table",
     "save_signal",
     "short_family_label",
     "signal_sampling_timestamp",
     "signal_from_dict",
     "signal_to_dict",
+    "xgboost_to_signal",
 ]

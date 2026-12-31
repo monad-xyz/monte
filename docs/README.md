@@ -3,7 +3,7 @@
 An open-source Rust and Python framework for recording market data, researching
 microstructure signals, running queue-accurate simulations, and operating live
 algorithmic trading strategies across centralized exchanges and on-chain order
-books.
+books. The source code is available on [GitHub](https://github.com/monad-xyz/monte), and user discussion happens in the [Telegram group](https://t.me/monte_users).
 
 **One code path from tick replay to live trading:** Rust runs market data,
 Signals, simulation, and live execution. Python builds deterministic JSON
@@ -17,7 +17,7 @@ results.
 | Goal | Start Here |
 | --- | --- |
 | **New to quant trading?** | [Trading & Market-Making Primer](trading-primer.md) — 5-minute plain-English intro to order books, spreads, fair value, edge, skew, and jargon. |
-| **Try it locally in 5 minutes** (no server, DB, or API keys) | [Quickstart (Local)](quickstart.md) — runs signal sampling, linear regression fitting, and out-of-sample simulation on bundled Avro fixtures. Or browse the [Interactive Signal Viewer Demo](https://monte-docs.vercel.app/demo/) and [Interactive LiveViewer Demo](https://monte-docs.vercel.app/demo/live-viewer/). |
+| **Try it locally in 5 minutes** (no server, DB, or API keys) | [Quickstart (Local)](quickstart.md) — runs signal sampling, linear regression fitting, and out-of-sample simulation on bundled Avro fixtures. Or browse the [Interactive Signal Viewer Demo](https://monte.trade/demo/signal-viewer/) and [Interactive LiveViewer Demo](https://monte.trade/demo/live-viewer/). |
 | **Research signals & build a strategy** | Read the 4 core concepts ([Market Data](concepts/market-data.md), [Signals](concepts/signals.md), [Actors](concepts/actors/README.md), [Strategies](concepts/strategies/README.md)), then follow [Quant Workflow](quant-workflow.md). |
 | **Deploy recorders & trade live** | [Production Setup](operations/production-setup.md) → [Running Live Strategies](operations/live-strategies.md) → [LiveViewer](core-workflow/live-viewer/README.md). |
 | **Add a venue or hack on Rust** | [System Overview](architecture/overview.md) → [Market Data Internals](#market-data-internals) → [AGENTS.md](../AGENTS.md) and [Testing](core-workflow/testing.md). |
@@ -30,7 +30,7 @@ Skim these five terms before diving in (full definitions in the [Glossary](gloss
 - **Feed:** the live or replayed order book and trade state for one instrument, plus a validity flag.
 - **Signal:** a deterministic value (plus `is_valid`) updated as packets arrive — composed in Python, executed in Rust.
 - **Valuation:** a Signal that estimates fair value for an instrument (for example, a fitted `LinearCombination`).
-- **Actor:** a strategy component (`Quoter` or `Aggressor`) that turns a valuation and position into order requests.
+- **Actor:** a strategy component (`Quoter` for passive resting limit orders, `Aggressor` for immediate-or-cancel taker orders) that turns a valuation and position into order requests.
 
 ## How It Fits Together
 
@@ -52,25 +52,45 @@ and process layout.
 
 ## Venues
 
-| Venue | Market data | Order entry | Chain | Type | Data granularity |
+| Venue | Market data | Order entry | Matching | Type | Data granularity |
 | --- | --- | --- | --- | --- | --- |
 | Kuru (KURU2) | [✓](venues/market-data/kuru2.md) | [✓](venues/order-entry/kuru2.md) | Monad | Spot | Order by order |
-| HelloTrade | [✓](venues/market-data/hellotrade.md) | [✓](venues/order-entry/hellotrade.md) | Monad | Perpetual | Levels |
+| HelloTrade | [✓](venues/market-data/hellotrade.md) | [✓](venues/order-entry/hellotrade.md) | Off-chain (Monad) | Perpetual | Levels |
 | Crystal | [✓](venues/market-data/crystal.md) | [✓](venues/order-entry/crystal.md) | Monad | Spot | Order by order |
-| Uniswap v3 (UNIV3) | [✓](venues/market-data/univ3.md) |  | Monad | Spot (AMM) | Levels, drawn from each pool |
-| Uniswap v4 (UNIV4) | [✓](venues/market-data/univ4.md) |  | Monad | Spot (AMM) | Levels, drawn from each pool |
-| Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual | Levels |
+| Aero Slipstream | [✓](venues/market-data/slipstream.md) |  | Base, Elysium | Spot (AMM) | Levels, drawn from each pool |
+| Aftermath Perps | [✓](venues/market-data/aftermath-perps.md) | [✓](venues/order-entry/aftermath-perps.md) | Sui | Perpetual | Order by order |
+| Arcus | [✓](venues/market-data/arcus.md) | [✓](venues/order-entry/arcus.md) | Off-chain | Perpetual | Levels (top 100) |
+| Aster | [✓](venues/market-data/aster.md) |  | Off-chain | Perpetual | Levels |
+| ATLAS | [✓](venues/market-data/atlas.md) | [✓](venues/order-entry/atlas.md) | Off-chain (Zero) | Spot, perpetual | Levels |
+| Based (Atlas) | [✓](venues/market-data/based.md) | [✓](venues/order-entry/based.md) | Off-chain (Zero) | Spot, perpetual | Levels |
+| Binance | [✓](venues/market-data/binance.md) | [✓](venues/order-entry/binance.md) | CEX | Spot, perpetual | Levels |
+| Bitget | [✓](venues/market-data/bitget.md) | [✓](venues/order-entry/bitget.md) | CEX | Spot, perpetual | Levels |
+| Bullet | [✓](venues/market-data/bullet.md) |  | Bullet (Solana rollup) | Perpetual | Levels (top 100) |
+| BULK | [✓](venues/market-data/bulk.md) |  | BULK | Perpetual | Levels (diffs) |
+| Bybit | [✓](venues/market-data/bybit.md) | [✓](venues/order-entry/bybit.md) | CEX | Spot, perpetual | Levels |
+| Coinbase | [✓](venues/market-data/coinbase.md) | [✓](venues/order-entry/coinbase.md) | CEX | Spot | Levels |
+| Crypto.com (CDC) | [✓](venues/market-data/cdc.md) |  | CEX | Spot, perpetual | Levels |
+| EdgeX | [✓](venues/market-data/edgex.md) | [✓](venues/order-entry/edgex.md) | Off-chain | Perpetual | Levels |
+| Extended | [✓](venues/market-data/extended.md) | [✓](venues/order-entry/extended.md) | Off-chain (Arc) | Spot, perpetual | Levels |
+| Gate | [✓](venues/market-data/gate.md) |  | CEX | Spot, perpetual | Levels |
+| Gum Perps | [✓](venues/market-data/gum.md) |  | Jupnet | Perpetual | Levels (images) |
+| Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual, spot, prediction market | Levels |
+| Kalshi | [✓](venues/market-data/kalshi.md) | [✓](venues/order-entry/kalshi.md) | Off-chain | Binary event, perpetual | Levels |
+| Kraken | [✓](venues/market-data/kraken.md) | [✓](venues/order-entry/kraken.md) | CEX | Spot | Levels |
+| Kraken Futures | [✓](venues/market-data/kraken-futures.md) | [✓](venues/order-entry/kraken-futures.md) | CEX | Perps | Levels |
+| KuCoin | [✓](venues/market-data/kucoin.md) |  | CEX | Spot, perpetual | Levels |
 | Lighter | [✓](venues/market-data/lighter.md) | [✓](venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
-| Binance | [✓](venues/market-data/binance.md) | [✓](venues/order-entry/binance.md) | Off-chain | Spot, perpetual | Levels |
-| Bitget | [✓](venues/market-data/bitget.md) |  | Off-chain | Spot, perpetual | Levels |
-| Bybit | [✓](venues/market-data/bybit.md) | [✓](venues/order-entry/bybit.md) | Off-chain | Spot, perpetual | Levels |
-| Crypto.com (CDC) | [✓](venues/market-data/cdc.md) |  | Off-chain | Spot, perpetual | Levels |
-| Coinbase | [✓](venues/market-data/coinbase.md) | [✓](venues/order-entry/coinbase.md) | Off-chain | Spot | Levels |
-| Gate | [✓](venues/market-data/gate.md) |  | Off-chain | Spot, perpetual | Levels |
-| KuCoin | [✓](venues/market-data/kucoin.md) |  | Off-chain | Spot, perpetual | Levels |
-| Kraken | [✓](venues/market-data/kraken.md) | [✓](venues/order-entry/kraken.md) | Off-chain | Spot | Levels |
-| OKX | [✓](venues/market-data/okx.md) | [✓](venues/order-entry/okx.md) | Off-chain | Spot, perpetual | Levels |
-| Upbit | [✓](venues/market-data/upbit.md) |  | Off-chain | Spot | Levels |
+| OKX | [✓](venues/market-data/okx.md) | [✓](venues/order-entry/okx.md) | CEX | Spot, perpetual | Levels |
+| Pendle V2 AMM (PENDLE) | [✓](venues/market-data/pendle.md) |  | many | PT, YT (AMM) | Levels, drawn from each pool |
+| Pendle LOB | [✓](venues/market-data/pendle-lob.md) |  | Off-chain (many) | PT, YT (limit book) | Levels (images) |
+| Phoenix Eternal (PHOENIX) | [✓](venues/market-data/phoenix.md) | [✓](venues/order-entry/phoenix.md) | Solana | Perpetual | Levels (images) |
+| Polymarket | [✓](venues/market-data/polymarket.md) | [✓](venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
+| Ondo Perps | [✓](venues/market-data/ondo.md) | [✓](venues/order-entry/ondo.md) | Off-chain | Perpetual | Levels |
+| QFEX | [✓](venues/market-data/qfex.md) | [✓](venues/order-entry/qfex.md) | Off-chain | Perpetual | Levels |
+| Travix | [✓](venues/market-data/travix.md) | [✓](venues/order-entry/travix.md) | Off-chain (Monad) | Perpetual | Levels |
+| Uniswap v3 (UNIV3) | [✓](venues/market-data/univ3.md) | [✓](venues/order-entry/univ3.md) | many | Spot (AMM) | Levels, drawn from each pool |
+| Uniswap v4 (UNIV4) | [✓](venues/market-data/univ4.md) | [✓](venues/order-entry/univ4.md) | many | Spot (AMM) | Levels, drawn from each pool |
+| Upbit | [✓](venues/market-data/upbit.md) |  | CEX | Spot | Levels |
 | NASDAQ | [✓](venues/market-data/nasdaq.md) (Databento) |  | Off-chain | US equities | Top of book, levels, order by order |
 | NYSE | [✓](venues/market-data/nyse.md) (Databento) |  | Off-chain | US equities | Levels, order by order |
 | NYSE Arca | [✓](venues/market-data/arca.md) (Databento) |  | Off-chain | US equities | Levels, order by order |
@@ -78,15 +98,19 @@ and process layout.
 | Cboe EDGX | [✓](venues/market-data/edgx.md) (Databento) |  | Off-chain | US equities | Levels, order by order |
 | IEX | [✓](venues/market-data/iex.md) (Databento) |  | Off-chain | US equities | Top of book |
 | Databento blended markets (`EQUS.MINI`) | [✓](venues/market-data/databento.md) |  | Off-chain | US equities | Top of book |
+| Pyth Pro (price feed) | [✓](venues/market-data/pyth.md) |  | Off-chain | Metals, FX, US equities, crypto | Top of book (aggregate, no sizes) |
+
+[Tardis.dev](venues/market-data/tardis.md) provides historical backfills for 13 crypto venues. Replay can use its archive to fill gaps in primary recordings for 11 of them. [CryptoHFTData](venues/market-data/cryptohftdata.md) provides separate historical backfills for Aster USD-M perpetuals (no automatic fallback).
 
 ## Concepts
 
 - **Market data**
-  - [Market Data](concepts/market-data.md): what each venue sends, which
-    clock a packet runs on, the corrections applied to a book, and when a
-    feed is invalid.
-    - [Instruments](reference/instruments.md): canonical instrument IDs and
-      where to find which instruments exist.
+  - [Market Data](concepts/market-data.md): order books from first principles,
+    how venues stream books and trades, clocks, depth limits, feed validity,
+    and automatic book repairs.
+    - [Instruments](reference/instruments.md): what an instrument is, base vs.
+      quote units, product types, canonical `VENUE.SYMBOL` vs. native IDs,
+      contract multipliers, and how `monte` discovers markets.
     - [Market Data by Venue](venues/market-data/README.md): what each venue
       publishes, its data granularity, and how we record it.
   - How recorders, parsers, and feeds work underneath:
@@ -94,6 +118,9 @@ and process layout.
 - **Signals**
   - [Signals](concepts/signals.md): values, validity, impulses, and
     dependencies.
+    - [Why a Signal Graph?](concepts/why-signal-graph.md): why `monte` models
+      market state as a reactive DAG instead of pandas rewrites or monolithic
+      strategy callbacks.
     - [Signal Callbacks](concepts/signal-callbacks.md): which callback a
       Signal implements, and when each runs.
   - How the Engine orders callbacks and builds configs:
@@ -112,9 +139,10 @@ and process layout.
 
 - Signals:
   [Signal Library](signals/README.md) (every built-in Signal and its parameters),
-  [Fit Signals](signals/fit-signals.md),
+  [Fit Signals](signals/fit-signals.md) (fit-ready feature Signals for model fitting),
   [Write a New Signal](core-workflow/writing-a-new-signal.md),
   [Sample Signals](core-workflow/signal-sampling.md),
+  [Historical Candle Replay](core-workflow/candle-replay.md),
   [Use Signal Viewer](core-workflow/signal-viewer.md)
 - Models and strategies:
   [Signal Research Best Practices](core-workflow/signal-research-best-practices.md),
@@ -122,6 +150,7 @@ and process layout.
   [Build a Strategy and Simulate](core-workflow/build-a-strategy.md),
   [Conduct Post-Trade Analysis](core-workflow/post-trade-analysis.md)
 - Tools:
+  [Validate Offline Market Data](market-data-quality.md),
   [Run Feed Replay](core-workflow/feed-replay.md),
   [Profile](core-workflow/profiling.md)
 - Recipes (end-to-end case studies):
@@ -152,6 +181,9 @@ each piece works underneath is in the internals sections below.
 - **Record market data**
   - [Live Recording Setup](operations/recorder-setup/README.md): recorder
     environment, per-venue settings, supervision, and repair.
+  - [External Feeds & Archiving](operations/external-feeds.md): publish
+    canonical envelopes from external producers, archive them with
+    `envelope_archiver`, and replay them in research and simulation.
   - [Data Backfill](operations/data-backfill/README.md): record a past range,
     build fixtures, and repair history.
   - [Data Dashboard](operations/dashboard.md): coverage and hourly stats.
@@ -160,10 +192,15 @@ each piece works underneath is in the internals sections below.
 - **Trade live**
   - [Running Live Strategies](operations/live-strategies.md): shadow mode,
     live mode, and pre-trade checks.
+  - [Headless Signal Runner](operations/signal-runner.md): stream live
+    `SignalGraph` outputs to external consumers over NATS, TCP, Unix sockets,
+    or stdout without trading.
+  - [Using Testnets](operations/testnets.md): running order entry and recorders
+    against testnet/staging deployments instead of mainnet.
   - [Order Entry](venues/order-entry/README.md): how each venue's order
     entry behaves, and how to set it up.
-  - [Use LiveViewer](core-workflow/live-viewer/README.md): live ladders,
-    strategy status, and operator controls.
+  - [Use LiveViewer](core-workflow/live-viewer/README.md): live order-book
+    ladders, strategy status, and operator controls.
     - [LiveViewer Development](core-workflow/live-viewer/development.md): the
       `/events` stream, UI development against live data, and the design
       system.
@@ -194,8 +231,8 @@ Market Data Correctness checklist.
 - **From venue to segment**
   - [Recording](architecture/recording.md): how recorders write segments and
     the live stream, and the contract every recorder keeps.
-  - [Venue Book Messages](architecture/venue-book-messages.md): each venue's
-    channels, book messages, message rates, and how deep its book reaches.
+  - [Venue Book Messages](architecture/venue-book-messages.md): the kinds of
+    book message, when a listener gets a whole book, and how deep books reach.
     - [Market Data by Venue](venues/market-data/README.md): each venue's
       streams, segments, and recorder, in its Recording and Development
       section.
@@ -255,13 +292,16 @@ summaries in [Strategies](concepts/strategies/README.md#orders) and
   shutdown.
   - [Kuru Relay Order Entry](architecture/kuru-relay.md): how KURU2 orders
     are signed and sent through Kuru Relay.
+- [Deterministic Simulation Testing](architecture/deterministic-simulation-testing.md)
+  helps Monte contributors test changes to live bot fault handling and recovery.
 
 ## Analysis
 
 Measurements behind past design choices:
 
 - [Handling Leading Trades](analysis/leading-trades.md): timing evidence for
-  which venues apply trades to the book before the venue's book update.
+  which venues deliver trade prints before the matching book update, so the
+  Engine locally applies trade impact to the Feed.
 
 ## Disclaimer
 

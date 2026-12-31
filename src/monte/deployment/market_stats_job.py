@@ -182,7 +182,8 @@ def hourly_market_stats_script(config: DeploymentConfig) -> str:
             f"    --colo {shlex.quote(market_stats_colo(config))} \\",
             f"    --table-name {shlex.quote(DEFAULT_MARKET_DATA_SEGMENTS_TABLE)} \\",
             "    --status closed_local \\",
-            "    --status upload_pending",
+            "    --status upload_pending \\",
+            "    --status uploading",
             '  DISCOVERY_ROOT="$STATS_CATALOG_ROOT"',
             "fi",
             "",
@@ -412,7 +413,7 @@ def _valid_identifier(value: str) -> bool:
 
 
 def install_market_stats_job_commands(
-    *, become: str, bundle_dir: str, env_file: str, group: str
+    *, become: str, bundle_dir: str, env_file: str
 ) -> list[str]:
     """Install only the stats job, fetching each day from object storage, on a
     host that installs no other service, from a bundle generated with
@@ -426,10 +427,11 @@ def install_market_stats_job_commands(
         f"{become}install -d -m 0755 /opt/monte/bin /etc/monte /etc/systemd/system",
         f"{become}install -m 0755 {bundle_dir}/bin/monte-hourly-market-stats.sh {MARKET_STATS_SCRIPT}",
         (
-            f"test -f {env_file} || "
-            f"{become}install -m 0640 -o root -g {group} "
+            f"{become}test -f {env_file} || "
+            f"{become}install -m 0600 -o root -g root "
             f"{bundle_dir}/etc/{MARKET_STATS_ENV_EXAMPLE} {env_file}"
         ),
+        f"{become}chown root:root {env_file} && {become}chmod 0600 {env_file}",
         f"{become}install -m 0644 {bundle_dir}/systemd/{MARKET_STATS_SERVICE} /etc/systemd/system/",
         f"{become}install -m 0644 {bundle_dir}/systemd/{MARKET_STATS_TIMER} /etc/systemd/system/",
         f"{become}systemctl daemon-reload",

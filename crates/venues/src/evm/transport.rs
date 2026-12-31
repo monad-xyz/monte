@@ -1,4 +1,4 @@
-//! Order entry's connection to an on-chain venue (Crystal, Perpl): each call
+//! Order entry's connection to an on-chain venue (Crystal): each call
 //! goes out on the shared [`SyncSender`], and polling reads back, in chain
 //! order, this account's receipts and the venue's logs that concern it, such
 //! as other users' fills of its resting orders.
@@ -14,6 +14,7 @@ use super::nonce::{NonceSequence, is_nonce_error, next_nonce_none_pending};
 pub(crate) use super::rpc::JsonRpc;
 use super::signer::{Eip1559Transaction, EvmLocalSigner};
 use super::sync_send::{MAX_SEND_DURATION, SendOutcome, SignedTransaction, SyncSender};
+use crate::worker::now_timestamp_ns;
 use monte_core::{ActionLifecycleTimestamps, Timestamp};
 use monte_execution::ExecutionError;
 use serde::Deserialize;
@@ -22,8 +23,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+mod bloom;
 mod reader;
 mod sweep;
+use bloom::{bloom_may_match, extract_verified_logs, parse_bloom};
 use reader::Reader;
 
 type Result<T> = std::result::Result<T, ExecutionError>;
@@ -32,7 +35,7 @@ fn error(message: impl Into<String>) -> ExecutionError {
     ExecutionError::new(message)
 }
 
-pub const MONAD_CHAIN_ID: u64 = 143;
+pub use super::chains::{MONAD_CHAIN_ID, MONAD_TESTNET_CHAIN_ID};
 
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often polling checks the account's confirmed nonce for another sender.
@@ -40,6 +43,10 @@ const OUTSIDE_SENDER_CHECK: Duration = Duration::from_secs(5);
 pub(crate) const OUTSIDE_SENDER: &str = "account nonce used outside this transport";
 /// Blocks one poll loads at most, so catching up never stalls the worker.
 const MAX_BLOCKS_PER_POLL: u64 = 32;
+/// Consecutive polls a block may stay incomplete (bloom match with empty
+/// `eth_getLogs` and unavailable/partial `eth_getBlockReceipts`, or missing
+/// our own receipt's logs) before polling fails.
+pub(crate) const MAX_INCOMPLETE_BLOCK_RETRIES: u32 = 16;
 /// How often startup polls for the receipts of its own cancels.
 const STARTUP_RECEIPT_POLL: Duration = Duration::from_millis(100);
 
@@ -81,9 +88,15 @@ pub trait ChainTransport {
     fn fault(&self) -> Option<ExecutionError> {
         None
     }
-    /// When each send's call started and returned, by transaction hash, since
+    /// When each send's call started, by transaction hash, since
     /// the last call.
     fn send_timings(&mut self) -> Vec<(String, ActionLifecycleTimestamps)> {
+        Vec::new()
+    }
+    /// When the receipt of each of our own transactions arrived, by
+    /// transaction hash, for those polling has returned since the last call.
+    /// Polling returns one later, once it has read the transaction's block.
+    fn take_answer_times(&mut self) -> Vec<(String, Timestamp)> {
         Vec::new()
     }
     /// Call `waker` whenever a send returns, so the owner polls for its
@@ -164,14 +177,17 @@ impl LogTopics {
 /// A transaction this transport sent that polling has not returned yet.
 struct Pending {
     submitted: Instant,
-    /// The newest block seen when it was signed. It lands in a later block,
-    /// so polling may load up to this one without missing it.
+    /// Upper bound on blocks polling may load while this send is unsettled:
+    /// `anchor.max(head.saturating_sub(1)).min(head)` so an unanchored head
+    /// block is held while pipelined sends still let earlier blocks drain.
     after_block: u64,
     nonce: u64,
     max_fee_per_gas: u128,
     max_priority_fee_per_gas: u128,
     gas_limit: u64,
     state: SendState,
+    /// When we got the receipt in `state`.
+    answered: Option<Timestamp>,
 }
 
 enum SendState {
@@ -203,17 +219,18 @@ pub struct RpcTransport {
     rpc: JsonRpc,
     config: RpcTransportConfig,
     fees: GasFees,
-    /// `None` for a transport that only watches an account (see
-    /// [`RpcTransport::connect_watching`]), which refuses to send.
-    signer: Option<EvmLocalSigner>,
-    /// The account whose transactions this transport sends or watches.
+    signer: EvmLocalSigner,
+    /// The account whose transactions this transport sends and watches.
     address: String,
     sender: SyncSender,
     sent_tx: mpsc::Sender<Sent>,
     sent_rx: mpsc::Receiver<Sent>,
     waker: Option<SendWaker>,
-    /// The contract every send calls and every polled log comes from.
+    /// The contract every send calls.
     contract: String,
+    /// The contract polled with `eth_getLogs` (defaults to `contract`; set to
+    /// the pool / pool manager when sending through a separate executor).
+    log_address: String,
     topics: LogTopics,
     next_block: u64,
     anchor: Option<(u64, String)>,
@@ -223,6 +240,7 @@ pub struct RpcTransport {
     /// Charged for each of this account's transactions as polling returns it.
     gas_spent: GasSpent,
     timings: Vec<(String, ActionLifecycleTimestamps)>,
+    answer_times: Vec<(String, Timestamp)>,
     /// The last poll left blocks it could have loaded for the next one.
     behind: bool,
     /// The last poll returned early while waiting for an off-thread read.
@@ -237,6 +255,10 @@ pub struct RpcTransport {
     /// Next nonce after the last receipt confirmed by a fatal sweep, so a
     /// subsequent sweep round cannot regress behind a lagging node.
     sweep_next_nonce: Option<u64>,
+    /// `(block, attempts)` for consecutive polls where a block's logs were
+    /// incomplete (bloom matched empty `eth_getLogs` and `eth_getBlockReceipts`
+    /// could not verify it, or our own receipt's logs were missing).
+    incomplete_block_retries: Option<(u64, u32)>,
 }
 
 impl RpcTransport {
@@ -264,43 +286,10 @@ impl RpcTransport {
         let signer = EvmLocalSigner::from_private_key_hex(&config.private_key_hex)
             .map_err(|_| error("invalid EVM signing key"))?;
         let topics = topics(&signer.address_hex())?;
-        let mut client = Self::unchecked(venue, chain_id, config, Some(signer), contract, topics)?;
-        if client.number("eth_chainId", json!([]))? != chain_id {
-            return Err(error(format!("{venue} RPC is not chain {chain_id}")));
-        }
+        let mut client = Self::unchecked(venue, chain_id, config, signer, contract, topics)?;
+        client.rpc.ensure_chain_id(venue, chain_id)?;
         let next_nonce = next_nonce_none_pending(&client.rpc, &client.address(), venue)?;
         client.sender.start_nonces_at(next_nonce);
-        client.start_reading()?;
-        Ok(client)
-    }
-
-    /// A transport that holds no key: it reads the chain and polls the
-    /// contract's logs for account `address` exactly as [`Self::connect`]
-    /// does, and refuses every send. For a venue whose orders another party
-    /// submits on chain (Perpl's order forwarding).
-    pub(crate) fn connect_watching(
-        venue: &'static str,
-        chain_id: u64,
-        rpc_url: String,
-        fees: FeeCaps,
-        contract: String,
-        address: &str,
-        topics: impl FnOnce(&str) -> Result<LogTopics>,
-    ) -> Result<Self> {
-        parse_contract_address(&contract).map_err(|e| error(format!("{venue}: {e}")))?;
-        let address = format!("0x{}", hex::encode(parse_contract_address(address)?));
-        let topics = topics(&address)?;
-        let config = RpcTransportConfig {
-            rpc_url,
-            private_key_hex: String::new(),
-            fees,
-            pending_timeout: MAX_SEND_DURATION + Duration::from_secs(1),
-        };
-        let mut client = Self::unchecked(venue, chain_id, config, None, contract, topics)?;
-        client.address = address;
-        if client.number("eth_chainId", json!([]))? != chain_id {
-            return Err(error(format!("{venue} RPC is not chain {chain_id}")));
-        }
         client.start_reading()?;
         Ok(client)
     }
@@ -328,13 +317,11 @@ impl RpcTransport {
         venue: &'static str,
         chain_id: u64,
         config: RpcTransportConfig,
-        signer: Option<EvmLocalSigner>,
+        signer: EvmLocalSigner,
         contract: String,
         topics: LogTopics,
     ) -> Result<Self> {
-        let address = signer
-            .as_ref()
-            .map_or_else(String::new, EvmLocalSigner::address_hex);
+        let address = signer.address_hex();
         let rpc = JsonRpc::new(config.rpc_url.clone(), Some(RPC_TIMEOUT))?;
         let sender = SyncSender::new(venue, &config.rpc_url, NonceSequence::default())?;
         let (sent_tx, sent_rx) = mpsc::channel();
@@ -350,6 +337,7 @@ impl RpcTransport {
             sent_tx,
             sent_rx,
             waker: None,
+            log_address: contract.clone(),
             contract,
             topics,
             next_block: 0,
@@ -358,13 +346,24 @@ impl RpcTransport {
             pending: HashMap::new(),
             gas_spent: GasSpent::default(),
             timings: Vec::new(),
+            answer_times: Vec::new(),
             behind: false,
             waiting: false,
             fault: None,
             last_outside_sender_check: None,
             reader: None,
             sweep_next_nonce: None,
+            incomplete_block_retries: None,
         })
+    }
+
+    /// Poll `eth_getLogs` from `address` instead of `contract` (used when
+    /// transactions go through an executor contract while market `Swap` logs
+    /// are emitted by a pool / pool manager).
+    pub(crate) fn with_log_address(mut self, address: String) -> Result<Self> {
+        parse_contract_address(&address).map_err(|e| error(format!("{}: {e}", self.venue)))?;
+        self.log_address = address;
+        Ok(self)
     }
 
     pub fn address(&self) -> String {
@@ -412,66 +411,6 @@ impl RpcTransport {
                 )));
             }
             std::thread::sleep(STARTUP_RECEIPT_POLL);
-        }
-        Ok(())
-    }
-
-    /// Send each `(data, gas_limit)` call and block until it has a receipt,
-    /// for a fatal sweep after the transport has stopped. Bypasses any latched
-    /// fault, avoids `poll()` (which fails on faults, reorgs, or timed-out
-    /// pending transactions and may have an off-thread reader attached), uses
-    /// a fresh [`SyncSender`] so a saturated in-flight count cannot block
-    /// cleanup, and re-seeds the nonce from the chain so an outside sender or
-    /// prior nonce gap does not prevent cancels from landing.
-    pub(crate) fn send_sweep_and_await_receipts(
-        &mut self,
-        calls: Vec<(Vec<u8>, u64)>,
-    ) -> Result<()> {
-        if calls.is_empty() {
-            return Ok(());
-        }
-        let Some(signer) = &self.signer else {
-            return Err(error(format!(
-                "{} transport only watches {}; it sends nothing",
-                self.venue, self.address
-            )));
-        };
-        let to = parse_contract_address(&self.contract)?;
-        let (max_fee_per_gas, max_priority_fee_per_gas) = self.fees.current();
-        let sender = SyncSender::new(self.venue, self.rpc.url(), NonceSequence::default())?;
-        let pending_nonce = self.rpc.hex_u64(
-            "eth_getTransactionCount",
-            json!([self.address(), "pending"]),
-        )?;
-        let mut nonce = self
-            .sweep_next_nonce
-            .map_or(pending_nonce, |next| pending_nonce.max(next));
-        for (data, gas_limit) in calls {
-            let transaction = Eip1559Transaction {
-                chain_id: self.chain_id,
-                nonce,
-                max_priority_fee_per_gas,
-                max_fee_per_gas,
-                gas_limit,
-                to,
-                value: 0,
-                data,
-            };
-            let raw = signer
-                .sign_eip1559(&transaction)
-                .map_err(|_| error(format!("{} transaction signing failed", self.venue)))?;
-            let signed = SignedTransaction::new(raw, nonce, gas_limit);
-            let receipt = sender.send_and_await_receipt(
-                signed,
-                &format!("fatal sweep nonce {nonce}"),
-                self.config.pending_timeout,
-            )?;
-            self.gas_spent
-                .charge(gas_limit, receipt["effectiveGasPrice"].as_str());
-            nonce = nonce
-                .checked_add(1)
-                .ok_or_else(|| error("nonce overflow"))?;
-            self.sweep_next_nonce = Some(nonce);
         }
         Ok(())
     }
@@ -552,12 +491,13 @@ impl RpcTransport {
                 continue;
             };
             match outcome {
-                SendOutcome::Receipt(receipt) if is_full_receipt(&receipt) => {
-                    pending.state = SendState::Executed(receipt)
+                SendOutcome::Receipt(receipt, answered) if is_full_receipt(&receipt) => {
+                    pending.state = SendState::Executed(receipt);
+                    pending.answered = Some(answered);
                 }
                 // Polling places a receipt in its block by hash and index;
                 // without them, ask for the full receipt.
-                SendOutcome::Receipt(_) | SendOutcome::Unconfirmed => {
+                SendOutcome::Receipt(..) | SendOutcome::Unconfirmed => {
                     pending.state = SendState::Unconfirmed
                 }
                 SendOutcome::Refused(refusal) => {
@@ -585,7 +525,7 @@ impl RpcTransport {
     fn matches_filter(&self, log: &Value) -> bool {
         log["address"]
             .as_str()
-            .is_some_and(|address| address.eq_ignore_ascii_case(&self.contract))
+            .is_some_and(|address| address.eq_ignore_ascii_case(&self.log_address))
             && self.topics.matches(&log["topics"])
     }
 
@@ -606,6 +546,7 @@ impl RpcTransport {
                 && let Some(pending) = self.pending.get_mut(&hash)
             {
                 pending.state = SendState::Executed(receipt);
+                pending.answered = Some(now_timestamp_ns());
             }
         }
         let mut by_block: HashMap<u64, Vec<Value>> = HashMap::new();
@@ -634,9 +575,53 @@ impl RpcTransport {
                     self.venue
                 )));
             }
-            by_block.entry(block).or_default().push(receipt.clone());
+            // Venue reconciliation and stale receipt handling both use the
+            // exact hash returned by send, regardless of RPC hex casing.
+            let mut receipt = receipt.clone();
+            receipt["transactionHash"] = Value::String(hash.clone());
+            by_block.entry(block).or_default().push(receipt);
         }
         Ok((by_block, limit))
+    }
+
+    // A stale receipt may be returned again on every refetch. Check the
+    // original deadline here too, since pending_receipts sees it as Executed.
+    fn retry_receipt(&mut self, key: &str) -> Result<()> {
+        let pending = self
+            .pending
+            .get_mut(key)
+            .expect("known pending transaction");
+        pending.state = SendState::Unconfirmed;
+        if pending.submitted.elapsed() > self.config.pending_timeout {
+            return Err(error(format!(
+                "{} pending transaction timed out waiting for canonical receipt",
+                self.venue
+            )));
+        }
+        Ok(())
+    }
+
+    /// Hold a block containing our transaction until its full receipt agrees.
+    fn awaiting_receipt(&mut self, tx: &str, block_hash: &str) -> Result<bool> {
+        // Locally signed hashes are lowercase. Avoid allocating for the
+        // normal RPC spelling while scanning every transaction in a block.
+        let normalized;
+        let key = if tx.bytes().any(|b| b.is_ascii_uppercase()) {
+            normalized = tx.to_ascii_lowercase();
+            normalized.as_str()
+        } else {
+            tx
+        };
+        let Some(pending) = self.pending.get(key) else {
+            return Ok(false);
+        };
+        if let SendState::Executed(receipt) = &pending.state {
+            if string(receipt, "blockHash")?.eq_ignore_ascii_case(block_hash) {
+                return Ok(false);
+            }
+            self.retry_receipt(key)?;
+        }
+        Ok(true)
     }
 
     /// One poll, all of whose reads go through [`Self::read`].
@@ -665,7 +650,11 @@ impl RpcTransport {
         let mut loaded = None;
         // Set when a block is not ready on the node that answered, to retry soon.
         let mut retry = false;
-        for block in self.next_block..=stop {
+        // Set when a block's logs could not be verified (either missing our own
+        // receipt's logs or bloom matched empty `eth_getLogs` and
+        // `eth_getBlockReceipts` was unavailable/incomplete).
+        let mut incomplete_block = None;
+        'blocks: for block in self.next_block..=stop {
             let header = self.read(
                 "eth_getBlockByNumber",
                 json!([format!("0x{block:x}"), false]),
@@ -682,44 +671,85 @@ impl RpcTransport {
                 return Err(error(format!("{venue} block parent mismatch")));
             }
             let receipts = pending_by_block.remove(&block).unwrap_or_default();
-            let stale: Vec<String> = receipts
-                .iter()
-                .filter(|receipt| receipt["blockHash"].as_str() != Some(hash))
-                .filter_map(|receipt| receipt["transactionHash"].as_str().map(str::to_owned))
-                .collect();
-            if !stale.is_empty() {
-                // The node that ran the send saw another block at this height.
-                // Ask for those receipts again rather than trust either.
-                for hash in stale {
-                    if let Some(pending) = self.pending.get_mut(&hash) {
-                        pending.state = SendState::Unconfirmed;
+            // A send node may have seen a different block at this height.
+            for receipt in &receipts {
+                if !string(receipt, "blockHash")?.eq_ignore_ascii_case(hash) {
+                    self.retry_receipt(string(receipt, "transactionHash")?)?;
+                    retry = true;
+                }
+            }
+            if retry {
+                break;
+            }
+            // Reverts and calls outside the log filter can only be seen in
+            // the transaction list returned by eth_getBlockByNumber(false).
+            if !self.pending.is_empty() {
+                let hashes = header["transactions"]
+                    .as_array()
+                    .ok_or_else(|| error(format!("{venue} missing block transactions")))?;
+                for tx in hashes {
+                    let tx = tx
+                        .as_str()
+                        .ok_or_else(|| error(format!("{venue} invalid transaction hash")))?;
+                    if self.awaiting_receipt(tx, hash)? {
+                        retry = true;
+                        break 'blocks;
                     }
                 }
-                retry = true;
-                break;
             }
             let timestamp = parse_hex_u64(string(&header, "timestamp")?)?
                 .checked_mul(1_000_000_000)
                 .ok_or_else(|| error("timestamp overflow"))?;
             let logs = self.read(
                 "eth_getLogs",
-                json!([{"address": self.contract, "blockHash": hash, "topics": self.log_filter()}]),
+                json!([{"address": self.log_address, "blockHash": hash, "topics": self.log_filter()}]),
             )?;
             let logs = logs
                 .as_array()
                 .ok_or_else(|| error(format!("invalid {venue} logs result")))?;
             // A node answers `[]` for a block hash it does not have, so an empty
-            // answer is only trusted once the block is behind the head, and
-            // never when this account's own receipt has a log it should match.
+            // answer is never trusted at the head or when this account's own
+            // receipt has a log it should match.
             let ours_logged = receipts.iter().any(|receipt| {
                 receipt["logs"]
                     .as_array()
                     .is_some_and(|logs| logs.iter().any(|log| self.matches_filter(log)))
             });
-            if logs.is_empty() && (block >= head || ours_logged) {
-                retry = ours_logged;
+            if logs.is_empty() && block >= head {
+                retry = ours_logged || !receipts.is_empty();
                 break;
             }
+            // Even behind the head, a lagging node behind a load balancer may
+            // answer `eth_getLogs` by hash with `[]`. Before trusting `[]`,
+            // check the header's `logsBloom`; if it may match our filter (or
+            // our own receipt in this block has matching logs), verify with
+            // `eth_getBlockReceipts` and require the receipts' blooms to
+            // reproduce the header's.
+            let recovered_logs;
+            let logs: &[Value] = if logs.is_empty() {
+                let header_bloom = parse_bloom(string(&header, "logsBloom")?)?;
+                if ours_logged || bloom_may_match(&header_bloom, &self.log_address, &self.topics) {
+                    let block_receipts = self.read("eth_getBlockReceipts", json!([hash]))?;
+                    let Some(verified) = extract_verified_logs(
+                        venue,
+                        hash,
+                        &header_bloom,
+                        &block_receipts,
+                        |log| self.matches_filter(log),
+                    )?
+                    .filter(|verified| !ours_logged || !verified.is_empty()) else {
+                        incomplete_block = Some(block);
+                        retry = true;
+                        break;
+                    };
+                    recovered_logs = verified;
+                    &recovered_logs
+                } else {
+                    logs
+                }
+            } else {
+                logs
+            };
             let mut transactions: BTreeMap<u64, ChainReceipt> = BTreeMap::new();
             for log in logs {
                 if string(log, "blockHash")? != hash {
@@ -727,6 +757,10 @@ impl RpcTransport {
                 }
                 let position = parse_hex_u64(string(log, "transactionIndex")?)?;
                 let tx = string(log, "transactionHash")?.to_owned();
+                if self.awaiting_receipt(&tx, hash)? {
+                    retry = true;
+                    break 'blocks;
+                }
                 let entry = transactions
                     .entry(position)
                     .or_insert_with(|| ChainReceipt {
@@ -770,17 +804,49 @@ impl RpcTransport {
             anchor = Some((block, hash.to_owned()));
             loaded = Some(block);
         }
+        // Track consecutive incomplete-block retries only after all reads in
+        // this poll succeeded (never during off-thread waiting runs) and before
+        // advancing cursors so a retry failure loses no blocks. Only clear the
+        // counter once polling actually advances past a block, so alternating
+        // hits to a lagging node (`header.is_null()`, `head < next_block`, etc.)
+        // cannot reset the counter forever.
+        if let Some(stuck_block) = incomplete_block {
+            let attempts = match self.incomplete_block_retries {
+                Some((prev, count)) if prev == stuck_block => count.saturating_add(1),
+                _ => 1,
+            };
+            self.incomplete_block_retries = Some((stuck_block, attempts));
+            if attempts >= MAX_INCOMPLETE_BLOCK_RETRIES {
+                return Err(error(format!(
+                    "{venue} block {stuck_block} logs incomplete after {attempts} attempts"
+                )));
+            }
+        } else if loaded.is_some() {
+            self.incomplete_block_retries = None;
+        }
         // Do not advance any cursor or drop pending hashes until the full poll
         // succeeds. This permits retries without losing earlier blocks.
         for receipt in &output {
-            if let Some(Pending {
-                gas_limit,
-                state: SendState::Executed(receipt),
-                ..
-            }) = self.pending.remove(&receipt.transaction_hash)
+            let key = &receipt.transaction_hash;
+            if self
+                .pending
+                .get(key)
+                .is_some_and(|p| matches!(p.state, SendState::Executed(_)))
+                && let Some(Pending {
+                    gas_limit,
+                    state: SendState::Executed(receipt),
+                    answered,
+                    ..
+                }) = self.pending.remove(key)
             {
-                self.gas_spent
-                    .charge(gas_limit, receipt["effectiveGasPrice"].as_str());
+                self.answer_times
+                    .extend(answered.map(|answered| (key.clone(), answered)));
+                self.gas_spent.charge_for_chain(
+                    self.chain_id,
+                    gas_limit,
+                    receipt["gasUsed"].as_str(),
+                    receipt["effectiveGasPrice"].as_str(),
+                );
             }
         }
         self.anchor = anchor;
@@ -809,12 +875,7 @@ impl ChainTransport for RpcTransport {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        let Some(signer) = &self.signer else {
-            return Err(error(format!(
-                "{} transport only watches {}; it sends nothing",
-                self.venue, self.address
-            )));
-        };
+        let signer = &self.signer;
         let (max_fee_per_gas, max_priority_fee_per_gas) = self.fees.current();
         let to = parse_contract_address(&self.contract)?;
         // The sequence is local: a node's pending count can omit a transaction
@@ -862,16 +923,26 @@ impl ChainTransport for RpcTransport {
             self.fault = Some(fault.clone());
             return Err(fault);
         }
+        // Hold the unanchored head block (anchor when head == anchor + 1, or
+        // head - 1 once head moves further ahead) so an unanchored head reorg
+        // cannot overtake an in-flight send without starving earlier blocks
+        // under overlapping sends.
+        let anchored = self
+            .anchor
+            .as_ref()
+            .map_or(self.next_block.saturating_sub(1), |(block, _)| *block);
+        let after_block = anchored.max(self.head.saturating_sub(1)).min(self.head);
         self.pending.insert(
             hash.clone(),
             Pending {
                 submitted: Instant::now(),
-                after_block: self.head,
+                after_block,
                 nonce,
                 max_fee_per_gas,
                 max_priority_fee_per_gas,
                 gas_limit,
                 state: SendState::InFlight,
+                answered: None,
             },
         );
         Ok(hash)
@@ -905,6 +976,10 @@ impl ChainTransport for RpcTransport {
         // A refusal recorded here surfaces through `fault`.
         let _ = self.collect_sent();
         std::mem::take(&mut self.timings)
+    }
+
+    fn take_answer_times(&mut self) -> Vec<(String, Timestamp)> {
+        std::mem::take(&mut self.answer_times)
     }
 
     fn on_send_done(&mut self, waker: SendWaker) {

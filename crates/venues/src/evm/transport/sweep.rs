@@ -16,9 +16,11 @@
 
 use super::{OUTSIDE_SENDER, Result, RpcTransport, SendState, error};
 use crate::evm::hex::{hex_data, parse_contract_address};
-use crate::evm::nonce::is_nonce_error;
+use crate::evm::nonce::{NonceSequence, is_nonce_error};
 use crate::evm::signer::Eip1559Transaction;
-use crate::evm::sync_send::SYNC_SEND_TIMEOUT_CODE;
+use crate::evm::sync_send::{
+    SYNC_SEND_TIMEOUT_CODE, SignedTransaction, SyncSender, is_already_known,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -33,7 +35,7 @@ const REPLACEMENT_NOOP_GAS: u64 = 21_000;
 #[cfg(not(test))]
 const SETTLE_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
-const SETTLE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const SETTLE_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Interval between confirmed-nonce checks while waiting for a replacement to
 /// settle.
@@ -66,6 +68,65 @@ enum SettledAs {
 }
 
 impl RpcTransport {
+    /// Send each `(data, gas_limit)` call and block until it has a receipt,
+    /// for a fatal sweep after the transport has stopped. Bypasses any latched
+    /// fault, avoids `poll()` (which fails on faults, reorgs, or timed-out
+    /// pending transactions and may have an off-thread reader attached), uses
+    /// a fresh [`SyncSender`] so a saturated in-flight count cannot block
+    /// cleanup, and re-seeds the nonce from the chain so an outside sender or
+    /// prior nonce gap does not prevent cancels from landing.
+    pub(crate) fn send_sweep_and_await_receipts(
+        &mut self,
+        calls: Vec<(Vec<u8>, u64)>,
+    ) -> Result<()> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let signer = &self.signer;
+        let to = parse_contract_address(&self.contract)?;
+        let (max_fee_per_gas, max_priority_fee_per_gas) = self.fees.current();
+        let sender = SyncSender::new(self.venue, self.rpc.url(), NonceSequence::default())?;
+        let pending_nonce = self.rpc.hex_u64(
+            "eth_getTransactionCount",
+            json!([self.address(), "pending"]),
+        )?;
+        let mut nonce = self
+            .sweep_next_nonce
+            .map_or(pending_nonce, |next| pending_nonce.max(next));
+        for (data, gas_limit) in calls {
+            let transaction = Eip1559Transaction {
+                chain_id: self.chain_id,
+                nonce,
+                max_priority_fee_per_gas,
+                max_fee_per_gas,
+                gas_limit,
+                to,
+                value: 0,
+                data,
+            };
+            let raw = signer
+                .sign_eip1559(&transaction)
+                .map_err(|_| error(format!("{} transaction signing failed", self.venue)))?;
+            let signed = SignedTransaction::new(raw, nonce, gas_limit);
+            let receipt = sender.send_and_await_receipt(
+                signed,
+                &format!("fatal sweep nonce {nonce}"),
+                self.config.pending_timeout,
+            )?;
+            self.gas_spent.charge_for_chain(
+                self.chain_id,
+                gas_limit,
+                receipt["gasUsed"].as_str(),
+                receipt["effectiveGasPrice"].as_str(),
+            );
+            nonce = nonce
+                .checked_add(1)
+                .ok_or_else(|| error("nonce overflow"))?;
+            self.sweep_next_nonce = Some(nonce);
+        }
+        Ok(())
+    }
+
     /// Wait for in-flight send threads, settle every unconfirmed transaction,
     /// then run `sweep` (typically [`crate::resting_at_startup::cancel_resting`]).
     ///
@@ -206,14 +267,17 @@ impl RpcTransport {
                 "not replacing while another sender is using this account",
             ));
         }
-        let Some(signer) = &self.signer else {
-            return Err(error("transport has no signer to replace pending nonce"));
-        };
+        let signer = &self.signer;
         let to = parse_contract_address(&self.address)?;
         let (cur_max, cur_prio) = self.fees.current();
-        let max_fee_per_gas = bump_fee(tx.max_fee_per_gas).max(cur_max);
+        let replacement_ceiling = bump_fee(self.fees.max_fee_ceiling());
+        let replacement_priority_ceiling = bump_fee(self.fees.priority_fee_ceiling());
+        let max_fee_per_gas = bump_fee(tx.max_fee_per_gas)
+            .max(cur_max)
+            .min(replacement_ceiling);
         let max_priority_fee_per_gas = bump_fee(tx.max_priority_fee_per_gas)
             .max(cur_prio)
+            .min(replacement_priority_ceiling)
             .min(max_fee_per_gas);
         let replacement = Eip1559Transaction {
             chain_id: self.chain_id,
@@ -228,15 +292,24 @@ impl RpcTransport {
         let raw = signer
             .sign_eip1559(&replacement)
             .map_err(|_| error(format!("{} replacement signing failed", self.venue)))?;
+        let signed = SignedTransaction::new(raw, tx.nonce, REPLACEMENT_NOOP_GAS);
+
+        if self.sender.is_sync_unsupported() {
+            return self.settle_one_async(tx, &signed);
+        }
 
         match self
             .sender
             .rpc()
-            .nullable::<Value>("eth_sendRawTransactionSync", json!([hex_data(&raw)]))
+            .nullable::<Value>("eth_sendRawTransactionSync", json!([hex_data(&signed.raw)]))
         {
             Ok(Some(receipt)) => {
-                self.gas_spent
-                    .charge(REPLACEMENT_NOOP_GAS, receipt["effectiveGasPrice"].as_str());
+                self.gas_spent.charge_for_chain(
+                    self.chain_id,
+                    REPLACEMENT_NOOP_GAS,
+                    receipt["gasUsed"].as_str(),
+                    receipt["effectiveGasPrice"].as_str(),
+                );
                 self.pending.remove(&tx.hash);
                 Ok(SettledAs::Replaced)
             }
@@ -250,7 +323,16 @@ impl RpcTransport {
                     ))
                 }
             }
-            Err(err) if err.may_be_live || err.code == Some(SYNC_SEND_TIMEOUT_CODE) => {
+            Err(err) if err.code == Some(super::super::sync_send::METHOD_NOT_FOUND_CODE) => {
+                self.sender.mark_sync_unsupported();
+                self.settle_one_async(tx, &signed)
+            }
+            // "already known": the node holds this replacement, so it can still mine.
+            Err(err)
+                if err.may_be_live
+                    || err.code == Some(SYNC_SEND_TIMEOUT_CODE)
+                    || is_already_known(&err.message) =>
+            {
                 if self.wait_for_nonce_confirmed(tx.nonce) {
                     self.pending.remove(&tx.hash);
                     Ok(SettledAs::OriginalMined)
@@ -283,6 +365,74 @@ impl RpcTransport {
         }
     }
 
+    fn settle_one_async(
+        &mut self,
+        tx: &Unresolved,
+        signed: &SignedTransaction,
+    ) -> Result<SettledAs> {
+        match self
+            .sender
+            .rpc()
+            .nullable::<String>("eth_sendRawTransaction", json!([hex_data(&signed.raw)]))
+        {
+            Ok(_) => {
+                if !self.wait_for_nonce_confirmed(tx.nonce) {
+                    return Err(error(
+                        "replacement send via eth_sendRawTransaction unconfirmed and nonce is still unconfirmed",
+                    ));
+                }
+                self.pending.remove(&tx.hash);
+                if let Ok(Some(receipt)) = self
+                    .rpc
+                    .nullable::<Value>("eth_getTransactionReceipt", json!([&signed.hash]))
+                {
+                    self.gas_spent.charge_for_chain(
+                        self.chain_id,
+                        REPLACEMENT_NOOP_GAS,
+                        receipt["gasUsed"].as_str(),
+                        receipt["effectiveGasPrice"].as_str(),
+                    );
+                    Ok(SettledAs::Replaced)
+                } else {
+                    Ok(SettledAs::OriginalMined)
+                }
+            }
+            Err(err) if err.may_be_live || is_already_known(&err.message) => {
+                if self.wait_for_nonce_confirmed(tx.nonce) {
+                    self.pending.remove(&tx.hash);
+                    Ok(SettledAs::OriginalMined)
+                } else {
+                    Err(error(format!(
+                        "replacement send unconfirmed ({}) and nonce is still unconfirmed",
+                        err.message
+                    )))
+                }
+            }
+            Err(refusal) if is_nonce_error(&refusal.message) => {
+                if self.wait_for_nonce_confirmed(tx.nonce) {
+                    self.pending.remove(&tx.hash);
+                    Ok(SettledAs::OriginalMined)
+                } else {
+                    Err(error(format!(
+                        "replacement refused ({}) and nonce is still unconfirmed",
+                        refusal.message
+                    )))
+                }
+            }
+            Err(err) => {
+                if self.nonce_confirmed(tx.nonce) {
+                    self.pending.remove(&tx.hash);
+                    Ok(SettledAs::OriginalMined)
+                } else {
+                    Err(error(format!(
+                        "replacement send via eth_sendRawTransaction failed: {}",
+                        err.message
+                    )))
+                }
+            }
+        }
+    }
+
     fn nonce_confirmed(&self, nonce: u64) -> bool {
         self.rpc
             .hex_u64("eth_getTransactionCount", json!([self.address, "latest"]))
@@ -304,8 +454,8 @@ impl RpcTransport {
 }
 
 /// Bump a fee by 20% (at least 1 wei) so mempools accept the replacement
-/// transaction at the same nonce. Intentionally allowed to exceed a fixed
-/// `FeeCaps` ceiling by 20% because mempools reject same-price replacements
+/// transaction at the same nonce. Intentionally allowed to exceed the `FeeCaps`
+/// max-fee ceiling by 20% because mempools reject same-price replacements
 /// and a `21,000`-gas self-transfer is ~17x cheaper than an order transaction.
 fn bump_fee(fee: u128) -> u128 {
     fee.saturating_add((fee / 5).max(1))
@@ -340,7 +490,7 @@ mod tests {
             "Crystal",
             MONAD_CHAIN_ID,
             config,
-            Some(signer),
+            signer,
             CONTRACT.into(),
             topics,
         )
@@ -358,6 +508,7 @@ mod tests {
             max_priority_fee_per_gas: priority_fee,
             gas_limit: 350_000,
             state: SendState::Unconfirmed,
+            answered: None,
         }
     }
 
@@ -374,6 +525,14 @@ mod tests {
     /// 0-value self-transfer at the same nonce before resting orders are swept.
     #[test]
     fn sweep_replaces_unconfirmed_nonce_with_noop_self_transfer() {
+        // The transport caps are 100 and 10. Both ordinary and inflated
+        // pending fees must yield the same bumped replacement fees (120, 12).
+        assert_noop_replacement(100, 10);
+        assert_noop_replacement(1_000_000, 1_000_000);
+    }
+
+    #[track_caller]
+    fn assert_noop_replacement(max_fee: u128, priority_fee: u128) {
         let receipt = json!({
             "transactionHash": "0xrepl",
             "blockNumber": "0xc",
@@ -391,7 +550,7 @@ mod tests {
         let mut client = transport(url);
         client
             .pending
-            .insert("0xorig".into(), unconfirmed(5, 100, 10));
+            .insert("0xorig".into(), unconfirmed(5, max_fee, priority_fee));
 
         let swept = AtomicUsize::new(0);
         let cancels = client
@@ -443,6 +602,7 @@ mod tests {
                 max_priority_fee_per_gas: 10,
                 gas_limit: 350_000,
                 state: SendState::Executed(json!({"status": "0x1"})),
+                answered: None,
             },
         );
 
@@ -635,5 +795,107 @@ mod tests {
         assert_eq!(cancels, 0);
         assert!(client.pending.is_empty());
         assert_eq!(server.join().unwrap().len(), 5);
+    }
+
+    /// A node that answers "already known" holds the replacement, so the sweep
+    /// polls the confirmed nonce for it to mine, on both send methods.
+    #[test]
+    fn sweep_polls_confirmed_nonce_when_replacement_is_already_known() {
+        for method in ["eth_sendRawTransactionSync", "eth_sendRawTransaction"] {
+            let (url, server) = mock_rpc(vec![
+                ("eth_getTransactionReceipt", json!({"result": null})),
+                ("eth_getTransactionCount", json!({"result": "0x5"})),
+                (
+                    method,
+                    json!({"error": {"code": -32000, "message": "already known"}}),
+                ),
+                ("eth_getTransactionCount", json!({"result": "0x5"})),
+                ("eth_getTransactionCount", json!({"result": "0x6"})),
+            ]);
+            let mut client = transport(url);
+            if method == "eth_sendRawTransaction" {
+                client.sender.mark_sync_unsupported();
+            }
+            client
+                .pending
+                .insert("0xorig".into(), unconfirmed(5, 100, 10));
+
+            let cancels = client.sweep_after_fatal(|_| Ok(0)).unwrap();
+            assert_eq!(cancels, 0, "{method}");
+            assert!(client.pending.is_empty(), "{method}");
+            assert_eq!(server.join().unwrap().len(), 5, "{method}");
+        }
+    }
+
+    /// With unset `FeeCaps::default()`, replacement fees are bounded by
+    /// `bump_fee(DEFAULT_MAX_FEE_PER_GAS_WEI)` and
+    /// `bump_fee(DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI)` even when `eth_gasPrice`
+    /// is inflated.
+    #[test]
+    fn sweep_clamps_replacement_fee_under_default_caps() {
+        use crate::evm::fees::{
+            DEFAULT_MAX_FEE_PER_GAS_WEI, DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI,
+        };
+        let receipt = json!({
+            "transactionHash": "0xrepl",
+            "blockNumber": "0xc",
+            "blockHash": "0x000000000000000000000000000000000000000000000000000000000000b00c",
+            "transactionIndex": "0x0",
+            "status": "0x1",
+            "logs": [],
+            "effectiveGasPrice": "0x174876e800"
+        });
+        let (url, server) = mock_rpc(vec![
+            ("eth_gasPrice", json!({"result": "0xffffffffffffffffffffffff"})),
+            ("eth_getTransactionReceipt", json!({"result": null})),
+            ("eth_getTransactionCount", json!({"result": "0x5"})),
+            ("eth_sendRawTransactionSync", json!({"result": receipt})),
+        ]);
+        let key = format!("{:064x}", 1);
+        let config = RpcTransportConfig {
+            rpc_url: url,
+            private_key_hex: String::new(),
+            fees: FeeCaps::default(),
+            pending_timeout: Duration::from_secs(60),
+        };
+        let signer = EvmLocalSigner::from_private_key_hex(&key).unwrap();
+        let owner = address_topic(&signer.address_hex()).unwrap();
+        let topics = LogTopics(vec![vec![EVENT_A.into()], vec![MARKET.into()], vec![owner]]);
+        let mut client = RpcTransport::unchecked(
+            "Crystal",
+            MONAD_CHAIN_ID,
+            config,
+            signer,
+            CONTRACT.into(),
+            topics,
+        )
+        .unwrap();
+        client.sender.start_nonces_at(5);
+        client.pending.insert(
+            "0xorig".into(),
+            unconfirmed(
+                5,
+                DEFAULT_MAX_FEE_PER_GAS_WEI,
+                DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI,
+            ),
+        );
+
+        let cancels = client.sweep_after_fatal(|_| Ok(0)).unwrap();
+        assert_eq!(cancels, 0);
+        let calls = server.join().unwrap();
+        let expected_signer = EvmLocalSigner::from_private_key_hex(&key).unwrap();
+        let expected_raw = expected_signer
+            .sign_eip1559(&Eip1559Transaction {
+                chain_id: MONAD_CHAIN_ID,
+                nonce: 5,
+                max_priority_fee_per_gas: bump_fee(DEFAULT_MAX_PRIORITY_FEE_PER_GAS_WEI),
+                max_fee_per_gas: bump_fee(DEFAULT_MAX_FEE_PER_GAS_WEI),
+                gas_limit: REPLACEMENT_NOOP_GAS,
+                to: parse_contract_address(&expected_signer.address_hex()).unwrap(),
+                value: 0,
+                data: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(calls[3][0].as_str().unwrap(), hex_data(&expected_raw));
     }
 }

@@ -1,4 +1,4 @@
-use crate::Replacement;
+use crate::{ExecutionError, Replacement};
 use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp, VenueOrderId,
 };
@@ -11,12 +11,28 @@ pub enum OrderRequest {
 }
 
 impl OrderRequest {
+    pub fn validate_post_only(&self) -> Result<(), ExecutionError> {
+        match self {
+            Self::Submit(request) => request.validate_post_only(),
+            Self::Replace(request) => request.submit.validate_post_only(),
+            Self::Cancel(_) => Ok(()),
+        }
+    }
+
     /// The order the request creates or cancels; for a replace, the new order.
     pub fn internal_order_id(&self) -> &InternalOrderId {
         match self {
             Self::Submit(request) => &request.internal_order_id,
             Self::Replace(request) => &request.submit.internal_order_id,
             Self::Cancel(request) => &request.internal_order_id,
+        }
+    }
+
+    pub fn actor_id(&self) -> &ActorId {
+        match self {
+            Self::Submit(request) => &request.actor_id,
+            Self::Replace(request) => &request.submit.actor_id,
+            Self::Cancel(request) => &request.actor_id,
         }
     }
 
@@ -66,6 +82,25 @@ pub struct SubmitOrderRequest {
     pub price: f64,
     pub quantity: f64,
     pub post_only: bool,
+    /// Order reference price from a configured Signal or the traded book, used by
+    /// [`crate::ExecutionLimits`] to compute notional at `max(price, reference)`
+    /// so low-priced sells cannot bypass `max_quote_notional`.
+    pub reference_price: Option<f64>,
+}
+
+impl SubmitOrderRequest {
+    /// Some venues identify IOC by order type, others by time in force.
+    pub fn validate_post_only(&self) -> Result<(), ExecutionError> {
+        if self.post_only
+            && (self.order_type == OrderType::Ioc || self.time_in_force == TimeInForce::Ioc)
+        {
+            return Err(ExecutionError::new(format!(
+                "IOC order {} cannot be post_only",
+                self.internal_order_id
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// A modify: cancel the parent order and submit a new one in its place. A

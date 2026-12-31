@@ -26,14 +26,22 @@ import sys
 import tempfile
 from tempfile import TemporaryDirectory
 
-from . import cpu_isolation, recorded_instruments, segment_compaction
+from monte._recorder import RECORDER_PROGRAM
+from monte._subprocess import with_cleanup as with_cleanup
+from . import (
+    cpu_isolation,
+    direct_socket,
+    direct_waker,
+    recorded_instruments,
+    segment_compaction,
+)
 from .cpu_weights import DROPIN_FILE_NAME, DROPINS
 from .market_stats_job import (
     MARKET_STATS_TIMER,
     retire_market_stats_job_command,
     with_market_stats_job_mode,
 )
-from .services import DeploymentConfig, generate_deployment
+from .services import DeploymentConfig, WALLET_LOCK_TMPFILES_NAME, generate_deployment
 
 REMOTE_STAGING_PARENT = "/tmp"
 STAGING_PREFIX = "monte-deploy-"
@@ -147,10 +155,6 @@ def check_commit_command(repo_path: str, commit: str) -> str:
     )
 
 
-def with_cleanup(command: str, cleanup: str) -> str:
-    """Run `cleanup` whether or not `command` succeeds, keeping its status."""
-    return f"({command}); status=$?; {cleanup}; exit $status"
-
 
 @dataclass(frozen=True)
 class BundleFiles:
@@ -204,33 +208,99 @@ def _check_name(name: str, pattern: re.Pattern[str], kind: str) -> None:
         raise ValueError(f"refusing to install {name!r}: not a valid {kind} name")
 
 
+def _env_line(key: str) -> str:
+    """A `grep` and `sed` pattern for the start of a line that sets `key` in an
+    env file, up to its value. systemd ignores blanks around the name.
+
+    Repeats with `\\{0,\\}`, since root's commands must hold no `*`."""
+    blanks = r"[[:space:]]\{0,\}"
+    return f"^{blanks}{key}{blanks}={blanks}"
+
+
 def env_file_roots_check(services_config: DeploymentConfig, become: str) -> str:
     """Fail unless the installed env file's roots, if it sets them, are this
-    config's colo trees.
+    config's colo trees, and it sets nothing `segment_compaction` does, nor a
+    direct socket, which every recorder on the host would then try to serve,
+    nor its ring size or waker, which would override each recorder's own.
 
     Units load the env file with `EnvironmentFile=`, whose settings override
     the units' own `Environment=`, and the env file is installed only once. A
     root left from before colos would keep every recorder writing outside its
-    colo tree, where nothing registers or uploads it.
+    colo tree, where nothing registers or uploads it. A spool the config has
+    since moved would keep them announcing where ingestion no longer reads. A
+    segment spool left from before compaction would keep every segment from
+    reaching the compactor.
+
+    A first install has no env file yet, which passes.
     """
     env_file = shlex.quote(services_config.env_file)
     checks = []
-    for key, root in (
+    roots = [
         ("MARKET_DATA_ROOT", services_config.market_data_root),
         ("MONTE_CATALOG_ROOT", services_config.catalog_root),
-    ):
+        ("MARKET_DATA_DIAGNOSTIC_SPOOL", services_config.diagnostic_spool_root),
+    ]
+    if not services_config.segment_compaction.enabled:
+        roots.append(("MARKET_DATA_SEGMENT_SPOOL", services_config.segment_spool_root))
+    for key, root in roots:
         expected = shlex.quote(f"{key}={root}")
         message = shlex.quote(
             f"{services_config.env_file} sets {key} to another root than {root}: "
             "set it to that, since it overrides the units' own"
         )
+        # systemd uses the last line that sets a key.
         checks.append(
-            f"if {become}grep -q '^{key}=' {env_file} && ! {become}grep -qx {expected} {env_file}; "
+            f"if {become}grep -qs '{_env_line(key)}' {env_file} && "
+            f"[ \"$({become}grep '{_env_line(key)}' {env_file} | tail -n 1 | "
+            f"sed 's/{_env_line(key)}/{key}=/')\" != {expected} ]; "
+            f"then echo {message} >&2; exit 1; fi"
+        )
+    if services_config.segment_compaction.enabled:
+        for key in segment_compaction.OWNED_RECORDER_ENV:
+            message = shlex.quote(
+                f"{services_config.env_file} sets {key}, which overrides what "
+                "segment_compaction sets on every recorder: remove it"
+            )
+            checks.append(
+                f"if {become}grep -qs '{_env_line(key)}' {env_file}; "
+                f"then echo {message} >&2; exit 1; fi"
+            )
+    message = shlex.quote(
+        f"{services_config.env_file} sets {direct_socket.DIRECT_SOCKET_ENV}, which would "
+        "give every recorder the same socket: remove it, and set direct_socket on "
+        "the recorders that need one"
+    )
+    checks.append(
+        f"if {become}grep -qs '{_env_line(direct_socket.DIRECT_SOCKET_ENV)}' {env_file}; "
+        f"then echo {message} >&2; exit 1; fi"
+    )
+    for key, setting in (
+        (direct_socket.DIRECT_RING_MIB_ENV, "direct_ring_mib"),
+        (direct_socket.DIRECT_RING_MIB_OVERRIDES_ENV, "direct_ring_mib_overrides"),
+        (direct_waker.DIRECT_WAKER_ENV, "waker, which direct_waker sets"),
+    ):
+        message = shlex.quote(
+            f"{services_config.env_file} sets {key}, which would override every "
+            f"recorder's {setting}: remove it"
+        )
+        checks.append(
+            f"if {become}grep -qs '{_env_line(key)}' {env_file}; "
             f"then echo {message} >&2; exit 1; fi"
         )
     # The install joins its commands as `(cmd) && (cmd)`. A check that opened
     # with its own parenthesis would start `((`, which bash reads as arithmetic.
     return "; ".join(checks)
+
+
+def recorder_program_check(services_config: DeploymentConfig, become: str) -> str:
+    """Fail the install unless the program the recorder units start is built:
+    restarting them without it would stop every recorder on the host."""
+    program = f"{services_config.repo_path}/target/release/{RECORDER_PROGRAM}"
+    message = shlex.quote(
+        f"{program} is missing or not executable; build on this host or run "
+        "ship-release.py, then deploy again"
+    )
+    return f"{become}test -x {shlex.quote(program)} || {{ echo {message} >&2; exit 1; }}"
 
 
 def install_services_commands(
@@ -263,6 +333,14 @@ def install_services_commands(
     cpu_check = cpu_isolation.host_check_command(services_config)
     return [
         *([cpu_check] if cpu_check else []),
+        *(
+            [recorder_program_check(services_config, become)]
+            if enable_recorders and service_units
+            else []
+        ),
+        # Before anything is installed: a running ingest timer would pick up a
+        # new spool from the ingest script even if the install then refused.
+        env_file_roots_check(services_config, become),
         f"{become}install -d -m 0755 /opt/monte/bin /etc/monte /etc/systemd/system",
         f"{become}install -m 0755 {bundle_dir}/bin/monte-spool-ingest.sh /opt/monte/bin/monte-spool-ingest.sh",
         f"{become}install -m 0755 {bundle_dir}/bin/monte-catalog-upload.sh /opt/monte/bin/monte-catalog-upload.sh",
@@ -275,11 +353,14 @@ def install_services_commands(
             else []
         ),
         (
-            f"test -f {shlex.quote(services_config.env_file)} || "
-            f"{become}install -m 0640 -o root -g {shlex.quote(services_config.group)} "
+            f"{become}test -f {shlex.quote(services_config.env_file)} || "
+            f"{become}install -m 0600 -o root -g root "
             f"{bundle_dir}/etc/monte.env.example {shlex.quote(services_config.env_file)}"
         ),
-        env_file_roots_check(services_config, become),
+        (
+            f"{become}chown root:root {shlex.quote(services_config.env_file)} && "
+            f"{become}chmod 0600 {shlex.quote(services_config.env_file)}"
+        ),
         *(
             [
                 f"{become}install -d -m 0755 {instruments_dir}",
@@ -298,6 +379,9 @@ def install_services_commands(
         ),
         # Which CPUs the slices and any busy-polling strategies run on.
         *cpu_isolation.install_commands(services_config, become, bundle_dir),
+        f"{become}install -D -m 0644 {bundle_dir}/etc/tmpfiles.d/{WALLET_LOCK_TMPFILES_NAME} "
+        f"/etc/tmpfiles.d/{WALLET_LOCK_TMPFILES_NAME}",
+        f"{become}systemd-tmpfiles --create /etc/tmpfiles.d/{WALLET_LOCK_TMPFILES_NAME}",
         f"{become}systemctl daemon-reload",
         f"{become}systemctl enable --now monte-spool-ingest.timer",
         f"{become}systemctl enable --now monte-catalog-upload.timer",
@@ -307,6 +391,13 @@ def install_services_commands(
             if runs_stats
             else retire_market_stats_job_command(become)
         ),
+        *(
+            f"{become}systemctl enable --now {timer}"
+            if services_config.funding_sync
+            else f"if test -f /etc/systemd/system/{timer}; then {become}systemctl disable --now {timer}; fi"
+            for timer in ("monte-funding-sync.timer", "monte-funding-health.timer")
+        ),
         *segment_compaction.install_commands(services_config, become),
+        *direct_waker.install_commands(services_config, become),
         enable_recording,
     ]

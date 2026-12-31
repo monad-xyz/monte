@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -8,12 +9,13 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
-import sys
 from typing import Any
 
 from monte.market_data.colo import colo_root, require_colo
 from monte.market_data.venue_names import canonical_instrument_id, persisted_venue
 from monte._config import optional_str as _optional_str
+from monte._hashing import canonical_json_digest
+from monte._subprocess import DEFAULT_SERVICE_USER, as_service_user, validate_service_user
 
 JsonObject = dict[str, Any]
 NS_PER_SECOND = 1_000_000_000
@@ -52,11 +54,15 @@ class HistoricalServer:
     name: str
     host: str | None = None
     user: str | None = None
+    service_user: str = DEFAULT_SERVICE_USER
     repo_path: str | None = None
     market_data_root: str | None = None
     output_root: str | None = None
     signal_sampling_command: str | None = None
     cached_partitions: frozenset[PartitionKey] = field(default_factory=frozenset)
+
+    def __post_init__(self) -> None:
+        validate_service_user(self.service_user)
 
     @property
     def ssh_target(self) -> str | None:
@@ -187,11 +193,32 @@ def build_signal_sampling_plan(
         parse_timestamp_ns(spec["init_ts"]) if spec.get("init_ts") is not None else None
     )
     lookback_ns = init_lookback_seconds * NS_PER_SECOND
-    job_id = job_id or _default_job_id("signal-sampling", instrument, start_ns, end_ns)
+    job_id = job_id or _default_job_id(
+        "signal-sampling",
+        instrument,
+        start_ns,
+        end_ns,
+        {
+            "spec": spec,
+            "init_lookback_seconds": init_lookback_seconds,
+            "colo": config.colo,
+        },
+    )
+
+    day_ranges = split_by_utc_day(start_ns, end_ns)
+    # It fires once, at the end of the job, but each day would fire it.
+    if len(day_ranges) > 1 and any(
+        isinstance(sampler, dict) and sampler.get("type") == "EndSampler"
+        for sampler in spec.get("samplers") or ()
+    ):
+        raise ValueError(
+            "a job split by UTC day does not support EndSampler; "
+            "dispatch one day, or sample the range in one run"
+        )
 
     counts_by_server = {server.name: 0 for server in config.servers}
     shards: list[DispatchShard] = []
-    for shard_start, shard_end in split_by_utc_day(start_ns, end_ns):
+    for shard_start, shard_end in day_ranges:
         key = PartitionKey(
             exchange=exchange,
             instrument=market_instrument,
@@ -241,19 +268,69 @@ def build_signal_sampling_plan(
     return DispatchPlan(kind="signal_sampling", job_id=job_id, shards=tuple(shards))
 
 
-def execute_plan(plan: DispatchPlan) -> list[subprocess.CompletedProcess[str]]:
-    results: list[subprocess.CompletedProcess[str]] = []
+_CARGO_BUILD_OR_RUN_RE = re.compile(
+    r"""(?:^|[\s;&|('"\\/])cargo(?:\s+(?:\+\S+|--[a-zA-Z0-9-]+(?:=\S+)?|-[a-zA-Z0-9]+))*\s+(?:run|build)(?:[\s'"|;&)]|$)"""
+)
+
+
+def validate_max_workers(max_workers: int) -> int:
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError("max_workers must be an integer >= 1")
+    return max_workers
+
+
+def command_uses_cargo_run(command: str) -> bool:
+    return bool(_CARGO_BUILD_OR_RUN_RE.search(command))
+
+
+def _uses_cargo_run(argv: tuple[str, ...]) -> bool:
+    return command_uses_cargo_run(" ".join(argv))
+
+
+def _execute_shard(shard: DispatchShard) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(shard.argv),
+        input=json.dumps(shard.stdin_spec, separators=(",", ":")),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+
+def execute_plan(
+    plan: DispatchPlan,
+    *,
+    max_workers: int = 1,
+) -> list[subprocess.CompletedProcess[str]]:
+    validate_max_workers(max_workers)
+    if max_workers == 1 or len(plan.shards) <= 1:
+        return [_execute_shard(shard) for shard in plan.shards]
+    shards_per_target: dict[tuple[str | None, str | None], list[DispatchShard]] = {}
     for shard in plan.shards:
-        results.append(
-            subprocess.run(
-                list(shard.argv),
-                input=json.dumps(shard.stdin_spec, separators=(",", ":")),
-                text=True,
-                capture_output=True,
-                check=True,
+        target_key = (shard.server.host, shard.server.repo_path)
+        shards_per_target.setdefault(target_key, []).append(shard)
+    for (host, repo_path), target_shards in shards_per_target.items():
+        if len(target_shards) > 1 and any(_uses_cargo_run(s.argv) for s in target_shards):
+            server_names = ", ".join(sorted({s.server.name for s in target_shards}))
+            target_desc = f"{host or 'local'}:{repo_path or '.'}"
+            raise ValueError(
+                f"max_workers > 1 requires a prebuilt signal_sampling binary on "
+                f"{target_desc} (servers: {server_names}; got `cargo run`/`cargo build`, "
+                f"which contends on Cargo's target/ lock; set signal_sampling_command "
+                f"to e.g. target/release/signal_sampling)"
             )
-        )
-    return results
+    worker_count = min(max_workers, len(plan.shards))
+    pool = ThreadPoolExecutor(max_workers=worker_count)
+    try:
+        futures = [pool.submit(_execute_shard, shard) for shard in plan.shards]
+        for future in as_completed(futures):
+            future.result()
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+    return [future.result() for future in futures]
 
 
 def split_instrument(instrument: str) -> tuple[str, str]:
@@ -402,7 +479,7 @@ def _main_signal_sampling(args: argparse.Namespace) -> int:
     )
 
     if args.execute:
-        results = execute_plan(plan)
+        results = execute_plan(plan, max_workers=args.max_workers)
         print(
             json.dumps(
                 {
@@ -417,6 +494,16 @@ def _main_signal_sampling(args: argparse.Namespace) -> int:
 
     print(json.dumps(plan.to_dict(include_specs=args.include_specs), indent=2))
     return 0
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"must be an integer >= 1, got {raw!r}") from error
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
 
 
 def _arg_parser() -> argparse.ArgumentParser:
@@ -458,6 +545,16 @@ def _arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="execute the plan; default is dry-run JSON output",
     )
+    signal_sampling.add_argument(
+        "--max-workers",
+        type=_positive_int,
+        default=1,
+        help=(
+            "maximum number of shards to execute concurrently (default: 1; "
+            "values > 1 require a prebuilt signal_sampling_command when multiple "
+            "shards share a host/repo)"
+        ),
+    )
     return parser
 
 
@@ -471,10 +568,15 @@ def _server_from_dict(data: JsonObject, *, base_dir: Path, colo: str) -> Histori
         _partition_from_value(value)
         for value in data.get("cached_partitions", [])
     )
+    raw_service_user = data.get("service_user")
+    service_user = (
+        DEFAULT_SERVICE_USER if raw_service_user is None else str(raw_service_user)
+    )
     return HistoricalServer(
         name=name,
         host=_optional_str(data.get("host")),
         user=_optional_str(data.get("user")),
+        service_user=service_user,
         repo_path=_optional_str(data.get("repo_path")),
         market_data_root=_colo_tree(_optional_str(data.get("market_data_root")), colo),
         output_root=_optional_str(data.get("output_root")),
@@ -518,15 +620,16 @@ def _partition_from_value(value: Any) -> PartitionKey:
     if not isinstance(instrument, str):
         raise ValueError("cached partition instrument is required")
     if isinstance(exchange, str):
+        venue = persisted_venue(exchange.upper())
         # A full ID starts with its venue and a dot; a symbol can hold a dot of
         # its own (HYPERLIQUID's XYZ.ANTUSDCP), so a dot alone proves nothing.
         if instrument.upper().startswith(exchange.upper() + "."):
             parsed_exchange, market_instrument = split_instrument(instrument)
-            if parsed_exchange != exchange.upper():
+            if parsed_exchange != venue:
                 raise ValueError("cached partition exchange conflicts with instrument")
         else:
             market_instrument = instrument
-            parsed_exchange = exchange.upper()
+            parsed_exchange = venue
     else:
         parsed_exchange, market_instrument = split_instrument(instrument)
     return PartitionKey(
@@ -635,12 +738,22 @@ def _signal_sampling_argv(
     target = server.ssh_target
     if target is None:
         return ["/bin/sh", "-lc", inner]
-    return ["ssh", *config.ssh_args, target, inner]
+    remote_inner = f'export PATH="$HOME/.cargo/bin:$PATH" && {inner}'
+    return [
+        "ssh",
+        *config.ssh_args,
+        target,
+        as_service_user(remote_inner, user=server.service_user),
+    ]
 
 
-def _default_job_id(kind: str, instrument: str, start_ns: int, end_ns: int) -> str:
+def _default_job_id(
+    kind: str, instrument: str, start_ns: int, end_ns: int, inputs: JsonObject
+) -> str:
+    """Name the job's output folder, which a job with the same name overwrites."""
     safe_instrument = re.sub(r"[^A-Za-z0-9_.-]+", "_", instrument).lower()
-    return f"{kind}-{safe_instrument}-{start_ns}-{end_ns}"
+    digest = canonical_json_digest(inputs, 15)
+    return f"{kind}-{safe_instrument}-{start_ns}-{end_ns}-{digest}"
 
 
 if __name__ == "__main__":

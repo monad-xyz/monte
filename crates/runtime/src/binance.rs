@@ -20,9 +20,6 @@ use monte_venues::binance::{
 use monte_venues::{signing::api_key_fingerprint, strategy_key};
 use std::time::Duration;
 
-/// Cancels are acknowledged within a round trip, with no chain to wait on.
-const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
-
 pub fn binance_venue_config(
     venue: &VenueConfig,
 ) -> Result<&BinanceVenueConfig, RuntimeBuildError> {
@@ -35,9 +32,7 @@ pub fn binance_venue_config(
 }
 
 pub fn binance_shutdown_grace(venue: &BinanceVenueConfig) -> Duration {
-    venue
-        .shutdown_grace_secs
-        .map_or(DEFAULT_SHUTDOWN_GRACE, Duration::from_secs)
+    crate::worker_venue::offchain_shutdown_grace(venue.shutdown_grace_secs)
 }
 
 pub fn binance_network(venue: &BinanceVenueConfig) -> BinanceNetwork {
@@ -73,13 +68,7 @@ pub fn build_binance_live_venue(
     venue_config: &VenueConfig,
 ) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
     let venue = binance_venue_config(venue_config)?;
-    let instrument = venue
-        .instrument
-        .clone()
-        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-    let tick_size = venue
-        .tick_size
-        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    let (instrument, tick_size) = crate::instrument_and_tick_size(venue_config)?;
     let symbol = venue
         .symbol
         .clone()

@@ -2,7 +2,8 @@ use monte_config::{ConfigError, KuruVenueConfig, RuntimeConfig, VenueConfig};
 use monte_core::{InstrumentId, InternalOrderId, VenueOrderId};
 use monte_engine::{
     EventLoopConfigError, MarketDataPacket, MarketDataUpdatePayload, SourceExchange,
-    TradeOrderUpdate,
+    TradeOrderUpdate, feed_policy_overrides_from_runtime, feed_policy_overrides_from_settings,
+    merge_feed_policy_overrides,
 };
 use monte_execution::{
     CancelOrderIdentifier, ExecutionVenue, FillLiquidity, LiveOrder, OrderEvent, OrderStatus,
@@ -15,28 +16,46 @@ use monte_strategy::{
     cancel_identifier_for_exchange,
 };
 use monte_venues::kuru::{KuruExecutionLimits, KuruMarket};
+pub mod aftermath_perps;
+pub mod arcus;
+pub mod atlas;
+pub mod based;
 pub mod binance;
+pub mod bitget;
 pub mod bot;
 pub mod bybit;
+pub mod candle_replay;
 pub mod coinbase;
 pub mod crystal;
+pub mod edgex;
+pub mod extended;
 pub mod hellotrade;
 pub mod hyperliquid;
 pub mod kraken;
 pub mod lighter;
-pub mod markout_mark;
+pub(crate) mod live_feed_health;
+pub(crate) mod markouts;
 pub mod okx;
 mod onchain;
 pub mod order_rules;
+pub(crate) mod own_order_valuation;
+pub mod phoenix;
 pub mod output_access;
-pub mod perpl;
+pub mod polymarket;
+pub mod kalshi;
+pub mod qfex;
 pub mod secrets_env;
+pub mod signal_runner;
 pub mod strategy_simulation;
+pub mod travix;
+pub mod univ3;
+pub mod univ4;
 pub mod venue_position;
 pub mod wallet_lock;
 pub mod wallet_telemetry;
 pub mod worker_venue;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
@@ -47,6 +66,11 @@ pub type RuntimeFilePostTradeSink =
     PostTradeLogWriter<BufWriter<File>, BufWriter<File>, BufWriter<File>>;
 pub type RuntimePostTradeSink = AsyncPostTradeSink<RuntimeFilePostTradeSink>;
 pub const DEFAULT_POST_TRADE_QUEUE_CAPACITY: usize = 65_536;
+
+/// Short git commit hash (with `-dirty` suffix if workspace sources differ
+/// from `HEAD`, or `unknown` outside a git checkout) of the `monte` repository
+/// that `monte-runtime` was built from.
+pub const MONTE_GIT_COMMIT: &str = env!("MONTE_GIT_COMMIT");
 
 #[derive(Debug)]
 pub enum RuntimeBuildError {
@@ -64,6 +88,48 @@ pub enum RuntimeBuildError {
     Venue(String),
 }
 
+/// Maximum plausible KURU2 maker fee/rebate rate (100 bps of notional) on
+/// untrusted market-data fills, blocking forged `fee_quote` PnL distortion.
+const MAX_KURU2_MAKER_FEE_RATE: f64 = 0.01;
+
+/// Relative tolerance for matching a KURU2 passive fill's price to the order's
+/// resting limit price (covering KURU2's `1e-6` raw-price rounding).
+pub fn kuru2_passive_price_slack(order_price: f64) -> f64 {
+    f64::EPSILON.max(order_price.abs() * 1e-5)
+}
+
+fn validate_kuru2_passive_fill(
+    order: &LiveOrder,
+    fill: &Kuru2PassiveFill,
+) -> Result<(), monte_execution::OrderManagerError> {
+    if !fill.price.is_finite() || fill.price <= 0.0 {
+        return Err(monte_execution::OrderManagerError::InvalidOrder {
+            field: "price",
+            message: format!("KURU2 passive fill price {} must be positive finite", fill.price),
+        });
+    }
+    if (fill.price - order.price).abs() > kuru2_passive_price_slack(order.price) {
+        return Err(monte_execution::OrderManagerError::InvalidOrder {
+            field: "price",
+            message: format!(
+                "KURU2 passive fill price {} does not match order limit price {}",
+                fill.price, order.price
+            ),
+        });
+    }
+    if !fill.has_bounded_fee() {
+        return Err(monte_execution::OrderManagerError::InvalidOrder {
+            field: "fee_quote",
+            message: format!(
+                "KURU2 passive fill fee_quote {} exceeds plausible bound for notional {}",
+                fill.fee_quote,
+                fill.price * fill.quantity
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub fn process_kuru_market_data_order_fills<V, S>(
     runner: &mut StrategyRunner<V, S>,
     packet: &MarketDataPacket,
@@ -77,8 +143,9 @@ where
     }
     let events = kuru_market_data_order_fill_events(
         packet,
-        runner.engine.order_manager.orders().values().collect(),
-    );
+        runner.engine.order_manager.ordered_values().collect(),
+    )
+    .map_err(StrategyRunnerError::Strategy)?;
     if events.is_empty() {
         return Ok(Vec::new());
     }
@@ -98,32 +165,36 @@ fn has_kuru_trade_order(packet: &MarketDataPacket) -> bool {
     })
 }
 
-/// Whether `packet` carries a KURU2 maker fill of `account_id`, the only
-/// update [`kuru2_unmatched_own_fills`] can return.
-pub fn has_kuru2_fill_of(packet: &MarketDataPacket, account_id: u64) -> bool {
+/// Whether `packet` carries a KURU2 maker fill of `account_id` on `instrument`,
+/// the only update [`kuru2_unmatched_own_fills`] can return.
+pub fn has_kuru2_fill_of(
+    packet: &MarketDataPacket,
+    instrument: &InstrumentId,
+    account_id: u64,
+) -> bool {
     packet.updates().iter().any(|update| {
-        matches!(
-            &update.payload,
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(trade))
-                if trade.maker_account_id == account_id
-        )
+        update.instrument() == instrument
+            && matches!(
+                &update.payload,
+                MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(trade))
+                    if trade.maker_account_id == account_id
+            )
     })
 }
 
 fn kuru_market_data_order_fill_events(
     packet: &MarketDataPacket,
     orders: Vec<&LiveOrder>,
-) -> Vec<OrderEvent> {
-    packet
-        .updates()
-        .iter()
-        .filter_map(|update| match &update.payload {
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(trade)) => {
-                kuru2_market_data_order_fill(update, trade, &orders)
-            }
-            _ => None,
-        })
-        .collect()
+) -> Result<Vec<OrderEvent>, monte_execution::OrderManagerError> {
+    let mut events = Vec::new();
+    for update in packet.updates() {
+        if let MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(trade)) = &update.payload
+            && let Some(event) = kuru2_market_data_order_fill(update, trade, &orders)?
+        {
+            events.push(event);
+        }
+    }
+    Ok(events)
 }
 
 /// The transaction a market data trade happened in, when the stream names it.
@@ -142,10 +213,13 @@ fn kuru2_market_data_order_fill(
     update: &monte_engine::MarketDataUpdate,
     trade: &monte_engine::Kuru2TradeOrderUpdate,
     orders: &[&LiveOrder],
-) -> Option<OrderEvent> {
+) -> Result<Option<OrderEvent>, monte_execution::OrderManagerError> {
     let fill = Kuru2PassiveFill::new(trade);
-    let order = kuru2_fill_order(update, &fill.venue_order_id, orders)?;
-    Some(fill.filled(order.internal_order_id.clone()))
+    let Some(order) = kuru2_fill_order(update, &fill.venue_order_id, orders) else {
+        return Ok(None);
+    };
+    validate_kuru2_passive_fill(order, &fill)?;
+    Ok(Some(fill.filled(order.internal_order_id.clone())))
 }
 
 /// The order a KURU2 maker fill is against, found by the venue order id its
@@ -203,6 +277,16 @@ impl Kuru2PassiveFill {
         }
     }
 
+    /// Whether `fee_quote` is finite and within [`MAX_KURU2_MAKER_FEE_RATE`] of
+    /// the fill's notional (with a small floor for dust quantities).
+    pub fn has_bounded_fee(&self) -> bool {
+        if !self.fee_quote.is_finite() || !self.price.is_finite() || !self.quantity.is_finite() {
+            return false;
+        }
+        let max_fee = (self.price.abs() * self.quantity.abs() * MAX_KURU2_MAKER_FEE_RATE).max(1e-6);
+        self.fee_quote.abs() <= max_fee
+    }
+
     pub fn filled(&self, internal_order_id: InternalOrderId) -> OrderEvent {
         OrderEvent::Filled {
             timestamp: self.timestamp,
@@ -219,7 +303,8 @@ impl Kuru2PassiveFill {
     }
 }
 
-/// KURU2 maker fills of `account_id` in `packet` that match no open order.
+/// KURU2 maker fills of `account_id` on `instrument` in `packet` that match no
+/// open order.
 ///
 /// Market data can carry a fill before the receipt that tells us the order's
 /// id: an order placed and filled in the same block. These are ours, so the
@@ -228,22 +313,28 @@ impl Kuru2PassiveFill {
 /// already know, open, canceled, or expired, is not one of these.
 pub fn kuru2_unmatched_own_fills(
     packet: &MarketDataPacket,
+    instrument: &InstrumentId,
     orders: &[&LiveOrder],
     account_id: u64,
 ) -> Vec<Kuru2PassiveFill> {
     packet
         .updates()
         .iter()
-        .filter_map(|update| match &update.payload {
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(trade))
-                if trade.maker_account_id == account_id =>
-            {
-                let fill = Kuru2PassiveFill::new(trade);
-                kuru2_fill_order(update, &fill.venue_order_id, orders)
-                    .is_none()
-                    .then_some(fill)
+        .filter_map(|update| {
+            if update.instrument() != instrument {
+                return None;
             }
-            _ => None,
+            match &update.payload {
+                MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(trade))
+                    if trade.maker_account_id == account_id =>
+                {
+                    let fill = Kuru2PassiveFill::new(trade);
+                    (fill.has_bounded_fee()
+                        && kuru2_fill_order(update, &fill.venue_order_id, orders).is_none())
+                    .then_some(fill)
+                }
+                _ => None,
+            }
         })
         .collect()
 }
@@ -253,7 +344,7 @@ impl fmt::Display for RuntimeBuildError {
         match self {
             Self::Config(error) => error.fmt(f),
             Self::EventLoop(error) => error.fmt(f),
-            Self::Strategy(error) => write!(f, "{error:?}"),
+            Self::Strategy(error) => error.fmt(f),
             Self::Io(error) => error.fmt(f),
             Self::MissingField(field) => write!(f, "missing runtime config field {field}"),
             Self::InvalidField { field, message } => {
@@ -312,13 +403,7 @@ pub fn build_runtime_options_with_prod_strategy_id(
         .with_prod_strategy_id(prod_strategy_id)
         .with_feeds_show_own_orders(true);
     for venue in &config.venues {
-        let instrument = venue
-            .instrument()
-            .cloned()
-            .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-        let tick_size = venue
-            .tick_size()
-            .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+        let (instrument, tick_size) = instrument_and_tick_size(venue)?;
         options = options
             .with_cancel_identifier_for_instrument(
                 instrument.clone(),
@@ -331,17 +416,32 @@ pub fn build_runtime_options_with_prod_strategy_id(
 
 fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
     cancel_identifier_for_exchange(&match venue {
+        VenueConfig::AftermathPerps(_) => SourceExchange::AftermathPerps,
+        VenueConfig::Atlas(_) => SourceExchange::Atlas,
         VenueConfig::Kuru2(_) => SourceExchange::Kuru2,
-        VenueConfig::Perpl(_) => SourceExchange::Perpl,
         VenueConfig::Crystal(_) => SourceExchange::Crystal,
+        VenueConfig::Arcus(_) => SourceExchange::Arcus,
+        VenueConfig::EdgeX(_) => SourceExchange::EdgeX,
+        VenueConfig::Extended(_) => SourceExchange::Extended,
         VenueConfig::HelloTrade(_) => SourceExchange::HelloTrade,
         VenueConfig::Hyperliquid(_) => SourceExchange::Hyperliquid,
+        VenueConfig::Kraken(v) if v.is_perp() => SourceExchange::KrakenFutures,
         VenueConfig::Kraken(_) => SourceExchange::Kraken,
         VenueConfig::Lighter(_) => SourceExchange::Lighter,
         VenueConfig::Okx(_) => SourceExchange::Okx,
+        VenueConfig::Phoenix(_) => SourceExchange::Phoenix,
+        VenueConfig::Based(_) => SourceExchange::Based,
         VenueConfig::Binance(_) => SourceExchange::Binance,
+        VenueConfig::Bitget(_) => SourceExchange::Bitget,
         VenueConfig::Bybit(_) => SourceExchange::Bybit,
         VenueConfig::Coinbase(_) => SourceExchange::Coinbase,
+        VenueConfig::Ondo(_) => SourceExchange::Ondo,
+        VenueConfig::Qfex(_) => SourceExchange::Qfex,
+        VenueConfig::Kalshi(_) => SourceExchange::Kalshi,
+        VenueConfig::Travix(_) => SourceExchange::Travix,
+        VenueConfig::Polymarket(_) => SourceExchange::Polymarket,
+        VenueConfig::Univ3(_) => SourceExchange::Univ3,
+        VenueConfig::Univ4(_) => SourceExchange::Univ4,
     })
 }
 
@@ -368,6 +468,17 @@ pub fn build_kuru_market(venue_config: &VenueConfig) -> Result<KuruMarket, Runti
             .ok_or(RuntimeBuildError::MissingField("venue.market_address"))?,
         symbol,
     ))
+}
+
+fn instrument_and_tick_size(venue: &VenueConfig) -> Result<(InstrumentId, f64), RuntimeBuildError> {
+    let instrument = venue
+        .instrument()
+        .cloned()
+        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
+    let tick_size = venue
+        .tick_size()
+        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    Ok((instrument, tick_size))
 }
 
 /// The AccountCore account a KURU2 venue trades, if configured; otherwise the
@@ -451,8 +562,8 @@ pub fn build_strategy_engine_with_prod_strategy_id(
 /// instruments start flat), with each venue's `order_rules` for its
 /// instrument (unlisted instruments have none). Live, both come from the
 /// venues at startup; see [`venue_position`] and [`order_rules`]. Its
-/// signals include each traded instrument's markout mark; see
-/// [`markout_mark`].
+/// signals include the default PnL mark of a strategy that sets none; see
+/// [`monte_strategy::pnl_mark`].
 pub fn build_strategy_engine_starting_at(
     config: &RuntimeConfig,
     signal_registry: &SignalRegistry,
@@ -460,14 +571,100 @@ pub fn build_strategy_engine_starting_at(
     starting_positions: BTreeMap<InstrumentId, f64>,
     order_rules: BTreeMap<InstrumentId, OrderSizeRules>,
 ) -> Result<StrategyEngine, RuntimeBuildError> {
-    config.validate()?;
+    build_strategy_engine_inner(
+        config,
+        signal_registry,
+        prod_strategy_id,
+        starting_positions,
+        order_rules,
+        ExecutionMode::Live,
+    )
+}
+
+/// Same as [`build_strategy_engine_starting_at`], for `--live-sim`: public
+/// market data feeds do not contain simulated orders, so
+/// `feeds_show_own_orders` is disabled.
+pub(crate) fn build_live_sim_strategy_engine(
+    config: &RuntimeConfig,
+    signal_registry: &SignalRegistry,
+    prod_strategy_id: u64,
+    starting_positions: BTreeMap<InstrumentId, f64>,
+    order_rules: BTreeMap<InstrumentId, OrderSizeRules>,
+) -> Result<StrategyEngine, RuntimeBuildError> {
+    build_strategy_engine_inner(
+        config,
+        signal_registry,
+        prod_strategy_id,
+        starting_positions,
+        order_rules,
+        ExecutionMode::Simulated,
+    )
+}
+
+/// Have the engine's own signal graph do only the work a strategy cycle reads:
+/// notify only changes to Actor valuations and PnL marks, and evaluate a
+/// valuation once per packet where possible. PnL marks must remain eager.
+///
+/// Only for runners that do not expose Signal notifications. Call it once the
+/// engine has all its Actors: a valuation added later would never wake its
+/// Actor.
+fn configure_signal_graph(engine: &mut StrategyEngine) {
+    let filter = engine
+        .market_data
+        .signal_graph
+        .notification_filter(engine.fair_value_signal_ids());
+    let graph = &mut engine.market_data.signal_graph;
+    graph.swap_notification_filter(&mut Some(filter));
+    graph.configure_packet_valuations(
+        engine
+            .strategy
+            .actors()
+            .iter()
+            .flat_map(|actor| actor.valuations()),
+        engine.pnl_mark_signals.values(),
+    );
+}
+
+enum ExecutionMode {
+    Live,
+    Simulated,
+}
+
+fn build_strategy_engine_inner(
+    config: &RuntimeConfig,
+    signal_registry: &SignalRegistry,
+    prod_strategy_id: u64,
+    starting_positions: BTreeMap<InstrumentId, f64>,
+    order_rules: BTreeMap<InstrumentId, OrderSizeRules>,
+    execution: ExecutionMode,
+) -> Result<StrategyEngine, RuntimeBuildError> {
+    config.validate_with_registry(&signal_registry.validation_registry())?;
     let mut options = build_runtime_options_with_prod_strategy_id(config, prod_strategy_id)?;
+    if matches!(execution, ExecutionMode::Simulated) {
+        options = options.with_simulated_execution();
+    }
     options.starting_positions = starting_positions;
     for (instrument, rules) in order_rules {
         options = options.with_order_rules(instrument, rules);
     }
+    // Fold the runtime's overrides into the strategy's settings first, so the
+    // engine is built, and its signals' book reach checked, with both.
+    let mut strategy = Cow::Borrowed(&config.strategy);
+    if !config.feed_overrides.is_empty() {
+        let merged = merge_feed_policy_overrides(
+            feed_policy_overrides_from_settings(&config.strategy.feed_settings),
+            feed_policy_overrides_from_runtime(&config.feed_overrides),
+        );
+        let feed_settings = &mut strategy.to_mut().feed_settings;
+        for (instrument, policy) in merged {
+            let settings = feed_settings.entry(instrument).or_default();
+            settings.seeding_mode = policy.seeding_mode;
+            settings.trades_lead_the_book = policy.trades_lead_the_book;
+            settings.caps_book_depth = policy.caps_book_depth;
+        }
+    }
     Ok(StrategyEngine::from_config(
-        &markout_mark::with_markout_mark_signals(&config.strategy)?,
+        &strategy,
         &options,
         signal_registry,
     )?)
@@ -510,13 +707,17 @@ impl RunOutput {
         self.file("responses.csv")
     }
 
+    pub fn fills_csv(&self) -> PathBuf {
+        self.file("fills.csv")
+    }
+
     pub fn strategy_log(&self) -> PathBuf {
         self.file("strategy_log.jsonl")
     }
 }
 
-/// Opens a run's post-trade output: its JSONL log and its actions and
-/// responses CSVs.
+/// Opens a run's post-trade output: its JSONL log and its actions, responses,
+/// and fills CSVs.
 pub fn open_post_trade_sink(
     config: &RuntimeConfig,
     output: &RunOutput,
@@ -526,18 +727,25 @@ pub fn open_post_trade_sink(
         .as_ref()
         .and_then(|post_trade| post_trade.async_queue_capacity)
         .unwrap_or(DEFAULT_POST_TRADE_QUEUE_CAPACITY);
-    let (jsonl, actions, responses) = (
+    let (jsonl, actions, responses, fills) = (
         output.post_trade_jsonl(),
         output.actions_csv(),
         output.responses_csv(),
+        output.fills_csv(),
     );
-    let sink =
-        open_async_post_trade_log_sink_with_capacity(&jsonl, &actions, &responses, queue_capacity)?;
+    let sink = open_async_post_trade_log_sink_with_capacity(
+        &jsonl,
+        &actions,
+        &responses,
+        &fills,
+        queue_capacity,
+    )?;
     output_access::grant_group_read_or_report([
         output.dir.as_path(),
         jsonl.as_path(),
         actions.as_path(),
         responses.as_path(),
+        fills.as_path(),
     ]);
     Ok(sink)
 }
@@ -546,10 +754,11 @@ pub fn open_async_post_trade_log_sink_with_capacity(
     jsonl_path: &Path,
     actions_path: &Path,
     responses_path: &Path,
+    fills_path: &Path,
     queue_capacity: usize,
 ) -> Result<RuntimePostTradeSink, RuntimeBuildError> {
     Ok(AsyncPostTradeSink::try_new(
-        open_post_trade_log_sink(jsonl_path, actions_path, responses_path)?,
+        open_post_trade_log_sink(jsonl_path, actions_path, responses_path, fills_path)?,
         queue_capacity,
     )?)
 }
@@ -558,11 +767,13 @@ pub fn open_post_trade_log_sink(
     jsonl_path: &Path,
     actions_path: &Path,
     responses_path: &Path,
+    fills_path: &Path,
 ) -> Result<RuntimeFilePostTradeSink, RuntimeBuildError> {
     Ok(PostTradeLogWriter::open(
         jsonl_path,
         actions_path,
         responses_path,
+        fills_path,
     )?)
 }
 
@@ -741,6 +952,7 @@ mod tests {
             output.post_trade_jsonl(),
             output.actions_csv(),
             output.responses_csv(),
+            output.fills_csv(),
         ];
         // What a unit's `UMask=0077` leaves: owner-only directory and files.
         std::fs::create_dir_all(&dir).unwrap();
@@ -781,13 +993,38 @@ mod tests {
             names,
             [
                 "run_a-actions.csv",
+                "run_a-fills.csv",
                 "run_a-post_trade.jsonl",
                 "run_a-responses.csv",
                 "run_b-actions.csv",
+                "run_b-fills.csv",
                 "run_b-post_trade.jsonl",
                 "run_b-responses.csv",
             ]
         );
+    }
+
+    /// While the run is still going, a fills file with only its header says
+    /// nothing has filled; no file says the build predates it.
+    #[test]
+    fn a_run_without_fills_has_a_header_only_fills_file_from_startup() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test-output")
+            .join(format!("post-trade-no-fills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let output = RunOutput::new(&dir, "run_a");
+
+        let sink = open_post_trade_sink(&valid_config(), &output).unwrap();
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+        let at_startup = read(output.fills_csv());
+        assert!(at_startup.starts_with("timestamp,answer_observed_ts,"));
+        assert_eq!(at_startup.lines().count(), 1);
+        assert_eq!(at_startup, read(output.responses_csv()));
+
+        drop(sink);
+        assert_eq!(read(output.fills_csv()), at_startup);
     }
 
     #[test]
@@ -809,6 +1046,13 @@ mod tests {
             });
         bot.poll_venue().unwrap();
 
+        let order_price = bot
+            .runner
+            .engine
+            .order_manager
+            .live_order(&buy_internal_order_id)
+            .unwrap()
+            .price;
         let timestamp = 1_711_000_000_100_000_000;
         // A fill of another order at the same price is not ours.
         let fill_leaving = |order_id: u64, trade_id: u64, remaining_size_raw: u128| {
@@ -816,7 +1060,7 @@ mod tests {
                 "KURU2.MONUSDC",
                 monte_engine::Kuru2TradeOrderUpdate {
                     order_book_update: OrderBookUpdate::new(
-                        BookUpdate::new(timestamp, Side::Buy, 99.0, 1000.0, 999.998)
+                        BookUpdate::new(timestamp, Side::Buy, order_price, 1000.0, 999.998)
                             .with_blockchain_attrs(
                                 BlockchainAttrs::new(54_467_392, 3, trade_id)
                                     .with_transaction_hash("0xtrade"),
@@ -824,20 +1068,20 @@ mod tests {
                         order_id.to_string(),
                         999.998,
                     ),
-                    trade_update: TradeUpdate::new(timestamp, Side::Sell, 99.0, 0.002),
+                    trade_update: TradeUpdate::new(timestamp, Side::Sell, order_price, 0.002),
                     trade_id,
                     order_id,
                     maker_account_id: 4,
                     taker_account_id: 9,
                     maker_side: Side::Buy,
                     taker_side: Side::Sell,
-                    price_raw: 990_000,
-                    price: 99.0,
+                    price_raw: (order_price * 10_000.0).round() as u64,
+                    price: order_price,
                     filled_size_raw: 20_000_000,
                     filled_size: 0.002,
                     remaining_size_raw,
                     remaining_size: remaining_size_raw as f64 / 1e10,
-                    notional: 0.198,
+                    notional: order_price * 0.002,
                     maker_fee_pps: 1_000,
                     maker_fee_quote: 0.000019,
                 },
@@ -857,7 +1101,8 @@ mod tests {
         let fills = kuru_market_data_order_fill_events(
             &MarketDataPacket::single(fill(396_558, 8)),
             vec![order],
-        );
+        )
+        .unwrap();
         assert!(matches!(
             &fills[..],
             [OrderEvent::Filled {
@@ -875,7 +1120,8 @@ mod tests {
         let fills = kuru_market_data_order_fill_events(
             &MarketDataPacket::single(fill_leaving(396_558, 9, 0)),
             vec![order],
-        );
+        )
+        .unwrap();
         assert!(matches!(
             &fills[..],
             [OrderEvent::Filled {
@@ -886,16 +1132,19 @@ mod tests {
 
         // Only a packet with a trade against a resting order is matched to
         // orders; a held fill needs one of this account's.
+        let mon = InstrumentId::from("KURU2.MONUSDC");
+        let other = InstrumentId::from("KURU2.ETHUSDC");
         let trade = MarketDataPacket::single(fill(396_558, 10));
         assert!(has_kuru_trade_order(&trade));
-        assert!(has_kuru2_fill_of(&trade, 4));
-        assert!(!has_kuru2_fill_of(&trade, 9));
+        assert!(has_kuru2_fill_of(&trade, &mon, 4));
+        assert!(!has_kuru2_fill_of(&trade, &other, 4));
+        assert!(!has_kuru2_fill_of(&trade, &mon, 9));
         let book = MarketDataPacket::single(MarketDataUpdate::book_update(
             "KURU.MONUSDC",
             BookUpdate::new(timestamp, Side::Buy, 99.0, 1000.0, 999.998),
         ));
         assert!(!has_kuru_trade_order(&book));
-        assert!(!has_kuru2_fill_of(&book, 4));
+        assert!(!has_kuru2_fill_of(&book, &mon, 4));
     }
 
     /// A trade a block before our cancel can reach us after the cancel's
@@ -943,37 +1192,45 @@ mod tests {
         );
 
         // The trade was in the block before the cancel: 0.002 filled, 999.998 left.
+        let order_price = bot
+            .runner
+            .engine
+            .order_manager
+            .live_order(&buy)
+            .unwrap()
+            .price;
         let trade = MarketDataUpdate::kuru2_trade_order(
             "KURU2.MONUSDC",
             monte_engine::Kuru2TradeOrderUpdate {
                 order_book_update: OrderBookUpdate::new(
-                    BookUpdate::new(4, Side::Buy, 99.0, 1000.0, 999.998).with_blockchain_attrs(
-                        BlockchainAttrs::new(1_000, 4, 2).with_transaction_hash("0xtrade"),
-                    ),
+                    BookUpdate::new(4, Side::Buy, order_price, 1000.0, 999.998)
+                        .with_blockchain_attrs(
+                            BlockchainAttrs::new(1_000, 4, 2).with_transaction_hash("0xtrade"),
+                        ),
                     "700".to_owned(),
                     999.998,
                 ),
-                trade_update: TradeUpdate::new(4, Side::Sell, 99.0, 0.002),
+                trade_update: TradeUpdate::new(4, Side::Sell, order_price, 0.002),
                 trade_id: 70,
                 order_id: 700,
                 maker_account_id: 42,
                 taker_account_id: 9,
                 maker_side: Side::Buy,
                 taker_side: Side::Sell,
-                price_raw: 990_000,
-                price: 99.0,
+                price_raw: (order_price * 10_000.0).round() as u64,
+                price: order_price,
                 filled_size_raw: 20_000_000,
                 filled_size: 0.002,
                 remaining_size_raw: 9_999_980_000_000,
                 remaining_size: 999.998,
-                notional: 0.198,
+                notional: order_price * 0.002,
                 maker_fee_pps: 1_000,
                 maker_fee_quote: 0.000019,
             },
         );
         let packet = MarketDataPacket::single(trade);
         let orders: Vec<&LiveOrder> = bot.runner.engine.order_manager.orders().values().collect();
-        assert!(kuru2_unmatched_own_fills(&packet, &orders, 42).is_empty());
+        assert!(kuru2_unmatched_own_fills(&packet, &instrument, &orders, 42).is_empty());
         bot.on_market_data_packet(packet).unwrap();
 
         let order = bot.runner.engine.order_manager.live_order(&buy).unwrap();
@@ -1022,6 +1279,7 @@ mod tests {
         bot.poll_venue().unwrap();
         let order = bot.runner.engine.order_manager.live_order(&buy).unwrap();
         assert_eq!(order.status, OrderStatus::Expired);
+        let order_price = order.price;
         let instrument = InstrumentId::from("KURU2.MONUSDC");
         assert_eq!(
             bot.runner
@@ -1037,7 +1295,7 @@ mod tests {
                 "KURU2.MONUSDC",
                 monte_engine::Kuru2TradeOrderUpdate {
                     order_book_update: OrderBookUpdate::new(
-                        BookUpdate::new(timestamp, Side::Buy, 99.0, 1000.0, remaining_size)
+                        BookUpdate::new(timestamp, Side::Buy, order_price, 1000.0, remaining_size)
                             .with_blockchain_attrs(
                                 BlockchainAttrs::new(1_000, 4, trade_id)
                                     .with_transaction_hash("0xtrade"),
@@ -1045,20 +1303,20 @@ mod tests {
                         "701".to_owned(),
                         remaining_size,
                     ),
-                    trade_update: TradeUpdate::new(timestamp, Side::Sell, 99.0, filled_size),
+                    trade_update: TradeUpdate::new(timestamp, Side::Sell, order_price, filled_size),
                     trade_id,
                     order_id: 701,
                     maker_account_id: 42,
                     taker_account_id: 9,
                     maker_side: Side::Buy,
                     taker_side: Side::Sell,
-                    price_raw: 990_000,
-                    price: 99.0,
+                    price_raw: (order_price * 10_000.0).round() as u64,
+                    price: order_price,
                     filled_size_raw,
                     filled_size,
                     remaining_size_raw,
                     remaining_size,
-                    notional: 99.0 * filled_size,
+                    notional: order_price * filled_size,
                     maker_fee_pps: 1_000,
                     maker_fee_quote: 0.000019,
                 },
@@ -1074,12 +1332,12 @@ mod tests {
             9_999_980_000_000,
         ));
         let orders: Vec<&LiveOrder> = bot.runner.engine.order_manager.orders().values().collect();
-        assert!(kuru2_unmatched_own_fills(&partial, &orders, 42).is_empty());
+        assert!(kuru2_unmatched_own_fills(&partial, &instrument, &orders, 42).is_empty());
         bot.on_market_data_packet(partial).unwrap();
 
         let emptying = MarketDataPacket::single(trade_update(5, 72, 0.003, 30_000_000, 0));
         let orders: Vec<&LiveOrder> = bot.runner.engine.order_manager.orders().values().collect();
-        assert!(kuru2_unmatched_own_fills(&emptying, &orders, 42).is_empty());
+        assert!(kuru2_unmatched_own_fills(&emptying, &instrument, &orders, 42).is_empty());
         bot.on_market_data_packet(emptying).unwrap();
 
         let order = bot.runner.engine.order_manager.live_order(&buy).unwrap();
@@ -1154,8 +1412,13 @@ mod tests {
             fill(300, 3, 7, 0),
             fill(400, 4, 54, 5),
         ]);
+        let instrument = InstrumentId::from("KURU2.MONUSDC");
         let orders: Vec<&LiveOrder> = bot.runner.engine.order_manager.orders().values().collect();
-        let unmatched = kuru2_unmatched_own_fills(&packet, &orders, 54);
+        assert!(
+            kuru2_unmatched_own_fills(&packet, &InstrumentId::from("KURU2.ETHUSDC"), &orders, 54)
+                .is_empty()
+        );
+        let unmatched = kuru2_unmatched_own_fills(&packet, &instrument, &orders, 54);
 
         assert_eq!(
             unmatched,
@@ -1184,6 +1447,209 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn kuru2_forged_off_limit_fill_and_absurd_fee_are_rejected_without_changing_position() {
+        let mut bot = Bot::quoting();
+        let known = match &bot.runner.venue.client().calls[0] {
+            KuruCall::SubmitLimit(request) => request.internal_order_id.clone(),
+            call => panic!("expected first call to submit a limit order, got {call:?}"),
+        };
+        bot.runner
+            .venue
+            .client_mut()
+            .events
+            .push_back(KuruOrderEvent::Accepted {
+                timestamp: 1,
+                internal_order_id: known.clone(),
+                venue_order_id: VenueOrderId::from("100"),
+                transaction_hash: None,
+            });
+        bot.poll_venue().unwrap();
+        let order_price = bot
+            .runner
+            .engine
+            .order_manager
+            .live_order(&known)
+            .unwrap()
+            .price;
+
+        let make_packet = |trade_id: u64, price: f64, fee_quote: f64| {
+            MarketDataPacket::single(MarketDataUpdate::kuru2_trade_order(
+                "KURU2.MONUSDC",
+                monte_engine::Kuru2TradeOrderUpdate {
+                    order_book_update: OrderBookUpdate::new(
+                        BookUpdate::new(5, Side::Buy, price, 1.0, 0.0),
+                        "100",
+                        0.0,
+                    ),
+                    trade_update: TradeUpdate::new(5, Side::Sell, price, 0.002),
+                    trade_id,
+                    order_id: 100,
+                    maker_account_id: 54,
+                    taker_account_id: 9,
+                    maker_side: Side::Buy,
+                    taker_side: Side::Sell,
+                    price_raw: (price * 10_000.0).round() as u64,
+                    price,
+                    filled_size_raw: 20_000_000,
+                    filled_size: 0.002,
+                    remaining_size_raw: 0,
+                    remaining_size: 0.0,
+                    notional: price * 0.002,
+                    maker_fee_pps: 1_000,
+                    maker_fee_quote: fee_quote,
+                },
+            ))
+        };
+
+        // Above-limit and below-limit passive fills are both rejected on KURU2.
+        for (trade_id, bad_price) in [(999, 500.0), (1000, 1.0)] {
+            let err =
+                process_kuru_market_data_order_fills(&mut bot.runner, &make_packet(trade_id, bad_price, 0.0))
+                    .unwrap_err();
+            assert!(
+                format!("{err:?}").contains("price"),
+                "expected price rejection for {bad_price}, got {err:?}"
+            );
+        }
+
+        // On-limit fill with forged absurd fee_quote is rejected.
+        let err = process_kuru_market_data_order_fills(
+            &mut bot.runner,
+            &make_packet(1001, order_price, -1_000_000.0),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("fee_quote"),
+            "expected fee_quote rejection, got {err:?}"
+        );
+
+        assert_eq!(
+            bot.runner
+                .engine
+                .strategy
+                .position_for_instrument(&InstrumentId::from("KURU2.MONUSDC")),
+            0.0
+        );
+    }
+
+    #[test]
+    fn build_strategy_engine_validates_with_provided_signal_registry() {
+        use monte_config::SignalConfig;
+        use monte_core::SignalId;
+        use monte_signals::{BuildError, Signal, SignalValue, required_id};
+
+        struct CustomFixedSignal {
+            id: SignalId,
+        }
+
+        impl Signal for CustomFixedSignal {
+            fn id(&self) -> &SignalId {
+                &self.id
+            }
+
+            fn dependencies(&self) -> &[SignalId] {
+                &[]
+            }
+
+            fn value(&self) -> SignalValue {
+                SignalValue::Number(100.0)
+            }
+
+            fn is_valid(&self) -> bool {
+                true
+            }
+        }
+
+        fn build_custom_fixed(config: &SignalConfig) -> Result<Box<dyn Signal>, BuildError> {
+            Ok(Box::new(CustomFixedSignal {
+                id: required_id(config)?,
+            }))
+        }
+
+        let mut custom_registry = SignalRegistry::with_builtins();
+        custom_registry.register("CustomFixed", build_custom_fixed);
+
+        let config = RuntimeConfig::from_json_with_registry(
+            r#"
+            {
+              "strategy_id": "Strategy:custom_signal_test",
+              "venue": {
+                "type": "Kuru2",
+                "instrument": "KURU2.MONUSDC",
+                "tick_size": 0.01,
+                "market_address": "0xmarket",
+                "order_entry": "direct"
+              },
+              "strategy": {
+                "actors": [
+                  {
+                    "id": "Quoter:q1",
+                    "type": "Quoter",
+                    "valuation": "CustomFixed:fair",
+                    "instrument": "KURU2.MONUSDC",
+                    "quantity": 1000,
+                    "iterations_widen": 50,
+                    "iterations_max": 100,
+                    "baseline_edge_bps": 2,
+                    "prop_skew_entry": 0.5,
+                    "prop_skew_exit": 0.25,
+                    "prop_maintain": 0.3
+                  }
+                ],
+                "signals": [
+                  {
+                    "id": "CustomFixed:fair",
+                    "type": "CustomFixed"
+                  }
+                ],
+                "feeds": [
+                  {
+                    "instrument": "KURU2.MONUSDC"
+                  }
+                ],
+                "pnl_mark_signal": "CustomFixed:fair",
+                "pnl_monitor_params": {
+                  "drawdown_reduce": 500,
+                  "drawdown_shutdown": 1500
+                },
+                "max_short_position": 500000
+              }
+            }
+            "#,
+            &custom_registry.validation_registry(),
+        )
+        .unwrap();
+
+        let err = match build_strategy_engine_starting_at(
+            &config,
+            &SignalRegistry::with_builtins(),
+            0,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        ) {
+            Ok(_) => panic!("expected config validation error for unregistered custom signal"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, RuntimeBuildError::Config(_)),
+            "expected config validation error for unregistered custom signal, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("CustomFixed"),
+            "expected error message to mention CustomFixed, got: {err}"
+        );
+
+        let _engine = build_strategy_engine_starting_at(
+            &config,
+            &custom_registry,
+            0,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
     }
 
     fn valid_config() -> RuntimeConfig {

@@ -1,14 +1,16 @@
-use monte_core::{InstrumentId, SignalId};
+use monte_core::{InstrumentId, SignalId, Timestamp};
 use monte_execution::FillLiquidity;
-use monte_post_trade::{ActionRecord, ActionType, FillRecord};
+use monte_post_trade::{ActionRecord, FillRecord};
 use monte_signals::SignalSnapshot;
 use monte_strategy::{StrategyEngine, StrategyMetrics, StrategyRuntime};
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+use super::feed_silence::SilentFeedStats;
 use super::gas::InstrumentGas;
 use super::records::SimulationResponseRecord;
+use crate::markouts::MarkoutHorizonSummary;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -21,21 +23,65 @@ pub(crate) enum SimulationRunSummary {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct SimulationSummary {
+    /// Number of action records across all instruments. A modify counts once.
+    pub(crate) num_actions: usize,
     pub(crate) pnl: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_drawdown: Option<f64>,
+    /// Whether the run turned drawdown limits off. Written only when true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) ignore_drawdown_limits: bool,
     pub(crate) closed_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) funding_quote: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) yield_quote: Option<f64>,
+    /// Pendle's maker rewards, in quote. Not part of `pnl`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) maker_rewards_quote: Option<f64>,
+    /// Rewards from the spec's `holder_rewards`, not part of `pnl`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) holder_rewards_quote: Option<f64>,
     /// Gas, in quote, of the instruments the spec's `gas` lists; with it,
     /// the PnL net of it. Neither is written when the spec lists none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gas_quote: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pnl_after_gas: Option<f64>,
+    /// The strategy's feeds that went silent long enough to hold it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) silent_feeds: BTreeMap<InstrumentId, SilentFeedStats>,
+    /// The feeds whose book the strategy needs and lost before the end of the
+    /// run, so it stopped trading early.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) missing_books: BTreeMap<InstrumentId, MissingBook>,
     pub(crate) instr_stats: BTreeMap<InstrumentId, InstrumentStats>,
+}
+
+/// A book still missing, or crossed, at the end of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub(crate) struct MissingBook {
+    /// When the strategy lost it.
+    pub(crate) open_since_ns: Timestamp,
+}
+
+pub(crate) fn missing_books(engine: &StrategyEngine) -> BTreeMap<InstrumentId, MissingBook> {
+    (engine.missing_books_since().into_iter())
+        .map(|(instrument, open_since_ns)| (instrument, MissingBook { open_since_ns }))
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct InstrumentStats {
     pub(crate) ending_position: f64,
     pub(crate) num_fills: usize,
+    /// On a level venue, the fills and volume from book messages crossing our
+    /// orders before any trade reached them. A trade can still print later
+    /// where the book leads its trades.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) num_book_cross_fills: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) book_cross_volume: Option<f64>,
     pub(crate) volume: f64,
     pub(crate) pass_volume: f64,
     pub(crate) aggr_volume: f64,
@@ -50,6 +96,12 @@ pub(crate) struct InstrumentStats {
     pub(crate) ending_mark_price: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gas: Option<InstrumentGas>,
+    /// What `markouts` are marked to, reported beside them because markouts
+    /// on different marks are not comparable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pnl_mark_signal: Option<SignalId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) markouts: Option<Vec<MarkoutHorizonSummary>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,7 +158,6 @@ impl InstrumentStatsBuilder {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SimulationSummaryBuilder {
     stats: BTreeMap<InstrumentId, InstrumentStatsBuilder>,
-    instruments_by_internal_order_id: BTreeMap<String, InstrumentId>,
 }
 
 impl SimulationSummaryBuilder {
@@ -114,30 +165,18 @@ impl SimulationSummaryBuilder {
         let ending_positions = ending_positions(engine);
         Self {
             stats: initial_instrument_stats(engine, &ending_positions),
-            instruments_by_internal_order_id: BTreeMap::new(),
         }
     }
 
     pub(crate) fn record_action(&mut self, record: &ActionRecord) {
-        if let Some(internal_order_id) = record.internal_order_id.as_ref() {
-            self.instruments_by_internal_order_id
-                .insert(internal_order_id.to_string(), record.instrument.clone());
-        }
-        // A modify cancels its parent and submits a new order.
-        if matches!(
-            record.action_type,
-            ActionType::Submit | ActionType::IocSubmit | ActionType::Modify
-        ) {
-            self.stats
+        let (submits, cancels) = record.action_type.submit_and_cancel_counts();
+        if submits > 0 || cancels > 0 {
+            let builder = self
+                .stats
                 .entry(record.instrument.clone())
-                .or_insert_with(|| InstrumentStatsBuilder::new(0.0))
-                .num_submit_attempts += 1;
-        }
-        if matches!(record.action_type, ActionType::Cancel | ActionType::Modify) {
-            self.stats
-                .entry(record.instrument.clone())
-                .or_insert_with(|| InstrumentStatsBuilder::new(0.0))
-                .num_cancel_attempts += 1;
+                .or_insert_with(|| InstrumentStatsBuilder::new(0.0));
+            builder.num_submit_attempts += submits;
+            builder.num_cancel_attempts += cancels;
         }
     }
 
@@ -150,16 +189,17 @@ impl SimulationSummaryBuilder {
         builder.observe_position(record.position_instr_after_fill);
     }
 
-    pub(crate) fn record_response(&mut self, response: &SimulationResponseRecord) -> Result<()> {
+    pub(crate) fn record_response(
+        &mut self,
+        response: &SimulationResponseRecord,
+        instrument: Option<&InstrumentId>,
+    ) -> Result<()> {
         let Some((internal_order_id, update)) = response_stats_update(response) else {
             return Ok(());
         };
-        let instrument = self
-            .instruments_by_internal_order_id
-            .get(internal_order_id)
-            .with_context(|| {
-                format!("response for unknown internal order ID {internal_order_id}")
-            })?;
+        let instrument = instrument.with_context(|| {
+            format!("response for unknown internal order ID {internal_order_id}")
+        })?;
         let builder = self
             .stats
             .entry(instrument.clone())
@@ -171,16 +211,24 @@ impl SimulationSummaryBuilder {
     pub(crate) fn finish(
         self,
         engine: &StrategyEngine,
+        num_actions: usize,
         ending_mark_prices: &BTreeMap<InstrumentId, f64>,
     ) -> Result<SimulationSummary> {
         let pnl = pnl_from_valuations(&engine.strategy, ending_mark_prices)?;
         let ending_positions = ending_positions(engine);
-        finish_summary(pnl, self.stats, ending_positions, ending_mark_prices)
+        finish_summary(
+            pnl,
+            num_actions,
+            self.stats,
+            ending_positions,
+            ending_mark_prices,
+        )
     }
 }
 
 fn finish_summary(
     pnl: f64,
+    num_actions: usize,
     stats: BTreeMap<InstrumentId, InstrumentStatsBuilder>,
     ending_positions: BTreeMap<InstrumentId, f64>,
     ending_mark_prices: &BTreeMap<InstrumentId, f64>,
@@ -200,6 +248,8 @@ fn finish_summary(
             InstrumentStats {
                 ending_position,
                 num_fills: builder.num_fills,
+                num_book_cross_fills: None,
+                book_cross_volume: None,
                 volume: builder.volume,
                 pass_volume: builder.pass_volume,
                 aggr_volume: builder.aggr_volume,
@@ -213,15 +263,26 @@ fn finish_summary(
                 max_position: builder.max_position,
                 ending_mark_price,
                 gas: None,
+                pnl_mark_signal: None,
+                markouts: None,
             },
         );
     }
 
     Ok(SimulationSummary {
+        num_actions,
         pnl,
+        max_drawdown: None,
+        ignore_drawdown_limits: false,
         closed_usd: pnl - ending_mark_value,
+        funding_quote: None,
+        yield_quote: None,
+        maker_rewards_quote: None,
+        holder_rewards_quote: None,
         gas_quote: None,
         pnl_after_gas: None,
+        silent_feeds: BTreeMap::new(),
+        missing_books: BTreeMap::new(),
         instr_stats,
     })
 }
@@ -250,7 +311,9 @@ fn response_stats_update(response: &SimulationResponseRecord) -> Option<(&str, S
         } => Some((internal_order_id.as_str(), |builder| {
             builder.num_cancel_rejects += 1;
         })),
-        SimulationResponseRecord::Expired { .. } | SimulationResponseRecord::Fill(_) => None,
+        SimulationResponseRecord::Expired { .. }
+        | SimulationResponseRecord::Fill(_)
+        | SimulationResponseRecord::FillReversed { .. } => None,
     }
 }
 
@@ -259,11 +322,12 @@ pub(crate) fn final_pnl_marks(
     last_pnl_marks: Option<&BTreeMap<InstrumentId, f64>>,
     last_metrics: Option<StrategyMetrics>,
 ) -> Result<BTreeMap<InstrumentId, f64>> {
-    engine
-        .pnl_mark_values()
-        .or_else(|| last_pnl_marks.cloned())
-        .or_else(|| last_metrics.map(|metrics| fallback_valuations(engine, metrics.fair_value)))
-        .ok_or_else(|| anyhow!("strategy produced no valid PnL mark during simulation"))
+    or_last_marks(
+        engine.pnl_mark_values(),
+        engine,
+        last_pnl_marks,
+        last_metrics,
+    )
 }
 
 pub(crate) fn final_pnl_marks_from_snapshots(
@@ -272,11 +336,29 @@ pub(crate) fn final_pnl_marks_from_snapshots(
     last_pnl_marks: Option<&BTreeMap<InstrumentId, f64>>,
     last_metrics: Option<StrategyMetrics>,
 ) -> Result<BTreeMap<InstrumentId, f64>> {
-    engine
-        .pnl_mark_values_from(fair_values)
+    or_last_marks(
+        engine.pnl_mark_values_from(fair_values),
+        engine,
+        last_pnl_marks,
+        last_metrics,
+    )
+}
+
+/// `marks`, or the last ones the run had if any instrument's is invalid now.
+/// Those can predate a maturity, so what matured is still marked at what it
+/// redeems for.
+fn or_last_marks(
+    marks: Option<BTreeMap<InstrumentId, f64>>,
+    engine: &StrategyEngine,
+    last_pnl_marks: Option<&BTreeMap<InstrumentId, f64>>,
+    last_metrics: Option<StrategyMetrics>,
+) -> Result<BTreeMap<InstrumentId, f64>> {
+    let mut marks = marks
         .or_else(|| last_pnl_marks.cloned())
         .or_else(|| last_metrics.map(|metrics| fallback_valuations(engine, metrics.fair_value)))
-        .ok_or_else(|| anyhow!("strategy produced no valid PnL mark during simulation"))
+        .ok_or_else(|| anyhow!("strategy produced no valid PnL mark during simulation"))?;
+    marks.extend(engine.redemption_prices.clone());
+    Ok(marks)
 }
 
 pub(crate) fn ending_positions(engine: &StrategyEngine) -> BTreeMap<InstrumentId, f64> {

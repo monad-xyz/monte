@@ -15,11 +15,13 @@ use super::store::{
     to_stored_event, to_stored_snapshot,
 };
 use crate::clmm::pool::PoolState;
-use crate::clmm::venue::{ClmmPool, ClmmProtocol};
+use crate::clmm::venue::{
+    ClmmPool, ClmmProtocol, check_expected_instrument, deserialize_non_null_string,
+};
 use crate::clmm::{ClmmMarket, EventContext, PoolChange};
 use crate::evm_rpc::{EvmRpcClient, RpcLog};
 use crate::onchain::resolve::{ResolveAt, listed_once};
-use monte_venues::evm::hex::parse_address;
+use monte_venues::evm::hex::{address_hex, parse_address, parse_contract_address};
 use monte_venues::univ4::PoolKey;
 use monte_venues::univ4::definition::{self, MarketDefinition};
 use anyhow::{Result, anyhow};
@@ -33,7 +35,9 @@ pub(crate) struct Univ4;
 /// One entry of the recorded instruments file: a chain, a pool ID on it, and
 /// the pool's key, which must hash to the ID. The instrument ID comes from
 /// the naming rule in `monte_venues::univ4::definition`, never from the
-/// host.
+/// host. An optional `pool_manager_address` overrides the chain's default pool
+/// manager, and an optional `expected_instrument` asserts the resolved
+/// instrument ID at startup and refuses to record if it disagrees.
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecordedPool {
@@ -44,6 +48,10 @@ pub(crate) struct RecordedPool {
     fee: u32,
     tick_spacing: i32,
     hooks: String,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    pool_manager_address: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    expected_instrument: Option<String>,
 }
 
 impl RecordedPool {
@@ -67,6 +75,9 @@ impl RecordedPool {
 }
 
 impl ClmmPool for Univ4Market {
+    fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
     fn dir(&self) -> &str {
         &self.pool_id
     }
@@ -108,15 +119,15 @@ impl ClmmProtocol for Univ4 {
     }
 
     /// Each pool's listed key is checked against its pool ID, then the pool
-    /// is resolved on the chain's pool manager.
+    /// is resolved on the pool manager (`pool_manager_address` override or the
+    /// chain's default pool manager).
     async fn resolve(
         rpc: &EvmRpcClient,
         at: ResolveAt,
         chain_id: u64,
         entries: Vec<RecordedPool>,
     ) -> Result<Vec<MarketDefinition>> {
-        let manager =
-            monte_venues::univ4::pool_manager(chain_id).map_err(|error| anyhow!(error))?;
+        let default_manager = monte_venues::univ4::pool_manager(chain_id).ok();
         listed_once(
             "UNIV4 pool ID",
             entries
@@ -129,14 +140,33 @@ impl ClmmProtocol for Univ4 {
             .map(RecordedPool::key)
             .collect::<Result<Vec<_>>>()?;
         let mut definitions = Vec::with_capacity(keys.len());
-        for key in &keys {
-            let what = format!("UNIV4 pool {}", key.id_hex());
-            definitions.push(
-                at.resolve(rpc, &what, move |views| async move {
-                    definition::fetch_definition(&views, chain_id, manager, key).await
+        for (entry, key) in entries.iter().zip(&keys) {
+            let pool_id = key.id_hex();
+            let manager: String = match entry.pool_manager_address.as_deref() {
+                Some(override_addr) => {
+                    let parsed = parse_contract_address(override_addr).map_err(|error| {
+                        anyhow!("UNIV4 pool {pool_id} pool_manager_address: {error}")
+                    })?;
+                    address_hex(&parsed)
+                }
+                None => default_manager
+                    .ok_or_else(|| anyhow!(monte_venues::univ4::pool_manager(chain_id).unwrap_err()))?
+                    .to_owned(),
+            };
+            let manager_ref = manager.as_str();
+            let what = format!("UNIV4 pool {pool_id}");
+            let def = at
+                .resolve(rpc, &what, move |views| async move {
+                    definition::fetch_definition(&views, chain_id, manager_ref, key).await
                 })
-                .await?,
-            );
+                .await?;
+            check_expected_instrument(
+                "UNIV4",
+                &pool_id,
+                &def.instrument,
+                entry.expected_instrument.as_deref(),
+            )?;
+            definitions.push(def);
         }
         Ok(definitions)
     }
@@ -169,12 +199,14 @@ impl ClmmProtocol for Univ4 {
             .collect()
     }
 
-    /// By the pool ID topic.
+    /// By the pool manager address and pool ID topic.
     fn pool_of(pools: &[Univ4Market], log: &RpcLog) -> Option<usize> {
+        let address = log.address.as_deref()?;
         let topic = log.topics.get(1)?;
-        pools
-            .iter()
-            .position(|pool| pool.pool_id.eq_ignore_ascii_case(topic))
+        pools.iter().position(|pool| {
+            pool.pool_manager.eq_ignore_ascii_case(address)
+                && pool.pool_id.eq_ignore_ascii_case(topic)
+        })
     }
 
     fn decode(log: &RpcLog) -> Result<Option<PoolEvent>> {
@@ -213,8 +245,9 @@ impl ClmmProtocol for Univ4 {
         rpc: &EvmRpcClient,
         pool: &Univ4Market,
         block: &JsonValue,
+        half_width: Option<i32>,
     ) -> Result<PoolState> {
-        read_pool_state(rpc, pool, block).await
+        read_pool_state(rpc, pool, block, half_width).await
     }
 
     fn to_snapshot(
@@ -236,6 +269,9 @@ impl ClmmProtocol for Univ4 {
 
     fn snapshot_timestamp_ns(snapshot: &StoredSnapshot) -> i64 {
         snapshot.snapshot_timestamp_ns
+    }
+    fn snapshot_received_timestamp_ns(snapshot: &StoredSnapshot) -> Option<i64> {
+        snapshot.received_timestamp_ns
     }
 }
 

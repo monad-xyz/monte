@@ -2,7 +2,11 @@
 
 This page explains how the Rust engine, Python config layer, market-data
 recorders, simulator, and live strategy runner fit together — and where to look
-when you want to modify or extend the codebase.
+when you want to modify or extend the codebase. New to trading terms? See the
+[Trading & Market-Making Primer](../trading-primer.md): in short, a **Signal**
+is a streaming feature or fair-value estimate computed from market data, an
+**Actor** turns Signals into order intents for one instrument, and a **fill**
+is an executed trade on one of our orders.
 
 Key invariants:
 
@@ -22,10 +26,12 @@ Key invariants:
   segments; live runs on the time the strategy process received each packet.
 - **Execution differs by mode.** Simulation sends orders to an exchange
   simulator that models latency; shadow live acknowledges them locally
-  without fills; live signs them for the venue. Live strategies start in
-  `Stopped` mode unless told otherwise.
+  without fills; live sim runs the exchange simulator on the live NATS stream
+  without keys or real orders; live signs them for the venue. Live strategies
+  start in `Stopped` mode unless told otherwise.
 
 Deeper: [Packet Lifecycle](packet-lifecycle.md),
+[Deterministic Simulation Testing](deterministic-simulation-testing.md),
 [Object Configuration](object-configuration.md),
 [Market Data](../concepts/market-data.md), [Signals](../concepts/signals.md),
 [Strategies](../concepts/strategies/README.md).
@@ -143,7 +149,7 @@ In flow order:
   iteration or live single-packet processing, absolute `TimeClock` schedules,
   caller timer clocks (signal sampling's `ClockSampler`s), and handler
   deadlines (`EventLoopHandler::next_deadline_ns`, such as a paused
-  strategy's PnL-mark resume).
+  strategy's PnL-mark resume or a simulated order event).
 - **Terminal consumers** sit at the end of the signal graph; nothing in the
   graph depends on their output.
 
@@ -153,6 +159,11 @@ In flow order:
   strategy mode filter them; `OrderManager` turns accepted intents into
   `OrderRequest`s; `StrategyRunner` sends them through an `ExecutionVenue`
   (a live venue adapter or the exchange simulator).
+- **After a disconnect**, workers that can resume trading use
+  [RecoveryManager](https://github.com/monad-xyz/monte/blob/main/crates/venues/src/recovery/README.md)
+  to check outstanding orders, fills and the position or balance before trading resumes.
+  Some workers publish fills through their own order tracker and pass its results
+  to the manager. Kraken Futures reconnects for cleanup only.
 - **Fills update positions before actors reevaluate,** so every actor sees
   the new local and projected position. A stale response can stay in the
   response log without changing order state. See
@@ -165,8 +176,13 @@ In flow order:
   [Strategy State Machine](../concepts/strategies/README.md#strategy-state-machine);
   drawdown and pause rules in
   [PnL Monitor](../concepts/strategies/README.md#pnl-monitor).
-- **Valuation validity and PnL mark validity are separate checks.** Feed
-  silence does not automatically invalidate a signal.
+- **Valuation validity and PnL mark validity are separate checks.** An Actor's
+  valuation is the predictive fair value it prices orders around (often built
+  from faster reference venues), whereas the PnL mark values held inventory for
+  risk and drawdown checks (usually a local book price) — keeping them separate
+  lets a strategy keep tracking PnL if an Actor's valuation drops out, or pause
+  all trading when inventory can no longer be safely marked. Feed silence does
+  not automatically invalidate a signal.
 - **Numbers:** book prices and quantities are `f64` and timestamps integer
   nanoseconds; the shared runtime is not fixed-point. Venue adapters handle
   wire integers and order precision.
@@ -197,7 +213,8 @@ before `t`, then all packets at `t`, then clock events at exactly `t`. A
 | Signal sampling | Segments | `SignalSamplingProcess` | None | Advances lookaheads, writes rows, adds `ClockSampler` timer clocks |
 | Strategy simulation | Segments | `StrategyEngine` | Exchange simulator | Polls simulated order events, records actions and responses |
 | Shadow live | Core NATS | `StrategyEngine` | Local acknowledgements without fills | |
-| Live | Core NATS | `StrategyEngine` | Signed orders to each configured venue (KURU2, Crystal, Perpl, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bybit, or Coinbase; Kuru is retired) | Routes order requests through each venue's live adapter |
+| Live simulation | Core NATS | `StrategyEngine` | Exchange simulator (`--live-sim`) | Restamps traded-venue packets onto the local receive clock, isolates `strategy_id` (`_sim`), and wakes on latency expiry |
+| Live | Core NATS | `StrategyEngine` | Signed orders to each configured venue (KURU2, Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bitget, Bybit, or Coinbase; Kuru is retired) | Routes order requests through each venue's live adapter |
 
 - **Simulation runs many cases at once.** Batch cases share data decoding and
   signal evaluation; each owns its order state and simulated liquidity.
@@ -219,7 +236,7 @@ Which clock each venue's timestamps come from:
 | Same-timestamp packets | Grouped before that timestamp's clock event | Not grouped; one packet per call. A recorder publishes the rows of one receive time as one envelope per market, so one instrument's rows reach the strategy as the one packet replay builds |
 | Clock events | Emitted between packets in timestamp order | Fired on the wall clock via `VenueEventLoop::process_live_clock`, one per call, only when no packet is waiting, so packets always go first. Each runs at the time it fired |
 | Deadlines | Run in time order with packets and clock events | Scheduled by the live runtime alongside clock events and the cycle a released feed hold is owed |
-| Execution | Exchange simulator, or none | Live venue adapter, or shadow |
+| Execution | Exchange simulator, or none | Live venue adapter, exchange simulator (`--live-sim`), or shadow |
 
 - **Warm-up.** `init_ns` defaults to 10 s before `start_ns`; packets and
   clock events before `start_ns` warm Feed and signal state without orders.
@@ -279,9 +296,9 @@ Each Rust crate's responsibility and the dependency rules between them are in
 | If you want to… | Start here |
 | --- | --- |
 | Add or modify a **Signal** | `crates/signals/` (Rust impl + registries), `src/monte/signals/` (Python wrapper), `tests/test_*signal_sampling*.py` ([Write a New Signal](../core-workflow/writing-a-new-signal.md)) |
-| Change **Actor** (`Quoter`/`Aggressor`) or **Strategy** logic | `crates/strategy/` + `crates/core/`, `src/monte/strategy/`, `tests/test_strategy_simulation.py` |
+| Change **Actor** (`Quoter` — passive limit orders — or `Aggressor` — aggressive IOC orders) or **Strategy** logic | `crates/strategy/` + `crates/core/`, `src/monte/strategy/`, `tests/test_strategy_simulation.py` |
 | Change **Exchange Simulator** fill or latency behavior | `crates/simulator/`, `docs/concepts/simulator-fill-model/README.md` |
 | Add a **Market Data Venue / Recorder** | `crates/market_data/` + `crates/market_data_recorder/` + `crates/venues/`, `src/monte/market_data/catalog.py` ([New Market Data Sources](../checklists/new-market-data-source.md)) |
 | Add a **Live Order-Entry Venue** | `crates/venues/` + `crates/core/src/venue_capabilities.rs` + `crates/runtime/` ([New Trading Venues](../checklists/new-trading-venue.md)) |
 | Change **Deployment** scripts or systemd generation | `scripts/deployment/`, `src/monte/deployment/` |
-| Change **LiveViewer** or **Docs site** | `apps/live-viewer/`, `apps/docs/` |
+| Change **LiveViewer** or **Docs site** | `crates/live_viewer/`, `apps/docs/` |

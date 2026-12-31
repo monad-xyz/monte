@@ -1,16 +1,54 @@
-//! Wire-format parsing for Bitget v3 public WebSocket messages (`books50` /
-//! `books` and `publicTrade`).
+//! Wire-format parsing for Bitget v3 public WebSocket messages (`books1` /
+//! `books5` / `books50` / `books` and `publicTrade`).
 
-use crate::level_events::{Level, LevelChange, LevelPayload};
+use super::config::BookChannel;
+use crate::level_events::{Level, LevelChange, LevelPayload, TradeExtra};
 use crate::recorder_common::{
-    WsLevel, parse_decimal_f64, raw_field, raw_str, timestamp_ms_to_ns,
+    WsLevel, optional_bool_value, parse_buy_sell_side, parse_decimal_f64, raw_field, raw_str,
+    timestamp_ms_to_ns,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use apache_avro::types::Value;
 use monte_core::Side;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-pub(crate) type BitgetPayload = LevelPayload<()>;
+pub(crate) type BitgetPayload = LevelPayload<BitgetTradeExtra>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BitgetTradeExtra {
+    /// See [`crate::level_events::TradeBatchStart`].
+    pub(crate) batch_start: bool,
+    /// `isRPI`: the trade filled a Retail Price Improvement order, which no
+    /// recorded book channel shows.
+    pub(crate) rpi: Option<bool>,
+}
+
+impl TradeExtra for BitgetTradeExtra {
+    fn avro_fields(self) -> Vec<(String, Value)> {
+        vec![
+            ("batchStart".to_string(), Value::Boolean(self.batch_start)),
+            ("rpi".to_string(), optional_bool_value(self.rpi)),
+        ]
+    }
+
+    fn starts_batch(&self) -> bool {
+        self.batch_start
+    }
+
+    // One order can fill RPI and ordinary orders. Keep each trade's own header
+    // so live Signals group them as replay does.
+    fn live_public_trade(
+        &self,
+        trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        Some(if self.rpi == Some(true) {
+            monte_feed::PublicTradeUpdate::Rpi(trade)
+        } else {
+            monte_feed::PublicTradeUpdate::TradeUpdate(trade)
+        })
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum ParsedMessage {
@@ -20,7 +58,7 @@ pub(crate) enum ParsedMessage {
     Error(String),
     /// One or more order-book snapshots (`action: "snapshot"`) or incremental diffs (`action: "update"`).
     Books(Vec<BookUpdate>),
-    /// One or more public trades in chronological order.
+    /// One or more public trades in exchange order.
     Trades(Vec<ParsedTrade>),
 }
 
@@ -28,6 +66,7 @@ pub(crate) enum ParsedMessage {
 pub(crate) struct BookUpdate {
     /// Native Bitget symbol, e.g. `BTCUSDT`.
     pub(crate) venue_symbol: String,
+    pub(crate) channel: BookChannel,
     pub(crate) snapshot: bool,
     pub(crate) seq: i64,
     pub(crate) pseq: Option<i64>,
@@ -71,6 +110,7 @@ pub(crate) struct ParsedTrade {
     pub(crate) price: f64,
     pub(crate) size: f64,
     pub(crate) trade_id: String,
+    pub(crate) rpi: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +166,9 @@ struct WsTradeEntry<'a> {
     /// Execution timestamp in milliseconds (`T`).
     #[serde(rename = "T", borrow, deserialize_with = "raw_field")]
     ts: Option<&'a RawValue>,
+    /// `"yes"` or `"no"`.
+    #[serde(rename = "isRPI", default)]
+    is_rpi: Option<&'a str>,
 }
 
 fn parse_ms_raw(raw: &RawValue, field: &str) -> Result<i64> {
@@ -156,14 +199,6 @@ fn parse_levels(raw: &[WsLevel<'_>], field: &str) -> Result<Vec<Level>> {
         levels.push(Level { price, size });
     }
     Ok(levels)
-}
-
-fn parse_side(raw: &str) -> Result<Side> {
-    match raw {
-        "buy" | "BUY" => Ok(Side::Buy),
-        "sell" | "SELL" => Ok(Side::Sell),
-        other => bail!("unsupported Bitget trade side {other:?}"),
-    }
 }
 
 pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
@@ -211,10 +246,11 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
         .transpose()?;
 
     match topic.as_ref() {
-        "books50" | "books" => {
+        "books1" | "books5" | "books50" | "books" => {
+            let channel = BookChannel::parse(topic.as_ref())?;
             let snapshot = match action.as_ref() {
                 "snapshot" => true,
-                "update" => false,
+                "update" if channel.is_incremental() => false,
                 other => bail!("unsupported Bitget {topic} action {other:?}"),
             };
             let entries: Vec<WsBookEntry<'_>> = serde_json::from_str(data_raw.get())
@@ -232,6 +268,7 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
                 let asks = parse_levels(&entry.a, "ask")?;
                 books.push(BookUpdate {
                     venue_symbol: venue_symbol.to_string(),
+                    channel,
                     snapshot,
                     seq: entry.seq,
                     pseq: entry.pseq,
@@ -253,10 +290,8 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
             }
             let entries: Vec<WsTradeEntry<'_>> = serde_json::from_str(data_raw.get())
                 .context("failed to parse Bitget publicTrade data")?;
-            // Bitget's publicTrade array is ordered newest-first; reverse so we
-            // archive and publish trades in chronological order.
             let mut trades = Vec::with_capacity(entries.len());
-            for entry in entries.into_iter().rev() {
+            for entry in entries {
                 let ts_raw = entry
                     .ts
                     .ok_or_else(|| anyhow!("missing Bitget publicTrade T for {venue_symbol}"))?;
@@ -265,10 +300,11 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
                     venue_symbol: venue_symbol.to_string(),
                     timestamp_ns,
                     event_timestamp_ns,
-                    side: parse_side(entry.side)?,
+                    side: parse_buy_sell_side("Bitget", entry.side)?,
                     price: parse_decimal_f64("Bitget", entry.p, "trade price")?,
                     size: parse_decimal_f64("Bitget", entry.v, "trade size")?,
                     trade_id: entry.i.to_string(),
+                    rpi: entry.is_rpi.map(|flag| flag == "yes"),
                 });
             }
             Ok(ParsedMessage::Trades(trades))

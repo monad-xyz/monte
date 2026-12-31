@@ -3,36 +3,53 @@
 A host that runs recorders and strategies can rebuild in place with
 `build-release.sh --pull`, but a release build takes every core and several
 GB of memory for minutes, which the processes it runs feel as latency. This
-plan builds on another host instead, usually a research host, and installs
-the binaries on each target host without building there:
+plan builds on another host instead — a production-tier builder that shares
+production's operator trust boundary (not a lower-trust research host), or a
+build whose `SHA256SUMS` is compared against an independent rebuild — and
+installs the binaries on each target host without building there:
 
-1. The build host pulls, builds, and stages the binaries and their commit.
-2. The bundle comes back to the machine running this plan, then goes to each
-   target host. The hosts never need SSH access to each other.
-3. Each target host checks that every binary links against its libraries,
+1. The build host pulls, builds, and stages the binaries, their commit, and
+   `SHA256SUMS` over `bin/*`.
+2. The bundle comes back to the machine running this plan, which records its
+   SHA-256 and verifies it before each upload to a target host. The hosts
+   never need SSH access to each other.
+3. Each target host verifies `SHA256SUMS` (and that every binary in `bin/` is
+   listed in it), checks that every binary links against its libraries,
    fast-forwards its checkout to the bundle's commit, and renames each binary
    into `target/release`. A running service keeps its old binary until it is
    restarted, exactly as after a build in place. Nothing is restarted.
+
+`SHA256SUMS` catches corruption and transit tampering, not a compromised build
+host: keep the builder in the production trust boundary or compare against an
+independent rebuild.
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import shlex
+import subprocess
 from typing import Sequence
 
+from monte._hashing import file_sha256
+from monte._subprocess import (
+    join_remote_commands_in_dir,
+    run_checked,
+    scp_from_argv,
+    scp_to_argv,
+)
 from monte.deployment import control_repo
 from monte.deployment.hosts import (
     HostDeployAction,
     HostDeployConfig,
     HostDeployPlan,
+    Runner,
     _as_service_user,
     _build_release_command,
-    _join_remote_commands_in_dir,
     _ssh_action,
-    execute_host_deploy_plan,
     host_config_placeholders,
 )
 from monte.deployment.services import DeploymentConfig
@@ -46,6 +63,12 @@ BUNDLE_FILE = "target/ship-release.tar.gz"
 INCOMING_DIR = "target/ship-incoming"
 # Inside the owner-only staging directory each target host gets.
 REMOTE_UPLOAD_NAME = "release.tar.gz"
+
+
+@dataclass(frozen=True)
+class ReleaseShipResult:
+    results: tuple[subprocess.CompletedProcess[str], ...]
+    bundle_sha256: str
 
 
 def build_release_ship_plan(
@@ -78,9 +101,9 @@ def build_release_ship_plan(
             + " && "
             + _as_service_user(
                 services_config,
-                _join_remote_commands_in_dir(
-                    shlex.quote(build_repo),
-                    [f"tar -czf {BUNDLE_FILE} -C {STAGE_DIR} COMMIT bin"],
+                join_remote_commands_in_dir(
+                    build_repo,
+                    [f"tar -czf {BUNDLE_FILE} -C {STAGE_DIR} COMMIT SHA256SUMS bin"],
                 ),
             ),
         ),
@@ -88,10 +111,13 @@ def build_release_ship_plan(
             kind="download",
             description=f"download release bundle from {build_host.label}",
             argv=tuple(
-                _scp_argv(
-                    build_host,
-                    f"{build_host.ssh_target}:{build_repo}/{BUNDLE_FILE}",
+                scp_from_argv(
+                    build_host.ssh_target,
+                    f"{build_repo}/{BUNDLE_FILE}",
                     local_bundle,
+                    ssh_args=build_host.ssh_args,
+                    ssh_port=build_host.ssh_port,
+                    compress=False,
                 )
             ),
         ),
@@ -120,7 +146,16 @@ def build_release_ship_plan(
             HostDeployAction(
                 kind="upload",
                 description=f"upload release bundle to {host.label}",
-                argv=tuple(_scp_argv(host, local_bundle, f"{host.ssh_target}:{upload}")),
+                argv=tuple(
+                    scp_to_argv(
+                        local_bundle,
+                        host.ssh_target,
+                        upload,
+                        ssh_args=host.ssh_args,
+                        ssh_port=host.ssh_port,
+                        compress=False,
+                    )
+                ),
             )
         )
         actions.append(
@@ -151,6 +186,17 @@ def install_bundle_script(branch: str, upload: str = "-") -> str:
             f"rm -rf {incoming}",
             f"mkdir -p {incoming} target/release",
             f"tar -xzf {shlex.quote(upload)} -C {incoming}",
+            # Verify the manifest before running ldd, advancing git, or moving
+            # binaries into target/release. Also require every file in bin/ to
+            # be covered so an unlisted binary cannot slip past sha256sum -c.
+            f'if [ ! -s {incoming}/SHA256SUMS ]; then',
+            '  echo "ship-release: bundle is missing SHA256SUMS" >&2',
+            "  exit 1",
+            "fi",
+            f"(cd {incoming} && sha256sum -c SHA256SUMS && for exe in bin/*; do "
+            'if ! awk -v f="$exe" \'$2 == f { found = 1 } END { exit !found }\' SHA256SUMS; then '
+            'echo "ship-release: $exe is not listed in SHA256SUMS" >&2; exit 1; fi; '
+            "done)",
             f'commit=$(cat {incoming}/COMMIT)',
             # A binary built against a newer glibc than this host has fails
             # only when its service next starts.
@@ -192,6 +238,40 @@ def install_bundle_script(branch: str, upload: str = "-") -> str:
     )
 
 
+def execute_release_ship_plan(
+    plan: HostDeployPlan,
+    *,
+    local_bundle: str | Path,
+    runner: Runner | None = None,
+) -> ReleaseShipResult:
+    """Run a release ship plan, recording the downloaded bundle's SHA-256 and
+    verifying it has not changed on disk before each target upload."""
+    runner = runner or run_checked
+    results: list[subprocess.CompletedProcess[str]] = []
+    bundle_sha256: str | None = None
+    try:
+        for action in plan.actions:
+            if action.kind == "upload" and bundle_sha256 is not None:
+                current = file_sha256(local_bundle)
+                if current != bundle_sha256:
+                    raise RuntimeError(
+                        f"release bundle {local_bundle} changed between download and upload "
+                        f"(expected sha256 {bundle_sha256}, got {current})"
+                    )
+            results.append(runner(list(action.argv)))
+            if action.kind == "download":
+                bundle_sha256 = file_sha256(local_bundle)
+    finally:
+        for action in plan.cleanup:
+            try:
+                runner(list(action.argv))
+            except Exception:  # best effort: keep the actions' own error
+                pass
+    if bundle_sha256 is None:
+        raise RuntimeError("release ship plan did not include a download action")
+    return ReleaseShipResult(results=tuple(results), bundle_sha256=bundle_sha256)
+
+
 def _install_bundle_command(
     host: HostDeployConfig, services_config: DeploymentConfig, stage: Staging
 ) -> str:
@@ -208,14 +288,6 @@ def _install_bundle_command(
 
 def _repo_path(host: HostDeployConfig, services_config: DeploymentConfig) -> str:
     return host.repo_path or services_config.repo_path
-
-
-def _scp_argv(host: HostDeployConfig, source: str, dest: str) -> list[str]:
-    argv = ["scp", *host.ssh_args]
-    if host.ssh_port != 22:
-        argv.extend(["-P", str(host.ssh_port)])
-    argv.extend([source, dest])
-    return argv
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -274,10 +346,14 @@ def main(argv: list[str] | None = None) -> int:
         extension_manifest=args.extension_manifest,
     )
     if args.execute:
-        results = execute_host_deploy_plan(plan)
+        shipped = execute_release_ship_plan(plan, local_bundle=args.local_bundle)
         print(
             json.dumps(
-                {"completed_actions": len(results), "control_repo_commit": control.commit},
+                {
+                    "completed_actions": len(shipped.results),
+                    "control_repo_commit": control.commit,
+                    "bundle_sha256": shipped.bundle_sha256,
+                },
                 indent=2,
             )
         )

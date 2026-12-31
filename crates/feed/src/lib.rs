@@ -8,13 +8,23 @@ use std::fmt;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
+pub mod aftermath_perps;
 mod book_orders;
 mod curve;
+mod decimal_string;
+mod hex_bytes;
 mod level_batch;
+pub mod market_data;
+mod scalars;
 mod side_levels;
+mod source_exchange;
 mod stale_orders;
+pub use aftermath_perps::*;
 pub use book_orders::BookOrders;
-pub use curve::{BookCurves, CurveRange, CurveTable, LevelCurve};
+pub use curve::{BookCurves, ClmmGrid, CurveRange, CurveTable, LevelCurve};
+pub use market_data::*;
+pub use scalars::{FeedScalarUpdate, FeedScalars, ScalarUpdate};
+pub use source_exchange::SourceExchange;
 pub use stale_orders::{OrderKeyedBook, remove_orders_crossed_by};
 
 use level_batch::ListedOrder;
@@ -35,7 +45,7 @@ pub const DEFAULT_MAX_BOOK_DEPTH_BPS: f64 = 200.0;
 
 /// A side is never cut below this many levels, however wide it is. A thin
 /// side is cheap to hold whole and is the one a cut would hurt.
-const MIN_RETAINED_LEVELS: usize = 20;
+pub const MIN_RETAINED_LEVELS: usize = 20;
 
 /// Level updates a feed applies before it counts as seeded, for venues that
 /// send a snapshot only on subscribe. See `Feed::is_valid`.
@@ -229,17 +239,22 @@ impl From<AggregateBookLevel> for FeedBookLevel {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct BuyBook {
+pub struct SideBook<const IS_BUY: bool> {
     levels: SideLevels,
     /// The curve range of each level drawn from an AMM pool; empty for every
     /// other venue's book.
     curves: CurveTable,
 }
 
-impl BuyBook {
+pub type BuyBook = SideBook<true>;
+pub type SellBook = SideBook<false>;
+
+impl<const IS_BUY: bool> SideBook<IS_BUY> {
+    const SIDE: Side = if IS_BUY { Side::Buy } else { Side::Sell };
+
     pub fn new(levels: impl Into<Vec<FeedBookLevel>>) -> Self {
         Self {
-            levels: SideLevels::new(sorted_levels(levels.into(), Side::Buy)),
+            levels: SideLevels::new(sorted_levels(levels.into(), Self::SIDE)),
             curves: CurveTable::default(),
         }
     }
@@ -259,7 +274,7 @@ impl BuyBook {
     }
 
     pub fn quantity_at(&self, price: f64) -> f64 {
-        quantity_at(self.levels.levels(), Side::Buy, price)
+        quantity_at(self.levels.levels(), Self::SIDE, price)
     }
 
     /// Set the level at `price` to `quantity`, as an ordinary level: any
@@ -276,7 +291,7 @@ impl BuyBook {
         quantity: f64,
         curve: Option<CurveRange>,
     ) -> (f64, f64) {
-        let before = set_level_quantity(self.levels.levels_mut(), Side::Buy, price, quantity);
+        let before = set_level_quantity(self.levels.levels_mut(), Self::SIDE, price, quantity);
         self.curves.set(price, quantity, curve);
         (before, quantity.max(0.0))
     }
@@ -287,100 +302,29 @@ impl BuyBook {
         order_id: &OrderId,
         quantity: f64,
     ) -> (f64, f64) {
-        let before = self.quantity_at(price);
-        set_order_quantity(
-            self.levels.levels_mut(),
-            Side::Buy,
-            price,
-            order_id,
-            quantity,
-        );
-        (before, self.quantity_at(price))
+        self.set_order_quantity_with_sequence(price, order_id, quantity, None)
     }
 
-    /// The side as prices and aggregate quantities, shared rather than
-    /// copied: callers only read it, and it is rebuilt when the side changes.
-    pub fn aggregate_levels(&self) -> Arc<Vec<AggregateBookLevel>> {
-        self.levels.aggregate()
-    }
-
-    /// Drop the tail further than `max_bps` from `midpoint`.
-    fn trim_beyond(&mut self, midpoint: f64, max_bps: f64) {
-        let keep = retained_level_count(self.levels.levels(), midpoint, max_bps);
-        if keep < self.levels.levels().len() {
-            self.levels.levels_mut().truncate(keep);
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SellBook {
-    levels: SideLevels,
-    /// The curve range of each level drawn from an AMM pool; empty for every
-    /// other venue's book.
-    curves: CurveTable,
-}
-
-impl SellBook {
-    pub fn new(levels: impl Into<Vec<FeedBookLevel>>) -> Self {
-        Self {
-            levels: SideLevels::new(sorted_levels(levels.into(), Side::Sell)),
-            curves: CurveTable::default(),
-        }
-    }
-
-    /// The curve range of each level drawn from an AMM pool, by level price.
-    pub fn curves(&self) -> &CurveTable {
-        &self.curves
-    }
-
-    /// The side's levels, best first.
-    pub fn levels(&self) -> &VecDeque<FeedBookLevel> {
-        self.levels.levels()
-    }
-
-    pub fn best(&self) -> Option<&FeedBookLevel> {
-        self.levels.levels().front()
-    }
-
-    pub fn quantity_at(&self, price: f64) -> f64 {
-        quantity_at(self.levels.levels(), Side::Sell, price)
-    }
-
-    /// Set the level at `price` to `quantity`, as an ordinary level: any
-    /// curve range it had no longer describes it.
-    pub fn set_level_quantity(&mut self, price: f64, quantity: f64) -> (f64, f64) {
-        self.set_level(price, quantity, None)
-    }
-
-    /// Set the level at `price` to `quantity`, covering `curve` when it is
-    /// drawn from an AMM pool.
-    pub fn set_level(
-        &mut self,
-        price: f64,
-        quantity: f64,
-        curve: Option<CurveRange>,
-    ) -> (f64, f64) {
-        let before = set_level_quantity(self.levels.levels_mut(), Side::Sell, price, quantity);
-        self.curves.set(price, quantity, curve);
-        (before, quantity.max(0.0))
-    }
-
-    pub fn set_order_quantity(
+    pub(crate) fn set_order_quantity_with_sequence(
         &mut self,
         price: f64,
         order_id: &OrderId,
         quantity: f64,
+        queue_sequence: Option<u64>,
     ) -> (f64, f64) {
-        let before = self.quantity_at(price);
-        set_order_quantity(
+        let quantity = quantity.max(0.0);
+        let found = level_search(self.levels.levels(), Self::SIDE, price);
+        if found.is_err() && quantity <= 0.0 {
+            return (0.0, 0.0);
+        }
+        set_found_order_quantity(
             self.levels.levels_mut(),
-            Side::Sell,
+            found,
             price,
             order_id,
             quantity,
-        );
-        (before, self.quantity_at(price))
+            queue_sequence,
+        )
     }
 
     /// The side as prices and aggregate quantities, shared rather than
@@ -406,10 +350,22 @@ impl SellBook {
 #[derive(Clone, Default, PartialEq)]
 pub struct FeedSubscriptions(Arc<SubscriberLists>);
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 struct SubscriberLists {
     book_update_subscribers: Vec<SignalId>,
     trade_update_subscribers: Vec<SignalId>,
+    scalar_update_subscribers: Vec<SignalId>,
+    graph_id: Option<u64>,
+    book_update_indices: Vec<usize>,
+    trade_update_indices: Vec<usize>,
+}
+
+impl PartialEq for SubscriberLists {
+    fn eq(&self, other: &Self) -> bool {
+        self.book_update_subscribers == other.book_update_subscribers
+            && self.trade_update_subscribers == other.trade_update_subscribers
+            && self.scalar_update_subscribers == other.scalar_update_subscribers
+    }
 }
 
 impl FeedSubscriptions {
@@ -420,17 +376,94 @@ impl FeedSubscriptions {
     pub fn subscribe_book_updates(&mut self, signal_id: impl Into<SignalId>) {
         let signal_id = signal_id.into();
         if !self.0.book_update_subscribers.contains(&signal_id) {
-            Arc::make_mut(&mut self.0)
-                .book_update_subscribers
-                .push(signal_id);
+            let lists = Arc::make_mut(&mut self.0);
+            lists.book_update_subscribers.push(signal_id);
+            lists.graph_id = None;
+            lists.book_update_indices.clear();
+            lists.trade_update_indices.clear();
+        }
+    }
+
+    pub fn subscribe_book_updates_with_index(
+        &mut self,
+        graph_id: u64,
+        signal_id: impl Into<SignalId>,
+        index: usize,
+    ) {
+        let signal_id = signal_id.into();
+        if !self.0.book_update_subscribers.contains(&signal_id) {
+            let lists = Arc::make_mut(&mut self.0);
+            let same_graph = match lists.graph_id {
+                None if lists.book_update_subscribers.is_empty()
+                    && lists.trade_update_subscribers.is_empty() =>
+                {
+                    lists.graph_id = Some(graph_id);
+                    true
+                }
+                Some(existing) => existing == graph_id,
+                None => false,
+            };
+            let keep_indices =
+                same_graph && lists.book_update_indices.len() == lists.book_update_subscribers.len();
+            lists.book_update_subscribers.push(signal_id);
+            if keep_indices {
+                lists.book_update_indices.push(index);
+            } else {
+                lists.graph_id = None;
+                lists.book_update_indices.clear();
+                lists.trade_update_indices.clear();
+            }
         }
     }
 
     pub fn subscribe_trade_updates(&mut self, signal_id: impl Into<SignalId>) {
         let signal_id = signal_id.into();
         if !self.0.trade_update_subscribers.contains(&signal_id) {
+            let lists = Arc::make_mut(&mut self.0);
+            lists.trade_update_subscribers.push(signal_id);
+            lists.graph_id = None;
+            lists.book_update_indices.clear();
+            lists.trade_update_indices.clear();
+        }
+    }
+
+    pub fn subscribe_trade_updates_with_index(
+        &mut self,
+        graph_id: u64,
+        signal_id: impl Into<SignalId>,
+        index: usize,
+    ) {
+        let signal_id = signal_id.into();
+        if !self.0.trade_update_subscribers.contains(&signal_id) {
+            let lists = Arc::make_mut(&mut self.0);
+            let same_graph = match lists.graph_id {
+                None if lists.book_update_subscribers.is_empty()
+                    && lists.trade_update_subscribers.is_empty() =>
+                {
+                    lists.graph_id = Some(graph_id);
+                    true
+                }
+                Some(existing) => existing == graph_id,
+                None => false,
+            };
+            let keep_indices = same_graph
+                && lists.trade_update_indices.len() == lists.trade_update_subscribers.len();
+            lists.trade_update_subscribers.push(signal_id);
+            if keep_indices {
+                lists.trade_update_indices.push(index);
+            } else {
+                lists.graph_id = None;
+                lists.book_update_indices.clear();
+                lists.trade_update_indices.clear();
+            }
+        }
+    }
+
+    pub fn subscribe_scalar_updates(&mut self, signal_id: impl Into<SignalId>) {
+        let signal_id = signal_id.into();
+        if !self.0.scalar_update_subscribers.contains(&signal_id) {
             Arc::make_mut(&mut self.0)
-                .trade_update_subscribers
+                .scalar_update_subscribers
                 .push(signal_id);
         }
     }
@@ -439,8 +472,36 @@ impl FeedSubscriptions {
         &self.0.book_update_subscribers
     }
 
+    pub fn book_update_subscriber_indices_for_graph(&self, graph_id: u64) -> Option<&[usize]> {
+        if self.0.book_update_subscribers.is_empty() {
+            return Some(&[]);
+        }
+        (self.0.graph_id == Some(graph_id)
+            && self.0.book_update_indices.len() == self.0.book_update_subscribers.len())
+            .then_some(self.0.book_update_indices.as_slice())
+    }
+
     pub fn trade_update_subscribers(&self) -> &[SignalId] {
         &self.0.trade_update_subscribers
+    }
+
+    pub fn scalar_update_subscribers(&self) -> &[SignalId] {
+        &self.0.scalar_update_subscribers
+    }
+
+    pub fn contains_subscriber(&self, id: &SignalId) -> bool {
+        self.0.book_update_subscribers.contains(id)
+            || self.0.trade_update_subscribers.contains(id)
+            || self.0.scalar_update_subscribers.contains(id)
+    }
+
+    pub fn trade_update_subscriber_indices_for_graph(&self, graph_id: u64) -> Option<&[usize]> {
+        if self.0.trade_update_subscribers.is_empty() {
+            return Some(&[]);
+        }
+        (self.0.graph_id == Some(graph_id)
+            && self.0.trade_update_indices.len() == self.0.trade_update_subscribers.len())
+            .then_some(self.0.trade_update_indices.as_slice())
     }
 }
 
@@ -449,6 +510,10 @@ impl fmt::Debug for FeedSubscriptions {
         f.debug_struct("FeedSubscriptions")
             .field("book_update_subscribers", &self.0.book_update_subscribers)
             .field("trade_update_subscribers", &self.0.trade_update_subscribers)
+            .field(
+                "scalar_update_subscribers",
+                &self.0.scalar_update_subscribers,
+            )
             .finish()
     }
 }
@@ -459,16 +524,37 @@ pub struct Feed {
     buy_book: BuyBook,
     sell_book: SellBook,
     blockchain_attrs: Option<BlockchainAttrs>,
+    scalars: FeedScalars,
     subscriptions: FeedSubscriptions,
     valid: bool,
+    seen_book_snapshot: bool,
+    /// Whether any book data has been applied: a snapshot, an empty one
+    /// included, or a level or order update. Unlike `has_book_data()`, which
+    /// says whether the book has levels now, this tells a feed that has shown
+    /// an empty book, which is known to be empty, from one that has shown
+    /// nothing yet.
+    book_data_received: bool,
+    seen_finite_scalar: bool,
+    /// Whether a finite scalar update may seed this feed when no book updates
+    /// have arrived. Off by default; enabled only for scalar-only feeds with
+    /// no book/trade subscribers or actors reading their book.
+    seed_on_scalar: bool,
     level_updates: u32,
-    /// Whether `LEVEL_UPDATES_TO_SEED` level updates may seed this feed. False
+    /// Whether `level_updates_to_seed` level updates may seed this feed. False
     /// for a venue that has a whole book coming on its own, which waits for it
     /// instead: see `SourceExchange::feed_waits_for_a_snapshot`.
     level_updates_seed: bool,
+    /// Number of level updates required to seed when `level_updates_seed` is
+    /// true. Defaults to [`LEVEL_UPDATES_TO_SEED`]; `1` seeds immediately on
+    /// the first book update.
+    level_updates_to_seed: u32,
     /// `None` keeps every level, which is what an order feed always does:
     /// its levels carry the venue order ids the simulator queues against.
     max_book_depth_bps: Option<f64>,
+    /// Timestamp of the most recent book snapshot or book update applied to
+    /// this feed. Trades do not advance it, so a trade stream cannot mask a
+    /// stalled book.
+    last_book_timestamp: Option<Timestamp>,
 }
 
 impl Feed {
@@ -478,11 +564,18 @@ impl Feed {
             buy_book: BuyBook::default(),
             sell_book: SellBook::default(),
             blockchain_attrs: None,
+            scalars: FeedScalars::default(),
             subscriptions: FeedSubscriptions::default(),
             valid: false,
+            seen_book_snapshot: false,
+            book_data_received: false,
+            seen_finite_scalar: false,
+            seed_on_scalar: false,
             level_updates: 0,
             level_updates_seed: true,
+            level_updates_to_seed: LEVEL_UPDATES_TO_SEED,
             max_book_depth_bps: None,
+            last_book_timestamp: None,
         }
     }
 
@@ -496,6 +589,38 @@ impl Feed {
 
     pub fn level_updates_seed(&self) -> bool {
         self.level_updates_seed
+    }
+
+    /// How many level updates seed this feed when `level_updates_seed` is true
+    /// (clamped to at least 1). `1` seeds immediately on the first book update.
+    pub fn with_level_updates_to_seed(mut self, level_updates_to_seed: u32) -> Self {
+        self.level_updates_to_seed = level_updates_to_seed.max(1);
+        self
+    }
+
+    pub fn level_updates_to_seed(&self) -> u32 {
+        self.level_updates_to_seed
+    }
+
+    /// Update the feed's seeding policy in place.
+    pub fn set_seeding(&mut self, level_updates_seed: bool, level_updates_to_seed: u32) {
+        self.level_updates_seed = level_updates_seed;
+        self.level_updates_to_seed = level_updates_to_seed.max(1);
+    }
+
+    /// Whether a finite scalar update may seed this feed before any book data
+    /// arrives. Carried across a snapshot, which rebuilds the feed.
+    pub fn with_seed_on_scalar(mut self, seed_on_scalar: bool) -> Self {
+        self.seed_on_scalar = seed_on_scalar;
+        self
+    }
+
+    pub fn seed_on_scalar(&self) -> bool {
+        self.seed_on_scalar
+    }
+
+    pub fn set_seed_on_scalar(&mut self, seed_on_scalar: bool) {
+        self.seed_on_scalar = seed_on_scalar;
     }
 
     /// How far from the midpoint this feed keeps levels. `None` keeps every
@@ -532,12 +657,29 @@ impl Feed {
             buy_book: BuyBook::new(buy_levels),
             sell_book: SellBook::new(sell_levels),
             blockchain_attrs: None,
+            scalars: FeedScalars::default(),
             subscriptions: FeedSubscriptions::default(),
             valid,
+            seen_book_snapshot: true,
+            book_data_received: true,
+            seen_finite_scalar: false,
+            seed_on_scalar: false,
             level_updates: 0,
             level_updates_seed: true,
+            level_updates_to_seed: LEVEL_UPDATES_TO_SEED,
             max_book_depth_bps: None,
+            last_book_timestamp: None,
         }
+    }
+
+    /// Record the timestamp of the snapshot that built this feed.
+    pub fn with_last_book_timestamp(mut self, timestamp: Option<Timestamp>) -> Self {
+        self.last_book_timestamp = timestamp;
+        self
+    }
+
+    pub fn last_book_timestamp(&self) -> Option<Timestamp> {
+        self.last_book_timestamp
     }
 
     /// Give each side the curve ranges a book snapshot lists for its
@@ -601,6 +743,14 @@ impl Feed {
             .and_then(|attrs| attrs.transaction_hash.as_deref())
     }
 
+    /// Quantity resting at `price`, zero when the feed holds no such level.
+    pub fn quantity_at(&self, side: Side, price: f64) -> f64 {
+        match side {
+            Side::Buy => self.buy_book.quantity_at(price),
+            Side::Sell => self.sell_book.quantity_at(price),
+        }
+    }
+
     pub fn best_bid(&self) -> Option<AggregateBookLevel> {
         self.buy_book.best().map(FeedBookLevel::aggregate_level)
     }
@@ -625,6 +775,7 @@ impl Feed {
         price: f64,
         qty_after: f64,
     ) -> BookUpdate {
+        self.last_book_timestamp = Some(timestamp);
         let (qty_before, qty_after) = match side {
             Side::Buy => self.buy_book.set_level_quantity(price, qty_after),
             Side::Sell => self.sell_book.set_level_quantity(price, qty_after),
@@ -650,6 +801,7 @@ impl Feed {
         order_id: impl Into<OrderId>,
         order_qty_after: f64,
     ) -> OrderBookUpdate {
+        self.last_book_timestamp = Some(timestamp);
         let order_id = order_id.into();
         let (qty_before, qty_after) = match side {
             Side::Buy => self
@@ -666,29 +818,40 @@ impl Feed {
         )
     }
 
+    pub fn max_book_depth_bps(&self) -> Option<f64> {
+        self.max_book_depth_bps
+    }
+
     pub fn apply_book_update(&mut self, update: &BookUpdate) {
         self.apply_book_update_untrimmed(update);
         self.trim_to_depth();
     }
 
     fn apply_book_update_untrimmed(&mut self, update: &BookUpdate) {
+        self.apply_book_update_untrimmed_no_seed(update);
+        self.maybe_seed_after_level_updates();
+    }
+
+    fn apply_book_update_untrimmed_no_seed(&mut self, update: &BookUpdate) -> f64 {
         self.record_level_update(update);
-        match update.side {
-            Side::Buy => {
-                self.buy_book
-                    .set_level(update.price, update.qty_after, update.curve);
-            }
-            Side::Sell => {
-                self.sell_book
-                    .set_level(update.price, update.qty_after, update.curve);
-            }
-        }
+        let (before, _) = match update.side {
+            Side::Buy => self.buy_book
+                .set_level(update.price, update.qty_after, update.curve),
+            Side::Sell => self.sell_book
+                .set_level(update.price, update.qty_after, update.curve),
+        };
+        before
     }
 
     /// What a level update does to the feed besides changing its level.
     fn record_level_update(&mut self, update: &BookUpdate) {
+        self.last_book_timestamp = Some(update.timestamp);
+        self.book_data_received = true;
         self.level_updates = self.level_updates.saturating_add(1);
-        if self.level_updates_seed && self.level_updates >= LEVEL_UPDATES_TO_SEED {
+        if self.level_updates_seed
+            && self.level_updates_to_seed > 1
+            && self.level_updates >= self.level_updates_to_seed
+        {
             self.valid = true;
         }
         if let Some(attrs) = update.blockchain_attrs.clone() {
@@ -696,7 +859,22 @@ impl Feed {
         }
     }
 
-    pub fn apply_multi_level_book_update(&mut self, update: &MultiLevelBookUpdate) {
+    /// Immediate seeding (`level_updates_to_seed == 1`) requires at least one
+    /// resting level so a zero-quantity deletion on an empty book does not
+    /// mark an empty feed valid (matching `apply_order_book_update`).
+    fn maybe_seed_after_level_updates(&mut self) {
+        if self.level_updates_seed
+            && self.level_updates_to_seed == 1
+            && self.level_updates >= 1
+            && self.has_book_data()
+        {
+            self.valid = true;
+        }
+    }
+
+    /// Apply a batch and fill in each change's actual previous quantity.
+    /// Some sources send only absolute sizes, including for existing prices.
+    pub fn apply_multi_level_book_update(&mut self, update: &mut MultiLevelBookUpdate) {
         self.apply_level_batch(update);
         self.trim_to_depth();
     }
@@ -706,30 +884,37 @@ impl Feed {
     /// applied in book order with one search cursor moving down the side,
     /// which ends where the last change was found; any other side is applied
     /// change by change in the order listed. See `level_batch`.
-    fn apply_level_batch(&mut self, update: &MultiLevelBookUpdate) -> [ListedOrder; 2] {
+    fn apply_level_batch(&mut self, update: &mut MultiLevelBookUpdate) -> [ListedOrder; 2] {
         let listed = level_batch::listed_orders(&update.updates);
-        for level_update in &update.updates {
+        for level_update in &mut update.updates {
             match listed[level_batch::side_index(level_update.side)] {
-                ListedOrder::Unordered => self.apply_book_update_untrimmed(level_update),
+                ListedOrder::Unordered => {
+                    level_update.qty_before = self.apply_book_update_untrimmed_no_seed(level_update);
+                }
                 _ => self.record_level_update(level_update),
             }
         }
         for side in [Side::Buy, Side::Sell] {
-            let changes = update.updates.iter().filter(|change| change.side == side);
             let (levels, curves) = match side {
                 Side::Buy => (&mut self.buy_book.levels, &mut self.buy_book.curves),
                 Side::Sell => (&mut self.sell_book.levels, &mut self.sell_book.curves),
             };
-            // Ranges ride beside the levels. An unordered side already set
-            // each change's range as it applied it; setting it again changes
-            // nothing.
-            for change in changes.clone() {
+            // An unordered side already set the ranges change by change.
+            let order = listed[level_batch::side_index(side)];
+            if order == ListedOrder::Unordered {
+                continue;
+            }
+            let mut touched = false;
+            for change in update.updates.iter().filter(|change| change.side == side) {
+                touched = true;
                 curves.set(change.price, change.qty_after, change.curve);
             }
-            match listed[level_batch::side_index(side)] {
-                // Reaching for the levels drops the side's aggregate, so a
-                // side the batch leaves alone is not reached for.
-                _ if changes.clone().next().is_none() => {}
+            // Borrowing levels mutably drops the cached aggregate.
+            if !touched {
+                continue;
+            }
+            let changes = update.updates.iter_mut().filter(|change| change.side == side);
+            match order {
                 ListedOrder::BookOrder => {
                     level_batch::set_in_book_order(levels.levels_mut(), side, changes);
                 }
@@ -739,6 +924,7 @@ impl Feed {
                 ListedOrder::Unordered => {}
             }
         }
+        self.maybe_seed_after_level_updates();
         listed
     }
 
@@ -780,6 +966,9 @@ impl Feed {
         update: &BookUpdate,
     ) -> Option<StaleOrderRemoval> {
         self.apply_book_update(update);
+        if !self.touch_may_cross() {
+            return None;
+        }
         let evidence = self.resting_level_evidence(update)?;
         self.remove_stale_orders(update.timestamp, evidence)
     }
@@ -802,7 +991,7 @@ impl Feed {
     /// and the book need not be searched for it.
     pub fn apply_multi_level_book_update_uncrossed(
         &mut self,
-        update: &MultiLevelBookUpdate,
+        update: &mut MultiLevelBookUpdate,
     ) -> Vec<StaleOrderRemoval> {
         let listed = self.apply_level_batch(update);
         self.trim_to_depth();
@@ -879,7 +1068,9 @@ impl Feed {
     }
 
     pub fn apply_order_book_update(&mut self, update: &OrderBookUpdate) {
+        self.book_data_received = true;
         let book_update = &update.book_update;
+        self.last_book_timestamp = Some(book_update.timestamp);
         if let (Some(previous_side), Some(previous_price)) =
             (update.previous_order_side, update.previous_order_price)
         {
@@ -899,39 +1090,27 @@ impl Feed {
 
         match book_update.side {
             Side::Buy => {
-                self.buy_book.set_order_quantity(
+                self.buy_book.set_order_quantity_with_sequence(
                     book_update.price,
                     &update.order_id,
                     update.order_qty_after,
+                    update.queue_sequence,
                 );
             }
             Side::Sell => {
-                self.sell_book.set_order_quantity(
+                self.sell_book.set_order_quantity_with_sequence(
                     book_update.price,
                     &update.order_id,
                     update.order_qty_after,
+                    update.queue_sequence,
                 );
             }
         }
         if let Some(attrs) = book_update.blockchain_attrs.clone() {
             self.blockchain_attrs = Some(attrs);
         }
-        if let Some(sequence) = update.queue_sequence {
-            let levels = match book_update.side {
-                Side::Buy => self.buy_book.levels.levels_mut(),
-                Side::Sell => self.sell_book.levels.levels_mut(),
-            };
-            if let Some(level) = levels.iter_mut().find(|l| l.price == book_update.price) {
-                level.edit_orders(|orders| {
-                    if let Some(order) = orders
-                        .iter_mut()
-                        .find(|o| o.order_id.as_ref() == Some(&update.order_id))
-                    {
-                        order.queue_sequence = Some(sequence);
-                    }
-                    sort_orders(orders);
-                });
-            }
+        if self.level_updates_seed && self.level_updates_to_seed == 1 && self.has_book_data() {
+            self.valid = true;
         }
     }
 
@@ -1028,10 +1207,17 @@ impl Feed {
             self.buy_book.aggregate_levels(),
             self.sell_book.aggregate_levels(),
         )
+        .with_timestamp(self.last_book_timestamp)
     }
 
     pub fn has_book_data(&self) -> bool {
         !self.buy_book.levels().is_empty() || !self.sell_book.levels().is_empty()
+    }
+
+    /// Whether the feed has applied any book data, even a snapshot with no
+    /// levels. See `book_data_received`.
+    pub fn has_received_book_data(&self) -> bool {
+        self.book_data_received
     }
 
     /// Whether the book is complete enough to price against.
@@ -1055,8 +1241,22 @@ impl Feed {
     /// order rather than by level and go through `apply_order_book_update`.
     /// Those venues publish an internal snapshot every minute, so they have
     /// one to wait for.
+    /// Scalar-only feeds (with `seed_on_scalar` enabled and no book updates
+    /// seen) seed once at least one finite scalar update has arrived; a leading
+    /// `None` invalidation never seeds the feed.
     pub fn is_valid(&self) -> bool {
+        self.is_valid_for(self.seed_on_scalar)
+    }
+
+    /// [`Self::is_valid`] for a reader that lets a scalar seed the feed or
+    /// not, whatever the feed's own `seed_on_scalar` says. Strategies sharing
+    /// a feed can differ on it: only one of them may read the feed's book.
+    pub fn is_valid_for(&self, seed_on_scalar: bool) -> bool {
         self.valid
+            || (seed_on_scalar
+                && !self.seen_book_snapshot
+                && self.level_updates == 0
+                && self.seen_finite_scalar)
     }
 }
 
@@ -1298,10 +1498,27 @@ impl BookUpdate {
     }
 }
 
+/// A Pendle swap redraws both instruments but prints on only one of them.
+/// Price proximity alone cannot distinguish a small swap from a clock tick.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PendleRedraw {
+    Swap,
+    Reprice,
+    /// Proportional Mint or Burn. Curve quantities scale with PT reserves.
+    Liquidity { scale: f64 },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MultiLevelBookUpdate {
     pub timestamp: Timestamp,
     pub updates: Vec<BookUpdate>,
+    /// Absent on other venues, unclassified changes and older envelopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pendle_redraw: Option<PendleRedraw>,
+    /// PT the pool paid out in a `Swap`, negative when it took PT in. Absent
+    /// in envelopes from before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pendle_pt_out: Option<f64>,
 }
 
 impl MultiLevelBookUpdate {
@@ -1310,7 +1527,12 @@ impl MultiLevelBookUpdate {
             updates.iter().all(|update| update.timestamp == timestamp),
             "multi-level book updates must share a timestamp"
         );
-        Self { timestamp, updates }
+        Self {
+            timestamp,
+            updates,
+            pendle_redraw: None,
+            pendle_pt_out: None,
+        }
     }
 }
 
@@ -1399,6 +1621,13 @@ pub struct FeedBookUpdate<'a> {
     /// use `None` because only the feed state changed locally.
     pub update: Option<BookUpdate>,
     pub is_synthetic: bool,
+    /// The source price alone cannot describe a move, uncrossing, or batch.
+    pub changed_other_levels: bool,
+    /// For an order that changed price or side, the old and new levels with
+    /// the feed's own quantities before and after the move.
+    pub order_move: Option<[BookUpdate; 2]>,
+    /// The engine will dispatch the linked execution immediately after this update.
+    pub is_trade_order: bool,
     pub timestamp: Timestamp,
 }
 
@@ -1408,6 +1637,9 @@ impl<'a> FeedBookUpdate<'a> {
         Self {
             feed,
             update: Some(update),
+            is_trade_order: false,
+            changed_other_levels: false,
+            order_move: None,
             is_synthetic: false,
             timestamp,
         }
@@ -1417,6 +1649,9 @@ impl<'a> FeedBookUpdate<'a> {
         Self {
             feed,
             update: None,
+            is_trade_order: false,
+            changed_other_levels: true,
+            order_move: None,
             is_synthetic: true,
             timestamp,
         }
@@ -1456,6 +1691,9 @@ impl<'a> FeedMultiLevelBookUpdate<'a> {
         FeedBookUpdate {
             feed: self.feed,
             update: self.updates.last().cloned(),
+            changed_other_levels: true,
+            order_move: None,
+            is_trade_order: false,
             is_synthetic: false,
             timestamp: self.timestamp,
         }
@@ -1468,11 +1706,23 @@ impl<'a> FeedMultiLevelBookUpdate<'a> {
 pub struct FeedTradeUpdate<'a> {
     pub feed: &'a Feed,
     pub update: TradeUpdate,
+    /// Quantity the feed already removed at the trade's price, on a venue
+    /// whose trades lead its book. Zero when the trade left that level alone.
+    pub book_reduction: f64,
+    /// False for an off-book trade, such as one that filled a Retail Price
+    /// Improvement order. No visible level shrinks because of it, so a signal
+    /// must not match it to a book reduction.
+    pub book_trade: bool,
 }
 
 impl<'a> FeedTradeUpdate<'a> {
     pub fn new(feed: &'a Feed, update: TradeUpdate) -> Self {
-        Self { feed, update }
+        Self {
+            feed,
+            update,
+            book_reduction: 0.0,
+            book_trade: true,
+        }
     }
 }
 
@@ -1579,32 +1829,42 @@ fn set_found_level_quantity(
     }
 }
 
-fn set_order_quantity(
+/// `set_order_quantity_with_sequence` once `price` has been searched for:
+/// `found` is `level_search`'s answer and `quantity` is already clamped to
+/// `>= 0.0`.
+///
+/// Only re-sorts the level's orders when an order is inserted or its
+/// `queue_sequence` changes; cancels and same-sequence quantity edits preserve
+/// the existing slice order (and skip unnecessary `BookOrders` CoW cloning on
+/// no-op cancels).
+fn set_found_order_quantity(
     levels: &mut VecDeque<FeedBookLevel>,
-    side: Side,
+    found: Result<usize, usize>,
     price: f64,
     order_id: &OrderId,
     quantity: f64,
-) {
-    let quantity = quantity.max(0.0);
-    let level_index = match level_search(levels, side, price) {
+    queue_sequence: Option<u64>,
+) -> (f64, f64) {
+    let level_index = match found {
         Ok(index) => index,
         Err(index) => {
             if quantity > 0.0 {
-                levels.insert(
-                    index,
-                    FeedBookLevel::new(price, vec![BookOrder::new(order_id.clone(), quantity)]),
-                );
+                let mut order = BookOrder::new(order_id.clone(), quantity);
+                order.queue_sequence = queue_sequence;
+                levels.insert(index, FeedBookLevel::new(price, vec![order]));
+                return (0.0, quantity);
             }
-            return;
+            return (0.0, 0.0);
         }
     };
 
-    let remove_level = {
+    let (before, after, remove_level) = {
         let level = &mut levels[level_index];
+        let before = level.quantity();
         level.order_count = None;
-        level.edit_orders(|orders| {
+        let remove_level = level.edit_orders(|orders| {
             orders.retain(|order| order.order_id.is_some());
+            let mut needs_sort = false;
             if quantity <= 0.0 {
                 orders.retain(|order| order.order_id.as_ref() != Some(order_id));
             } else if let Some(order) = orders
@@ -1612,21 +1872,74 @@ fn set_order_quantity(
                 .find(|order| order.order_id.as_ref() == Some(order_id))
             {
                 order.quantity = quantity;
+                if let Some(sequence) = queue_sequence
+                    && order.queue_sequence != Some(sequence)
+                {
+                    order.queue_sequence = Some(sequence);
+                    needs_sort = true;
+                }
             } else {
-                orders.push(BookOrder::new(order_id.clone(), quantity));
+                let mut order = BookOrder::new(order_id.clone(), quantity);
+                order.queue_sequence = queue_sequence;
+                orders.push(order);
+                needs_sort = true;
             }
-            sort_orders(orders);
+            if needs_sort && orders.len() > 1 {
+                sort_orders(orders);
+            }
             orders.is_empty()
-        })
+        });
+        (before, level.quantity(), remove_level)
     };
     if remove_level {
         levels.remove(level_index);
+        (before, 0.0)
+    } else {
+        (before, after)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty snapshot, a level update and an order update each count as
+    /// book data, and a book emptied after any of them stays known.
+    #[test]
+    fn a_feed_has_received_book_data_once_any_book_arrives() {
+        let unknown = Feed::new("KURU2.MONUSDC");
+        assert!(!unknown.has_received_book_data());
+
+        let empty = Feed::from_levels("KURU2.MONUSDC", Vec::new(), Vec::new());
+        assert!(empty.has_received_book_data(), "an empty snapshot is book data");
+        assert!(!empty.has_book_data());
+        assert!(!empty.is_valid());
+
+        let mut level = Feed::new("KURU2.MONUSDC");
+        level.apply_book_update(&BookUpdate::new(1, Side::Buy, 100.0, 0.0, 1.0));
+        assert!(level.has_received_book_data());
+
+        let mut batch = Feed::new("KURU2.MONUSDC");
+        batch.apply_multi_level_book_update(&mut MultiLevelBookUpdate::new(
+            1,
+            vec![BookUpdate::new(1, Side::Sell, 101.0, 0.0, 1.0)],
+        ));
+        assert!(batch.has_received_book_data());
+
+        let mut order = Feed::new("KURU2.MONUSDC");
+        order.apply_order_book_update(&OrderBookUpdate::new(
+            BookUpdate::new(1, Side::Buy, 100.0, 0.0, 2.0),
+            "1",
+            2.0,
+        ));
+        assert!(order.has_received_book_data());
+
+        let mut emptied = Feed::new("KURU2.MONUSDC");
+        emptied.apply_book_update(&BookUpdate::new(1, Side::Buy, 100.0, 0.0, 1.0));
+        emptied.apply_book_update(&BookUpdate::new(2, Side::Buy, 100.0, 1.0, 0.0));
+        assert!(!emptied.has_book_data());
+        assert!(emptied.has_received_book_data(), "an emptied book stays known");
+    }
 
     /// A book arriving whole, which is what a snapshot carries, is brought
     /// down to the cap at once rather than waiting for its next change. The
@@ -1914,6 +2227,32 @@ mod tests {
     }
 
     #[test]
+    fn book_event_carries_last_applied_book_timestamp_and_ignores_trades() {
+        let mut feed = Feed::new("KURU2.WETHUSDC");
+        assert_eq!(feed.to_book_event().timestamp, None);
+
+        feed.apply_book_update(&BookUpdate::new(100, Side::Buy, 100.0, 0.0, 5.0));
+        assert_eq!(feed.to_book_event().timestamp, Some(100));
+
+        // A delayed book update records the timestamp of the update actually applied.
+        feed.apply_book_update(&BookUpdate::new(80, Side::Sell, 101.0, 0.0, 3.0));
+        assert_eq!(feed.to_book_event().timestamp, Some(80));
+
+        // An order-level book update updates it.
+        feed.apply_order_book_update(&OrderBookUpdate::new(
+            BookUpdate::new(250, Side::Buy, 100.0, 5.0, 6.0),
+            "o1",
+            1.0,
+        ));
+        assert_eq!(feed.to_book_event().timestamp, Some(250));
+
+        // A trade impacting the book must not mask a stalled book feed.
+        let trade = TradeUpdate::new(999, Side::Sell, 100.0, 1.0);
+        assert!(feed.apply_trade_impact(&trade));
+        assert_eq!(feed.to_book_event().timestamp, Some(250));
+    }
+
+    #[test]
     fn books_sort_levels_best_to_worst() {
         let feed = Feed::from_levels(
             "KURU1.MONUSDC",
@@ -2196,7 +2535,7 @@ mod tests {
 
     fn stale_order_book() -> Feed {
         Feed::from_levels(
-            "PERPL.MONUSDP",
+            "CRYSTAL.MONUSDC",
             vec![
                 FeedBookLevel::new(0.0215, vec![BookOrder::new("b1", 10.0)]),
                 FeedBookLevel::new(
@@ -2224,7 +2563,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(removal.timestamp, 7);
-        assert_eq!(removal.instrument, InstrumentId::from("PERPL.MONUSDP"));
+        assert_eq!(removal.instrument, InstrumentId::from("CRYSTAL.MONUSDC"));
         assert_eq!(
             removal.bids.iter().map(|l| l.price).collect::<Vec<_>>(),
             vec![0.0215, 0.0214]
@@ -2237,7 +2576,7 @@ mod tests {
         assert_eq!(feed.best_ask().unwrap().price, 0.0213);
         assert_eq!(
             removal.message(),
-            "feed PERPL.MONUSDP removed 3 stale bids (35 at 0.0215, 0.0214) and 1 stale ask (3 at 0.0211) crossed by a trade at 0.0213"
+            "feed CRYSTAL.MONUSDC removed 3 stale bids (35 at 0.0215, 0.0214) and 1 stale ask (3 at 0.0211) crossed by a trade at 0.0213"
         );
     }
 
@@ -2279,7 +2618,7 @@ mod tests {
         );
         assert_eq!(
             removal.message(),
-            "feed PERPL.MONUSDP removed 2 stale asks (7 at 0.0211, 0.0213) crossed by a bid resting at 0.0214"
+            "feed CRYSTAL.MONUSDC removed 2 stale asks (7 at 0.0211, 0.0213) crossed by a bid resting at 0.0214"
         );
         assert!(!feed.is_crossed());
     }
@@ -2311,6 +2650,49 @@ mod tests {
                 .levels
                 .shares_levels_with(&shared.sell_book.levels)
         );
+    }
+
+    #[test]
+    fn apply_book_update_uncrossed_handles_uncrossed_locked_crossing_and_emptied() {
+        let mut feed = Feed::from_levels(
+            "PERPL.MONUSDP",
+            vec![FeedBookLevel::aggregate(0.0209, 5.0)],
+            vec![
+                FeedBookLevel::aggregate(0.0211, 4.0),
+                FeedBookLevel::aggregate(0.0213, 3.0),
+                FeedBookLevel::aggregate(0.0216, 2.0),
+            ],
+        );
+        assert!(!feed.touch_may_cross());
+
+        // Uncrossed update takes the fast path and leaves the opposite side intact.
+        let uncrossed = BookUpdate::new(1, Side::Buy, 0.0210, 0.0, 5.0);
+        assert_eq!(feed.apply_book_update_uncrossed(&uncrossed), None);
+        assert!(!feed.touch_may_cross());
+        assert_eq!(feed.sell_book.best().unwrap().price, 0.0211);
+
+        // Locked book (bid == ask) is not crossed and also takes the fast path.
+        let locked = BookUpdate::new(2, Side::Buy, 0.0211, 0.0, 4.0);
+        assert_eq!(feed.apply_book_update_uncrossed(&locked), None);
+        assert!(!feed.touch_may_cross());
+        assert_eq!(feed.sell_book.best().unwrap().price, 0.0211);
+
+        // Emptying a level leaves no resting evidence and removes nothing.
+        let emptied = BookUpdate::new(3, Side::Buy, 0.0211, 4.0, 0.0);
+        assert_eq!(feed.apply_book_update_uncrossed(&emptied), None);
+        assert!(!feed.touch_may_cross());
+        assert_eq!(feed.sell_book.best().unwrap().price, 0.0211);
+
+        // Crossing bid removes stale asks strictly below the new bid.
+        let crossing = BookUpdate::new(4, Side::Buy, 0.0214, 0.0, 3.0);
+        let removal = feed.apply_book_update_uncrossed(&crossing).unwrap();
+        assert!(removal.bids.is_empty());
+        assert_eq!(
+            removal.asks.iter().map(|l| l.price).collect::<Vec<_>>(),
+            vec![0.0211, 0.0213]
+        );
+        assert!(!feed.is_crossed());
+        assert_eq!(feed.sell_book.best().unwrap().price, 0.0216);
     }
 
     #[test]
@@ -2428,6 +2810,206 @@ mod tests {
 
         assert!(feed.has_book_data());
         assert!(!feed.is_valid());
+    }
+
+    #[test]
+    fn immediate_seeding_marks_feed_valid_on_first_book_update() {
+        let mut feed = Feed::new("BINANCE.BTCUSDT")
+            .with_level_updates_seed(true)
+            .with_level_updates_to_seed(1);
+        assert!(!feed.is_valid());
+        feed.apply_book_update(&BookUpdate::new(1, Side::Buy, 100.0, 0.0, 1.0));
+        assert!(feed.is_valid());
+    }
+
+    #[test]
+    fn immediate_seeding_unordered_batch_netting_to_empty_stays_invalid() {
+        let mut feed = Feed::new("BINANCE.BTCUSDT")
+            .with_level_updates_seed(true)
+            .with_level_updates_to_seed(1);
+        let mut batch = MultiLevelBookUpdate::new(
+            1,
+            vec![
+                BookUpdate::new(1, Side::Buy, 100.0, 0.0, 5.0),
+                BookUpdate::new(1, Side::Buy, 102.0, 0.0, 0.0),
+                BookUpdate::new(1, Side::Buy, 100.0, 5.0, 0.0),
+            ],
+        );
+        feed.apply_multi_level_book_update(&mut batch);
+        assert!(!feed.has_book_data());
+        assert!(!feed.is_valid());
+    }
+
+    #[test]
+    fn feed_subscriptions_contains_subscriber_checks_all_update_kinds() {
+        let mut subs = FeedSubscriptions::new();
+        let book_id = SignalId::from("Midpoint:b");
+        let trade_id = SignalId::from("TradeAttrImpulse:t");
+        let scalar_id = SignalId::from("ExternalScalar:s");
+        let other_id = SignalId::from("Midpoint:other");
+
+        subs.subscribe_book_updates(book_id.clone());
+        subs.subscribe_trade_updates(trade_id.clone());
+        subs.subscribe_scalar_updates(scalar_id.clone());
+
+        assert!(subs.contains_subscriber(&book_id));
+        assert!(subs.contains_subscriber(&trade_id));
+        assert!(subs.contains_subscriber(&scalar_id));
+        assert!(!subs.contains_subscriber(&other_id));
+    }
+
+    #[test]
+    fn set_order_quantity_returns_before_and_after_totals() {
+        let mut book = BuyBook::new(vec![FeedBookLevel::aggregate(99.0, 10.0)]);
+
+        // Canceling a missing price is a no-op returning (0.0, 0.0).
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), 0.0), (0.0, 0.0));
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), -1.0), (0.0, 0.0));
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), f64::NAN), (0.0, 0.0));
+
+        // Inserting into a missing level creates it and returns (0.0, qty).
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), 2.5), (0.0, 2.5));
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("b"), 3.5), (2.5, 6.0));
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), 4.0), (6.0, 7.5));
+
+        // Removing individual orders updates totals (including NaN and negative as 0.0)
+        // and drops the level when empty.
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), f64::NAN), (7.5, 3.5));
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("b"), -2.0), (3.5, 0.0));
+        assert_eq!(book.quantity_at(100.0), 0.0);
+
+        // Named order update on an aggregate level replaces unnamed liquidity.
+        assert_eq!(book.set_order_quantity(99.0, &OrderId::from("x"), 1.5), (10.0, 1.5));
+        assert_eq!(book.set_order_quantity(99.0, &OrderId::from("x"), 0.0), (1.5, 0.0));
+        assert!(book.levels().is_empty());
+    }
+
+    #[test]
+    fn apply_order_book_update_handles_queue_sequence_ordering_and_transitions() {
+        let mut feed = Feed::new("XNAS.DBMBO.SPY");
+
+        // Insert an order with queue_sequence = None, then assign Some(seq) later.
+        let add_unsequenced =
+            OrderBookUpdate::new(BookUpdate::new(0, Side::Buy, 100.0, 0.0, 2.0), "ord-b", 2.0);
+        feed.apply_order_book_update(&add_unsequenced);
+
+        let mut assign_seq =
+            OrderBookUpdate::new(BookUpdate::new(1, Side::Buy, 100.0, 2.0, 2.0), "ord-b", 2.0);
+        assign_seq.queue_sequence = Some(10);
+        feed.apply_order_book_update(&assign_seq);
+
+        // Second order with lexicographically smaller order_id but larger queue_sequence stays behind.
+        let mut add_second =
+            OrderBookUpdate::new(BookUpdate::new(2, Side::Buy, 100.0, 2.0, 5.0), "ord-a", 3.0);
+        add_second.queue_sequence = Some(20);
+        feed.apply_order_book_update(&add_second);
+
+        let ids_and_seqs = |feed: &Feed, price: f64| -> Vec<(Option<OrderId>, f64, Option<u64>)> {
+            feed.buy_book()
+                .levels()
+                .iter()
+                .find(|l| l.price == price)
+                .map(|l| {
+                    l.orders()
+                        .iter()
+                        .map(|o| (o.order_id.clone(), o.quantity, o.queue_sequence))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        assert_eq!(
+            ids_and_seqs(&feed, 100.0),
+            vec![
+                (Some(OrderId::from("ord-b")), 2.0, Some(10)),
+                (Some(OrderId::from("ord-a")), 3.0, Some(20)),
+            ]
+        );
+
+        // Quantity edit with queue_sequence = None preserves the existing sequence.
+        let edit_preserve =
+            OrderBookUpdate::new(BookUpdate::new(3, Side::Buy, 100.0, 5.0, 4.0), "ord-b", 1.0);
+        feed.apply_order_book_update(&edit_preserve);
+        assert_eq!(
+            ids_and_seqs(&feed, 100.0),
+            vec![
+                (Some(OrderId::from("ord-b")), 1.0, Some(10)),
+                (Some(OrderId::from("ord-a")), 3.0, Some(20)),
+            ]
+        );
+
+        // Quantity edit with unchanged queue_sequence keeps order position.
+        let mut edit_same_seq =
+            OrderBookUpdate::new(BookUpdate::new(4, Side::Buy, 100.0, 4.0, 4.5), "ord-b", 1.5);
+        edit_same_seq.queue_sequence = Some(10);
+        feed.apply_order_book_update(&edit_same_seq);
+        assert_eq!(
+            ids_and_seqs(&feed, 100.0),
+            vec![
+                (Some(OrderId::from("ord-b")), 1.5, Some(10)),
+                (Some(OrderId::from("ord-a")), 3.0, Some(20)),
+            ]
+        );
+
+        // Losing queue priority (higher queue_sequence) re-sorts ord-b behind ord-a.
+        let mut lose_priority =
+            OrderBookUpdate::new(BookUpdate::new(5, Side::Buy, 100.0, 4.5, 6.0), "ord-b", 3.0);
+        lose_priority.queue_sequence = Some(30);
+        feed.apply_order_book_update(&lose_priority);
+        assert_eq!(
+            ids_and_seqs(&feed, 100.0),
+            vec![
+                (Some(OrderId::from("ord-a")), 3.0, Some(20)),
+                (Some(OrderId::from("ord-b")), 3.0, Some(30)),
+            ]
+        );
+
+        // Relocating an order carries its new queue_sequence to the destination level.
+        let mut relocate =
+            OrderBookUpdate::new(BookUpdate::new(6, Side::Buy, 101.0, 0.0, 3.0), "ord-b", 3.0)
+                .with_previous_order_location(Side::Buy, 100.0);
+        relocate.queue_sequence = Some(40);
+        feed.apply_order_book_update(&relocate);
+        assert_eq!(
+            ids_and_seqs(&feed, 100.0),
+            vec![(Some(OrderId::from("ord-a")), 3.0, Some(20))]
+        );
+        assert_eq!(
+            ids_and_seqs(&feed, 101.0),
+            vec![(Some(OrderId::from("ord-b")), 3.0, Some(40))]
+        );
+
+        // Canceling with queue_sequence = Some(...) removes the order and empty level cleanly.
+        let mut cancel_a =
+            OrderBookUpdate::new(BookUpdate::new(7, Side::Buy, 100.0, 3.0, 0.0), "ord-a", 0.0);
+        cancel_a.queue_sequence = Some(20);
+        feed.apply_order_book_update(&cancel_a);
+        assert_eq!(feed.buy_book().quantity_at(100.0), 0.0);
+        assert_eq!(ids_and_seqs(&feed, 100.0), vec![]);
+    }
+
+    #[test]
+    fn missing_level_order_cancel_preserves_shared_levels() {
+        let mut book = BuyBook::new(vec![FeedBookLevel::new(
+            100.0,
+            vec![BookOrder::new("ord-1", 5.0)],
+        )]);
+        let cloned = book.clone();
+        assert!(book.levels.shares_levels_with(&cloned.levels));
+
+        assert_eq!(
+            book.set_order_quantity(99.0, &OrderId::from("missing"), 0.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            book.set_order_quantity(99.0, &OrderId::from("missing"), -1.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            book.set_order_quantity(99.0, &OrderId::from("missing"), f64::NAN),
+            (0.0, 0.0)
+        );
+        assert!(book.levels.shares_levels_with(&cloned.levels));
     }
 }
 

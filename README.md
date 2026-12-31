@@ -8,10 +8,10 @@ An open-source Rust and Python framework for recording market data, researching 
 
 **One code path from tick replay to live trading:** signal sampling, strategy simulation, shadow live, and live execution all run the same Rust packet loop, `MarketDataEngine`, `SignalGraph`, and `StrategyEngine`. Python builds deterministic JSON configurations, runs research and model fitting, and analyzes post-trade results.
 
-**[Documentation](https://monte-docs.vercel.app)** · **[Trading Primer (New to Quant?)](docs/trading-primer.md)** · **[Interactive Signal Viewer Demo](https://monte-docs.vercel.app/demo/)** · **[5-Minute Local Quickstart](#1-run-the-5-minute-local-quickstart-no-server-db-or-api-keys)**
+**[Documentation](https://monte.trade)** · **[Trading Primer (New to Quant?)](docs/trading-primer.md)** · **[Interactive Signal Viewer Demo](https://monte.trade/demo/signal-viewer/)** · **[5-Minute Local Quickstart](#1-run-the-5-minute-local-quickstart-no-server-db-or-api-keys)** · **[Telegram](https://t.me/monte_users)**
 
 ![LiveViewer showing ladder-aligned live price charts, resting order lifetimes, fill arrows, and multi-venue order-book ladders across Hyperliquid, Lighter, KURU2, Binance, Bybit, Coinbase, and OKX](docs/assets/live-viewer.jpg)
-*LiveViewer monitoring a quoting strategy alongside real-time order-book ladders across on-chain and centralized venues (see also the [interactive Signal Viewer demo](https://monte-docs.vercel.app/demo/)).*
+*LiveViewer monitoring a quoting strategy alongside real-time order-book ladders across on-chain and centralized venues (see also the [interactive Signal Viewer demo](https://monte.trade/demo/signal-viewer/)).*
 
 ---
 
@@ -61,18 +61,29 @@ See [System Overview](docs/architecture/overview.md) for the full packet lifecyc
 | **Kuru (KURU2)** | [✓](docs/venues/market-data/kuru2.md) | [✓](docs/venues/order-entry/kuru2.md) | Monad | Spot | Order by order |
 | **HelloTrade** | [✓](docs/venues/market-data/hellotrade.md) | [✓](docs/venues/order-entry/hellotrade.md) | Monad | Perpetual | Levels |
 | **Crystal** | [✓](docs/venues/market-data/crystal.md) | [✓](docs/venues/order-entry/crystal.md) | Monad | Spot | Order by order |
-| **Uniswap v3 (UNIV3)** | [✓](docs/venues/market-data/univ3.md) | | Monad | Spot (AMM) | Levels (from pool) |
-| **Uniswap v4 (UNIV4)** | [✓](docs/venues/market-data/univ4.md) | | Monad | Spot (AMM) | Levels (from pool) |
-| **Hyperliquid** | [✓](docs/venues/market-data/hyperliquid.md) | [✓](docs/venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual | Levels |
-| **Lighter** | [✓](docs/venues/market-data/lighter.md) | [✓](docs/venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
+| **Aerodrome / Aero Slipstream (SLIPSTREAM)** | [✓](docs/venues/market-data/slipstream.md) | | Base, Elysium | Spot (AMM) | Levels (from pool) |
+| **Aftermath Perps (AFPERPS)** | [✓](docs/venues/market-data/aftermath-perps.md) | [✓](docs/venues/order-entry/aftermath-perps.md) | Sui | Perpetual | Order by order |
+| **ATLAS** | [✓](docs/venues/market-data/atlas.md) | [✓](docs/venues/order-entry/atlas.md) | Off-chain (Zero) | Spot, perpetual | Levels |
+| **Based (Atlas)** | [✓](docs/venues/market-data/based.md) | [✓](docs/venues/order-entry/based.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | **Binance** | [✓](docs/venues/market-data/binance.md) | [✓](docs/venues/order-entry/binance.md) | Off-chain | Spot, perpetual | Levels |
 | **Bitget** | [✓](docs/venues/market-data/bitget.md) | | Off-chain | Spot, perpetual | Levels |
 | **Bybit** | [✓](docs/venues/market-data/bybit.md) | [✓](docs/venues/order-entry/bybit.md) | Off-chain | Spot, perpetual | Levels |
-| **Crypto.com (CDC)** | [✓](docs/venues/market-data/cdc.md) | | Off-chain | Spot, perpetual | Levels |
 | **Coinbase** | [✓](docs/venues/market-data/coinbase.md) | [✓](docs/venues/order-entry/coinbase.md) | Off-chain | Spot | Levels |
+| **Crypto.com (CDC)** | [✓](docs/venues/market-data/cdc.md) | | Off-chain | Spot, perpetual | Levels |
+| **Extended** | [✓](docs/venues/market-data/extended.md) | [✓](docs/venues/order-entry/extended.md) | Off-chain (Arc) | Spot, perpetual | Levels |
 | **Gate** | [✓](docs/venues/market-data/gate.md) | | Off-chain | Spot, perpetual | Levels |
+| **Hyperliquid** | [✓](docs/venues/market-data/hyperliquid.md) | [✓](docs/venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual, spot, prediction market | Levels |
 | **Kraken** | [✓](docs/venues/market-data/kraken.md) | [✓](docs/venues/order-entry/kraken.md) | Off-chain | Spot | Levels |
+| **KuCoin** | [✓](docs/venues/market-data/kucoin.md) | | Off-chain | Spot, perpetual | Levels |
+| **Lighter** | [✓](docs/venues/market-data/lighter.md) | [✓](docs/venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
 | **OKX** | [✓](docs/venues/market-data/okx.md) | [✓](docs/venues/order-entry/okx.md) | Off-chain | Spot, perpetual | Levels |
+| **Pendle V2 AMM (PENDLE)** | [✓](docs/venues/market-data/pendle.md) | | Monad | PT, YT (AMM) | Levels (from pool) |
+| **Pendle LOB** | [✓](docs/venues/market-data/pendle-lob.md) | | Off-chain (Ethereum, Monad, HyperEVM, Base, Arbitrum One) | PT, YT (limit book) | Levels (images) |
+| **Polymarket** | [✓](docs/venues/market-data/polymarket.md) | [✓](docs/venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
+| **QFEX** | [✓](docs/venues/market-data/qfex.md) | [✓](docs/venues/order-entry/qfex.md) | Off-chain | Perpetual | Levels |
+| **Travix** | [✓](docs/venues/market-data/travix.md) | [✓](docs/venues/order-entry/travix.md) | Off-chain (Monad) | Perpetual | Levels |
+| **Uniswap v3 (UNIV3)** | [✓](docs/venues/market-data/univ3.md) | [✓](docs/venues/order-entry/univ3.md) | Ethereum, Monad, HyperEVM, Base, Arbitrum One, Elysium | Spot (AMM) | Levels (from pool) |
+| **Uniswap v4 (UNIV4)** | [✓](docs/venues/market-data/univ4.md) | [✓](docs/venues/order-entry/univ4.md) | Ethereum, Monad, HyperEVM, Base, Arbitrum One, Elysium | Spot (AMM) | Levels (from pool) |
 | **Upbit** | [✓](docs/venues/market-data/upbit.md) | | Off-chain | Spot | Levels |
 | **NASDAQ** | [✓](docs/venues/market-data/nasdaq.md) (Databento) | | Off-chain | US equities | Top of book, levels, order by order |
 | **NYSE** | [✓](docs/venues/market-data/nyse.md) (Databento) | | Off-chain | US equities | Levels, order by order |
@@ -81,6 +92,8 @@ See [System Overview](docs/architecture/overview.md) for the full packet lifecyc
 | **Cboe EDGX** | [✓](docs/venues/market-data/edgx.md) (Databento) | | Off-chain | US equities | Levels, order by order |
 | **IEX** | [✓](docs/venues/market-data/iex.md) (Databento) | | Off-chain | US equities | Top of book |
 | **Databento blended markets** (`EQUS.MINI`) | [✓](docs/venues/market-data/databento.md) | | Off-chain | US equities | Top of book |
+| **Tardis.dev backfill** (`trds` colo) | [✓](docs/venues/market-data/tardis.md) | | Off-chain | 13 crypto venues (spot, linear perps, prediction) | Levels (diffs + BBO) |
+| **Pyth Pro** (price feed) | [✓](docs/venues/market-data/pyth.md) | | Off-chain | Metals, FX, US equities, crypto | Top of book (aggregate, no sizes) |
 
 ---
 
@@ -88,14 +101,14 @@ See [System Overview](docs/architecture/overview.md) for the full packet lifecyc
 
 ### Prerequisites
 
-- **Rust:** `1.95+` (see [Cargo.toml](Cargo.toml))
-- **Python:** `3.10+` (`3.12` recommended for research notebooks)
-- **Node.js:** optional, for [Data Dashboard](data-dashboard/README.md) and [LiveViewer](apps/live-viewer)
+- **Python:** `3.10+` (`3.12` recommended for research notebooks; macOS's own `python3` is 3.9)
+- **Rust:** `1.95+` (see [Cargo.toml](Cargo.toml)). The local quickstart can use [release binaries](docs/quickstart.md#release-binaries-or-your-own-build) instead on Apple silicon Macs and recent x86-64 Linux
+- **Node.js:** optional, for [Data Dashboard](data-dashboard/README.md) and [LiveViewer UI tests](crates/live_viewer/tests)
 
 ### 1. Run the 5-Minute Local Quickstart (No Server, DB, or API Keys)
 
 ```sh
-git clone https://github.com/monad-crypto/monte.git
+git clone https://github.com/monad-xyz/monte.git
 cd monte
 
 python3 examples/local_quickstart.py
@@ -121,8 +134,8 @@ python -m pip install pandas numpy scipy matplotlib jupyter
 Run the Rust workspace tests and Python replay/simulation fixture tests:
 
 ```sh
-cargo test --workspace
-PYTHONPATH=src python3 -m unittest discover -s tests
+scripts/test_rust.sh
+scripts/test_python.sh
 ```
 
 > **Tip:** For research runs over large real datasets, set `MONTE_CARGO_PROFILE=release` so the Python wrappers build and run release binaries (5–7× faster, identical output). Leave it unset for test runs.
@@ -161,8 +174,8 @@ Follow the [Production Setup Guide](docs/operations/production-setup.md) to depl
 | :--- | :--- |
 | `crates/` | Rust workspace: market data, feeds, signals, engine, actors, strategy, simulator, execution, venues, recorders, `signal_sampling`, `live_viewer`, and `runtime`. See [crates/README.md](crates/README.md). |
 | `src/monte/` | Python package for declarative signal/strategy configs, replay orchestration, model fitting, and deployment helpers. |
-| `apps/docs/` | VitePress documentation and hosted Signal Viewer demo site ([monte-docs.vercel.app](https://monte-docs.vercel.app)). |
-| `apps/live-viewer/` | Real-time browser UI for order-book ladders, strategy status, and operator controls. |
+| `apps/docs/` | VitePress documentation and hosted Signal Viewer demo site ([monte.trade](https://monte.trade)). |
+| `crates/live_viewer/src/ui/` | Real-time browser UI for order-book ladders, strategy status, and operator controls. |
 | `data-dashboard/` | Web dashboard for market-data segment coverage and hourly market statistics. |
 | `docs/` | Comprehensive documentation covering concepts, architecture, venues, workflows, and operations. Start at [docs/README.md](docs/README.md). |
 | `examples/` | End-to-end Jupyter notebooks and local sampling/profiling scripts. |
@@ -184,8 +197,9 @@ Follow the [Production Setup Guide](docs/operations/production-setup.md) to depl
 
 ---
 
-## Contributing & Security
+## Community, Contributing & Security
 
+- **User Discussion:** Join the [Telegram group](https://t.me/monte_users) for questions and user discussion.
 - **Contributing:** Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request.
 - **Security:** This software can sign transactions and submit live orders. Please review [SECURITY.md](SECURITY.md) before running live strategies and for reporting vulnerabilities.
 

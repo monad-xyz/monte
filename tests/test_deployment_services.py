@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from monte.deployment import direct_waker
 from monte.deployment.market_stats_job import hourly_market_stats_script
 from monte.deployment.recorded_instruments import NATIVE_ID_RECORDERS
 from monte.market_data.colo import read_colos
@@ -57,7 +58,7 @@ class DeploymentServicesTests(unittest.TestCase):
                     "enabled": True,
                     "output_root": "/data/hourly-stats",
                     "on_calendar": "*-*-* 02:30:00 UTC",
-                    "instruments": ["KURU1.MONUSDC", "PERPL.MONAUSDP"],
+                    "instruments": ["KURU1.MONUSDC", "CRYSTAL.MONUSDC"],
                     "fetch": True,
                     "refresh_manifest": True,
                     "database_upload": True,
@@ -83,7 +84,8 @@ class DeploymentServicesTests(unittest.TestCase):
             unit = (root / "systemd" / "monte-recorder-coinbase.service").read_text(
                 encoding="utf-8"
             )
-            self.assertIn("ExecStart=/srv/monte/target/release/coinbase_recorder", unit)
+            self.assertIn("ExecStart=/srv/monte/target/release/recorder coinbase\n", unit)
+            self.assertIn("\nUMask=0077\n", unit)
             self.assertNotIn("MARKET_DATA_CONFIG", unit)
             self.assertIn("Environment=MARKET_DATA_SEGMENT_SPOOL=/data/monte-segment-spool", unit)
             self.assertIn("Environment=RUN_SECONDS=60", unit)
@@ -111,12 +113,33 @@ class DeploymentServicesTests(unittest.TestCase):
                 self.assertIn(path, written)
                 self.assertEqual(path.read_text(encoding="utf-8"), contents)
 
+            tmpfiles = root / "etc" / "tmpfiles.d" / "monte-wallets.conf"
+            self.assertIn(tmpfiles, written)
+            self.assertEqual(
+                tmpfiles.read_text(encoding="utf-8"),
+                "d /run/monte-wallets 0700 monte monte -\n",
+            )
+            for bad_field, bad_val in (
+                ("user", ""),
+                ("user", "-"),
+                ("user", "monte\nL /etc/shadow"),
+                ("group", "monte wheel"),
+            ):
+                bad_config = DeploymentConfig.from_dict(
+                    {"repo_path": "/srv/monte", "colo": "fal", bad_field: bad_val}
+                )
+                with self.assertRaises(ValueError):
+                    generate_deployment(bad_config, Path(tmp) / f"bad-{bad_field}")
+
             upload_script = (root / "bin" / "monte-catalog-upload.sh").read_text(
                 encoding="utf-8"
             )
             self.assertIn("scripts/market_data/catalog.py build", upload_script)
             self.assertNotIn("ingest-spool", upload_script)
-            self.assertIn("scripts/market_data/sync.py upload-db", upload_script)
+            upload_db_branch = upload_script.split("\nelse\n", 1)[0]
+            self.assertIn("scripts/market_data/sync.py upload-db", upload_db_branch)
+            self.assertIn('--market-data-root "$MARKET_DATA_ROOT"', upload_db_branch)
+            self.assertIn("--verify-local-sha256", upload_db_branch)
             self.assertIn("scripts/market_data/sync.py upload", upload_script)
             self.assertIn("REMOTE=hetzner:your-bucket-name", upload_script)
             self.assertIn("--closed-only", upload_script)
@@ -155,7 +178,8 @@ class DeploymentServicesTests(unittest.TestCase):
             )
             self.assertIn("scripts/market_data/metadata_db.py export-manifests", manifest_script)
             self.assertIn("scripts/market_data/sync.py upload-manifests", manifest_script)
-            self.assertIn("MONTE_MANIFEST_DATE", manifest_script)
+            self.assertIn("DAYS=(--updated-days 7)", manifest_script)
+            self.assertIn('DAYS=(--date "$MONTE_MANIFEST_DATE")', manifest_script)
             self.assertEqual(manifest_script.count("--colo fal"), 2)
             self.assertNotIn("prefix", manifest_script)
             manifest_timer = (
@@ -175,7 +199,7 @@ class DeploymentServicesTests(unittest.TestCase):
             self.assertIn("--fetch", stats_script)
             self.assertIn("--refresh-manifest", stats_script)
             self.assertIn("--instrument KURU1.MONUSDC", stats_script)
-            self.assertIn("--instrument PERPL.MONAUSDP", stats_script)
+            self.assertIn("--instrument CRYSTAL.MONUSDC", stats_script)
             self.assertIn("scripts/market_data/hourly_market_stats_db.py upsert", stats_script)
             self.assertIn("--database-url-env MARKET_STATS_DATABASE_URL", stats_script)
             self.assertIn("--table-name analytics.hourly_market_stats", stats_script)
@@ -212,6 +236,13 @@ class DeploymentServicesTests(unittest.TestCase):
             self.assertIn("MARKET_STATS_DATABASE_URL", env)
             self.assertIn("MONTE_STATS_DATE", env)
             self.assertIn("MONTE_MANIFEST_DATE", env)
+
+            readme = (root / "README.md").read_text(encoding="utf-8")
+            self.assertIn(
+                "sudo install -m 0600 -o root -g root etc/monte.env.example /etc/monte/monte.env",
+                readme,
+            )
+            self.assertNotIn("sudo cp etc/monte.env.example", readme)
 
     def test_cli_generate_outputs_written_paths(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -331,7 +362,6 @@ class DeploymentServicesTests(unittest.TestCase):
     def test_config_rejects_recorder_binaries_by_their_old_names(self) -> None:
         for old, new in (
             ("coinbase_market_data_writer", "coinbase_recorder"),
-            ("perpl_backfill", "perpl_recorder"),
             ("kuru_historical_market_data_writer", "kuru_recorder"),
         ):
             with self.assertRaisesRegex(ValueError, f"{old} was renamed to {new}"):
@@ -601,19 +631,67 @@ class DeploymentServicesTests(unittest.TestCase):
                 {"instruments": [{"coin": "xyz:ANT"}, {"coin": "@107"}]},
             )
 
+    def test_stream_capped_venues_limit_markets_per_connection(self) -> None:
+        def validate(venue, count):
+            field = "market" if venue == "arcus" else "symbol"
+            config = DeploymentConfig.from_dict({
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [{
+                    "name": venue, "binary": f"{venue}_recorder",
+                    "instruments": [{field: f"TEST{i}"} for i in range(count)],
+                }],
+            })
+            return validate_deployment(config, repo_root=".")
+
+        for venue, limit in (("arcus", 33), ("aster", 100), ("bullet", 500), ("gum", 100)):
+            with self.subTest(venue=venue):
+                self.assertEqual(validate(venue, limit), [])
+                self.assertIn(f"{limit} markets", " ".join(validate(venue, limit + 1)))
+
+    def test_gum_markets_must_share_one_unit(self) -> None:
+        config = DeploymentConfig.from_dict({
+            "repo_path": "/srv/monte", "colo": "fal",
+            "recorders": [
+                {"name": f"gum-{symbol.lower()}", "binary": "gum_recorder",
+                 "instruments": [{"symbol": symbol}]}
+                for symbol in ("BTC", "ETH")
+            ],
+        })
+        errors = validate_deployment(config, repo_root=".")
+        self.assertEqual(
+            errors,
+            ["gum-btc and gum-eth both record GUM. Combine their instruments in one unit."],
+        )
+
     def test_resolving_recorders_take_their_venues_native_ids(self) -> None:
         for binary, valid, invalid in (
             ("cdc_recorder", {"instrument_name": "BTC_USD"}, {"instrument_name": ""}),
             ("coinbase_recorder", {"product_id": "MON-USD"}, {"product_id": 1}),
             ("kraken_recorder", {"pair": "BTC/USD"}, {"pair": ""}),
+            ("kraken_futures_recorder", {"pair": "PF_XBTUSD"}, {"pair": ""}),
+            ("polymarket_recorder", {"token_id": "6356300951"}, {"token_id": ""}),
             ("upbit_recorder", {"market": "KRW-BTC"}, {"market": ""}),
+            ("edgex_recorder", {"contract_id": "30000001"}, {"contract_id": ""}),
+            ("extended_recorder", {"market": "BTC-USD"}, {"market": ""}),
+            ("ondo_recorder", {"market": "BTC-USD.P"}, {"market": ""}),
+            ("aster_recorder", {"symbol": "BTCUSDT"}, {"symbol": ""}),
+            ("arcus_recorder", {"market": "BTC-USD"}, {"market": ""}),
+            ("bullet_recorder", {"symbol": "BTC-USD"}, {"symbol": ""}),
+            ("gum_recorder", {"symbol": "BTC"}, {"symbol": ""}),
+            ("bulk_recorder", {"symbol": "BTC-USD"}, {"symbol": ""}),
+            ("qfex_recorder", {"symbol": "AAPL-USD"}, {"symbol": ""}),
+            ("phoenix_recorder", {"symbol": "SOL"}, {"symbol": ""}),
+            ("kalshi_recorder", {"category": "event", "ticker": "KXBTC-26DEC31-T100000"}, {"category": "event", "ticker": ""}),
             ("lighter_recorder", {"market_index": 91}, {"market_index": "91"}),
             ("databento_recorder", {"raw_symbol": "SPY"}, {"symbol": "SPY"}),
             ("hellotrade_recorder", {"native_id": "BTC"}, {"native_id": "BTC "}),
+            ("pyth_recorder", {"pyth_lazer_id": 346}, {"pyth_lazer_id": "346"}),
         ):
             entry = {"name": "unit", "binary": binary}
             if binary == "databento_recorder":
                 entry["extra_env"] = {"DATABENTO_DATASET": "EQUS.MINI"}
+            elif binary == "kalshi_recorder":
+                entry["extra_env"] = {"KALSHI_CATEGORY": "event"}
             config = DeploymentConfig.from_dict(
                 {"repo_path": "/srv/monte", "colo": "fal", "recorders": [{**entry, "instruments": [valid]}]}
             )
@@ -633,13 +711,28 @@ class DeploymentServicesTests(unittest.TestCase):
                     ],
                 }
             )
+    def test_a_phoenix_entry_may_pin_a_u32_asset_id(self) -> None:
+        def recorder(instrument: dict) -> dict:
+            return {
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [{"name": "unit", "binary": "phoenix_recorder", "instruments": [instrument]}],
+            }
+
+        for asset_id in (0, 7, 2**32 - 1):
+            entry = {"symbol": "SNDK", "asset_id": asset_id}
+            self.assertEqual(DeploymentConfig.from_dict(recorder(entry)).recorders[0].instruments, (entry,))
+        for asset_id in (-1, 2**32, True, "7", 7.0):
+            with self.subTest(asset_id=asset_id):
+                with self.assertRaisesRegex(ValueError, "recorder unit: .*instrument"):
+                    DeploymentConfig.from_dict(recorder({"symbol": "SNDK", "asset_id": asset_id}))
+
     def test_onchain_recorders_list_market_addresses_or_ids(self) -> None:
         for binary, good, bad in (
             ("kuru_recorder", {"market_address": "0x065c"}, {"address": "0x065c"}),
             ("kuru2_recorder", {"market_address": "0xc9de"}, {"market_id": 1}),
             ("crystal_recorder", {"market_address": "0x39fa"}, {"market_address": ""}),
-            ("perpl_recorder", {"market_id": 10}, {"market_id": "10"}),
             ("univ3_recorder", {"chain_id": 143, "pool_address": "0x659b"}, {"pool_address": "0x659b"}),
+            ("slipstream_recorder", {"chain_id": 99901, "pool_address": "0x5ecb73050f35d8bd67231512c3bef91ad0b3dcc7"}, {"pool_address": "0x5ecb73050f35d8bd67231512c3bef91ad0b3dcc7"}),
             ("univ4_recorder", UNIV4_MON_USDC, {**UNIV4_MON_USDC, "chain_id": "143"}),
         ):
             recorder = {"name": "chain", "binary": binary}
@@ -675,6 +768,628 @@ class DeploymentServicesTests(unittest.TestCase):
                     {
                         "repo_path": "/srv/monte", "colo": "fal",
                         "recorders": [{"name": "univ4", "binary": "univ4_recorder", "instruments": [wrong]}],
+                    }
+                )
+
+    def test_univ4_expected_instrument_validation(self) -> None:
+        valid = {**UNIV4_MON_USDC, "expected_instrument": "UNIV4.143.MONUSDC_500"}
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [{"name": "univ4", "binary": "univ4_recorder", "instruments": [valid]}],
+            }
+        )
+        self.assertEqual(config.recorders[0].instruments, (valid,))
+        for bad in ("", " UNIV4.143.MONUSDC_500", 123):
+            with self.assertRaisesRegex(ValueError, "recorder univ4: invalid instrument"):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte", "colo": "fal",
+                        "recorders": [
+                            {
+                                "name": "univ4",
+                                "binary": "univ4_recorder",
+                                "instruments": [{**UNIV4_MON_USDC, "expected_instrument": bad}],
+                            }
+                        ],
+                    }
+                )
+        # Other recorders do not accept expected_instrument.
+        with self.assertRaisesRegex(ValueError, "recorder kuru2: invalid instrument"):
+            DeploymentConfig.from_dict(
+                {
+                    "repo_path": "/srv/monte", "colo": "fal",
+                    "recorders": [
+                        {
+                            "name": "kuru2",
+                            "binary": "kuru2_recorder",
+                            "instruments": [
+                                {"market_address": "0xc9de", "expected_instrument": "KURU2.MONUSDC"}
+                            ],
+                        }
+                    ],
+                }
+            )
+
+    def test_univ3_and_univ4_optional_override_validation(self) -> None:
+        univ3_pool = {"chain_id": 999, "pool_address": "0x659bd0bc4167ba25c62e05656f78043e7ed4a9da"}
+        valid_v3 = {
+            **univ3_pool,
+            "factory_address": "0x1111111111111111111111111111111111111111",
+            "expected_instrument": "UNIV3.999.HYPEUSDC_500",
+        }
+        v3_cfg = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [{"name": "univ3", "binary": "univ3_recorder", "instruments": [valid_v3]}],
+            }
+        )
+        self.assertEqual(v3_cfg.recorders[0].instruments, (valid_v3,))
+
+        for bad_entry in (
+            {**univ3_pool, "pool_manager_address": "0x1111111111111111111111111111111111111111"},
+            {**univ3_pool, "factory_address": ""},
+            {**univ3_pool, "factory_address": " 0x1111"},
+            {**univ3_pool, "factory_address": 123},
+            {**univ3_pool, "expected_instrument": ""},
+            {**univ3_pool, "expected_instrument": " UNIV3.999.HYPEUSDC_500"},
+            {**univ3_pool, "expected_instrument": 123},
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                r'recorder univ3: invalid instrument .*"comment", "expected_instrument", "factory_address"',
+            ):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte", "colo": "fal",
+                        "recorders": [
+                            {"name": "univ3", "binary": "univ3_recorder", "instruments": [bad_entry]}
+                        ],
+                    }
+                )
+
+        valid_v4 = {
+            **UNIV4_MON_USDC,
+            "pool_manager_address": "0x2222222222222222222222222222222222222222",
+        }
+        v4_cfg = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [{"name": "univ4", "binary": "univ4_recorder", "instruments": [valid_v4]}],
+            }
+        )
+        self.assertEqual(v4_cfg.recorders[0].instruments, (valid_v4,))
+
+        for bad_entry in (
+            {**UNIV4_MON_USDC, "factory_address": "0x2222222222222222222222222222222222222222"},
+            {**UNIV4_MON_USDC, "pool_manager_address": ""},
+            {**UNIV4_MON_USDC, "pool_manager_address": " 0x2222"},
+            {**UNIV4_MON_USDC, "pool_manager_address": 123},
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                r'recorder univ4: invalid instrument .*"comment", "expected_instrument", "pool_manager_address"',
+            ):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte", "colo": "fal",
+                        "recorders": [
+                            {"name": "univ4", "binary": "univ4_recorder", "instruments": [bad_entry]}
+                        ],
+                    }
+                )
+
+    def test_slipstream_recorder_validation(self) -> None:
+        elysium_pool = {
+            "chain_id": 99901,
+            "pool_address": "0x5ecb73050f35d8bd67231512c3bef91ad0b3dcc7",
+        }
+        base_pool = {
+            "chain_id": 8453,
+            "pool_address": "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59",
+        }
+        valid = {
+            **base_pool,
+            "factory_address": "0xade65c38cd4849adba595a4323a8c7ddfe89716a",
+            "expected_instrument": "SLIPSTREAM.8453.ETHUSDC_100",
+        }
+        cfg = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [{"name": "slipstream", "binary": "slipstream_recorder", "instruments": [valid]}],
+            }
+        )
+        self.assertEqual(cfg.recorders[0].instruments, (valid,))
+
+        for bad_entry in (
+            {**elysium_pool, "pool_manager_address": "0x1111111111111111111111111111111111111111"},
+            {**elysium_pool, "factory_address": ""},
+            {**elysium_pool, "factory_address": " 0x1111"},
+            {**elysium_pool, "factory_address": 123},
+            {**elysium_pool, "expected_instrument": ""},
+            {**elysium_pool, "expected_instrument": " SLIPSTREAM.99901.KNTQHYPE_200"},
+            {**elysium_pool, "expected_instrument": 123},
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                r'recorder slipstream: invalid instrument .*"comment", "expected_instrument", "factory_address"',
+            ):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte", "colo": "fal",
+                        "recorders": [
+                            {"name": "slipstream", "binary": "slipstream_recorder", "instruments": [bad_entry]}
+                        ],
+                    }
+                )
+
+        with self.assertRaisesRegex(ValueError, "one recorder records one chain"):
+            DeploymentConfig.from_dict(
+                {
+                    "repo_path": "/srv/monte", "colo": "fal",
+                    "recorders": [
+                        {
+                            "name": "slipstream",
+                            "binary": "slipstream_recorder",
+                            "instruments": [base_pool, elysium_pool],
+                        }
+                    ],
+                }
+            )
+
+        for invalid_entry, expected_msg in (
+            ({**elysium_pool, "chain_id": 0}, "chain_id must be one of 8453, 99901"),
+            (
+                {**elysium_pool, "pool_address": "0x0000000000000000000000000000000000000000"},
+                "pool_address must not be the zero address",
+            ),
+            ({**elysium_pool, "pool_address": "0x0"}, "pool_address must be a 0x-prefixed 40-hex EVM address"),
+            (
+                {**elysium_pool, "factory_address": "0x0000000000000000000000000000000000000000"},
+                "factory_address must not be the zero address",
+            ),
+            (
+                {**elysium_pool, "chain_id": 143},
+                r"chain_id must be one of 8453, 99901",
+            ),
+            (
+                {**elysium_pool, "chain_id": True},
+                r"slipstream_recorder takes ",
+            ),
+            (
+                {**elysium_pool, "pool_address": "0x5ecb"},
+                r"pool_address must be a 0x-prefixed 40-hex EVM address",
+            ),
+            (
+                {**elysium_pool, "pool_address": "0X5ecb73050f35d8bd67231512c3bef91ad0b3dcc7"},
+                r"pool_address must be a 0x-prefixed 40-hex EVM address",
+            ),
+            (
+                {**elysium_pool, "pool_address": "0x" + "g" * 40},
+                r"pool_address must be a 0x-prefixed 40-hex EVM address",
+            ),
+            (
+                {**elysium_pool, "factory_address": "0x1234"},
+                r"factory_address must be a 0x-prefixed 40-hex EVM address",
+            ),
+            (
+                {**elysium_pool, "expected_instrument": "SLIPSTREAM.99901.KNTQ HYPE_200"},
+                r"expected_instrument must match SLIPSTREAM\.99901\.",
+            ),
+            (
+                {**elysium_pool, "expected_instrument": "SLIPSTREAM.99901.KNTQ\tHYPE_200"},
+                r"expected_instrument must match SLIPSTREAM\.99901\.",
+            ),
+            (
+                {**elysium_pool, "expected_instrument": "SLIPSTREAM.99901.KNTQHYPE_200\n"},
+                r"slipstream_recorder takes ",
+            ),
+            (
+                {**elysium_pool, "expected_instrument": "SLIPSTREAM.99901.KNTQHYPE"},
+                r"expected_instrument must match SLIPSTREAM\.99901\.",
+            ),
+            (
+                {**elysium_pool, "expected_instrument": "SLIPSTREAM.99901.KNTQHYPE_0"},
+                r"expected_instrument must match SLIPSTREAM\.99901\.",
+            ),
+            (
+                {**elysium_pool, "expected_instrument": "SLIPSTREAM.99901._200"},
+                r"expected_instrument must match SLIPSTREAM\.99901\.",
+            ),
+            (
+                {**elysium_pool, "expected_instrument": "UNIV3.99901.KNTQHYPE_200"},
+                r"expected_instrument must match SLIPSTREAM\.99901\.",
+            ),
+            (
+                {**elysium_pool, "expected_instrument": "SLIPSTREAM.8453.KNTQHYPE_200"},
+                r"expected_instrument must match SLIPSTREAM\.99901\.",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, f"recorder slipstream: invalid instrument .*{expected_msg}"):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte", "colo": "fal",
+                        "recorders": [
+                            {
+                                "name": "slipstream",
+                                "binary": "slipstream_recorder",
+                                "instruments": [invalid_entry],
+                            }
+                        ],
+                    }
+                )
+
+    def test_pendle_recorder_instruments_validation(self) -> None:
+        susde = {
+            "chain_id": 143,
+            "market_address": "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b",
+        }
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "pendle-monad",
+                        "binary": "pendle_recorder",
+                        "instruments": [
+                            {
+                                **susde,
+                                "kind": "both",
+                                "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+                                "expected_yt_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        self.assertEqual(len(config.recorders), 1)
+        # Separate pt and yt entries for the same market are allowed, but overlap is refused.
+        DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "pendle-split",
+                        "binary": "pendle_recorder",
+                        "instruments": [
+                            {**susde, "kind": "pt", "expected_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                            {**susde, "kind": "yt", "expected_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C"},
+                        ],
+                    }
+                ],
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "listed twice"):
+            DeploymentConfig.from_dict(
+                {
+                    "repo_path": "/srv/monte",
+                    "colo": "fal",
+                    "recorders": [
+                        {
+                            "name": "pendle-dup",
+                            "binary": "pendle_recorder",
+                            "instruments": [susde, {**susde, "kind": "pt"}],
+                        }
+                    ],
+                }
+            )
+        # Every supported Pendle EVM chain is accepted in its own per-chain recorder unit.
+        for cid, market_addr, pt_exp, yt_exp in (
+            (1, "0x643c3a3ba7af0151ad7e1ab5873a32aa197fd0a2", "PENDLE.1.PT_SUSDE_25FEB2027_643C3A", "PENDLE.1.YT_SUSDE_25FEB2027_643C3A"),
+            (56, "0x3974b474f33e00fe177b54206726a8d33fc87a57", "PENDLE.56.PT_CLISBNB_15APR2027_3974B4", "PENDLE.56.YT_CLISBNB_15APR2027_3974B4"),
+            (196, "0x56d13f02c0b6610c84f0306a074eb00a79de567a", "PENDLE.196.PT_SUSDAT_24JUN2027_56D13F", "PENDLE.196.YT_SUSDAT_24JUN2027_56D13F"),
+            (999, "0x697dd29eed8e926205a08400a60d1578154c1a60", "PENDLE.999.PT_KHYPE_25MAR2027_697DD2", "PENDLE.999.YT_KHYPE_25MAR2027_697DD2"),
+            (4663, "0xc2b89e6eca583e2c232201ac557e9be58af55f4c", "PENDLE.4663.PT_USDG_25MAR2027_C2B89E", "PENDLE.4663.YT_USDG_25MAR2027_C2B89E"),
+            (8453, "0x5ef74e56579561dd9b724eb0ee4de4d386765aec", "PENDLE.8453.PT_REUSD_11MAR2027_5EF74E", "PENDLE.8453.YT_REUSD_11MAR2027_5EF74E"),
+            (9745, "0xdb96b529d19ff4a7d711e6e082172c77cfe88ed8", "PENDLE.9745.PT_SUSDE_28JAN2027_DB96B5", "PENDLE.9745.YT_SUSDE_28JAN2027_DB96B5"),
+            (42161, "0xf86119a39f8654f38acbbd5488bd83f3f51983c8", "PENDLE.42161.PT_SUSDAI_25FEB2027_F86119", "PENDLE.42161.YT_SUSDAI_25FEB2027_F86119"),
+        ):
+            DeploymentConfig.from_dict(
+                {
+                    "repo_path": "/srv/monte",
+                    "colo": "fal",
+                    "recorders": [
+                        {
+                            "name": f"pendle-{cid}",
+                            "binary": "pendle_recorder",
+                            "instruments": [
+                                {
+                                    "chain_id": cid,
+                                    "market_address": market_addr,
+                                    "kind": "both",
+                                    "expected_pt_instrument": pt_exp,
+                                    "expected_yt_instrument": yt_exp,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+        # Mixing multiple chains in a single on-chain pendle_recorder unit is refused.
+        with self.assertRaisesRegex(ValueError, "one recorder records one chain"):
+            DeploymentConfig.from_dict(
+                {
+                    "repo_path": "/srv/monte",
+                    "colo": "fal",
+                    "recorders": [
+                        {
+                            "name": "pendle-mixed",
+                            "binary": "pendle_recorder",
+                            "instruments": [
+                                susde,
+                                {"chain_id": 1, "market_address": "0x643c3a3ba7af0151ad7e1ab5873a32aa197fd0a2"},
+                            ],
+                        }
+                    ],
+                }
+            )
+        for invalid_entry, expected_msg in (
+            *(
+                (
+                    {**susde, "expected_pt_instrument": f"PENDLE.143.PT_{symbol}"},
+                    r"expected_pt_instrument must match PENDLE\.143\.PT_",
+                )
+                for symbol in (
+                    "",
+                    "_28JAN2027_9BF15C",
+                    "SUSDE_28JAN27_9BF15C",
+                    "SUSDE_28XYZ2027_9BF15C",
+                    "SUSDE_２８JAN2027_9BF15C",
+                    "SUSDE_28JAN2027_ABCDEF",
+                )
+            ),
+            ({**susde, "chain_id": 10143}, "chain_id must be one of 1, 56, 143, 196, 999, 4663, 8453, 9745, 42161"),
+            ({**susde, "chain_id": 99901}, "chain_id must be one of 1, 56, 143, 196, 999, 4663, 8453, 9745, 42161"),
+            (
+                {**susde, "chain_id": 56, "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                r"expected_pt_instrument must match PENDLE\.56\.PT_",
+            ),
+            ({**susde, "kind": "lp"}, "kind must be one of"),
+            (
+                {**susde, "kind": "both", "expected_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                "expected_pt_instrument",
+            ),
+            (
+                {**susde, "kind": "yt", "expected_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                r"expected_instrument must match PENDLE\.143\.YT_",
+            ),
+            (
+                {**susde, "kind": "pt", "expected_yt_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C"},
+                r"kind='pt' cannot set expected_yt_instrument",
+            ),
+            (
+                {**susde, "kind": "yt", "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                r"kind='yt' cannot set expected_pt_instrument",
+            ),
+            (
+                {
+                    **susde,
+                    "kind": "pt",
+                    "expected_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+                    "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+                },
+                r"specify only one of expected_instrument or expected_pt_instrument",
+            ),
+            (
+                {
+                    **susde,
+                    "kind": "yt",
+                    "expected_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+                    "expected_yt_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+                },
+                r"specify only one of expected_instrument or expected_yt_instrument",
+            ),
+            ({**susde, "market_address": "0x0000000000000000000000000000000000000000"}, "zero address"),
+        ):
+            with self.assertRaisesRegex(ValueError, expected_msg):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte",
+                        "colo": "fal",
+                        "recorders": [
+                            {
+                                "name": "pendle-monad",
+                                "binary": "pendle_recorder",
+                                "instruments": [invalid_entry],
+                            }
+                        ],
+                    }
+                )
+
+    def test_kraken_futures_archive_requires_one_writer(self) -> None:
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": name,
+                        "binary": "kraken_futures_recorder",
+                        "instruments": [{"pair": pair}],
+                    }
+                    for name, pair in [("btc", "PF_XBTUSD"), ("eth", "PF_ETHUSD")]
+                ],
+            }
+        )
+        errors = validate_deployment(config, repo_root=Path(__file__).resolve().parents[1])
+        self.assertTrue(any("both record KRAKEN" in error for error in errors), errors)
+
+    def test_pendle_lob_split_sides_share_precision(self) -> None:
+        from monte.deployment.recorded_instruments import parse_instruments
+
+        pt = {"chain_id": 143, "market_address": "0x" + "ab" * 20, "kind": "pt"}
+        yt = {**pt, "market_address": "0x" + "AB" * 20, "kind": "yt", "precision_decimal": 3}
+        self.assertEqual(len(parse_instruments("lob", "pendle_lob_recorder", [pt, yt])), 2)
+        with self.assertRaisesRegex(ValueError, "precision_decimal"):
+            parse_instruments("lob", "pendle_lob_recorder", [pt, {**yt, "precision_decimal": 1}])
+
+    def test_pendle_lob_recorder_validates_multichain_precision_and_expected(self) -> None:
+        susde = {
+            "chain_id": 143,
+            "market_address": "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b",
+        }
+        arb = {
+            "chain_id": 42161,
+            "market_address": "0xf86119a39f8654f38acbbd5488bd83f3f51983c8",
+            "precision_decimal": 2,
+            "kind": "pt",
+            "expected_instrument": "PENDLELOB.42161.PT_SUSDAI_25JUN2026_F86119",
+        }
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "pendle-lob",
+                        "binary": "pendle_lob_recorder",
+                        "instruments": [
+                            {
+                                **susde,
+                                "kind": "both",
+                                "precision_decimal": 3,
+                                "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
+                                "expected_yt_instrument": "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
+                            },
+                            arb,
+                            {
+                                "chain_id": 56,
+                                "market_address": "0x3974b474f33e00fe177b54206726a8d33fc87a57",
+                                "expected_pt_instrument": "PENDLELOB.56.PT_CLISBNB_15APR2027_3974B4",
+                                "expected_yt_instrument": "PENDLELOB.56.YT_CLISBNB_15APR2027_3974B4",
+                            },
+                            {
+                                "chain_id": 196,
+                                "market_address": "0x56d13f02c0b6610c84f0306a074eb00a79de567a",
+                                "expected_pt_instrument": "PENDLELOB.196.PT_SUSDAT_24JUN2027_56D13F",
+                                "expected_yt_instrument": "PENDLELOB.196.YT_SUSDAT_24JUN2027_56D13F",
+                            },
+                            {
+                                "chain_id": 4663,
+                                "market_address": "0xc2b89e6eca583e2c232201ac557e9be58af55f4c",
+                                "expected_pt_instrument": "PENDLELOB.4663.PT_USDG_25MAR2027_C2B89E",
+                                "expected_yt_instrument": "PENDLELOB.4663.YT_USDG_25MAR2027_C2B89E",
+                            },
+                            {
+                                "chain_id": 9745,
+                                "market_address": "0xdb96b529d19ff4a7d711e6e082172c77cfe88ed8",
+                                "expected_pt_instrument": "PENDLELOB.9745.PT_SUSDE_28JAN2027_DB96B5",
+                                "expected_yt_instrument": "PENDLELOB.9745.YT_SUSDE_28JAN2027_DB96B5",
+                            },
+                        ],
+                    },
+                ],
+            }
+        )
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual(validate_deployment(config, repo_root=root), [])
+        duplicate = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {"name": "lob-monad", "binary": "pendle_lob_recorder", "instruments": [susde]},
+                    {"name": "lob-arb", "binary": "pendle_lob_recorder", "instruments": [arb]},
+                ],
+            }
+        )
+        errors = validate_deployment(duplicate, repo_root=root)
+        self.assertTrue(any("both record PENDLELOB" in error for error in errors), errors)
+        with self.assertRaisesRegex(ValueError, "listed twice"):
+            DeploymentConfig.from_dict(
+                {
+                    "repo_path": "/srv/monte",
+                    "colo": "fal",
+                    "recorders": [
+                        {
+                            "name": "pendle-lob-dup",
+                            "binary": "pendle_lob_recorder",
+                            "instruments": [susde, {**susde, "kind": "yt"}],
+                        }
+                    ],
+                }
+            )
+        # Same market_address on ALL 9 chains simultaneously in ONE pendle_lob_recorder with
+        # distinct precision_decimal per chain is valid, and same address across 9 per-chain
+        # pendle_recorder units is valid.
+        all_9 = (1, 56, 143, 196, 999, 4663, 8453, 9745, 42161)
+        shared_addr = "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b"
+        same_addr_lob = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "pendle-lob-all9",
+                        "binary": "pendle_lob_recorder",
+                        "instruments": [
+                            {
+                                "chain_id": cid,
+                                "market_address": ("0x" + shared_addr[2:].upper()) if idx % 2 else shared_addr,
+                                "precision_decimal": -3 + (idx % 7),
+                            }
+                            for idx, cid in enumerate(all_9)
+                        ],
+                    },
+                    *[
+                        {
+                            "name": f"pendle-amm-{cid}",
+                            "binary": "pendle_recorder",
+                            "instruments": [{"chain_id": cid, "market_address": shared_addr}],
+                        }
+                        for cid in all_9
+                    ],
+                ],
+            }
+        )
+        self.assertEqual(validate_deployment(same_addr_lob, repo_root=root), [])
+
+        for invalid_entry, expected_msg in (
+            ({**susde, "chain_id": 10143}, r"chain_id must be one of 1, 56, 143, 196, 999, 4663, 8453, 9745, 42161"),
+            ({**susde, "chain_id": 99901}, r"chain_id must be one of 1, 56, 143, 196, 999, 4663, 8453, 9745, 42161"),
+            (
+                {**susde, "chain_id": 196, "expected_pt_instrument": "PENDLELOB.4663.PT_SUSDE_28JAN2027_9BF15C"},
+                r"expected_pt_instrument must match PENDLELOB\.196\.PT_",
+            ),
+            ({**susde, "precision_decimal": 4}, r"precision_decimal must be an integer between -3 and 3"),
+            ({**susde, "precision_decimal": -4}, r"precision_decimal must be an integer between -3 and 3"),
+            ({**susde, "precision_decimal": True}, r"precision_decimal must be an integer between -3 and 3"),
+            (
+                {**susde, "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+            ),
+            (
+                {**susde, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28XYZ2027_9BF15C"},
+                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+            ),
+            (
+                {**susde, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_２８JAN2027_9BF15C"},
+                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+            ),
+            (
+                {**susde, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28JAN2027_ABCDEF"},
+                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+            ),
+            (
+                {**susde, "kind": "pt", "expected_yt_instrument": "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C"},
+                r"kind='pt' cannot set expected_yt_instrument",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, expected_msg):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte",
+                        "colo": "fal",
+                        "recorders": [
+                            {
+                                "name": "pendle-lob",
+                                "binary": "pendle_lob_recorder",
+                                "instruments": [invalid_entry],
+                            }
+                        ],
                     }
                 )
 
@@ -738,6 +1453,30 @@ class DeploymentServicesTests(unittest.TestCase):
                 ["coinbase.json", "kuru2.json"],
             )
 
+    def test_lighter_recorder_waits_out_the_websocket_rate_limit_window(self) -> None:
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "lighter",
+                        "binary": "lighter_recorder",
+                        "instruments": [{"market_index": 91}],
+                    },
+                    {
+                        "name": "coinbase",
+                        "binary": "coinbase_recorder",
+                        "instruments": [{"product_id": "MON-USD"}],
+                    },
+                ],
+            }
+        )
+
+        lighter, coinbase = config.recorders
+        self.assertIn("\nRestartSec=65\n", recorder_unit(config, lighter))
+        self.assertIn("\nRestartSec=5\n", recorder_unit(config, coinbase))
+
     def test_an_entry_may_name_its_market_in_a_comment(self) -> None:
         recorder = {"name": "kuru2", "binary": "kuru2_recorder"}
         entry = {"market_address": "0xc9de", "comment": "KURU2.MONUSDC"}
@@ -791,6 +1530,7 @@ class DeploymentServicesTests(unittest.TestCase):
             ("bitget_recorder", [{"category": "perp", "symbol": "BTCUSDT"}]),
             ("bybit_recorder", [{"category": "linear", "symbol": "BTCUSDT"}]),
             ("gate_recorder", [{"category": "perp", "symbol": "BTC_USDT"}]),
+            ("kalshi_recorder", [{"category": "perp", "ticker": "KXBTCPERP"}]),
             ("kucoin_recorder", [{"category": "perp", "symbol": "XBTUSDTM"}]),
             ("okx_recorder", [{"inst_id": "BTC-USDT-SWAP"}]),
         ):
@@ -799,6 +1539,7 @@ class DeploymentServicesTests(unittest.TestCase):
                 "bitget_recorder": "BITGET_CATEGORY",
                 "bybit_recorder": "BYBIT_CATEGORY",
                 "gate_recorder": "GATE_CATEGORY",
+                "kalshi_recorder": "KALSHI_CATEGORY",
                 "kucoin_recorder": "KUCOIN_CATEGORY",
                 "okx_recorder": "OKX_CATEGORY",
             }[binary]
@@ -831,6 +1572,8 @@ class DeploymentServicesTests(unittest.TestCase):
              {"category": "linear", "symbol": "BTCUSDT"}),
             ("gate-spot", "gate_recorder", "GATE_CATEGORY", "spot",
              {"category": "perp", "symbol": "BTC_USDT"}),
+            ("kalshi-event", "kalshi_recorder", "KALSHI_CATEGORY", "event",
+             {"category": "perp", "ticker": "KXBTCPERP"}),
             ("kucoin-spot", "kucoin_recorder", "KUCOIN_CATEGORY", "spot",
              {"category": "perp", "symbol": "XBTUSDTM"}),
             ("okx-perp", "okx_recorder", "OKX_CATEGORY", "perp", {"inst_id": "BTC-USDT"}),
@@ -853,6 +1596,7 @@ class DeploymentServicesTests(unittest.TestCase):
                 "bitget-spot: a spot unit cannot record {'category': 'perp', 'symbol': 'BTCUSDT'}",
                 "bybit-spot: a spot unit cannot record {'category': 'linear', 'symbol': 'BTCUSDT'}",
                 "gate-spot: a spot unit cannot record {'category': 'perp', 'symbol': 'BTC_USDT'}",
+                "kalshi-event: a event unit cannot record {'category': 'perp', 'ticker': 'KXBTCPERP'}",
                 "kucoin-spot: a spot unit cannot record {'category': 'perp', 'symbol': 'XBTUSDTM'}",
                 "okx-perp: a perp unit cannot record {'inst_id': 'BTC-USDT'}",
             ],
@@ -879,10 +1623,25 @@ class DeploymentServicesTests(unittest.TestCase):
         # category for both units: the last one written wins and one category
         # goes unrecorded.
         self.assertNotIn("BINANCE_CATEGORY", env_example(config))
-        self.assertIn("SEGMENT_SECONDS=900", env_example(config))
         for category in ("spot", "perp"):
             service = next(s for s in config.recorders if s.name == f"binance-{category}")
             self.assertIn(f"Environment=BINANCE_CATEGORY={category}", recorder_unit(config, service))
+
+    def test_the_shared_env_file_does_not_override_any_recorders_settings(self) -> None:
+        config = DeploymentConfig.from_file(
+            Path(__file__).resolve().parents[1]
+            / "control-repo-example/deploy/hosts/fal0/production-services.json"
+        )
+        shared = dict(
+            line.split("=", 1)
+            for line in env_example(config).splitlines()
+            if not line.startswith("#")
+        )
+        for service in config.recorders:
+            for key, value in service.extra_env.items():
+                self.assertEqual(shared.get(key, value), value, f"{service.name} {key}")
+        # Only some recorders set it, and the rest must not get it.
+        self.assertNotIn("START_BLOCK", shared)
 
     def test_the_shared_env_file_leaves_the_databento_dataset_to_each_unit(self) -> None:
         names = {"EQUS.MINI": "databento", "XNAS.BASIC": "databento-xnasb"}
@@ -938,6 +1697,7 @@ class DeploymentServicesTests(unittest.TestCase):
         # would otherwise hide instruments whose files are on this host.
         self.assertIn("--status closed_local", script)
         self.assertIn("--status upload_pending", script)
+        self.assertIn("--status uploading", script)
         self.assertIn('--catalog-root "$DISCOVERY_ROOT"', script)
         self.assertIn('DISCOVERY_ROOT="$CATALOG_ROOT"', script)
         # A failed instrument skips; computed rows still upload, and the
@@ -991,7 +1751,7 @@ class DeploymentServicesTests(unittest.TestCase):
             result = subprocess.run(
                 ["bash", str(script)],
                 env={
-                    "PATH": "/usr/bin:/bin",
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "MONTE_STATS_DATE": "2026-10-15",
                     "MARKET_DATA_SEGMENTS_DATABASE_URL": "postgresql://example",
                 },
@@ -1055,7 +1815,11 @@ class DeploymentServicesTests(unittest.TestCase):
     def _run_stats_job(self, script: Path, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["bash", str(script)],
-            env={"PATH": "/usr/bin:/bin", "MONTE_STATS_DATE": "2026-10-15", **env},
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "MONTE_STATS_DATE": "2026-10-15",
+                **env,
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -1226,12 +1990,35 @@ class DeploymentServicesTests(unittest.TestCase):
 
         self.assertTrue(any("rclone_remote" in error for error in errors))
         self.assertTrue(any("rclone_config_path" in error for error in errors))
-        self.assertTrue(any("missing Rust writer binary source" in error for error in errors))
+        self.assertTrue(any("is not a recorder in" in error for error in errors))
         self.assertTrue(any("duplicate recorder unit" in error for error in errors))
         self.assertTrue(any("output_format" in error for error in errors))
         self.assertTrue(any("database_upload" in error for error in errors))
         self.assertTrue(any("database_table" in error for error in errors))
         self.assertTrue(any("sample_interval_ms" in error for error in errors))
+
+    def test_validation_reports_a_repo_root_without_the_recorder_list(self) -> None:
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "rclone_remote": "bad",
+                "recorders": [
+                    {
+                        "name": "coinbase",
+                        "binary": "coinbase_recorder",
+                        "instruments": [{"product_id": "MON-USD"}],
+                    }
+                ],
+            }
+        )
+        with TemporaryDirectory() as root:
+            errors = validate_deployment(config, repo_root=root)
+
+        self.assertTrue(any("cannot read the recorder list" in error for error in errors))
+        # The other problems are still reported, and no recorder is called unknown.
+        self.assertTrue(any("rclone_remote" in error for error in errors))
+        self.assertFalse(any("is not a recorder in" in error for error in errors))
 
     def test_viewer_unit_matches_the_unit_running_in_production(self) -> None:
         """The generated unit is meant to replace a hand-installed one, so
@@ -1287,6 +2074,7 @@ WantedBy=multi-user.target
                     "strategy_subjects": ["strategy.*.status", "strategy.*.log"],
                     "book_depth": 25,
                     "allowed_origins": ["https://viewer.example.com"],
+                    "read_only": True,
                 },
             }
         )
@@ -1306,10 +2094,41 @@ WantedBy=multi-user.target
             "Environment=LIVE_VIEWER_ALLOWED_ORIGINS=https://viewer.example.com",
             unit,
         )
+        self.assertIn("Environment=LIVE_VIEWER_READ_ONLY=true", unit)
+        self.assertIn("ExecStart=/srv/monte/target/release/live_viewer --read-only", unit)
+
+        writable = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "viewer_service": {"enabled": True, "read_only": False},
+            }
+        )
+        writable_unit = viewer_unit(writable)
+        self.assertNotIn("LIVE_VIEWER_READ_ONLY", writable_unit)
+        self.assertIn("ExecStart=/srv/monte/target/release/live_viewer\n", writable_unit)
+
+    def test_viewer_service_rejects_non_bool_read_only(self) -> None:
+        for bad in ("true", 1, None):
+            with self.assertRaisesRegex(ValueError, "viewer_service.read_only"):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte",
+                        "colo": "fal",
+                        "viewer_service": {"enabled": True, "read_only": bad},
+                    }
+                )
 
     def test_viewer_unit_is_only_generated_when_enabled(self) -> None:
         enabled = DeploymentConfig.from_dict(
             {"repo_path": "/srv/monte", "colo": "fal", "viewer_service": {"enabled": True}}
+        )
+        read_only = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "viewer_service": {"enabled": True, "read_only": True},
+            }
         )
         disabled = DeploymentConfig.from_dict({"repo_path": "/srv/monte", "colo": "fal"})
         unit_name = "monte-live-viewer.service"
@@ -1317,7 +2136,16 @@ WantedBy=multi-user.target
         with TemporaryDirectory() as tmp:
             written = generate_deployment(enabled, tmp)
             self.assertIn(Path(tmp) / "systemd" / unit_name, written)
-            self.assertIn(unit_name, (Path(tmp) / "README.md").read_text())
+            readme = (Path(tmp) / "README.md").read_text()
+            self.assertIn(unit_name, readme)
+            self.assertIn("It is not read-only", readme)
+        with TemporaryDirectory() as tmp:
+            written = generate_deployment(read_only, tmp)
+            self.assertIn(Path(tmp) / "systemd" / unit_name, written)
+            readme = (Path(tmp) / "README.md").read_text()
+            self.assertIn(unit_name, readme)
+            self.assertIn("in read-only mode", readme)
+            self.assertNotIn("It is not read-only", readme)
         with TemporaryDirectory() as tmp:
             written = generate_deployment(disabled, tmp)
             self.assertNotIn(Path(tmp) / "systemd" / unit_name, written)
@@ -1375,6 +2203,7 @@ class SegmentCompactionDeploymentTests(unittest.TestCase):
         self.assertIn("Environment=MARKET_DATA_SEGMENT_SPOOL=/data/monte-compaction-spool", unit)
         self.assertIn("Environment=AVRO_ZSTD_LEVEL=3", unit)
         self.assertNotIn("/data/monte-segment-spool", unit)
+        self.assertNotIn("MARKET_DATA_SEGMENT_SPOOL", env_example(config))
         with TemporaryDirectory() as tmp:
             written = generate_deployment(config, tmp)
             path = Path(tmp) / "systemd" / "monte-segment-compactor.service"
@@ -1418,6 +2247,214 @@ class SegmentCompactionDeploymentTests(unittest.TestCase):
         for expected in ("archive_zstd_level", "workers", "must differ"):
             self.assertTrue(any(expected in error for error in errors), (expected, errors))
 
+
+
+class DirectSocketTests(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parents[1]
+    BINANCE = {
+        "name": "binance-perp",
+        "binary": "binance_recorder",
+        "extra_env": {"BINANCE_CATEGORY": "perp"},
+        "instruments": [{"category": "perp", "symbol": "BTCUSDT"}],
+    }
+
+    def config(self, **recorder) -> DeploymentConfig:
+        return DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [dict(self.BINANCE, **recorder)],
+            }
+        )
+
+    def errors(self, config: DeploymentConfig) -> list[str]:
+        return validate_deployment(config, repo_root=self.REPO_ROOT)
+
+    def test_a_recorder_serves_no_socket_unless_asked(self) -> None:
+        for config in (self.config(), self.config(direct_socket=False)):
+            unit = recorder_unit(config, config.recorders[0])
+            self.assertNotIn("RuntimeDirectory", unit)
+            self.assertNotIn("MARKET_DATA_DIRECT_SOCKET", unit)
+            self.assertEqual(self.errors(config), [])
+
+    def test_a_direct_socket_gets_a_private_directory_of_its_own(self) -> None:
+        config = self.config(direct_socket=True)
+        self.assertEqual(self.errors(config), [])
+        unit = recorder_unit(config, config.recorders[0])
+        self.assertIn(
+            "\nRuntimeDirectory=monte-md-binance-perp\n"
+            "RuntimeDirectoryMode=0700\n"
+            "Environment=MARKET_DATA_DIRECT_SOCKET=/run/monte-md-binance-perp/md.sock\n",
+            unit,
+        )
+        self.assertLess(unit.index("RuntimeDirectory="), unit.index("ExecStart="))
+
+    def test_a_ring_size_reaches_the_recorder_only_when_set(self) -> None:
+        default = self.config(direct_socket=True)
+        self.assertNotIn("RING_MIB", recorder_unit(default, default.recorders[0]))
+        config = self.config(direct_socket=True, direct_ring_mib=4)
+        self.assertEqual(self.errors(config), [])
+        unit = recorder_unit(config, config.recorders[0])
+        self.assertIn("\nEnvironment=MARKET_DATA_DIRECT_RING_MIB=4\n", unit)
+
+    def test_an_instrument_can_have_its_own_ring_size(self) -> None:
+        config = self.config(
+            direct_socket=True,
+            direct_ring_mib=4,
+            direct_ring_mib_overrides={"BINANCE.ETHUSDTP": 8, "BINANCE.BTCUSDTP": 16},
+        )
+        self.assertEqual(self.errors(config), [])
+        self.assertIn(
+            "\nEnvironment=MARKET_DATA_DIRECT_RING_MIB=4\n"
+            "Environment=MARKET_DATA_DIRECT_RING_MIB_OVERRIDES="
+            "BINANCE.BTCUSDTP=16,BINANCE.ETHUSDTP=8\n",
+            recorder_unit(config, config.recorders[0]),
+        )
+        none = self.config(direct_socket=True, direct_ring_mib_overrides={})
+        self.assertNotIn("RING_MIB", recorder_unit(none, none.recorders[0]))
+
+    def test_a_ring_size_for_another_venue_is_refused(self) -> None:
+        sizes = {"BINANCE.BTCUSDTP": 16, "OKX.BTCUSDTP": 16}
+        errors = self.errors(self.config(direct_socket=True, direct_ring_mib_overrides=sizes))
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("OKX.BTCUSDTP, but this recorder publishes BINANCE", errors[0])
+
+    def test_a_renamed_venue_can_have_ring_sizes(self) -> None:
+        for instrument in ("KURU1.MONUSDC", "KURU.MONUSDC"):
+            config = self.config(
+                name="kuru",
+                binary="kuru_recorder",
+                extra_env={},
+                instruments=[{"market_address": "0x" + "1" * 40}],
+                direct_socket=True,
+                direct_ring_mib_overrides={instrument: 8},
+            )
+            errors = [error for error in self.errors(config) if "ring" in error]
+            self.assertEqual(errors, [])
+            self.assertIn("=KURU1.MONUSDC=8\n", recorder_unit(config, config.recorders[0]))
+
+    def test_bad_ring_size_overrides_are_refused(self) -> None:
+        for sizes, fragment in (
+            ([16], "must map instrument IDs"),
+            ({"BTCUSDTP": 16}, "not an instrument ID"),
+            ({"BINANCE.BTC USDTP": 16}, "not an instrument ID"),
+            ({"BINANCE.BTCUSDTP=8,BINANCE.ETHUSDTP": 16}, "not an instrument ID"),
+            ({"BINANCE.BTCUSDTP": 3}, "BINANCE.BTCUSDTP must be a whole number from 4 to 256"),
+            ({"BINANCE.BTCUSDTP": None}, "needs a size"),
+            ({"KURU.MONUSDC": 8, "KURU1.MONUSDC": 8}, "twice"),
+            ({"BINANCE.BTCUSDTP": 16, "BINANCE.btcusdtp": 8}, "twice"),
+            ({"BINANCE.BTC-USDTP": 16, "BINANCE.BTC_USDTP": 8}, "twice"),
+        ):
+            with self.subTest(sizes=sizes):
+                with self.assertRaisesRegex(ValueError, fragment):
+                    self.config(direct_socket=True, direct_ring_mib_overrides=sizes)
+
+    def test_a_bad_ring_size_is_refused(self) -> None:
+        for size in (0, 3, 257, 4.0, "4", True):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, "whole number from 4 to 256"):
+                    self.config(direct_socket=True, direct_ring_mib=size)
+
+    def test_settings_that_cannot_work_are_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "direct_socket must be true or false"):
+            self.config(direct_socket="/tmp/md.sock")
+        by_hand = {"BINANCE_CATEGORY": "perp", "MARKET_DATA_DIRECT_SOCKET": "/tmp/md.sock"}
+        for recorder, fragment in (
+            ({"extra_env": by_hand}, "sets MARKET_DATA_DIRECT_SOCKET"),
+            (
+                {"extra_env": {"BINANCE_CATEGORY": "perp", "MARKET_DATA_DIRECT_RING_MIB": "4"}},
+                "give it direct_ring_mib",
+            ),
+            ({"direct_ring_mib": 4}, "direct_ring_mib needs direct_socket"),
+            (
+                {"direct_ring_mib_overrides": {"BINANCE.BTCUSDTP": 16}},
+                "direct_ring_mib_overrides needs direct_socket",
+            ),
+            ({"direct_socket": True, "name": "binance/../perp"}, "needs a name of letters"),
+            ({"direct_socket": True, "name": "b" * 100}, "name too long"),
+        ):
+            errors = self.errors(self.config(**recorder))
+            self.assertTrue(any(fragment in error for error in errors), (fragment, errors))
+
+
+class DirectWakerTests(unittest.TestCase):
+    UNIT = "monte-direct-waker.service"
+    ENV = "Environment=MARKET_DATA_DIRECT_WAKER=/run/monte-direct-waker/waker.sock\n"
+
+    def config(self, recorder: dict | None = None, **settings) -> DeploymentConfig:
+        direct = dict(DirectSocketTests.BINANCE, direct_socket=True)
+        other = {
+            "name": "coinbase",
+            "binary": "coinbase_recorder",
+            "instruments": [{"product_id": "MON-USD"}],
+        }
+        data = {
+            "repo_path": "/srv/monte",
+            "colo": "fal",
+            "recorders": [dict(direct, **(recorder or {})), other],
+            "cpu_isolation": {"cpu_count": 8, "isolated_cpus": [6, 7]},
+            "direct_waker": {"cpu": 6},
+        }
+        return DeploymentConfig.from_dict(data | settings)
+
+    def errors(self, config: DeploymentConfig) -> list[str]:
+        return validate_deployment(config, repo_root=DirectSocketTests.REPO_ROOT)
+
+    def install(self, config: DeploymentConfig) -> str:
+        return "\n".join(direct_waker.install_commands(config, "sudo "))
+
+    def test_without_one_nothing_is_installed(self) -> None:
+        config = self.config(direct_waker=None)
+        self.assertEqual(self.errors(config), [])
+        self.assertNotIn("DIRECT_WAKER", recorder_unit(config, config.recorders[0]))
+        with TemporaryDirectory() as tmp:
+            generate_deployment(config, tmp)
+            self.assertFalse((Path(tmp) / "systemd" / self.UNIT).exists())
+        # One from an earlier config is stopped.
+        self.assertIn(f"systemctl disable --now {self.UNIT}", self.install(config))
+
+    def test_it_runs_on_its_own_core_for_the_recorders_with_a_socket(self) -> None:
+        config = self.config()
+        self.assertEqual(self.errors(config), [])
+        self.assertIn(self.ENV, recorder_unit(config, config.recorders[0]))
+        self.assertNotIn("DIRECT_WAKER", recorder_unit(config, config.recorders[1]))
+        with TemporaryDirectory() as tmp:
+            written = generate_deployment(config, tmp)
+            path = Path(tmp) / "systemd" / self.UNIT
+            self.assertIn(path, written)
+            unit = path.read_text(encoding="utf-8")
+        for line in (
+            self.ENV.strip(),
+            "Environment=DIRECT_WAKER_CPU=6",
+            "RuntimeDirectory=monte-direct-waker",
+            "RuntimeDirectoryMode=0700",
+            "Slice=monte-isolated.slice",
+            "AllowedCPUs=0-6",
+            "ExecStart=/srv/monte/target/release/direct_waker",
+            "Restart=always",
+            "WatchdogSec=5",
+            "WatchdogSignal=SIGKILL",
+        ):
+            self.assertIn(f"\n{line}\n", unit)
+        # Keeps trying however often it fails. Only `[Unit]` takes this.
+        self.assertIn("StartLimitIntervalSec=0", unit.split("[Service]")[0])
+        self.assertIn(f"sudo systemctl restart {self.UNIT}", self.install(config))
+
+    def test_settings_that_cannot_work_are_refused(self) -> None:
+        for value in (True, 6, {}, {"cpu": "6"}, {"cpu": True}, {"cpu": -1}, {"cpu": 6, "x": 1}):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "direct_waker"):
+                    self.config(direct_waker=value)
+        by_hand = {"BINANCE_CATEGORY": "perp", "MARKET_DATA_DIRECT_WAKER": "/tmp/w.sock"}
+        for config, fragment in (
+            (self.config({"direct_socket": False}), "needs a recorder with direct_socket"),
+            (self.config({"extra_env": by_hand}), "sets MARKET_DATA_DIRECT_WAKER"),
+            (self.config({"busy_poll_cpu": 6}), "CPU 6 is given to more than one"),
+            (self.config(direct_waker={"cpu": 5}), "CPU 5 is not in"),
+            (self.config(cpu_isolation=None), "need cpu_isolation.isolated_cpus"),
+        ):
+            errors = self.errors(config)
+            self.assertTrue(any(fragment in error for error in errors), (fragment, errors))
 
 
 class CpuIsolationTests(unittest.TestCase):
@@ -1571,6 +2608,16 @@ class CpuIsolationTests(unittest.TestCase):
         errors = self.errors(self.config(None, [by_hand]))
         self.assertTrue(any("sets MARKET_DATA_PIN_CPU" in e for e in errors), errors)
 
+    def test_every_recorder_listed_as_busy_polling_reads_the_settings(self) -> None:
+        from monte._recorder import recorder_names
+        from monte.deployment.cpu_isolation import BUSY_POLL_RECORDERS
+        from monte.deployment.recorded_instruments import NATIVE_ID_RECORDERS
+
+        names = recorder_names(self.REPO_ROOT)
+        self.assertEqual(set(names), set(NATIVE_ID_RECORDERS) | {"kuru_recorder"})
+        on_the_feed_thread = {name for name, runtime in names.items() if runtime == "feed_thread"}
+        self.assertEqual(on_the_feed_thread ^ BUSY_POLL_RECORDERS, set())
+
     def test_malformed_settings_are_refused_when_read(self) -> None:
         for bad in ("7", True, -1):
             with self.assertRaisesRegex(ValueError, "busy_poll_cpu"):
@@ -1607,10 +2654,6 @@ class ColosFileTests(unittest.TestCase):
             'colo_abbrev,description\nfal,"Falkenstein, Germany"\n\nnyc2,New York\n'
         )
         self.assertEqual(read_colos(path), {"fal": "Falkenstein, Germany", "nyc2": "New York"})
-
-    def test_the_checked_in_example_is_valid(self) -> None:
-        example = Path(__file__).resolve().parents[1] / "control-repo-example" / "deploy" / "colos.csv"
-        self.assertEqual(list(read_colos(example)), ["fal", "tok"])
 
     def test_every_services_config_in_the_example_control_repo_validates(self) -> None:
         example = Path(__file__).resolve().parents[1] / "control-repo-example"

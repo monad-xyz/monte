@@ -1,11 +1,9 @@
 use super::store::ROOT_DIR;
 use super::venue::Kuru2Venue;
 use super::{Kuru2Config, Kuru2Market};
-use crate::clickhouse::ClickHouseClient;
 use crate::evm_rpc::EvmRpcClient;
 use crate::onchain::resolve::{ResolveAt, listed_once};
-use crate::onchain::run::{RunConfig, run, run_with_source};
-use crate::onchain::source::ClickHouseLogSource;
+use crate::onchain::run::RunConfig;
 use crate::recorded_instruments::load_recorded;
 use monte_venues::evm::market_definition::ensure_distinct_names;
 use monte_venues::kuru2::definition::{self, MarketDefinition};
@@ -129,20 +127,16 @@ pub async fn run_from_env() -> Result<()> {
 
     // A bounded backfill reads logs from the ClickHouse mirror, which has no
     // `eth_getLogs` block-range cap. An empty value opts out.
-    let clickhouse_url = env::var("CLICKHOUSE_URL")
-        .ok()
-        .filter(|url| !url.trim().is_empty());
-    match (clickhouse_url, run_config.end) {
-        (Some(url), Some(_)) => {
-            eprintln!("KURU2: reading backfill logs from the ClickHouse mirror");
-            let source = ClickHouseLogSource::new(
-                ClickHouseClient::new(&url, RPC_TIMEOUT_SECS)?,
-                rpc.clone(),
-            );
-            run_with_source(venue, &source, rpc, &run_config, publisher).await
-        }
-        _ => run(venue, rpc, &run_config, publisher).await,
-    }
+    let clickhouse_url = crate::onchain::run::clickhouse_url_from_env();
+    crate::onchain::run::run_with_optional_clickhouse(
+        venue,
+        rpc,
+        &run_config,
+        publisher,
+        clickhouse_url.as_deref(),
+        RPC_TIMEOUT_SECS,
+    )
+    .await
 }
 
 /// One entry of the recorded instruments file: an OrderBook address. The

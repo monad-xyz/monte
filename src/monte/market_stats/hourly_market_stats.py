@@ -5,36 +5,19 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass
 from datetime import date
+from functools import partial
 import json
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
 from typing import Any, Mapping, Sequence
 
 from monte.market_data.colo import (
-    DEFAULT_CATALOG_BASE,
-    DEFAULT_MARKET_DATA_BASE,
-    colo_root,
     sibling_catalog_root,
 )
 from monte.signal_sampling import EndSampler, SignalSamplingSpec
 from monte.signal_sampling.historical_research import HistoricalResearchClient, HistoricalResearchConfig
-from monte.market_stats.hourly_volume import (
-    DAY_HOURS,
-    DEFAULT_CHANNEL,
-    HOUR_NS,
-    Runner,
-    day_start_ns,
-    default_catalog_root,
-    default_market_data_root,
-    discover_instruments,
-    float_to_text,
-    normalize_instrument,
-    parse_date_arg,
-    safe_name,
-)
 from monte.signals import (
     Aggregate,
     BookField,
@@ -44,6 +27,25 @@ from monte.signals import (
     Signal,
     TimeClock,
     TradePacketAccumulatorImpulse,
+)
+from monte.market_stats._common import (
+    DAY_HOURS,
+    DEFAULT_CHANNEL,
+    HOUR_NS,
+    Runner,
+    add_remote_args,
+    build_remote_stats_command,
+    day_start_ns,
+    default_catalog_root,
+    default_market_data_root,
+    discover_instruments,
+    float_to_text,
+    normalize_instrument,
+    optional_number_to_text,
+    parse_date_arg,
+    rounded_optional,
+    run_remote_command,
+    safe_name,
 )
 
 JsonObject = dict[str, Any]
@@ -134,7 +136,8 @@ class DailyHourlyMarketStatsResult:
     end_ns: int
     instruments: tuple[str, ...]
     rows: tuple[HourlyMarketStatsRow, ...]
-    # Instrument-hours skipped under `keep_going`; their rows are absent.
+    # Instruments (`hour` is None) and instrument-hours skipped under
+    # `keep_going`; their rows are absent.
     failures: tuple[InstrumentStatsFailure, ...] = ()
 
     def to_dict(
@@ -262,6 +265,12 @@ def market_stats_signal_sampling_spec(
         end_ts=end_ns,
         output_path=output_path,
         output_format="csv",
+        # The depth spreads walk as far as each notional needs.
+        feed_settings={
+            instrument: {"max_book_depth_bps": 0}
+            for signal in signals.values()
+            for instrument in signal.required_instruments
+        },
     )
 
 
@@ -319,6 +328,7 @@ def compute_daily_hourly_market_stats(
             signal_sampling_binary_path=signal_sampling_binary_path,
         )
     )
+    failures: list[InstrumentStatsFailure] = []
     if fetch:
         # One fetch covers every hour's replay, warmup included. The warmup
         # reaches into the previous day, so fetch only the segments that
@@ -326,20 +336,48 @@ def compute_daily_hourly_market_stats(
         # more window before the first replay holds the book image that seeds
         # it, which an on-chain recorder writes just after a minute boundary.
         fetch_start_ns = start_ns - warmup_ns - SEED_WINDOW_NS
-        client.prefetch(
-            list(selected_instruments),
-            start=fetch_start_ns,
-            end=end_ns,
-            execute=True,
-            refresh_manifest=refresh_manifest,
-            runner=fetch_runner,
-            segment_window_start=fetch_start_ns,
-            segment_window_end=end_ns,
-        )
+        for instrument in selected_instruments:
+            prefetch = partial(
+                client.prefetch,
+                [instrument],
+                execute=True,
+                refresh_manifest=refresh_manifest,
+                runner=fetch_runner,
+                segment_window_start=fetch_start_ns,
+                segment_window_end=end_ns,
+            )
+            try:
+                # A market's first day has no day before it to warm up on.
+                prefetch(start=fetch_start_ns, end=start_ns, ignore_missing_manifest=True)
+                prefetch(start=start_ns, end=end_ns)
+                # A failed manifest export looks the same as a first day from
+                # here, so log it either way.
+                day_before = client.partitions_for_range(
+                    [instrument], start=fetch_start_ns, end=start_ns
+                )[-1]
+                if not (Path(client.config.catalog_root) / day_before / "manifest.json").exists():
+                    print(
+                        f"hourly-market-stats: no manifest for {day_before}; "
+                        f"{instrument} starts the day without warmup",
+                        file=sys.stderr,
+                    )
+            except Exception as error:
+                if not keep_going:
+                    raise
+                failures.append(
+                    InstrumentStatsFailure(
+                        instrument, f"{instrument} fetch: {failure_detail(error)}"
+                    )
+                )
 
-    tasks = [(instrument, hour) for instrument in selected_instruments for hour in range(DAY_HOURS)]
+    unfetched = {failure.instrument for failure in failures}
+    tasks = [
+        (instrument, hour)
+        for instrument in selected_instruments
+        if instrument not in unfetched
+        for hour in range(DAY_HOURS)
+    ]
     rows: dict[tuple[str, int], HourlyMarketStatsRow] = {}
-    failures: list[InstrumentStatsFailure] = []
     with (
         tempfile.TemporaryDirectory(prefix="monte-hourly-market-stats-") as tmpdir,
         ThreadPoolExecutor(max_workers=jobs) as executor,
@@ -478,6 +516,12 @@ def render_csv(
     bps_decimals: int | None,
     price_decimals: int | None,
 ) -> str:
+    def price_text(value: float | None) -> str:
+        if price_decimals is None or price_decimals < 0:
+            # The shared formatter limits unrounded values to 12 significant digits.
+            return "" if value is None else str(value)
+        return optional_number_to_text(value, decimals=price_decimals)
+
     lines = [
         "instrument,date,hour,trade_count,base_volume,notional,buy_notional,sell_notional,avg_bbo_spread_bps,spread_bps_100,spread_bps_1000,spread_bps_10000,spread_bps_25000,spread_bps_50000,spread_bps_100000,start_price,min_trade_price,max_trade_price,packet_count,update_count"
     ]
@@ -521,18 +565,9 @@ def render_csv(
                         row.spread_bps_100000,
                         decimals=bps_decimals,
                     ),
-                    optional_number_to_text(
-                        row.start_price,
-                        decimals=price_decimals,
-                    ),
-                    optional_number_to_text(
-                        row.min_trade_price,
-                        decimals=price_decimals,
-                    ),
-                    optional_number_to_text(
-                        row.max_trade_price,
-                        decimals=price_decimals,
-                    ),
+                    price_text(row.start_price),
+                    price_text(row.min_trade_price),
+                    price_text(row.max_trade_price),
                     str(row.packet_count),
                     str(row.update_count),
                 ]
@@ -662,153 +697,59 @@ def arg_parser() -> argparse.ArgumentParser:
         "--keep-going",
         action="store_true",
         help=(
-            "skip an instrument-hour whose replay fails, write the others, and exit 1; "
-            "without it the first failure aborts the whole day"
+            "skip an instrument whose fetch fails or an instrument-hour whose replay fails, "
+            "write the others, and exit 1; without it the first failure aborts the whole day"
         ),
     )
     parser.add_argument("--output", help="write results to this file instead of stdout")
     parser.add_argument("--format", choices=["json", "csv"], default="json")
-    parser.add_argument("--volume-decimals", type=int, default=0)
+    parser.add_argument("--volume-decimals", type=int, default=8)
     parser.add_argument("--spread-decimals", type=int, default=8)
     parser.add_argument("--bps-decimals", type=int, default=2)
-    parser.add_argument("--price-decimals", type=int, default=8)
     parser.add_argument(
-        "--remote-host",
-        help="SSH host on which to run the stats job, e.g. hetzner",
+        "--price-decimals",
+        type=int,
+        default=-1,
+        help="round prices to this many decimals; negative keeps them as traded",
     )
-    parser.add_argument(
-        "--remote-user",
-        help="optional SSH user. Omit this when --remote-host is an SSH alias.",
-    )
-    parser.add_argument(
-        "--remote-repo-path",
-        default="/srv/monte",
-        help="repo path on the remote host",
-    )
-    parser.add_argument(
-        "--remote-python-bin",
-        default="python3",
-        help="Python executable to use on the remote host",
-    )
-    parser.add_argument(
-        "--remote-signal-sampling-binary",
-        default="target/release/signal_sampling",
-        help="signal_sampling command/path to use on the remote host",
-    )
-    parser.add_argument(
-        "--remote-market-data-root",
-        help="remote market data root. Defaults to --market-data-root.",
-    )
-    parser.add_argument(
-        "--remote-catalog-root",
-        help="remote catalog root. Defaults to --catalog-root.",
-    )
-    parser.add_argument(
-        "--ssh-arg",
-        action="append",
-        default=[],
-        help="extra argument passed to ssh; may be repeated",
-    )
+    add_remote_args(parser, job_label="stats")
     return parser
 
 
 def run_remote(args: argparse.Namespace, day: date) -> int:
-    command = remote_hourly_market_stats_command(args, day)
-    result = subprocess.run(command, text=True, capture_output=True, check=False)
-    # Under --keep-going a nonzero exit still carries the rows that computed.
-    partial = args.keep_going and result.returncode == 1 and bool(result.stdout)
-    if result.returncode != 0 and not partial:
-        if result.stdout:
-            print(result.stdout, end="")
-        if result.stderr:
-            print(result.stderr, end="", file=sys.stderr)
-        return result.returncode
-    if partial and result.stderr:
-        print(result.stderr, end="", file=sys.stderr)
-    if args.output:
-        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.output).write_text(result.stdout, encoding="utf-8")
-    else:
-        print(result.stdout, end="")
-    return result.returncode
+    return run_remote_command(
+        remote_hourly_market_stats_command(args, day),
+        output_path=args.output,
+        allow_partial=args.keep_going,
+    )
 
 
 def remote_hourly_market_stats_command(args: argparse.Namespace, day: date) -> list[str]:
-    target = str(args.remote_host)
-    if args.remote_user:
-        target = f"{args.remote_user}@{target}"
-    remote_args = [
-        str(args.remote_python_bin),
-        "scripts/market_data/hourly_market_stats.py",
-        "--date",
-        day.isoformat(),
-        "--market-data-root",
-        str(args.remote_market_data_root or args.market_data_root),
-        "--catalog-root",
-        str(args.remote_catalog_root or args.catalog_root),
-        "--signal-sampling-binary",
-        str(args.remote_signal_sampling_binary),
-        "--format",
-        str(args.format),
-        "--sample-interval-ms",
-        str(args.sample_interval_ms),
-        "--volume-decimals",
-        str(args.volume_decimals),
-        "--spread-decimals",
-        str(args.spread_decimals),
-        "--bps-decimals",
-        str(args.bps_decimals),
-        "--price-decimals",
-        str(args.price_decimals),
-    ]
-    for instrument in args.instrument or []:
-        remote_args.extend(["--instrument", instrument])
-    if args.remote:
-        remote_args.extend(["--remote", args.remote])
-    remote_args.extend(["--colo", args.colo])
-    if args.fetch:
-        remote_args.append("--fetch")
-    if args.refresh_manifest:
-        remote_args.append("--refresh-manifest")
+    trailing_args: list[str] = []
     if args.keep_going:
-        remote_args.append("--keep-going")
+        trailing_args.append("--keep-going")
     if args.warmup_seconds != DEFAULT_WARMUP_SECONDS:
-        remote_args.extend(["--warmup-seconds", str(args.warmup_seconds)])
+        trailing_args.extend(["--warmup-seconds", str(args.warmup_seconds)])
     if args.jobs != DEFAULT_JOBS:
-        remote_args.extend(["--jobs", str(args.jobs)])
-
-    remote_command = " ".join(
-        [
-            "cd",
-            shlex.quote(str(args.remote_repo_path)),
-            "&&",
-            "PYTHONPATH=src",
-            *[shlex.quote(str(part)) for part in remote_args],
-        ]
+        trailing_args.extend(["--jobs", str(args.jobs)])
+    return build_remote_stats_command(
+        args,
+        day,
+        script="scripts/market_data/hourly_market_stats.py",
+        extra_args=(
+            "--sample-interval-ms",
+            str(args.sample_interval_ms),
+            "--volume-decimals",
+            str(args.volume_decimals),
+            "--spread-decimals",
+            str(args.spread_decimals),
+            "--bps-decimals",
+            str(args.bps_decimals),
+            "--price-decimals",
+            str(args.price_decimals),
+        ),
+        trailing_args=trailing_args,
     )
-    return ["ssh", *args.ssh_arg, target, remote_command]
-
-
-def rounded_optional(value: float | None, decimals: int | None) -> float | int | None:
-    if value is None:
-        return None
-    if decimals is None or decimals < 0:
-        return value
-    rounded = round(value, decimals)
-    if decimals == 0:
-        return int(rounded)
-    return rounded
-
-
-def optional_number_to_text(value: float | None, *, decimals: int | None) -> str:
-    if value is None:
-        return ""
-    rounded = rounded_optional(value, decimals)
-    if isinstance(rounded, int):
-        return str(rounded)
-    if decimals is not None and decimals >= 0:
-        return f"{rounded:.{decimals}f}"
-    return f"{rounded:.12g}"
 
 
 if __name__ == "__main__":

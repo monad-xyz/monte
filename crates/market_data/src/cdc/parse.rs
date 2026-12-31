@@ -4,14 +4,14 @@
 
 use crate::level_events::{Level, LevelChange, LevelPayload};
 use crate::recorder_common::{
-    WsLevel, parse_decimal_f64, raw_field, raw_str, timestamp_ms_to_ns,
+    WsLevel, parse_buy_sell_side, parse_decimal_f64, raw_field, raw_str, timestamp_ms_to_ns,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use monte_core::Side;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-pub(crate) type CdcPayload = LevelPayload<()>;
+pub(crate) type CdcPayload = LevelPayload<crate::level_events::TradeBatchStart>;
 
 #[derive(Debug)]
 pub(crate) enum ParsedMessage {
@@ -215,24 +215,6 @@ fn parse_levels(raw: &[WsLevel<'_>], field: &str) -> Result<Vec<Level>> {
     Ok(levels)
 }
 
-fn parse_side(raw: &str) -> Result<Side> {
-    match raw {
-        "BUY" | "buy" => Ok(Side::Buy),
-        "SELL" | "sell" => Ok(Side::Sell),
-        other => bail!("unsupported CDC trade side {other:?}"),
-    }
-}
-
-fn is_newer_trade(a: &ParsedTrade, b: &ParsedTrade) -> bool {
-    if a.timestamp_ns != b.timestamp_ns {
-        return a.timestamp_ns > b.timestamp_ns;
-    }
-    match (a.trade_id.parse::<u128>(), b.trade_id.parse::<u128>()) {
-        (Ok(ai), Ok(bi)) => ai > bi,
-        _ => a.trade_id > b.trade_id,
-    }
-}
-
 /// Parse one Crypto.com Exchange v1 WebSocket text frame.
 pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
     let env: WsEnvelope<'_> =
@@ -347,7 +329,7 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
                     bail!("CDC trade size must be positive, got {size}");
                 }
                 let timestamp_ns = positive_ms_to_ns(tr.t, "trade.t")?;
-                let side = parse_side(&tr.s)?;
+                let side = parse_buy_sell_side("CDC", &tr.s)?;
                 let trade_instrument = tr.i.unwrap_or_else(|| instrument_name.clone());
                 trades.push(ParsedTrade {
                     instrument_name: trade_instrument,
@@ -357,11 +339,6 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
                     size,
                     trade_id: tr.d,
                 });
-            }
-            // Crypto.com returns trade batches newest-first; emit oldest-first
-            // so trade sequence order is monotonic within each packet.
-            if trades.len() > 1 && is_newer_trade(&trades[0], &trades[trades.len() - 1]) {
-                trades.reverse();
             }
             Ok(ParsedMessage::Trades(trades))
         }

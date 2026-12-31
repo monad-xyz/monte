@@ -17,13 +17,19 @@ pub(crate) trait LogSource {
     async fn logs(&self, filters: &[JsonValue], from: u64, to: u64) -> Result<Vec<RpcLog>>;
     async fn block(&self, number: u64) -> Result<BlockRef>;
 
+    /// Blocks the engine should read at once, given the configured
+    /// `BATCH_BLOCKS`. A source that `eth_getLogs` range caps do not bind may
+    /// choose its own.
+    fn batch_blocks(&self, configured: u64) -> u64 {
+        configured
+    }
+
     /// Warm the header cache for `[from, to]`, which the engine is about to
     /// walk.
     ///
-    /// Blocks carrying logs already arrive with their timestamp, but a venue
-    /// with scheduled work -- a Perpl order expiry -- also needs headers for
-    /// blocks that have none, and so does the window-boundary search. Fetched
-    /// one at a time those dominate a backfill. This is only ever an
+    /// Blocks carrying logs already arrive with their timestamp, but the
+    /// window-boundary search also needs headers for blocks that have none.
+    /// Fetched one at a time those dominate a backfill. This is only ever an
     /// optimisation: whatever it does not cache, [`Self::block`] still fetches.
     async fn prefetch_blocks(&self, _from: u64, _to: u64) -> Result<()> {
         Ok(())
@@ -33,6 +39,11 @@ pub(crate) trait LogSource {
     /// head from `monadNewHeads`, so following the chain does not fetch it
     /// again before the logs.
     fn remember_block(&self, _block: BlockRef) {}
+
+    /// Return a block header already cached in memory, without I/O.
+    fn cached_block(&self, _number: u64) -> Option<BlockRef> {
+        None
+    }
 
     /// A proposed block's logs matching any of `filters`, in chain order.
     /// `None` when they could not be had in time, or this source cannot read
@@ -89,11 +100,11 @@ pub(crate) fn log_position(log: &RpcLog) -> (u64, u64, u64) {
     )
 }
 
-const BLOCK_CACHE_LIMIT: usize = 4_096;
+pub(super) const BLOCK_CACHE_LIMIT: usize = 4_096;
 /// `eth_getLogs` requests one call to [`RpcLogSource::logs`] keeps in flight.
 /// Every production venue has at most a handful of filters; the cap only keeps
 /// a venue with many markets from bursting past an RPC rate limit.
-const MAX_CONCURRENT_LOG_REQUESTS: usize = 8;
+pub(super) const MAX_CONCURRENT_LOG_REQUESTS: usize = 8;
 /// Headers per batched request. Providers cap how many calls one JSON-RPC
 /// batch may carry, and `BATCH_BLOCKS` is 100 in production, so a batch is
 /// normally a single request.
@@ -233,6 +244,10 @@ impl LogSource for RpcLogSource {
         while blocks.len() > BLOCK_CACHE_LIMIT {
             blocks.pop_first();
         }
+    }
+
+    fn cached_block(&self, number: u64) -> Option<BlockRef> {
+        self.blocks.borrow().get(&number).cloned()
     }
 
     async fn proposed_logs(
@@ -375,6 +390,14 @@ impl LogSource for ClickHouseLogSource {
             self.load_headers(from, to).await?;
         }
         Ok(())
+    }
+
+    fn cached_block(&self, number: u64) -> Option<BlockRef> {
+        self.headers
+            .borrow()
+            .get(&number)
+            .cloned()
+            .or_else(|| self.blocks.cached_block(number))
     }
 }
 

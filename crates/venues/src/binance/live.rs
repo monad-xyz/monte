@@ -24,7 +24,7 @@ use crate::live_session::{
     Interrupt, SessionEnd, Socket, connect, disconnected, fatal, next_json, read_frame, send_text,
     spawn_session_with, within,
 };
-use crate::resting_at_startup::{RestingAtStartup, cancel_resting_at_startup};
+use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
@@ -269,23 +269,27 @@ struct RestingBinanceOrders<'a> {
 impl RestingAtStartup for RestingBinanceOrders<'_> {
     type Order = u64;
 
-    fn resting_orders(&mut self) -> Result<Vec<u64>, ExecutionError> {
+    fn resting_orders(&mut self) -> Result<RestingOrders<u64>, ExecutionError> {
         let all = self
             .runtime
             .block_on(self.rest.all_open_orders())
             .map_err(ExecutionError::new)?;
         let mut own = Vec::new();
+        let mut other_market = None;
         for (symbol, oid) in all {
             if symbol != self.rest.symbol() {
-                return Err(ExecutionError::new(format!(
-                    "Binance {} account has an open order (orderId={oid}) in another market \
-                     {symbol}; refuse to start on a shared or misconfigured account",
-                    self.rest.category().as_str()
-                )));
+                if other_market.is_none() {
+                    other_market = Some(ExecutionError::new(format!(
+                        "Binance {} account has an open order (orderId={oid}) in another market \
+                         {symbol}; refuse to start on a shared or misconfigured account",
+                        self.rest.category().as_str()
+                    )));
+                }
+                continue;
             }
             own.push(oid);
         }
-        Ok(own)
+        Ok(RestingOrders::with_other_market(own, other_market))
     }
 
     fn cancel(&mut self, _orders: &[u64]) -> Result<(), ExecutionError> {
@@ -332,14 +336,16 @@ impl Session {
         }
         match end {
             SessionEnd::Shutdown => {
-                if self.orders.has_open_orders() {
-                    let _ = self.rest.cancel_all_open_orders().await;
+                if let Err(error) = self.rest.cancel_all_open_orders().await {
+                    eprintln!("Binance shutdown cancel_all_open_orders failed: {error}");
                 }
                 self.untimed.drain(&self.output);
             }
             SessionEnd::Fatal { error, .. } => {
                 self.output.stop(error);
-                let _ = self.rest.cancel_all_open_orders().await;
+                if let Err(cancel_error) = self.rest.cancel_all_open_orders().await {
+                    eprintln!("Binance fatal cancel_all_open_orders failed: {cancel_error}");
+                }
                 self.untimed.drain(&self.output);
                 self.drain_after_fatal().await;
             }
@@ -388,7 +394,7 @@ impl Session {
                     match read_frame(socket, frame, VENUE).await {
                         Ok(Some(text)) => {
                             self.last_user_stream_frame = Instant::now();
-                            if let Some(end) = self.handle_user_stream_text(&text) {
+                            if let Some(end) = self.handle_user_stream_text(&text).await {
                                 return end;
                             }
                         }
@@ -482,7 +488,9 @@ impl Session {
     /// applied once, by trade ID and the terminal-order guards. Returns the
     /// session's end if one of those events ends it.
     async fn rotate_sockets(&mut self) -> Result<Option<SessionEnd>, String> {
-        let _ = self.rest.sync_server_time().await;
+        if let Err(error) = self.rest.sync_server_time().await {
+            eprintln!("Binance rotate_sockets sync_server_time failed: {error}");
+        }
         let (ws_api, user_stream) = open_sockets(
             self.category,
             &self.ws_api_url,
@@ -626,17 +634,22 @@ impl Session {
                     CancelAllAction::Rest { internal_order_ids } => {
                         let started = now_timestamp_ns();
                         let result = self.rest.cancel_all_open_orders_raw().await;
-                        let done = now_timestamp_ns();
+                        let reply_ts = now_timestamp_ns();
+                        // The HTTP client returns only with the response, so
+                        // nothing measures when the request was written.
                         self.untimed
-                            .sent(&self.output, &internal_order_ids, started, Some(done));
+                            .sent(&self.output, &internal_order_ids, started, None);
                         self.untimed.drain(&self.output);
                         let events = self.orders.on_rest_cancel_all_result(
                             &internal_order_ids,
                             result,
-                            done,
+                            reply_ts,
                         );
                         if !events.is_empty() {
                             self.output.emit_all(events);
+                        }
+                        if let Some(reason) = self.orders.take_needs_recovery() {
+                            return Some(disconnected(reason));
                         }
                         None
                     }
@@ -680,19 +693,13 @@ impl Session {
                     if !events.is_empty() {
                         self.output.emit_all(events);
                     }
+                    if let Some(reason) = self.orders.take_needs_recovery() {
+                        return Some(disconnected(reason));
+                    }
                 }
                 Err(error) => return Some(fatal(error)),
             }
-            // Re-send any early cancel that was deferred waiting for placement ack.
-            let deferred = self.orders.drain_deferred_cancels(self.rest.adjusted_now_ms());
-            for req in deferred {
-                if let Err(error) = send_text(&mut self.ws_api, req.payload).await {
-                    return Some(disconnected(format!(
-                        "Binance deferred cancel send failed: {error}"
-                    )));
-                }
-            }
-            return None;
+            return self.send_deferred_cancels().await;
         }
         // Spot user data events arrive on the same WS API socket.
         if self.category == Category::Spot {
@@ -713,6 +720,7 @@ impl Session {
                 Ok(events) => {
                     if !events.is_empty() {
                         self.output.emit_all(events);
+                        return self.send_deferred_cancels().await;
                     }
                 }
                 Err(error) => return Some(fatal(error)),
@@ -721,7 +729,7 @@ impl Session {
         None
     }
 
-    fn handle_user_stream_text(&mut self, text: &str) -> Option<SessionEnd> {
+    async fn handle_user_stream_text(&mut self, text: &str) -> Option<SessionEnd> {
         let msg: Value = match serde_json::from_str(text) {
             Ok(v) => v,
             Err(error) => {
@@ -738,11 +746,25 @@ impl Session {
             Ok(events) => {
                 if !events.is_empty() {
                     self.output.emit_all(events);
+                    return self.send_deferred_cancels().await;
                 }
                 None
             }
             Err(error) => Some(fatal(error)),
         }
+    }
+
+    // Either the placement reply or a user data event can confirm an order first.
+    async fn send_deferred_cancels(&mut self) -> Option<SessionEnd> {
+        let deferred = self.orders.drain_deferred_cancels(self.rest.adjusted_now_ms());
+        for req in deferred {
+            if let Err(error) = send_text(&mut self.ws_api, req.payload).await {
+                return Some(disconnected(format!(
+                    "Binance deferred cancel send failed: {error}"
+                )));
+            }
+        }
+        None
     }
 
     /// After a fatal error, keep draining commands until the strategy drops the

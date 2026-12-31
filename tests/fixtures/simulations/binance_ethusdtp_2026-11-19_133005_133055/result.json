@@ -3,10 +3,12 @@
   "instr_stats": {
     "BINANCE.ETHUSDTP": {
       "aggr_volume": 0.0,
-      "ending_mark_price": 1805.245,
+      "book_cross_volume": 0.02,
+      "ending_mark_price": 1805.2499965049733,
       "ending_position": 0.009999999999999997,
       "max_position": 0.05,
       "min_position": -0.020000000000000004,
+      "num_book_cross_fills": 2,
       "num_cancel_attempts": 244,
       "num_cancel_rejects": 0,
       "num_cancel_successes": 230,
@@ -18,5 +20,7 @@
       "volume": 0.15
     }
   },
-  "pnl": -0.09859542000000232
+  "max_drawdown": 0.10259757835983407,
+  "num_actions": 499,
+  "pnl": -0.09854545495026912
 }

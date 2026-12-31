@@ -6,10 +6,11 @@
 use crate::RuntimeBuildError;
 use crate::onchain::{self, OnchainSecrets};
 use crate::worker_venue::{WorkerLiveExecutionVenue, guard};
-use monte_config::{CrystalVenueConfig, VenueConfig};
+use monte_config::{CrystalNetworkConfig, CrystalVenueConfig, VenueConfig};
+use monte_strategy::OrderSizeRules;
 use monte_venues::crystal::{
     CrystalExecutionVenue, CrystalLiveSettings, CrystalMarketParams, CrystalRpcConfig,
-    DEFAULT_ROUTER, spawn_crystal_live_venue,
+    DEFAULT_ROUTER, MONAD_CHAIN_ID, MONAD_TESTNET_CHAIN_ID, spawn_crystal_live_venue,
 };
 use std::time::Duration;
 
@@ -22,6 +23,30 @@ pub fn crystal_venue_config(venue: &VenueConfig) -> Result<&CrystalVenueConfig, 
     }
 }
 
+/// The Monad chain the venue's router is deployed on.
+fn crystal_chain_id(venue: &CrystalVenueConfig) -> u64 {
+    match venue.network.unwrap_or_default() {
+        CrystalNetworkConfig::Mainnet => MONAD_CHAIN_ID,
+        CrystalNetworkConfig::Testnet => MONAD_TESTNET_CHAIN_ID,
+    }
+}
+
+/// Router contract address: defaults to mainnet's `DEFAULT_ROUTER`, and refuses
+/// testnet configs without an explicit override.
+pub(crate) fn crystal_router_address(
+    venue: &CrystalVenueConfig,
+) -> Result<String, RuntimeBuildError> {
+    if let Some(address) = venue.router_address.clone() {
+        return Ok(address);
+    }
+    match venue.network.unwrap_or_default() {
+        CrystalNetworkConfig::Mainnet => Ok(DEFAULT_ROUTER.to_owned()),
+        CrystalNetworkConfig::Testnet => {
+            Err(RuntimeBuildError::MissingField("venue.router_address"))
+        }
+    }
+}
+
 pub fn crystal_shutdown_grace(venue: &CrystalVenueConfig) -> Duration {
     onchain::shutdown_grace(venue.shutdown_grace_secs)
 }
@@ -31,15 +56,9 @@ pub fn crystal_shutdown_grace(venue: &CrystalVenueConfig) -> Duration {
 /// before the strategy sends any.
 pub fn build_crystal_live_venue(
     venue_config: &VenueConfig,
-) -> Result<WorkerLiveExecutionVenue, RuntimeBuildError> {
+) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
     let venue = crystal_venue_config(venue_config)?;
-    let instrument = venue
-        .instrument
-        .clone()
-        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-    let tick_size = venue
-        .tick_size
-        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    let (instrument, tick_size) = crate::instrument_and_tick_size(venue_config)?;
     let market_address = venue
         .market_address
         .clone()
@@ -47,24 +66,25 @@ pub fn build_crystal_live_venue(
     let deposited_balances = venue
         .deposited_balances
         .ok_or(RuntimeBuildError::MissingField("venue.deposited_balances"))?;
-    let router_address = venue
-        .router_address
-        .clone()
-        .unwrap_or_else(|| DEFAULT_ROUTER.to_owned());
+    let chain_id = crystal_chain_id(venue);
+    let router_address = crystal_router_address(venue)?;
     let secrets = OnchainSecrets::claim("Crystal", venue_config.private_key_env())?;
 
     let params = CrystalMarketParams::fetch(
         &secrets.rpc_url,
+        chain_id,
         &router_address,
         &market_address,
         instrument,
     )
     .map_err(venue_error)?;
     check_tick_size(&params, tick_size)?;
+    let order_rules = crate::order_rules::crystal_order_rules(&params);
     let rpc_config = CrystalRpcConfig {
         rpc_url: secrets.rpc_url,
         private_key_hex: secrets.private_key_hex,
         router_address,
+        chain_id,
         fees: secrets.fees,
         pending_timeout: onchain::pending_timeout(venue.pending_timeout_secs),
     };
@@ -72,10 +92,13 @@ pub fn build_crystal_live_venue(
         .map_err(venue_error)?;
     let live =
         spawn_crystal_live_venue(execution, CrystalLiveSettings::default()).map_err(venue_error)?;
-    Ok(guard(
-        live,
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
+    Ok((
+        guard(
+            live,
+            venue.max_order_quantity,
+            venue.max_order_quote_notional,
+        ),
+        order_rules,
     ))
 }
 
@@ -118,6 +141,36 @@ mod tests {
             min_size: 5_000_000,
             market_type: 1,
         }
+    }
+
+    fn venue(body: serde_json::Value) -> CrystalVenueConfig {
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn network_selects_the_monad_chain() {
+        assert_eq!(crystal_chain_id(&venue(serde_json::json!({}))), 143);
+        assert_eq!(
+            crystal_chain_id(&venue(serde_json::json!({"network": "mainnet"}))),
+            143
+        );
+        assert_eq!(
+            crystal_chain_id(&venue(serde_json::json!({"network": "testnet"}))),
+            10143
+        );
+        assert_eq!(
+            crystal_router_address(&venue(serde_json::json!({}))).unwrap(),
+            DEFAULT_ROUTER
+        );
+        assert!(crystal_router_address(&venue(serde_json::json!({"network": "testnet"}))).is_err());
+        assert_eq!(
+            crystal_router_address(&venue(serde_json::json!({
+                "network": "testnet",
+                "router_address": "0x2222222222222222222222222222222222222222"
+            })))
+            .unwrap(),
+            "0x2222222222222222222222222222222222222222"
+        );
     }
 
     #[test]

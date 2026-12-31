@@ -93,6 +93,7 @@ fn test_schema() -> &'static Schema {
 
 #[tokio::test]
 async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("spot-and-perp");
     let data_dir = root.join("kucoin");
     let now_ns = now_timestamp_ns().unwrap();
@@ -223,6 +224,25 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
             .await
             .unwrap();
 
+        // The same sell order also filled an RPI bid.
+        let rpi_trade = json!({
+            "T": "trade.FUTURES",
+            "P": now_ns + 26_000_000,
+            "d": {
+                "s": "XBTUSDTM",
+                "S": "sell",
+                "p": "50000.5",
+                "q": "10",
+                "E": 88002,
+                "ti": "88002",
+                "rpi": true,
+                "M": now_ns + 21_000_000
+            }
+        });
+        ws.send(Message::Binary(rpi_trade.to_string().into_bytes().into()))
+            .await
+            .unwrap();
+
         tokio::time::sleep(Duration::from_millis(400)).await;
     });
 
@@ -231,8 +251,9 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
         spot_ws_url: spot_url,
         perp_ws_url: perp_url,
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
+        fast_obu_depth: None,
         run_seconds: Some(Duration::from_millis(300)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: None,
@@ -253,6 +274,10 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
     // Verify Avro header carries market_definition and eventTimestampNs is preserved
     let spot_files = find_avro_files(&data_dir.join("spot"));
     assert_eq!(spot_files.len(), 1);
+    let raw = crate::test_env::archived_rows(&spot_files[0]);
+    assert_eq!(raw[0]["firstUpdateId"], 100);
+    assert_eq!(raw[1]["firstUpdateId"], 101);
+    assert!(raw[2]["firstUpdateId"].is_null());
     let reader = Reader::new(File::open(&spot_files[0]).unwrap()).unwrap();
     let header_def = std::str::from_utf8(
         reader
@@ -319,7 +344,7 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
         .collect();
     assert_eq!(
         perp_trade_rpi,
-        vec![Value::Union(1, Box::new(Value::Boolean(false)))]
+        [false, true].map(|rpi| Value::Union(1, Box::new(Value::Boolean(rpi))))
     );
 
     // Replay Spot and Perp through HistoricalMarketDataReader
@@ -400,12 +425,27 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
         )),
         "expected scaled perp trade quantity 0.05, got {perp_updates:?}"
     );
+    // 10 contracts * 0.001 BTC/contract = 0.01 BTC, flagged as off-book.
+    assert!(
+        perp_updates.iter().any(|u| matches!(
+            &u.payload,
+            MarketDataUpdatePayload::PublicTrade(trade @ PublicTradeUpdate::Rpi(t))
+                if !trade.is_book_trade() && t.side == Side::Sell && (t.size - 0.01).abs() < 1e-9
+        )),
+        "expected an off-book RPI trade, got {perp_updates:?}"
+    );
+    crate::test_env::assert_one_aggressor_order(
+        &InstrumentId::from("KUCOIN.BTCUSDTP"),
+        &perp_packets,
+        2,
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn resubscribes_on_sequence_gap_and_exits_after_three_consecutive_gaps() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("gap-resync");
     let data_dir = root.join("kucoin");
     let now_ns = now_timestamp_ns().unwrap();
@@ -469,8 +509,9 @@ async fn resubscribes_on_sequence_gap_and_exits_after_three_consecutive_gaps() {
         spot_ws_url: ws_url.clone(),
         perp_ws_url: ws_url,
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
+        fast_obu_depth: None,
         run_seconds: Some(Duration::from_secs(5)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: Some("spot"),
@@ -515,6 +556,7 @@ async fn resubscribes_on_sequence_gap_and_exits_after_three_consecutive_gaps() {
 
 #[tokio::test]
 async fn exits_with_error_on_websocket_close_frame() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("ws-close");
     let data_dir = root.join("kucoin");
 
@@ -533,8 +575,9 @@ async fn exits_with_error_on_websocket_close_frame() {
         spot_ws_url: ws_url.clone(),
         perp_ws_url: ws_url,
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
+        fast_obu_depth: None,
         run_seconds: Some(Duration::from_secs(5)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: Some("spot"),
@@ -549,6 +592,82 @@ async fn exits_with_error_on_websocket_close_frame() {
     );
     server.await.unwrap();
     let _ = fs::remove_dir_all(&root);
+}
+
+/// One socket read can hold trades from several match times and a later book
+/// change, and its envelope records only the last event's time.
+#[test]
+fn live_trades_keep_their_rpi_flag_and_own_venue_time() {
+    use super::parse::KucoinTradeExtra;
+    use crate::level_events::{ArchivedTradeSide, LevelChange, LevelPayload};
+    use crate::live_consume::parse_market_data_envelope;
+    use crate::live_publish::{LiveEnvelopeMeta, encode_envelope_payload};
+
+    let instrument = InstrumentId::from("KUCOIN.BTCUSDTP");
+    let sent = [
+        (Some(false), 1050),
+        (Some(true), 1050),
+        (None, 1060),
+        (Some(true), 1060),
+    ];
+    let mut updates = Vec::new();
+    for (rpi, venue_time) in sent {
+        let payload = LevelPayload::Trade {
+            side: Side::Sell,
+            price: 50_000.0,
+            size: 12.0,
+            trade_id: "t".to_owned(),
+            extra: KucoinTradeExtra { rpi },
+        };
+        updates.extend(payload.live_updates_for(
+            ArchivedTradeSide::Aggressor,
+            &instrument,
+            1100,
+            Some(venue_time),
+        ));
+    }
+    let book: LevelPayload<KucoinTradeExtra> = LevelPayload::L2Update {
+        changes: vec![LevelChange {
+            side: Side::Buy,
+            price: 50_000.0,
+            size: 3.0,
+        }],
+    };
+    updates.extend(book.live_updates_for(
+        ArchivedTradeSide::Aggressor,
+        &instrument,
+        1100,
+        Some(1070),
+    ));
+
+    let meta = LiveEnvelopeMeta::new("KUCOIN", "BTCUSDTP", 1, "session", 1070, 1100);
+    let bytes = encode_envelope_payload(&meta, &updates, 1200).unwrap();
+    let packet = parse_market_data_envelope(&bytes)
+        .unwrap()
+        .unwrap()
+        .packet
+        .unwrap();
+    assert_eq!(packet.updates().len(), sent.len() + 1);
+    // The first two trades share a venue time, so they are one order.
+    let order = monte_engine::MarketDataPacket::new(packet.updates()[..2].to_vec());
+    crate::test_env::assert_one_aggressor_order(&instrument, &[order], 2);
+    for (update, (rpi, venue_time)) in packet.updates().iter().zip(sent) {
+        assert_eq!(update.header.timestamp_ns, 1100);
+        assert_eq!(update.header.venue_timestamp_ns, Some(venue_time as u64));
+        let MarketDataUpdatePayload::PublicTrade(trade) = &update.payload else {
+            panic!("expected a trade");
+        };
+        assert_eq!(trade.is_book_trade(), rpi != Some(true));
+        // A consumer built before `Rpi` can still read the others.
+        assert_eq!(
+            matches!(trade, PublicTradeUpdate::TradeUpdate(_)),
+            rpi != Some(true)
+        );
+        // 12 contracts * 0.001 BTC/contract = 0.012 BTC
+        let trade = trade.trade_update();
+        assert_eq!((trade.side, trade.price), (Side::Sell, 50_000.0));
+        assert!((trade.size - 0.012).abs() < 1e-12);
+    }
 }
 
 #[test]
@@ -655,10 +774,12 @@ fn config_from_env_filters_category_and_validates_depth() {
             ("KUCOIN_REST_URL", Some(rest_url.as_str())),
             ("KUCOIN_CATEGORY", Some("spot")),
             ("KUCOIN_OBU_DEPTH", None),
+            ("KUCOIN_FAST_OBU_DEPTH", None),
         ],
         |_| {
             let cfg = rt.block_on(config::load_config()).unwrap();
             assert_eq!(cfg.category, Some("spot"));
+            assert_eq!(cfg.fast_obu_depth.as_deref(), Some("1"));
             assert_eq!(cfg.markets.len(), 1);
             assert_eq!(cfg.markets[0].instrument, "KUCOIN.BTCUSDT");
         },
@@ -672,10 +793,321 @@ fn config_from_env_filters_category_and_validates_depth() {
             ("KUCOIN_REST_URL", Some(rest_url.as_str())),
             ("KUCOIN_CATEGORY", Some("perp")),
             ("KUCOIN_OBU_DEPTH", Some("50")),
+            ("KUCOIN_FAST_OBU_DEPTH", None),
         ],
         |_| {
             let err = rt.block_on(config::load_config()).unwrap_err();
             assert!(err.to_string().contains("KUCOIN_OBU_DEPTH"), "{err:#}");
         },
     );
+}
+
+#[tokio::test]
+async fn arbitrates_depth1_bbo_over_increment_10ms() {
+    let _env = crate::test_env::recorder_env();
+    let root = temp_dir("bbo-arbitrate");
+    let data_dir = root.join("kucoin");
+    let now_ns = now_timestamp_ns().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        // Expect 3 subscribe frames: increment@10ms, depth=1, trade
+        let sub1 = ws.next().await.unwrap().unwrap();
+        let sub2 = ws.next().await.unwrap().unwrap();
+        let sub3 = ws.next().await.unwrap().unwrap();
+        assert!(sub1.to_text().unwrap().contains("\"increment@10ms\""));
+        assert!(sub2.to_text().unwrap().contains("\"depth\":\"1\""));
+        assert!(sub3.to_text().unwrap().contains("\"trade\""));
+
+        // 1. Initial increment@10ms snapshot at C=100
+        let snap = json!({
+            "T": "obu.SPOT",
+            "dp": "increment@10ms",
+            "t": "snapshot",
+            "P": now_ns + 2_000_000,
+            "d": {
+                "s": "BTC-USDT",
+                "M": now_ns + 1_000_000,
+                "O": 100,
+                "C": 100,
+                "b": [["50000.0", "2.0"], ["49999.0", "3.0"], ["49998.0", "4.0"]],
+                "a": [["50001.0", "2.0"], ["50002.0", "3.0"]]
+            }
+        });
+        ws.send(Message::Binary(snap.to_string().into_bytes().into()))
+            .await
+            .unwrap();
+
+        // 2. Real-time depth=1 at C=102 wipes 50000.0 bid and updates 49999.0 to 1.25
+        let bbo = json!({
+            "T": "obu.SPOT",
+            "dp": "1",
+            "t": "snapshot",
+            "P": now_ns + 5_000_000,
+            "d": {
+                "s": "BTC-USDT",
+                "M": now_ns + 4_000_000,
+                "O": 102,
+                "C": 102,
+                "b": [["49999.0", "1.25"]],
+                "a": [["50001.0", "1.5"]]
+            }
+        });
+        ws.send(Message::Binary(bbo.to_string().into_bytes().into()))
+            .await
+            .unwrap();
+
+        // 3. Stale depth=1 at C=101 is ignored
+        let stale_bbo = json!({
+            "T": "obu.SPOT",
+            "dp": "1",
+            "t": "snapshot",
+            "P": now_ns + 6_000_000,
+            "d": {
+                "s": "BTC-USDT",
+                "M": now_ns + 5_000_000,
+                "O": 101,
+                "C": 101,
+                "b": [["50000.0", "9.9"]],
+                "a": [["50001.0", "9.9"]]
+            }
+        });
+        ws.send(Message::Binary(stale_bbo.to_string().into_bytes().into()))
+            .await
+            .unwrap();
+
+        // 4. increment@10ms catches up to C=102 with identical BBO state -> zero diff (suppressed)
+        let catchup = json!({
+            "T": "obu.SPOT",
+            "dp": "increment@10ms",
+            "t": "delta",
+            "P": now_ns + 12_000_000,
+            "d": {
+                "s": "BTC-USDT",
+                "M": now_ns + 10_000_000,
+                "O": 101,
+                "C": 102,
+                "b": [["50000.0", "0"], ["49999.0", "1.25"]],
+                "a": [["50001.0", "1.5"]]
+            }
+        });
+        ws.send(Message::Binary(catchup.to_string().into_bytes().into()))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+
+    let config = ObuConfig {
+        data_dir: data_dir.clone(),
+        spot_ws_url: ws_url.clone(),
+        perp_ws_url: ws_url,
+        obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
+        fast_obu_depth: Some(config::DEFAULT_FAST_OBU_DEPTH.to_string()),
+        run_seconds: Some(Duration::from_millis(250)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
+        initial_lookback: Duration::from_secs(60),
+        avro_codec: AvroCodecChoice::Zstandard { level: 3 },
+        category: Some("spot"),
+        markets: vec![test_market(Category::Spot, "BTC-USDT", "BTCUSDT", None)],
+    };
+
+    let mut apps = CategoryApp::<KucoinVenue>::from_config(config, test_schema()).unwrap();
+    apps.pop().unwrap().run().await.unwrap();
+    server.await.unwrap();
+
+    let reader = HistoricalMarketDataReader::new(Some(root.clone())).unwrap();
+    let end_ns = now_timestamp_ns().unwrap() + 1_000_000_000;
+    let packets = reader
+        .load_packets(
+            &InstrumentId::from("KUCOIN.BTCUSDT"),
+            (now_ns - 1_000_000_000) as u64,
+            end_ns as u64,
+        )
+        .unwrap();
+    let updates: Vec<&MarketDataUpdate> = packets.iter().flat_map(|p| p.updates()).collect();
+    // Expect 1 snapshot + 1 L2Update (from depth=1); stale depth=1 and identical catch-up suppressed
+    assert_eq!(
+        updates.len(),
+        2,
+        "expected snapshot + depth=1 L2Update, got {}",
+        updates.len()
+    );
+    assert!(matches!(
+        updates[0].payload,
+        MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(_))
+    ));
+    match &updates[1].payload {
+        MarketDataUpdatePayload::Level(monte_engine::LevelUpdate::MultiLevelBookUpdate(batch)) => {
+            assert_eq!(batch.updates.len(), 3);
+            assert!(batch.updates.iter().any(|u| {
+                u.side == Side::Buy && u.price == 50000.0 && u.qty_after == 0.0
+            }));
+            assert!(batch.updates.iter().any(|u| {
+                u.side == Side::Buy && u.price == 49999.0 && u.qty_after == 1.25
+            }));
+            assert!(batch.updates.iter().any(|u| {
+                u.side == Side::Sell && u.price == 50001.0 && u.qty_after == 1.5
+            }));
+        }
+        other => panic!("expected depth=1 L2Update, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fast_obu_depth_env_supports_none_and_rejects_invalid() {
+    assert_eq!(config::parse_fast_obu_depth("1").unwrap(), Some("1".to_string()));
+    assert_eq!(config::parse_fast_obu_depth("none").unwrap(), None);
+    assert_eq!(config::parse_fast_obu_depth("OFF").unwrap(), None);
+    assert_eq!(config::parse_fast_obu_depth("").unwrap(), None);
+    assert!(config::parse_fast_obu_depth("5").is_err());
+}
+
+#[tokio::test]
+async fn increment_gap_keeps_depth1_bbo_live_and_resubscribes_increment_only() {
+    let _env = crate::test_env::recorder_env();
+    let root = temp_dir("gap-live-bbo");
+    let data_dir = root.join("kucoin");
+    let now_ns = now_timestamp_ns().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        // Initial subscribe: increment@10ms, depth=1, trade
+        let _ = ws.next().await.unwrap().unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+
+        // Sync increment@10ms (C=100) and depth=1 (C=101)
+        let snap = json!({
+            "T": "obu.SPOT",
+            "dp": "increment@10ms",
+            "t": "snapshot",
+            "P": now_ns + 1_000_000,
+            "d": {
+                "s": "BTC-USDT",
+                "M": now_ns + 1_000_000,
+                "O": 100,
+                "C": 100,
+                "b": [["50000.0", "1.0"], ["49999.0", "2.0"]],
+                "a": [["50001.0", "1.0"], ["50002.0", "2.0"]]
+            }
+        });
+        ws.send(Message::Binary(snap.to_string().into_bytes().into()))
+            .await
+            .unwrap();
+
+        let bbo = json!({
+            "T": "obu.SPOT",
+            "dp": "1",
+            "t": "snapshot",
+            "P": now_ns + 2_000_000,
+            "d": {
+                "s": "BTC-USDT",
+                "M": now_ns + 2_000_000,
+                "O": 101,
+                "C": 101,
+                "b": [["50000.0", "1.5"]],
+                "a": [["50001.0", "1.0"]]
+            }
+        });
+        ws.send(Message::Binary(bbo.to_string().into_bytes().into()))
+            .await
+            .unwrap();
+
+        // Trigger gap on increment@10ms (O=105 > 101)
+        let gapped = json!({
+            "T": "obu.SPOT",
+            "dp": "increment@10ms",
+            "t": "delta",
+            "P": now_ns + 3_000_000,
+            "d": {
+                "s": "BTC-USDT",
+                "M": now_ns + 3_000_000,
+                "O": 105,
+                "C": 105,
+                "b": [["50000.0", "2.0"]],
+                "a": []
+            }
+        });
+        ws.send(Message::Binary(gapped.to_string().into_bytes().into()))
+            .await
+            .unwrap();
+
+        // Expect UNSUBSCRIBE + SUBSCRIBE for increment@10ms ONLY (not depth=1)
+        let unsub = ws.next().await.unwrap().unwrap();
+        let resub = ws.next().await.unwrap().unwrap();
+        assert!(unsub.to_text().unwrap().contains("\"UNSUBSCRIBE\""));
+        assert!(unsub.to_text().unwrap().contains("\"increment@10ms\""));
+        assert!(resub.to_text().unwrap().contains("\"SUBSCRIBE\""));
+        assert!(resub.to_text().unwrap().contains("\"increment@10ms\""));
+
+        // Recovery snapshot at C=110
+        let recovery = json!({
+            "T": "obu.SPOT",
+            "dp": "increment@10ms",
+            "t": "snapshot",
+            "P": now_ns + 5_000_000,
+            "d": {
+                "s": "BTC-USDT",
+                "M": now_ns + 5_000_000,
+                "O": 110,
+                "C": 110,
+                "b": [["50000.0", "1.2"], ["49999.0", "2.2"]],
+                "a": [["50001.0", "1.2"], ["50002.0", "2.2"]]
+            }
+        });
+        ws.send(Message::Binary(recovery.to_string().into_bytes().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let config = ObuConfig {
+        data_dir: data_dir.clone(),
+        spot_ws_url: ws_url.clone(),
+        perp_ws_url: ws_url,
+        obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
+        fast_obu_depth: Some(config::DEFAULT_FAST_OBU_DEPTH.to_string()),
+        run_seconds: Some(Duration::from_millis(150)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
+        initial_lookback: Duration::from_secs(60),
+        avro_codec: AvroCodecChoice::Zstandard { level: 3 },
+        category: Some("spot"),
+        markets: vec![test_market(Category::Spot, "BTC-USDT", "BTCUSDT", None)],
+    };
+
+    let mut apps = CategoryApp::<KucoinVenue>::from_config(config, test_schema()).unwrap();
+    apps.pop().unwrap().run().await.unwrap();
+    server.await.unwrap();
+
+    let reader = HistoricalMarketDataReader::new(Some(root.clone())).unwrap();
+    let end_ns = now_timestamp_ns().unwrap() + 1_000_000_000;
+    let packets = reader
+        .load_packets(
+            &InstrumentId::from("KUCOIN.BTCUSDT"),
+            (now_ns - 1_000_000_000) as u64,
+            end_ns as u64,
+        )
+        .unwrap();
+    let snapshots: Vec<(usize, usize)> = packets
+        .iter()
+        .flat_map(|p| p.updates())
+        .filter_map(|u| match &u.payload {
+            MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(s)) => {
+                Some((s.bids.len(), s.asks.len()))
+            }
+            _ => None,
+        })
+        .collect();
+    // No empty (0, 0) unseed snapshot emitted because depth=1 stayed synced during the gap
+    assert_eq!(snapshots, vec![(2, 2), (2, 2)]);
+    let _ = fs::remove_dir_all(&root);
 }

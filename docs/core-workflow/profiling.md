@@ -117,7 +117,23 @@ Which large top-level total points where:
 
 The `signals:` block is usually the fastest way to find an expensive valuation:
 it attributes callback time by signal id, split into feed callbacks, dependency
-updates, validity updates, and after-packet callbacks.
+updates, validity updates, after-packet callbacks, and time-clock callbacks.
+
+```text
+  Midpoint:a: count=300 packets=100 total=45.000us avg=150ns
+```
+
+Here 100 packets (groups of market data updates applied together) called the
+signal, three callbacks each on average. A high `count / packets` ratio means
+the signal does repeated work within a packet.
+
+- `count` includes every measured callback; `packets` counts each packet once.
+- A clock tick is not a packet. Its callbacks, and the updates they cause in
+  other signals, add to `count` and `total` but not to `packets`, so a signal
+  driven only by a clock shows `packets=0`.
+- In candle replay, a candle and its clock pulse are one packet.
+  `on_time_clock` alone does not count toward `packets`; the updates it causes
+  in other signals do.
 
 ## Simulation Sections
 
@@ -145,6 +161,18 @@ Good first reads:
 - `actor_intents`, `order_manager_apply_intents`, `action_records`, or
   `fill_records` large: focus on actor/order state, not signal evaluation.
 
+### Action record timing
+
+For live batches, `action_snapshot_capture` measures the decision inputs saved
+before venue handoff. The runner builds full records after handing off orders,
+on the same thread, so that work can still delay the next packet.
+
+`action_records` includes both eager and deferred construction.
+`action_records_after_send` is the portion after venue handoff and is already
+included in that total. Compare totals over the same workload. Eager calls
+include empty decisions, while deferred calls count nonempty batches and
+combine the packet and its end-of-packet decisions.
+
 ## Benchmarking Workflow
 
 Use the built-in profiler, wall-clock timing, and callgrind instruction counts
@@ -161,8 +189,12 @@ together.
    result JSON on stdout.
 5. Record baseline callgrind instruction counts (`Ir`), wall time, and profile
    totals before changing code.
-6. Make one optimization at a time.
-7. Rerun the exact same commands; compare callgrind instruction counts, wall
+6. Make one optimization at a time. To compare ideas quickly, build with
+   `--profile perf` instead of `--release`, into `target/perf`: it is `release`
+   without cross-crate inlining, and rebuilds in seconds rather than minutes
+   after an edit. Its first build takes as long as a release build or longer.
+   Compare `perf` only with `perf`.
+7. Rerun the exact same commands on the `release` build; compare callgrind instruction counts, wall
    time, and profile totals.
 8. If performance improves, run both fixture suites before committing.
 9. Inspect changed fixture output and explain every difference.
@@ -176,6 +208,24 @@ PYTHONPATH=src python3 -m unittest tests.test_strategy_simulation
 
 Commit only after the comparison improves and both suites pass. See
 [Performance Optimization Workflow](../checklists/performance-optimization.md).
+
+### Reusing decompressed Avro blocks
+
+For repeated offline runs over the same zstd archives, set
+`MONTE_AVRO_BLOCK_CACHE` to a private, trusted local directory. Both signal
+sampling and simulation can reuse decompressed blocks. The first run pays
+the cost of writing them. Leave the variable unset for a single run or to
+measure ordinary replay. Report whether a benchmark uses a cold or warm cache.
+
+The reader still opens the original archives, checks the compressed bytes
+against each candidate and verifies a checksum of the decompressed bytes.
+A missing or damaged entry falls back to decompression. The checksum detects
+accidental damage. Only use storage where you trust every writer.
+
+The `monte-avro-zstd-v1` subdirectory holds copies of the market data.
+Up to 16,384 slots of 256 KiB each limit completed entries to 4 GiB plus
+filesystem overhead. Larger blocks bypass the cache. It is safe to delete
+the subdirectory between runs.
 
 ## Callgrind Instruction Counts
 
@@ -205,15 +255,16 @@ separately to attribute time across `signal_graph`, `signals`, and
 ## Live Tick-to-Trade Latency
 
 For live latency work, do not rely on offline profiles alone: start from
-production's incremental hop timestamps in `actions.csv` and `responses.csv`
+production's incremental hop timestamps in `actions.csv`, `responses.csv`, and `fills.csv`
 ([Latency Timestamps](post-trade-analysis.md#latency-timestamps)) and the live
 status line's per-window `envelope_*`, `delivery_*`, and `busy_*` percentiles
 ([Envelope Timing](../architecture/prod-strategy-architecture.md#envelope-timing)).
 Break down p50/p90/p99/max per hop (`feed_receive_ts` -> `packet_publish_ts` ->
-`packet_receive_ts` -> `decision_ts` -> `action_enqueue_ts` -> `send_start_ts`
+`packet_receive_ts` -> `decision_ts` -> `worker_receive_ts` -> `send_start_ts`
 -> `send_done_ts` -> `receipt_poll_start_ts` -> `answer_observed_ts` ->
 `response_apply_ts`) to identify which stage dominates before optimizing, and
-re-measure the same hops after deployment.
+re-measure the same hops after deployment. `send_done_ts` is empty on REST and
+RPC sends: measure from `send_start_ts` there.
 
 ## What It Does Not Measure
 
@@ -297,5 +348,5 @@ Profiling counters:
 
 - `replay_load_total` includes the lazy iterator reads.
 - `csv_total` and `csv_rows` measure incremental serialization during replay as
-  well as the final drain.
+  well as the final drain, for `npy` output too.
 - Packet/update counts are collected after replay completes.

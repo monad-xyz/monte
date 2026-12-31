@@ -36,7 +36,7 @@ pub(super) struct Rules {
 impl Rules {
     pub fn tick(&self, price: u128) -> Result<u128> {
         ensure!(
-            self.tick_size > 0 && price % self.tick_size == 0,
+            self.tick_size > 0 && price.is_multiple_of(self.tick_size),
             "invalid Crystal tick size or price"
         );
         let p = price / self.tick_size;
@@ -53,7 +53,7 @@ impl Rules {
             step *= 10;
             offset += 90_000;
         }
-        ensure!(p % step == 0, "invalid Crystal price tick");
+        ensure!(p.is_multiple_of(step), "invalid Crystal price tick");
         Ok(offset + p / step)
     }
 }
@@ -125,7 +125,7 @@ impl EventBook {
                 .checked_add(delta)
                 .context("Crystal liquidity overflow")?;
             ensure!(
-                size >= 0 && size < (1_i128 << 112),
+                (0..(1_i128 << 112)).contains(&size),
                 "Crystal liquidity underflow/overflow at price {price}; missing events or incomplete seed"
             );
             updates.push((bid, price, size as u128));

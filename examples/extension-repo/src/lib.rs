@@ -2,12 +2,17 @@
 //! without modifying the upstream `monte` repository.
 
 use monte_config::SignalConfig;
+use monte_core::build_info::ExtensionBuildInfo;
 use monte_core::{InstrumentId, SignalId};
 use monte_feed::FeedBookUpdate;
 use monte_signals::{
     BuildError, MutableSignalState, Signal, SignalContext, SignalRegistry, SignalUpdate,
     SignalValue, required_id, required_string_param,
 };
+
+/// Extension crate name and git commit stamped at build time by `build.rs`.
+pub const EXTENSION_BUILD_INFO: ExtensionBuildInfo<'static> =
+    ExtensionBuildInfo::new(env!("CARGO_PKG_NAME"), env!("EXTENSION_GIT_COMMIT"));
 
 /// Build a [`SignalRegistry`] containing all built-in Monte signals plus every
 /// private signal defined in this crate.

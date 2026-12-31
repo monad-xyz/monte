@@ -1,12 +1,45 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 import unittest
+from typing import Any
 
 from monte.fit_signals import SpreadFilteredMidpointFitSignal
-from monte.strategy import Aggressor, LinearProjector, Quoter
-from monte.signals import LinearCombination, Midpoint, PriceForSize
-from monte.strategy import Strategy, StrategyRun, TradingHours
+from monte.signal_sampling import SignalSampling, SignalSamplingSpec, TradeSampler
+from monte.signals import BookField, LinearCombination, Midpoint, PriceForSize, Signal
+from monte.strategy import Aggressor, LinearProjector, Quoter, Strategy, StrategyRun, TradingHours
+
+
+def _quoter(valuation: Signal, **overrides: Any) -> Quoter:
+    params = {
+        "instrument": "KURU1.MONUSDC",
+        "quantity": 1000,
+        "iterations_widen": 100,
+        "iterations_max": 100,
+        "baseline_edge_bps": 2,
+        "prop_skew_entry": 0.5,
+        "prop_skew_exit": 0.25,
+        "prop_maintain": 0.3,
+    }
+    return Quoter(valuation=valuation, **(params | overrides))
+
+
+def _edge_actor_cases() -> Iterator[tuple[type[Quoter] | type[Aggressor], dict[str, Any], str]]:
+    common = dict(
+        valuation=Midpoint("COINBASE.MONUSD"),
+        instrument="KURU1.MONUSDC",
+        quantity=1000,
+        iterations_max=10,
+        baseline_edge_bps=2,
+        prop_skew_entry=0.5,
+        prop_skew_exit=0.25,
+    )
+    yield Quoter, dict(common, iterations_widen=10, prop_maintain=0.3), "Quoter:06c6f972ecf33f1c"
+    yield Aggressor, common, "Aggressor:a43219bcaec8ba5c"
 
 
 class StrategyDefinitionTests(unittest.TestCase):
@@ -109,42 +142,18 @@ class StrategyDefinitionTests(unittest.TestCase):
     def test_quoter_options_serialize_only_when_set(self) -> None:
         fair_value = Midpoint("COINBASE.MONUSD")
 
-        def quoter(**options):
-            return Quoter(
-                valuation=fair_value,
-                instrument="KURU1.MONUSDC",
-                quantity=1000,
-                iterations_widen=100,
-                iterations_max=100,
-                baseline_edge_bps=2,
-                prop_skew_entry=0.5,
-                prop_skew_exit=0.25,
-                prop_maintain=0.3,
-                **options,
-            )
-
-        default_quoter = quoter()
+        default_quoter = _quoter(fair_value)
         for option, value in [("post_only", True), ("prop_improve", 0.5)]:
             with self.subTest(option=option):
-                configured = quoter(**{option: value})
+                configured = _quoter(fair_value, **{option: value})
                 self.assertNotIn(option, default_quoter.to_json())
                 self.assertEqual(configured.to_json()[option], value)
                 self.assertNotEqual(default_quoter.id, configured.id)
 
     def test_quoter_levels_serialize_only_when_set(self) -> None:
-        params = {
-            "valuation": Midpoint("COINBASE.MONUSD"),
-            "instrument": "KURU1.MONUSDC",
-            "quantity": 1000,
-            "iterations_widen": 100,
-            "iterations_max": 100,
-            "baseline_edge_bps": 2,
-            "prop_skew_entry": 0.5,
-            "prop_skew_exit": 0.25,
-            "prop_maintain": 0.3,
-        }
-        default_quoter = Quoter(**params)
-        depth_quoter = Quoter(num_levels=3, level_spacing=0.00002, **params)
+        fair_value = Midpoint("COINBASE.MONUSD")
+        default_quoter = _quoter(fair_value)
+        depth_quoter = _quoter(fair_value, num_levels=3, level_spacing=0.00002)
 
         self.assertNotIn("num_levels", default_quoter.to_json())
         self.assertNotIn("level_spacing", default_quoter.to_json())
@@ -152,16 +161,16 @@ class StrategyDefinitionTests(unittest.TestCase):
         self.assertEqual(depth_quoter.to_json()["level_spacing"], 0.00002)
         self.assertNotEqual(default_quoter.id, depth_quoter.id)
         with self.assertRaisesRegex(ValueError, "level_spacing is required"):
-            Quoter(num_levels=3, **params)
+            _quoter(fair_value, num_levels=3)
         with self.assertRaisesRegex(ValueError, "modify is not supported"):
-            Quoter(
+            _quoter(
+                fair_value,
                 num_levels=3,
                 level_spacing=0.00002,
                 price_change_mode="modify",
-                **params,
             )
         with self.assertRaisesRegex(ValueError, "positive integer"):
-            Quoter(num_levels=0, **params)
+            _quoter(fair_value, num_levels=0)
 
     def test_quoter_side_valuations_serialize_only_when_set_and_bring_their_signals(
         self,
@@ -169,19 +178,8 @@ class StrategyDefinitionTests(unittest.TestCase):
         fair_value = Midpoint("COINBASE.MONUSD")
         okx = Midpoint("OKX.MONUSDT")
         ask_valuation = LinearCombination(weights=[0.5, 0.5], signals=[fair_value, okx])
-        params = {
-            "valuation": fair_value,
-            "instrument": "KURU1.MONUSDC",
-            "quantity": 1000,
-            "iterations_widen": 100,
-            "iterations_max": 100,
-            "baseline_edge_bps": 2,
-            "prop_skew_entry": 0.5,
-            "prop_skew_exit": 0.25,
-            "prop_maintain": 0.3,
-        }
-        default_quoter = Quoter(**params)
-        quoter = Quoter(ask_valuation=ask_valuation, **params)
+        default_quoter = _quoter(fair_value)
+        quoter = _quoter(fair_value, ask_valuation=ask_valuation)
 
         self.assertNotIn("bid_valuation", default_quoter.to_json())
         self.assertNotIn("ask_valuation", default_quoter.to_json())
@@ -200,19 +198,39 @@ class StrategyDefinitionTests(unittest.TestCase):
         )
         self.assertIn({"instrument": "OKX.MONUSDT"}, payload["feeds"])
 
+    def test_baseline_edge_takes_a_number_or_a_signal(self) -> None:
+        source = Midpoint("OKX.MONUSDT")
+        edge = LinearCombination(weights=[0.1], signals=[source])
+        for actor, params, fixed_id in _edge_actor_cases():
+            with self.subTest(actor=actor.__name__):
+                fixed = actor(**params)
+                self.assertEqual(fixed.id, fixed_id)
+                self.assertEqual(fixed.to_json()["baseline_edge_bps"], 2)
+
+                dynamic = actor(**(params | {"baseline_edge_bps": edge}))
+                self.assertNotEqual(dynamic.id, fixed.id)
+                self.assertEqual(dynamic.to_json()["baseline_edge_bps"], edge.id)
+                by_id = actor(**(params | {"baseline_edge_bps": edge.id}))
+                self.assertEqual(dynamic.to_json(), by_id.to_json())
+
+                strategy = Strategy(
+                    actors=[dynamic],
+                    pnl_monitor_params={"drawdown_reduce": 500, "drawdown_shutdown": 1500},
+                )
+                payload = json.loads(strategy.to_json())
+                self.assertEqual(
+                    {signal["id"] for signal in payload["signals"]},
+                    {params["valuation"].id, source.id, edge.id},
+                )
+                self.assertIn({"instrument": "OKX.MONUSDT"}, payload["feeds"])
+
+                for invalid in (None, True, [2]):
+                    with self.assertRaisesRegex(TypeError, "baseline_edge_bps"):
+                        actor(**(params | {"baseline_edge_bps": invalid}))
+
     def test_feed_settings_serialize_only_when_set(self) -> None:
         valuation = Midpoint("COINBASE.MONUSD")
-        quoter = Quoter(
-            valuation=valuation,
-            instrument="KURU1.MONUSDC",
-            quantity=1000,
-            iterations_widen=100,
-            iterations_max=100,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
-        )
+        quoter = _quoter(valuation)
 
         plain = Strategy(actors=[quoter], pnl_monitor_params={}).to_dict()
         self.assertNotIn("feed_settings", plain)
@@ -233,18 +251,61 @@ class StrategyDefinitionTests(unittest.TestCase):
             [{"instrument": "COINBASE.MONUSD"}, {"instrument": "KURU1.MONUSDC"}],
         )
 
-    def test_trading_hours_serialize_only_when_set(self) -> None:
-        quoter = Quoter(
-            valuation=Midpoint("COINBASE.MONUSD"),
-            instrument="KURU1.MONUSDC",
-            quantity=1000,
-            iterations_widen=100,
-            iterations_max=100,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
+    def test_max_order_price_deviation_bps_serializes_only_when_set(self) -> None:
+        valuation = Midpoint("COINBASE.MONUSD")
+        quoter = _quoter(valuation, instrument="KURU.MONUSDC")
+
+        plain = Strategy(actors=[quoter], pnl_monitor_params={}).to_dict()
+        self.assertNotIn("max_order_price_deviation_bps", plain)
+        self.assertNotIn("order_reference_price", plain)
+
+        reference = Midpoint("OKX.MONUSDT")
+        for price, expected in (
+            (reference, reference.id),
+            ({"KURU.MONUSDC": reference}, {"KURU1.MONUSDC": reference.id}),
+        ):
+            payload = Strategy(
+                actors=[quoter],
+                pnl_monitor_params={},
+                order_reference_price=price,
+            ).to_dict()
+            self.assertEqual(payload["order_reference_price"], expected)
+            self.assertNotIn("pnl_mark_signal", payload)
+            self.assertIn(reference.id, {s["id"] for s in payload["signals"]})
+            self.assertIn({"instrument": "OKX.MONUSDT"}, payload["feeds"])
+
+        configured = Strategy(
+            actors=[quoter],
+            pnl_monitor_params={},
+            max_order_price_deviation_bps={"KURU.MONUSDC": 500},
+        ).to_dict()
+
+        self.assertEqual(
+            configured["max_order_price_deviation_bps"],
+            {"KURU1.MONUSDC": 500},
         )
+
+    def test_order_reference_aliases_must_agree(self) -> None:
+        reference = Midpoint("OKX.MONUSDT")
+        other = Midpoint("COINBASE.MONUSD")
+        aliases = {"KURU.MONUSDC": reference, "KURU1.MONUSDC": other}
+        for prices in (aliases, dict(reversed(list(aliases.items())))):
+            with self.assertRaisesRegex(
+                ValueError, r"conflicting order_reference_price for KURU1\.MONUSDC"
+            ):
+                Strategy(
+                    actors=[], pnl_monitor_params={}, order_reference_price=prices
+                ).to_dict()
+
+        payload = Strategy(
+            actors=[],
+            pnl_monitor_params={},
+            order_reference_price={"KURU.MONUSDC": reference, "KURU1.MONUSDC": reference.id},
+        ).to_dict()
+        self.assertEqual(payload["order_reference_price"], {"KURU1.MONUSDC": reference.id})
+
+    def test_trading_hours_serialize_only_when_set(self) -> None:
+        quoter = _quoter(Midpoint("COINBASE.MONUSD"))
         self.assertNotIn(
             "trading_hours", Strategy(actors=[quoter], pnl_monitor_params={}).to_dict()
         )
@@ -297,51 +358,10 @@ class StrategyDefinitionTests(unittest.TestCase):
 
     def test_actor_ids_are_deterministic(self) -> None:
         valuation = Midpoint("OKX.MONUSDT")
-        first = Quoter(
-            valuation=valuation,
-            instrument="KURU1.MONUSDC",
-            quantity=1000,
-            iterations_widen=100,
-            iterations_max=100,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
-        )
-        second = Quoter(
-            valuation=valuation,
-            instrument="KURU1.MONUSDC",
-            quantity=1000,
-            iterations_widen=100,
-            iterations_max=100,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
-        )
-        different = Quoter(
-            valuation=valuation,
-            instrument="KURU1.MONUSDC",
-            quantity=2000,
-            iterations_widen=50,
-            iterations_max=50,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
-        )
-        different_mode = Quoter(
-            valuation=valuation,
-            instrument="KURU1.MONUSDC",
-            quantity=1000,
-            iterations_widen=100,
-            iterations_max=100,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
-            price_change_mode="modify",
-        )
+        first = _quoter(valuation)
+        second = _quoter(valuation)
+        different = _quoter(valuation, quantity=2000, iterations_widen=50, iterations_max=50)
+        different_mode = _quoter(valuation, price_change_mode="modify")
 
         self.assertEqual(first.id, second.id)
         self.assertNotEqual(first.id, different.id)
@@ -358,16 +378,8 @@ class StrategyDefinitionTests(unittest.TestCase):
             instruments=["KURU1.MONUSDC", "EXCH.BIGMONUSD"],
             weights=[1, 100],
         )
-        quoter = Quoter(
-            valuation=valuation,
-            instrument="KURU1.MONUSDC",
-            quantity=1000,
-            iterations_widen=100,
-            iterations_max=100,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
+        quoter = _quoter(
+            valuation,
             global_iterations_widen=10,
             global_iterations_max=10,
             prop_skew_global_entry=1,
@@ -513,33 +525,11 @@ class StrategyDefinitionTests(unittest.TestCase):
 
     def test_actor_global_position_params_require_projector(self) -> None:
         with self.assertRaisesRegex(ValueError, "global_position_projector"):
-            Quoter(
-                valuation=Midpoint("OKX.MONUSDT"),
-                instrument="KURU1.MONUSDC",
-                quantity=1000,
-                iterations_widen=100,
-                iterations_max=100,
-                baseline_edge_bps=2,
-                prop_skew_entry=0.5,
-                prop_skew_exit=0.25,
-                prop_maintain=0.3,
-                global_iterations_widen=10,
-                global_iterations_max=10,
-            )
+            _quoter(Midpoint("OKX.MONUSDT"), global_iterations_widen=10, global_iterations_max=10)
 
     def test_strategy_signals_are_derived_from_actor_dependencies(self) -> None:
         midpoint = Midpoint("OKX.MONUSDT")
-        quoter = Quoter(
-            valuation=midpoint,
-            instrument="KURU1.MONUSDC",
-            quantity=1000,
-            iterations_widen=100,
-            iterations_max=100,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
-        )
+        quoter = _quoter(midpoint)
 
         payload = Strategy(
             actors=[quoter],
@@ -564,17 +554,7 @@ class StrategyDefinitionTests(unittest.TestCase):
     def test_strategy_pnl_mark_signal_adds_signal_closure_and_feeds(self) -> None:
         actor_valuation = Midpoint("OKX.MONUSDT")
         pnl_mark_signal = SpreadFilteredMidpointFitSignal("COINBASE.MONUSDC").get_signal()
-        quoter = Quoter(
-            valuation=actor_valuation,
-            instrument="KURU1.MONUSDC",
-            quantity=1000,
-            iterations_widen=100,
-            iterations_max=100,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
-        )
+        quoter = _quoter(actor_valuation)
 
         payload = Strategy(
             actors=[quoter],
@@ -598,24 +578,14 @@ class StrategyDefinitionTests(unittest.TestCase):
     def test_strategy_pnl_mark_signal_map_adds_all_signal_closures(self) -> None:
         actor_valuation = Midpoint("OKX.MONUSDT")
         kuru_pnl = SpreadFilteredMidpointFitSignal("COINBASE.MONUSDC").get_signal()
-        perpl_pnl = Midpoint("PERPL.MONAUSDP")
-        quoter = Quoter(
-            valuation=actor_valuation,
-            instrument="KURU1.MONUSDC",
-            quantity=1000,
-            iterations_widen=100,
-            iterations_max=100,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
-        )
+        crystal_pnl = Midpoint("CRYSTAL.MONUSDC")
+        quoter = _quoter(actor_valuation)
 
         payload = Strategy(
             actors=[quoter],
             pnl_mark_signal={
                 "KURU1.MONUSDC": kuru_pnl,
-                "PERPL.MONAUSDP": perpl_pnl,
+                "CRYSTAL.MONUSDC": crystal_pnl,
             },
             pnl_monitor_params={"drawdown_reduce": 500, "drawdown_shutdown": 1500},
         ).to_dict()
@@ -625,34 +595,24 @@ class StrategyDefinitionTests(unittest.TestCase):
             payload["pnl_mark_signal"],
             {
                 "KURU1.MONUSDC": kuru_pnl.id,
-                "PERPL.MONAUSDP": perpl_pnl.id,
+                "CRYSTAL.MONUSDC": crystal_pnl.id,
             },
         )
         self.assertTrue({signal.id for signal in kuru_pnl.closure()} <= signal_ids)
-        self.assertIn(perpl_pnl.id, signal_ids)
+        self.assertIn(crystal_pnl.id, signal_ids)
         self.assertEqual(
             payload["feeds"],
             [
                 {"instrument": "COINBASE.MONUSDC"},
+                {"instrument": "CRYSTAL.MONUSDC"},
                 {"instrument": "KURU1.MONUSDC"},
                 {"instrument": "OKX.MONUSDT"},
-                {"instrument": "PERPL.MONAUSDP"},
             ],
         )
 
     def test_strategy_run_wraps_strategy_with_window(self) -> None:
         midpoint = Midpoint("OKX.MONUSDT")
-        quoter = Quoter(
-            valuation=midpoint,
-            instrument="KURU1.MONUSDC",
-            quantity=1000,
-            iterations_widen=100,
-            iterations_max=100,
-            baseline_edge_bps=2,
-            prop_skew_entry=0.5,
-            prop_skew_exit=0.25,
-            prop_maintain=0.3,
-        )
+        quoter = _quoter(midpoint)
         strategy = Strategy(
             actors=[quoter],
             pnl_monitor_params={"drawdown_reduce": 500, "drawdown_shutdown": 1500},
@@ -670,6 +630,138 @@ class StrategyDefinitionTests(unittest.TestCase):
         self.assertEqual(payload["end_ts"], "2026-06-03T09:49:58 GMT")
         self.assertEqual(payload["strategy"]["actors"][0]["valuation"], midpoint.id)
         self.assertNotIn("init_ts", payload["strategy"])
+
+    def test_feed_settings_policy_fields_serialize_and_validate_on_strategy_and_sampling(
+        self,
+    ) -> None:
+        valuation = Midpoint("BINANCE.MONUSDTP")
+        quoter = _quoter(valuation)
+        valid_settings = {
+            "BINANCE.MONUSDTP": {
+                "max_book_depth_bps": 500,
+                "archive_source": "external",
+                "archive_channel": "bbo",
+                "seeding_mode": "immediate",
+                "trades_lead_the_book": False,
+                "caps_book_depth": False,
+                "requires_book": False,
+            },
+            "KURU.MONUSDC": {
+                "seeding_mode": "wait_for_snapshot",
+                "trades_lead_the_book": None,
+            },
+        }
+        expected_serialized = {
+            "BINANCE.MONUSDTP": {
+                "max_book_depth_bps": 500,
+                "archive_source": "external",
+                "archive_channel": "bbo",
+                "seeding_mode": "immediate",
+                "trades_lead_the_book": False,
+                "caps_book_depth": False,
+                "requires_book": False,
+            },
+            "KURU1.MONUSDC": {
+                "seeding_mode": "wait_for_snapshot",
+            },
+        }
+
+        strategy_dict = Strategy(
+            actors=[quoter],
+            pnl_monitor_params={},
+            feed_settings=valid_settings,
+        ).to_dict()
+        self.assertEqual(strategy_dict["feed_settings"], expected_serialized)
+
+        sampling_dict = SignalSamplingSpec(
+            signals=[valuation],
+            samplers=[TradeSampler("BINANCE.MONUSDTP")],
+            output_signals=[valuation],
+            feed_settings=valid_settings,
+        ).to_dict()
+        self.assertEqual(sampling_dict["feed_settings"], expected_serialized)
+
+        bad_cases = [
+            {"BINANCE.MONUSDTP": {"channel": "bbo"}},
+            {"BINANCE.MONUSDTP": {"archive_source": "native", "archive_channel": "bbo"}},
+            {"BINANCE.MONUSDTP": {"archive_channel": "_bbo"}},
+            {"BINANCE.MONUSDTP": {"archive_source": "invalid"}},
+            {"BINANCE.MONUSDTP": {"seeding_mode": "fast"}},
+            {"BINANCE.MONUSDTP": {"seeding_mode": 1}},
+            {"BINANCE.MONUSDTP": {"trades_lead_the_book": 0}},
+            {"BINANCE.MONUSDTP": {"caps_book_depth": "false"}},
+            {"BINANCE.MONUSDTP": {"requires_book": 0}},
+            {"BINANCE.MONUSDTP": {"max_feed_silence_seconds": 0}},
+            {"BINANCE.MONUSDTP": {"max_feed_silence_seconds": 86_401}},
+            {"BINANCE.MONUSDTP": {"max_feed_silence_seconds": float("nan")}},
+            {"BINANCE.MONUSDTP": {"max_feed_silence_seconds": True}},
+            {"BINANCE.MONUSDTP": {"max_book_depth_bps": -1}},
+            {"BINANCE.MONUSDTP": {"max_book_depth_bps": True}},
+            {"BINANCE.MONUSDTP": {"max_book_depth_bps": float("nan")}},
+            {"BINANCE.MONUSDTP": {"max_book_depth_bps": float("inf")}},
+            {"": {"seeding_mode": "immediate"}},
+        ]
+        for bad in bad_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    Strategy(actors=[quoter], pnl_monitor_params={}, feed_settings=bad)
+                with self.assertRaises(ValueError):
+                    SignalSamplingSpec(
+                        signals=[valuation],
+                        samplers=[TradeSampler("BINANCE.MONUSDTP")],
+                        output_signals=[valuation],
+                        feed_settings=bad,
+                    )
+
+    def test_signal_sampling_feed_settings_trades_lead_the_book_parity(self) -> None:
+        if shutil.which("cargo") is None:
+            self.skipTest("cargo is required to run signal_sampling")
+        fixture_root = Path(__file__).parent / "fixtures/market_data"
+        bid_qty = BookField("BINANCE.MONUSDTP", "bid", "quantity", 0)
+        ask_qty = BookField("BINANCE.MONUSDTP", "ask", "quantity", 0)
+        signals = [bid_qty, ask_qty]
+        window = {
+            "init_ts": 1796396390000000000,
+            "start_ts": 1796396400000000000,
+            "end_ts": 1796396460000000000,
+        }
+        with TemporaryDirectory() as tmpdir:
+            default_out = Path(tmpdir) / "default.csv"
+            override_out = Path(tmpdir) / "override.csv"
+            SignalSampling.run(
+                SignalSamplingSpec(
+                    signals=signals,
+                    samplers=[TradeSampler("BINANCE.MONUSDTP")],
+                    output_signals=signals,
+                    output_path=default_out,
+                    output_format="csv",
+                    **window,
+                ),
+                env={"MARKET_DATA_ROOT": fixture_root},
+            )
+            SignalSampling.run(
+                SignalSamplingSpec(
+                    signals=signals,
+                    samplers=[TradeSampler("BINANCE.MONUSDTP")],
+                    output_signals=signals,
+                    output_path=override_out,
+                    output_format="csv",
+                    feed_settings={
+                        "BINANCE.MONUSDTP": {
+                            "seeding_mode": "immediate",
+                            "trades_lead_the_book": True,
+                            "caps_book_depth": False,
+                        }
+                    },
+                    **window,
+                ),
+                env={"MARKET_DATA_ROOT": fixture_root},
+            )
+            default_csv = default_out.read_text(encoding="utf-8")
+            override_csv = override_out.read_text(encoding="utf-8")
+            self.assertGreater(len(default_csv.splitlines()), 2)
+            # Enabling trades_lead_the_book takes each trade print off the touch quantities.
+            self.assertNotEqual(default_csv, override_csv)
 
 
 if __name__ == "__main__":

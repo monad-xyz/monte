@@ -1,5 +1,6 @@
 """Recorded public-feed contract; no network required."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import unittest
@@ -20,9 +21,31 @@ def recorded_instruments(root):
     return str(path)
 
 
+def _configured_binary(env_var: str, default_rel: str) -> Path:
+    configured = os.environ.get(env_var)
+    if configured:
+        path = Path(configured)
+        if not path.is_file():
+            raise FileNotFoundError(f"{env_var} points to missing binary: {path}")
+        return path
+    return REPO / default_rel
+
+
+def recorder_binary() -> Path:
+    return _configured_binary('MONTE_RECORDER_BINARY', 'target/debug/recorder')
+
+
+def signal_sampling_binary() -> Path:
+    return _configured_binary('MONTE_SIGNAL_SAMPLING_BINARY', 'target/debug/signal_sampling')
+
+
 def build_binaries():
+    if os.environ.get('MONTE_RECORDER_BINARY') and os.environ.get('MONTE_SIGNAL_SAMPLING_BINARY'):
+        recorder_binary()
+        signal_sampling_binary()
+        return
     subprocess.run(['cargo', 'build', '-q', '-p', 'monte-market-data-recorder',
-                    '--bin', 'hellotrade_recorder', '-p', 'monte-signal-sampling',
+                    '--bin', 'recorder', '-p', 'monte-signal-sampling',
                     '--bin', 'signal_sampling'],
                    cwd=REPO, check=True)
 
@@ -63,7 +86,6 @@ def sample_recorded_data(data_root, output_dir, diagnostics=None):
     import csv
     from monte.signal_sampling import BookSampler, TradeSampler, SignalSampling, SignalSamplingSpec
     from monte.signals import BookField, TradeAttrImpulse
-    repo = REPO
     rows = []
     columns = ['timestamp', 'BP', 'BQ', 'AQ', 'AP', 'trade_signed_quantity', 'trade_price', 'book', 'trade']
     for raw, instrument in MARKETS:
@@ -77,7 +99,7 @@ def sample_recorded_data(data_root, output_dir, diagnostics=None):
         output = output_dir / f'{raw}.csv'
         spec = SignalSamplingSpec(signals=signals,output_signals=signals,samplers=[book,trade],
                                start_ts=start,end_ts=end,output_path=str(output),output_format='csv')
-        result = SignalSampling.run(spec,binary_path=repo/'target/debug/signal_sampling',
+        result = SignalSampling.run(spec,binary_path=signal_sampling_binary(),
                               env={'MARKET_DATA_ROOT':str(data_root)})
         if diagnostics is not None:
             diagnostics.append(result.stderr)
@@ -97,9 +119,7 @@ class HelloTradeSamplingTests(unittest.TestCase):
     def test_wire_to_avro_to_signal_sampling(self):
         import csv
         import io
-        import os
         from tempfile import TemporaryDirectory
-        repo = REPO
         with TemporaryDirectory() as tmp:
             root=Path(tmp)
             (root/'.env').write_text('')
@@ -107,7 +127,7 @@ class HelloTradeSamplingTests(unittest.TestCase):
             env.update(HELLOTRADE_INPUT_JSONL=str(FIXTURE.resolve()),MARKET_DATA_ROOT=str(root/'data'),
                        AVRO_CODEC='null',SEGMENT_SECONDS='900',MARKET_DATA_SEGMENT_SPOOL='none',
                        MARKET_DATA_RECORDED_INSTRUMENTS=recorded_instruments(root))
-            subprocess.run([str(repo/'target/debug/hellotrade_recorder')],cwd=root,env=env,check=True,capture_output=True,text=True)
+            subprocess.run([str(recorder_binary()), 'hellotrade'],cwd=root,env=env,check=True,capture_output=True,text=True)
             rows=sample_recorded_data(root/'data',root)
         self.assertGreaterEqual(len(rows),200)
         self.assertTrue(any(float(r['trade_signed_quantity'])>0 for r in rows))
@@ -118,7 +138,6 @@ class HelloTradeSamplingTests(unittest.TestCase):
 
     def test_archived_cancellations_preserve_observed_recording(self):
         import copy
-        import os
         from tempfile import TemporaryDirectory
 
         # Add synthetic cancellations after positive prints in the recorded
@@ -153,7 +172,7 @@ class HelloTradeSamplingTests(unittest.TestCase):
                 MARKET_DATA_RECORDED_INSTRUMENTS=recorded_instruments(root),
             )
             writer = subprocess.run(
-                [str(REPO / 'target/debug/hellotrade_recorder')],
+                [str(recorder_binary()), 'hellotrade'],
                 cwd=root, env=env, check=True, capture_output=True, text=True,
             )
             self.assertIn('trade cancellation', writer.stderr)
@@ -173,9 +192,7 @@ class HelloTradeSamplingTests(unittest.TestCase):
         # The recorder writes each market's definition into its segments, so
         # the catalog names them with no sidecar.
         from tempfile import TemporaryDirectory
-        import os
         from monte.market_data.catalog import classify_partition
-        build_binaries()
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / '.env').write_text('')
@@ -183,7 +200,7 @@ class HelloTradeSamplingTests(unittest.TestCase):
             env.update(HELLOTRADE_INPUT_JSONL=str(FIXTURE.resolve()), MARKET_DATA_ROOT=str(root / 'data'),
                        AVRO_CODEC='null', SEGMENT_SECONDS='900', MARKET_DATA_SEGMENT_SPOOL='none',
                        MARKET_DATA_RECORDED_INSTRUMENTS=recorded_instruments(root))
-            subprocess.run([str(REPO / 'target/debug/hellotrade_recorder')], cwd=root, env=env,
+            subprocess.run([str(recorder_binary()), 'hellotrade'], cwd=root, env=env,
                            check=True, capture_output=True, text=True)
             for raw, instrument in MARKETS:
                 segment = sorted((root / 'data/hellotrade/events' / raw).rglob('*.avro'))[0]

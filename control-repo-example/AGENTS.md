@@ -1,7 +1,7 @@
 # Repository Instructions
 
 This is a control repo: the private configuration of one
-[monte](https://github.com/monad-crypto/monte) installation. It
+[monte](https://github.com/monad-xyz/monte) installation. It
 holds no code. monte is the code; this repo says which hosts run it,
 what they record, and which strategies they trade.
 

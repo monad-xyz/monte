@@ -197,3 +197,21 @@ fn decodes_a_passive_band_update() {
         }
     );
 }
+
+#[test]
+fn rejects_overflowing_abi_offset_and_length_without_panicking() {
+    // Offset near u64::MAX would overflow `offset + 32`.
+    let mut bad_offset = vec![0u8; 32];
+    let mut max_word = [0u8; 32];
+    max_word[24..].copy_from_slice(&(u64::MAX - 8).to_be_bytes());
+    bad_offset.extend_from_slice(&max_word);
+    assert!(decode_book_updates(&bad_offset).is_err());
+
+    // Valid offset (0x40) with length near u64::MAX would overflow `offset + 32 + length`.
+    let mut bad_length = vec![0u8; 32];
+    let mut offset_word = [0u8; 32];
+    offset_word[31] = 0x40;
+    bad_length.extend_from_slice(&offset_word);
+    bad_length.extend_from_slice(&max_word);
+    assert!(decode_book_updates(&bad_length).is_err());
+}

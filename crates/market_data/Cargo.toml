@@ -7,6 +7,7 @@ license.workspace = true
 
 [features]
 profiling = ["monte-engine/profiling", "monte-signals/profiling"]
+mip16-backfill = []
 
 [dependencies]
 monte-config.workspace = true
@@ -17,27 +18,39 @@ monte-signals.workspace = true
 monte-venues.workspace = true
 anyhow.workspace = true
 apache-avro.workspace = true
+base64.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 crc32fast.workspace = true
 databento.workspace = true
 dotenvy.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 libc.workspace = true
+libm.workspace = true
 num-bigint.workspace = true
+num-rational.workspace = true
 num-traits.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Full MarketDataUpdate envelopes must preserve the recorder's f64 quantities.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 zstd.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time", "signal"] }
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
-flate2.workspace = true
 monte-execution.workspace = true
 monte-post-trade.workspace = true
 monte-simulator.workspace = true
 monte-strategy.workspace = true
+
+# Cargo builds examples without running their tests unless told to.
+[[example]]
+name = "queue_calibration"
+test = true
+
+[lints]
+workspace = true

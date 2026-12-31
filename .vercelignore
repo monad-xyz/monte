@@ -12,8 +12,10 @@
 !docs/**
 !demo
 !demo/
-!demo/index.html
-!demo/trace.json
+!demo/signal-viewer
+!demo/signal-viewer/
+!demo/signal-viewer/index.html
+!demo/signal-viewer/trace.json
 !demo/live-viewer
 !demo/live-viewer/
 !demo/live-viewer/index.html

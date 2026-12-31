@@ -71,6 +71,14 @@ impl SamplerNode {
         }
     }
 
+    /// The signal whose notifications fire this sampler.
+    pub(crate) fn notification_signal(&self) -> Option<&SignalId> {
+        match &self.state {
+            SamplerState::Impulse(sampler) => Some(&sampler.input_signal),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_end(&self) -> bool {
         matches!(self.state, SamplerState::End)
     }
@@ -152,8 +160,10 @@ impl BookSamplerState {
     fn on_market_data_cycle(&mut self, cycle: &MarketDataEngineCycle, bbo: &SampleBbo) -> bool {
         // A synthetic cycle, the book a trade has changed, by cleaning a level
         // or proving resting orders stale, is a book change like any other.
-        if matches!(cycle, MarketDataEngineCycle::Trade { .. })
-            || cycle.instrument() != &self.instrument
+        if !matches!(
+            cycle,
+            MarketDataEngineCycle::Book { .. } | MarketDataEngineCycle::MultiLevelBook { .. }
+        ) || cycle.instrument() != &self.instrument
         {
             return false;
         }

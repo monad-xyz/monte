@@ -83,7 +83,7 @@ def validate(proposal: dict):
 def prepare(directory: Path, market: str, edges: tuple[float, ...]) -> Path:
     from monte.signals import Microprice
     from monte.strategy import (
-        Quoter, SimulationCase, SimulationOutput, SimulatorConfig, Strategy, StrategySimulationBatch,
+        ConstantReceive, Quoter, SimulationCase, SimulationOutput, SimulatorConfig, Strategy, StrategySimulationBatch,
     )
 
     recording = RECORDINGS[market]
@@ -107,7 +107,7 @@ def prepare(directory: Path, market: str, edges: tuple[float, ...]) -> Path:
         cases.append(SimulationCase(f"Edge {edge:g} bps", strategy, SimulationOutput(directory.parent / str(i))))
     batch = StrategySimulationBatch(
         cases=cases, market_data_root=DATA, init_ns=init, start_ns=start, end_ns=end,
-        simulator=SimulatorConfig(market, submit_latency_to_md_ms=50, cancel_latency_to_md_ms=50),
+        simulator=SimulatorConfig(market, ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50)),
         default_tick_size=tick, tick_sizes={market: tick},
     )
     return SimulationResearch(

@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import csv
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 import json
 from pathlib import Path
 import subprocess
 import tempfile
+from typing import Any
 import webbrowser
 
 from monte.market_data.colo import DEFAULT_MARKET_DATA_BASE, colo_root
 from monte.market_data.venue_names import canonical_instrument_id
-from monte.signal_sampling.cloud_prefetch import Runner
+from monte.signal_sampling.cloud_prefetch import Runner, instruments_from_spec
+from monte.signal_sampling.historical_research import _sampling_prefetch_start
 from monte.signal_sampling.sampling import (
     SignalSamplingSpec,
     _sampling_command,
@@ -44,6 +46,7 @@ def build_signal_viewer(
     responses_csv: str | Path | None = None,
     fills_csv: str | Path | None = None,
     strategy_source: str | Path | None = None,
+    feed_settings: Mapping[str, Mapping[str, Any]] | None = None,
     source_from_cloud: bool = False,
     remote: str | None = None,
     catalog_root: str | Path | None = None,
@@ -92,6 +95,7 @@ def build_signal_viewer(
         init_ts=_viewer_timestamp(init_time) if init_time is not None else None,
         start_ts=_viewer_timestamp(starttime),
         end_ts=_viewer_timestamp(endtime),
+        feed_settings=feed_settings,
     )
     env: dict[str, str | Path] = {}
     if market_data_root is None and colo is not None:
@@ -100,19 +104,30 @@ def build_signal_viewer(
         env["MARKET_DATA_ROOT"] = market_data_root
     trace_env = _sampling_env(env)
     spec_payload = spec.to_dict()
+    if feed_settings:
+        # The signals need not read every instrument shown, and the replay
+        # refuses settings for an instrument without a feed.
+        feeds = dict.fromkeys([*instruments_from_spec(spec_payload), *viewer_instruments])
+        spec_payload["feeds"] = [{"instrument": instrument} for instrument in feeds]
+        spec_payload["feed_settings"] = {
+            instrument: settings
+            for instrument, settings in spec_payload["feed_settings"].items()
+            if instrument in feeds
+        }
 
     temp_dir = tempfile.TemporaryDirectory(prefix="monte-signal-viewer-")
-    root = Path(temp_dir.name)
-    spec_path = root / "spec.json"
-    trace_path = root / "trace.json"
+    command_root = Path(temp_dir.name)
+    spec_path = command_root / "spec.json"
+    trace_path = command_root / "trace.json"
     try:
         if source_from_cloud or remote is not None:
             _prefetch_viewer_market_data(
-                spec_payload,
-                start=spec_payload.get("init_ts") or spec_payload["start_ts"],
+                [*instruments_from_spec(spec_payload), *viewer_instruments],
+                feed_settings=spec_payload.get("feed_settings", {}),
+                start=_sampling_prefetch_start(spec_payload),
                 end=spec_payload["end_ts"],
                 env=trace_env,
-                temp_root=root,
+                temp_root=command_root,
                 remote=remote,
                 catalog_root=catalog_root,
                 colo=colo,
@@ -122,56 +137,20 @@ def build_signal_viewer(
                 rclone_config_path=rclone_config_path,
                 runner=fetch_runner,
             )
-        spec_path.write_text(
-            f"{json.dumps(spec_payload, indent=2)}\n",
-            encoding="utf-8",
-        )
-    except Exception:
-        temp_dir.cleanup()
-        raise
-
-    command = [
-        *_sampling_command(binary_path),
-        "--trace-json",
-        "--book-depth",
-        str(default_book_depth),
-        "--spec",
-        str(spec_path),
-        "--output-path",
-        str(trace_path),
-    ]
-    for viewer_instrument in viewer_instruments:
-        command.extend(["--viewer-instrument", viewer_instrument])
-    for viewer_instrument, depth in viewer_book_depths.items():
-        command.extend(["--viewer-instrument-depth", f"{viewer_instrument}={depth}"])
-    result = subprocess.run(
-        command,
-        text=True,
-        capture_output=True,
-        check=False,
-        cwd=_repo_root(),
-        env=trace_env,
-    )
-    if result.returncode != 0:
-        temp_dir.cleanup()
-        raise RuntimeError(
-            "signal viewer trace failed\n"
-            f"command: {' '.join(command)}\n"
-            f"stdout:\n{result.stdout}\n"
-            f"stderr:\n{result.stderr}"
-        )
-    if not trace_path.is_file():
-        temp_dir.cleanup()
-        raise FileNotFoundError(f"signal viewer trace was not written: {trace_path}")
-    try:
-        _annotate_viewer_trace(
-            trace_path,
-            signals,
+        build_viewer_trace(
+            spec_payload=spec_payload,
+            signals=signals,
+            viewer_instruments=viewer_instruments,
+            traded_instruments=traded_viewer_instruments,
+            default_book_depth=default_book_depth,
+            viewer_book_depths=viewer_book_depths,
+            trace_path=trace_path,
+            trace_env=trace_env,
+            spec_path=spec_path,
+            binary_path=binary_path,
             actions_csv=actions_csv,
             responses_csv=responses_csv,
             fills_csv=fills_csv,
-            traded_instruments=traded_viewer_instruments,
-            signal_specs=spec_payload.get("signals", []),
             strategy_source=strategy_source,
         )
     except Exception:
@@ -197,6 +176,81 @@ def build_signal_viewer(
         finally:
             server.shutdown()
     return server
+
+
+def build_viewer_trace(
+    *,
+    spec_payload: dict[str, Any],
+    signals: Sequence[Signal],
+    viewer_instruments: Sequence[str],
+    traded_instruments: Sequence[str],
+    default_book_depth: int,
+    viewer_book_depths: dict[str, int],
+    trace_path: Path,
+    trace_env: dict[str, str],
+    spec_path: Path | None = None,
+    binary_path: str | Path | Sequence[str | Path] | None = None,
+    actions_csv: str | Path | None = None,
+    responses_csv: str | Path | None = None,
+    fills_csv: str | Path | None = None,
+    strategy_source: str | Path | None = None,
+) -> Path:
+    """Run `signal_sampling --trace-json` and annotate the resulting viewer trace."""
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if spec_path is None:
+        temp_dir = tempfile.TemporaryDirectory(prefix="monte-viewer-spec-")
+        spec_path = Path(temp_dir.name) / "spec.json"
+    try:
+        spec_path.write_text(
+            f"{json.dumps(spec_payload, indent=2)}\n",
+            encoding="utf-8",
+        )
+        command = [
+            *_sampling_command(binary_path),
+            "--trace-json",
+            "--book-depth",
+            str(default_book_depth),
+            "--spec",
+            str(spec_path),
+            "--output-path",
+            str(trace_path),
+        ]
+        for viewer_instrument in viewer_instruments:
+            command.extend(["--viewer-instrument", viewer_instrument])
+        for viewer_instrument, depth in viewer_book_depths.items():
+            command.extend(["--viewer-instrument-depth", f"{viewer_instrument}={depth}"])
+        result = subprocess.run(
+            command,
+            text=True,
+            capture_output=True,
+            check=False,
+            cwd=_repo_root(),
+            env=trace_env,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "signal viewer trace failed\n"
+                f"command: {' '.join(command)}\n"
+                f"stdout:\n{result.stdout}\n"
+                f"stderr:\n{result.stderr}"
+            )
+        if not trace_path.is_file():
+            raise FileNotFoundError(f"signal viewer trace was not written: {trace_path}")
+    finally:
+        if temp_dir is not None:
+            temp_dir.cleanup()
+
+    _annotate_viewer_trace(
+        trace_path,
+        signals,
+        actions_csv=actions_csv,
+        responses_csv=responses_csv,
+        fills_csv=fills_csv,
+        traded_instruments=traded_instruments,
+        signal_specs=spec_payload.get("signals", []),
+        strategy_source=strategy_source,
+    )
+    return trace_path
 
 
 def _viewer_instruments(instrument: str | Sequence[str]) -> list[str]:

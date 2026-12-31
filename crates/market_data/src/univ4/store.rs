@@ -1,6 +1,6 @@
 //! On-disk format for Uniswap v4 pools.
 //!
-//! Two typed Avro datasets under `{root}/univ4/`:
+//! Two typed Avro datasets under `{root}/univ4/{chain_id}/`:
 //! - `incremental/{pool_id}/{YYYY}/{MM}/{DD}/{first}_{last}.avro`: one row per
 //!   pool manager event for the pool, in chain order, as logged.
 //! - `snapshot/{pool_id}/{YYYY}/{MM}/{DD}/{ts}_{ts}.avro`: the pool's whole
@@ -77,6 +77,10 @@ pub(crate) struct StoredSnapshot {
     pub liquidity: String,
     pub protocol_fee: i32,
     pub ticks: Vec<StoredTick>,
+    /// When the recorder received the last block in the book; absent in files
+    /// written before the field existed, and null when not received live.
+    #[serde(default)]
+    pub received_timestamp_ns: Option<i64>,
 }
 
 /// A decoded event and where it was logged, as a row.
@@ -210,6 +214,7 @@ pub(crate) fn to_stored_snapshot(
                 liquidity_net: net.to_string(),
             })
             .collect(),
+        received_timestamp_ns: None,
     })
 }
 
@@ -236,6 +241,8 @@ pub(crate) fn from_stored_snapshot(snapshot: &StoredSnapshot) -> Result<PoolStat
             .parse()
             .context("invalid stored liquidity")?,
         protocol_fee: u32::try_from(snapshot.protocol_fee).context("negative protocol fee")?,
+        dynamic_fee_pips: None,
+        unstaked_fee_pips: None,
         net,
     })
 }
@@ -293,6 +300,8 @@ mod tests {
             tick: -323_002,
             liquidity: 6_554_416_632_640_121_367,
             protocol_fee: 0,
+            dynamic_fee_pips: None,
+            unstaked_fee_pips: None,
             net: BTreeMap::from([(-323_020, 5), (-322_920, -5), (-887_270, i128::MAX)]),
         };
         let row = to_stored_snapshot(&pool, 9, 126_321_690, "0xabc").unwrap();

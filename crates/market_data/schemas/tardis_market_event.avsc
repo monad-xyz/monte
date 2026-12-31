@@ -1,0 +1,136 @@
+{
+  "type": "record",
+  "name": "MarketEvent",
+  "namespace": "io.tardis.marketdata.v1",
+  "doc": "Tardis.dev normalized historical market data event row stored in an Avro Object Container File.",
+  "fields": [
+    {
+      "name": "eventType",
+      "type": {
+        "type": "enum",
+        "name": "EventType",
+        "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade", "Bbo"]
+      },
+      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3, Bbo=4. Reserved0 is invalid."
+    },
+    {
+      "name": "sequenceNumber",
+      "type": "long",
+      "doc": "Writer-local monotonic sequence number preserving receive order per exchange/symbol."
+    },
+    {
+      "name": "timestampNs",
+      "type": "long",
+      "doc": "Exchange event timestamp from Tardis CSV `timestamp` (microseconds converted to Unix epoch nanoseconds)."
+    },
+    {
+      "name": "receivedTimestampNs",
+      "type": "long",
+      "doc": "Tardis collector receive timestamp from Tardis CSV `local_timestamp` (microseconds converted to Unix epoch nanoseconds); the replay clock."
+    },
+    {
+      "name": "exchange",
+      "type": "string",
+      "doc": "Tardis exchange identifier, e.g. binance, binance-futures, bybit-spot, bybit, okex, okex-swap, hyperliquid."
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Tardis CSV dataset symbol, e.g. BTCUSDT, BTC-USDT-SWAP, BTC, @107."
+    },
+    {
+      "name": "payload",
+      "type": [
+        {
+          "type": "record",
+          "name": "SnapshotPayload",
+          "fields": [
+            {
+              "name": "bids",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotBidLevel",
+                  "fields": [
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "asks",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotAskLevel",
+                  "fields": [
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "L2UpdatePayload",
+          "fields": [
+            {
+              "name": "changes",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "L2LevelChange",
+                  "fields": [
+                    {
+                      "name": "side",
+                      "type": {
+                        "type": "enum",
+                        "name": "TardisSide",
+                        "symbols": ["Reserved0", "Buy", "Sell", "Unknown"]
+                      }
+                    },
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "TradePayload",
+          "fields": [
+            {
+              "name": "tradeId",
+              "type": ["null", "string"],
+              "default": null
+            },
+            {
+              "name": "side",
+              "type": "TardisSide"
+            },
+            { "name": "price", "type": "double" },
+            { "name": "size", "type": "double" }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "BboPayload",
+          "fields": [
+            { "name": "bidPrice", "type": ["null", "double"], "default": null },
+            { "name": "bidSize", "type": ["null", "double"], "default": null },
+            { "name": "askPrice", "type": ["null", "double"], "default": null },
+            { "name": "askSize", "type": ["null", "double"], "default": null }
+          ]
+        }
+      ]
+    }
+  ]
+}

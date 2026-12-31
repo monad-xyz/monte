@@ -1,0 +1,120 @@
+//! Assembling the Bitget live venue (a USDT-settled perpetual of a unified
+//! trading account) from runtime config and the environment.
+
+use crate::RuntimeBuildError;
+use crate::worker_venue::{WorkerLiveExecutionVenue, guard};
+use monte_config::{BitgetDeadManSwitchConfig, BitgetVenueConfig};
+use monte_strategy::OrderSizeRules;
+use monte_venues::bitget::{
+    BitgetCredentials, BitgetLiveConfig, BitgetNetwork, DEFAULT_BATCH_CANCEL_PER_SEC,
+    api_key_fingerprint, connect_bitget_live_venue, fetch_bitget_account_uid,
+};
+use monte_venues::strategy_key::from_env_named;
+use std::time::Duration;
+
+pub fn bitget_shutdown_grace(venue: &BitgetVenueConfig) -> Duration {
+    crate::worker_venue::offchain_shutdown_grace(venue.shutdown_grace_secs)
+}
+
+/// Mainnet, or the configured `rest_url` and `websocket_url`.
+pub fn bitget_network(venue: &BitgetVenueConfig) -> Result<BitgetNetwork, String> {
+    BitgetNetwork::new(venue.rest_url.as_deref(), venue.websocket_url.as_deref())
+}
+
+pub fn bitget_credentials(venue: &BitgetVenueConfig) -> Result<BitgetCredentials, String> {
+    Ok(BitgetCredentials {
+        api_key: from_env_named(venue.api_key_env())?,
+        secret_key: from_env_named(venue.api_secret_env())?,
+        passphrase: from_env_named(venue.api_passphrase_env())?,
+    })
+}
+
+/// The account label wallet telemetry shows: the API key's non-secret
+/// fingerprint, once all credentials are in the environment.
+pub fn bitget_account(venue: &BitgetVenueConfig) -> Result<String, String> {
+    let key = bitget_credentials(venue)?.api_key;
+    Ok(format!("bitget:{}", api_key_fingerprint(&key)))
+}
+
+/// The account (`uid`) the venue's key trades, read without changing anything.
+pub fn bitget_account_uid(venue: &BitgetVenueConfig) -> Result<String, String> {
+    fetch_bitget_account_uid(&bitget_network(venue)?, &bitget_credentials(venue)?)
+}
+
+/// The venue's order entry config, from runtime config and the environment.
+pub fn bitget_live_config(
+    venue: &BitgetVenueConfig,
+) -> Result<BitgetLiveConfig, RuntimeBuildError> {
+    let missing = RuntimeBuildError::MissingField;
+    let leverage = venue.leverage.ok_or(missing("venue.leverage"))?;
+    let instrument = venue.instrument.clone();
+    let batch_cancels = venue.batch_cancel_per_sec;
+    Ok(BitgetLiveConfig {
+        instrument: instrument.ok_or(missing("venue.instrument"))?,
+        symbol: venue.symbol.clone().ok_or(missing("venue.symbol"))?,
+        tick_size: venue.tick_size.ok_or(missing("venue.tick_size"))?,
+        network: bitget_network(venue).map_err(venue_error)?,
+        credentials: bitget_credentials(venue).map_err(venue_error)?,
+        leverage: leverage as u32,
+        set_leverage_at_startup: venue.set_leverage_at_startup,
+        dead_man_switch: venue.dead_man_switch == BitgetDeadManSwitchConfig::Required,
+        batch_cancel_per_sec: batch_cancels.unwrap_or(DEFAULT_BATCH_CANCEL_PER_SEC),
+        orders_per_second: venue.orders_per_second,
+    })
+}
+
+/// Claims the API key, then the account it reads without changing anything,
+/// before the venue checks and changes the account.
+pub fn build_bitget_live_venue(
+    venue: &BitgetVenueConfig,
+) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
+    let config = bitget_live_config(venue)?;
+    crate::wallet_lock::claim_bitget_api_key(&config.credentials.api_key)?;
+    let uid = fetch_bitget_account_uid(&config.network, &config.credentials);
+    crate::wallet_lock::claim_bitget_account(&uid.map_err(venue_error)?)?;
+    let live = connect_bitget_live_venue(config);
+    let (live, definition) = live.map_err(|error| venue_error(error.to_string()))?;
+    let rules = crate::order_rules::bitget_order_rules(&definition).map_err(venue_error)?;
+    let notional = venue.max_order_quote_notional;
+    Ok((guard(live, venue.max_order_quantity, notional), rules))
+}
+
+fn venue_error(message: String) -> RuntimeBuildError {
+    RuntimeBuildError::Venue(format!("Bitget: {message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monte_config::VenueConfig;
+    use serde_json::{Value, json};
+
+    /// A key missing from the environment is named before anything is read.
+    #[test]
+    fn config_becomes_the_order_entry_config() {
+        let live = |key: &str, set: Value| {
+            let venue = json!({"type": "Bitget", "instrument": "BITGET.ETHUSDTP",
+                "symbol": "ETHUSDT", "tick_size": 0.01, "leverage": 5, "api_key_env": key,
+                "api_secret_env": key, "api_passphrase_env": key, "dead_man_switch": set["dms"],
+                "set_leverage_at_startup": set["set"], "orders_per_second": set["cap"]});
+            let VenueConfig::Bitget(venue) = serde_json::from_value(venue).unwrap() else {
+                panic!("expected a Bitget venue");
+            };
+            bitget_live_config(&venue)
+        };
+        // A name only this test reads.
+        unsafe { std::env::set_var("BITGET_RUNTIME_TEST", "secret") };
+        for (dms, set, cap) in [("required", false, None), ("off", true, Some(50))] {
+            let settings = json!({"dms": dms, "set": set, "cap": cap});
+            let config = live("BITGET_RUNTIME_TEST", settings).unwrap();
+            assert_eq!((config.symbol.as_str(), config.leverage), ("ETHUSDT", 5));
+            assert_eq!(config.dead_man_switch, dms == "required");
+            assert_eq!(config.set_leverage_at_startup, set);
+            assert_eq!(config.orders_per_second, cap);
+            assert_eq!(config.batch_cancel_per_sec, DEFAULT_BATCH_CANCEL_PER_SEC);
+            assert_eq!(config.network, BitgetNetwork::new(None, None).unwrap());
+        }
+        let unset = live("BITGET_UNSET", json!({"dms": "off", "set": false}));
+        assert!(unset.unwrap_err().to_string().contains("BITGET_UNSET"));
+    }
+}

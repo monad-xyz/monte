@@ -20,7 +20,7 @@ def canonical_json_digest(value: Any, length: int | None = None) -> str:
     return digest if length is None else digest[:length]
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=4096)
 def _cached_file_sha256(resolved: Path, mtime_ns: int, size: int) -> str:
     digest = hashlib.sha256()
     with resolved.open("rb") as handle:

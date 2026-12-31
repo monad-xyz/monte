@@ -212,7 +212,7 @@ impl EvmRpcClient {
         let raw: String = self
             .rpc("eth_call", json!([{"to": to, "data": data}, block]))
             .await?;
-        Ok(monte_venues::evm::hex::decode_hex_data(&raw).context("invalid eth_call result")?)
+        monte_venues::evm::hex::decode_hex_data(&raw).context("invalid eth_call result")
     }
 
     pub async fn block_number(&self) -> Result<u64> {

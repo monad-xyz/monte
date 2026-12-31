@@ -1,4 +1,4 @@
-//! Uniswap v4 on Monad: pool identity and the pool manager's storage layout.
+//! Multi-chain Uniswap v4 pool identity and pool manager storage layout.
 //!
 //! Every v4 pool lives in one contract, the pool manager, and is named by its
 //! pool ID: the keccak hash of its [`PoolKey`]. The manager keeps each pool's
@@ -7,6 +7,7 @@
 //! without a lens contract. [`state_slot`] and its neighbours give the slots,
 //! following v4's `StateLibrary`.
 pub mod definition;
+pub mod oe;
 
 use crate::evm::abi::{Word, address_word, int_word, uint_word};
 use crate::evm::hex::{address_hex, hash_hex, parse_hash32};
@@ -15,10 +16,16 @@ use sha3::{Digest, Keccak256};
 /// The pool manager on Monad mainnet (chain 143).
 pub const MONAD_POOL_MANAGER: &str = "0x188d586ddcf52439676ca21a244753fa19f9ea8e";
 
-/// The pool manager on chain `chain_id`. Only Monad's is known.
+/// The Uniswap v4 `PoolManager` on chain `chain_id`.
 pub fn pool_manager(chain_id: u64) -> Result<&'static str, String> {
-    crate::clmm::ensure_known_chain(definition::VENUE, chain_id)?;
-    Ok(MONAD_POOL_MANAGER)
+    let chain = crate::clmm::require_chain(definition::VENUE, chain_id)?;
+    chain.univ4_pool_manager.ok_or_else(|| {
+        format!(
+            "{} on chain {chain_id} ({}) has no default PoolManager configured",
+            definition::VENUE,
+            chain.name
+        )
+    })
 }
 
 pub use crate::clmm::MONAD_WRAPPED_NATIVE;

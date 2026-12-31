@@ -2,5 +2,23 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "installCommand": "npm ci",
-  "cleanUrls": true
+  "cleanUrls": true,
+  "redirects": [
+    { "source": "/demo", "destination": "/demo/signal-viewer/", "permanent": true },
+    { "source": "/demo/", "destination": "/demo/signal-viewer/", "permanent": true }
+  ],
+  "headers": [
+    {
+      "source": "/llms(-full)?\\.txt",
+      "headers": [
+        { "key": "Content-Type", "value": "text/plain; charset=utf-8" }
+      ]
+    },
+    {
+      "source": "/(.*)\\.md",
+      "headers": [
+        { "key": "Content-Type", "value": "text/markdown; charset=utf-8" }
+      ]
+    }
+  ]
 }

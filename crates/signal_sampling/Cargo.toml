@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+build = "../build_git_commit.rs"
 
 [lib]
 name = "monte_signal_sampling"
@@ -26,11 +27,16 @@ monte-core.workspace = true
 monte-engine.workspace = true
 monte-feed.workspace = true
 monte-market-data.workspace = true
+monte-post-trade.workspace = true
 monte-signals.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 dotenvy.workspace = true
+libc.workspace = true
 ryu.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tikv-jemallocator.workspace = true
+
+[lints]
+workspace = true

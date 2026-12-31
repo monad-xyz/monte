@@ -20,3 +20,6 @@ chrono-tz.workspace = true
 # Every binary gets serde_json's arbitrary_precision through apache-avro, and
 # it changes how numbers deserialize; test the config the way they read it.
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
+
+[lints]
+workspace = true

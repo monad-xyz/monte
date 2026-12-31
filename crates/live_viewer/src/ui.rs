@@ -1,6 +1,5 @@
-//! The viewer page, assembled from the files in `ui/` and the shared market
-//! filters. The binary embeds them at compile time; `--ui-from-source` reads
-//! them from the source tree on every page load instead.
+//! The binary embeds the viewer page from `ui/` at compile time. With
+//! `--ui-from-source`, it reads those files from disk on every page load.
 
 use anyhow::{Context, Result};
 use std::borrow::Cow;
@@ -28,6 +27,7 @@ const PARTS: &[Part] = &[
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LiveViewer</title>
+<link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABE0lEQVR4AexUsQqCUBS9CjVUEP1AQy0tNbSUEE19QHu/V3N9QGN/0OLiFoQgRKtS9o4pPF/P1EF0uOLRe73n3Xs44DX3x1dYJ0yq+WIB7AA70GwHRkOi3dbMBOryGlnOjRR3vTDksjbOdADNrXlmOWqGOnhIlmL4eJge2G6h8h/aCd0OkSUNd72QVPhBGHUGb7MyqCfOqBz0mU4MArLEaAWgWdRdPGwnpPPlF7YjivHteqTl3O5EMyEAGPRjsvLSCpA5fiBn5eIiZ3MFlBtZns0C2AF2oJkOFFkgQbyK8efLMfIy0DrweBIdTu8IV/u789WmWMUJB7FaR46zCQfrGt9UaAWopCpzFsAOsAOVO5D3C38AAAD//7CYR9cAAAAGSURBVAMAZiTbIbnOIQcAAAAASUVORK5CYII=">
 <script>
 try {
   const theme = localStorage.getItem("live-viewer-theme") ?? localStorage.getItem("market-data-viewer-theme");
@@ -39,7 +39,6 @@ try {
     ),
     file_part!("ui/fonts.css"),
     file_part!("ui/viewer.css"),
-    file_part!("../../../apps/live-viewer/market-filters.css"),
     Part::Markup(
         r#"
 </style>
@@ -48,13 +47,13 @@ try {
     ),
     file_part!("ui/body.html"),
     Part::Markup("<script>\n"),
-    file_part!("../../../apps/live-viewer/market-filters.js"),
-    Part::Markup("\n\n"),
     file_part!("ui/strategy_chart.js"),
     Part::Markup("\n\n"),
     file_part!("ui/strategy_filters.js"),
     Part::Markup("\n\n"),
     file_part!("ui/ladder_motion.js"),
+    Part::Markup("\n\n"),
+    file_part!("ui/order_log.js"),
     Part::Markup("\n\n"),
     file_part!("ui/viewer.js"),
     Part::Markup(
@@ -74,17 +73,31 @@ pub(crate) static INDEX_HTML: LazyLock<String> = LazyLock::new(|| {
         .collect()
 });
 
-/// Show the mode from server configuration, independent of browser state.
-pub(crate) fn with_read_only_tag(page: &str, read_only: bool) -> Cow<'_, str> {
+/// Show the mode from server configuration, independent of browser state, and
+/// embed the per-launch control token for same-origin browser use when allowed.
+pub(crate) fn render_index_html<'a>(
+    page: &'a str,
+    read_only: bool,
+    embedded_control_token: Option<&str>,
+) -> Cow<'a, str> {
+    if !read_only && embedded_control_token.is_none() {
+        return Cow::Borrowed(page);
+    }
+    let mut rendered = page.to_owned();
     if read_only {
-        Cow::Owned(page.replacen(
+        rendered = rendered.replacen(
             "class=\"read-only-tag\" hidden",
             "class=\"read-only-tag\"",
             1,
-        ))
-    } else {
-        Cow::Borrowed(page)
+        );
     }
+    if !read_only
+        && let Some(token) = embedded_control_token
+    {
+        let meta = format!("<meta name=\"live-viewer-control-token\" content=\"{token}\">\n</head>");
+        rendered = rendered.replacen("</head>", &meta, 1);
+    }
+    Cow::Owned(rendered)
 }
 
 /// The page as the source tree this binary was built from has it now, so a UI

@@ -27,7 +27,7 @@ use crate::live_session::{
     SessionEnd, Socket, connect, disconnected, drain_commands_after_fatal, fatal, next_json,
     read_frame, send_json, spawn_session, within,
 };
-use crate::resting_at_startup::{RestingAtStartup, cancel_resting_at_startup};
+use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
     COMMAND_CAPACITY, Stamp, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue,
     now_timestamp_ns,
@@ -169,24 +169,34 @@ struct StartupSweeper<'a> {
 impl RestingAtStartup for StartupSweeper<'_> {
     type Order = String;
 
-    fn resting_orders(&mut self) -> Result<Vec<String>, ExecutionError> {
+    fn resting_orders(&mut self) -> Result<RestingOrders<String>, ExecutionError> {
         let orders = self
             .runtime
             .block_on(self.rest.list_open_orders())
             .map_err(ExecutionError::new)?;
         let mut ours = Vec::new();
+        let mut other_market = None;
         for order in orders {
-            if !order.product_id.is_empty() && order.product_id != self.product_id {
-                return Err(ExecutionError::new(format!(
-                    "{VENUE}: account has resting order {} on another product {} (expected {})",
-                    order.order_id, order.product_id, self.product_id
-                )));
+            if order.product_id != self.product_id {
+                if other_market.is_none() {
+                    let product = if order.product_id.is_empty() {
+                        "<empty>"
+                    } else {
+                        &order.product_id
+                    };
+                    other_market = Some(ExecutionError::new(format!(
+                        "{VENUE}: account has resting order {} on another product {product} \
+                         (expected {})",
+                        order.order_id, self.product_id
+                    )));
+                }
+                continue;
             }
             if !order.order_id.is_empty() {
                 ours.push(order.order_id);
             }
         }
-        Ok(ours)
+        Ok(RestingOrders::with_other_market(ours, other_market))
     }
 
     fn cancel(&mut self, orders: &[String]) -> Result<(), ExecutionError> {
@@ -331,7 +341,7 @@ impl Session {
                         &self.signer,
                         &mut self.orders,
                         &mut self.commands,
-                        &self.output,
+                        &mut self.output,
                         self.limits,
                         &cause,
                     )
@@ -454,13 +464,14 @@ impl Session {
     ) {
         let mut submits: Vec<PreparedSubmit> = Vec::new();
         let mut cancels: Vec<PreparedCancel> = Vec::new();
+        let received = now_timestamp_ns();
 
         for command in commands {
             let now = now_timestamp_ns();
             match command {
                 WorkerCommand::Submit(request) => match self.orders.prepare_submit(request, now) {
                     Ok(prepared) => {
-                        untimed.take_id(prepared.internal_order_id.clone());
+                        untimed.take_id(prepared.internal_order_id.clone(), received);
                         submits.push(prepared);
                     }
                     Err(event) => {
@@ -473,7 +484,7 @@ impl Session {
                 },
                 WorkerCommand::Cancel(request) => match self.orders.prepare_cancel(request, now) {
                     Ok(prepared) => {
-                        untimed.take_id(prepared.internal_order_id.clone());
+                        untimed.take_id(prepared.internal_order_id.clone(), received);
                         cancels.push(prepared);
                     }
                     Err(event) => {
@@ -488,7 +499,7 @@ impl Session {
                     for request in requests {
                         match self.orders.prepare_cancel(request, now) {
                             Ok(prepared) => {
-                                untimed.take_id(prepared.internal_order_id.clone());
+                                untimed.take_id(prepared.internal_order_id.clone(), received);
                                 cancels.push(prepared);
                             }
                             Err(event) => {
@@ -561,24 +572,25 @@ impl Session {
                         &self.output,
                         [&internal_order_id],
                         outcome.send_start_ts,
-                        Some(outcome.send_done_ts),
+                        None,
                     );
-                    let events = self
-                        .orders
-                        .apply_create_reply(&internal_order_id, outcome.reply, now);
-                    self.output.emit_all(events);
-                    None
+                    let events =
+                        self.orders
+                            .apply_create_reply(&internal_order_id, outcome.reply, now);
+                    events
+                        .map(|events| self.output.emit_all(events))
+                        .err()
+                        .map(fatal)
                 }
                 Err(RestError::RateLimited {
                     message,
                     send_start_ts,
-                    send_done_ts,
                 }) => {
                     untimed.sent(
                         &self.output,
                         [&internal_order_id],
                         send_start_ts,
-                        Some(send_done_ts),
+                        None,
                     );
                     let events = self.orders.apply_create_reply(
                         &internal_order_id,
@@ -587,16 +599,17 @@ impl Session {
                         },
                         now,
                     );
-                    self.output.emit_all(events);
-                    None
+                    events
+                        .map(|events| self.output.emit_all(events))
+                        .err()
+                        .map(fatal)
                 }
                 Err(RestError::Auth {
                     message,
                     send_start_ts,
-                    send_done_ts,
                 }) => {
                     if let Some(start) = send_start_ts {
-                        untimed.sent(&self.output, [&internal_order_id], start, send_done_ts);
+                        untimed.sent(&self.output, [&internal_order_id], start, None);
                     } else {
                         untimed.not_sent(&self.output, &internal_order_id);
                     }
@@ -605,13 +618,12 @@ impl Session {
                 Err(RestError::Transport {
                     message,
                     send_start_ts,
-                    send_done_ts,
                 }) => {
                     untimed.sent(
                         &self.output,
                         [&internal_order_id],
                         send_start_ts,
-                        Some(send_done_ts),
+                        None,
                     );
                     Some(disconnected(message))
                 }
@@ -625,7 +637,7 @@ impl Session {
                             &self.output,
                             ids,
                             outcome.send_start_ts,
-                            Some(outcome.send_done_ts),
+                            None,
                         );
                         let mut seen = std::collections::HashSet::with_capacity(outcome.results.len());
                         for item in &outcome.results {
@@ -652,9 +664,8 @@ impl Session {
                     Err(RestError::RateLimited {
                         message,
                         send_start_ts,
-                        send_done_ts,
                     }) => {
-                        untimed.sent(&self.output, ids, send_start_ts, Some(send_done_ts));
+                        untimed.sent(&self.output, ids, send_start_ts, None);
                         let events = self.orders.reject_cancels(
                             &cancels,
                             RejectReason::RateLimited(message),
@@ -666,10 +677,9 @@ impl Session {
                     Err(RestError::Auth {
                         message,
                         send_start_ts,
-                        send_done_ts,
                     }) => {
                         if let Some(start) = send_start_ts {
-                            untimed.sent(&self.output, ids, start, send_done_ts);
+                            untimed.sent(&self.output, ids, start, None);
                         } else {
                             for id in ids {
                                 untimed.not_sent(&self.output, id);
@@ -680,9 +690,8 @@ impl Session {
                     Err(RestError::Transport {
                         message,
                         send_start_ts,
-                        send_done_ts,
                     }) => {
-                        untimed.sent(&self.output, ids, send_start_ts, Some(send_done_ts));
+                        untimed.sent(&self.output, ids, send_start_ts, None);
                         Some(disconnected(message))
                     }
                 }
@@ -724,9 +733,7 @@ impl Session {
         let now = now_timestamp_ns();
         let stamp = parse_rfc3339_ns(msg["timestamp"].as_str())
             .map_or(Stamp::Local(now), Stamp::Venue);
-        let Some(events) = msg["events"].as_array() else {
-            return None;
-        };
+        let events = msg["events"].as_array()?;
         for event in events {
             let Some(orders) = event["orders"].as_array() else {
                 continue;

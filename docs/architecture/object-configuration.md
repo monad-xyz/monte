@@ -117,10 +117,10 @@ from monte.signal_sampling import BookSampler, TradeSampler, SignalSamplingSpec,
 from monte.signals import PriceForSize
 
 sizes = [1000, 5000, 10000]
-pfss = [PriceForSize(instrument='COINBASE.MONUSD', target_qty=x) for x in sizes]
+pfss = [PriceForSize(instrument='COINBASE.MONUSD', target_qty=x, max_depth_bps=200) for x in sizes]
 
 samplers = [
-    BookSampler("COINBASE.MONUSD", bbo_price_only=True),
+    BookSampler("COINBASE.MONUSD", bbo_price_only=True),  # BBO = best bid and ask
     TradeSampler("COINBASE.MONUSD", min_quantity=1000),
 ]
 
@@ -153,6 +153,10 @@ print(process.returncode)
 
 ### Strategy
 
+The numeric parameters below control Actor order pricing, inventory skew, and
+strategy risk limits; see [Actors](../concepts/actors/README.md) and
+[Strategies](../concepts/strategies/README.md) for what each field does.
+
 ```python
 from monte.strategy import Quoter, Aggressor, Strategy
 from monte.signals import PriceForSize, Midpoint, LinearCombination
@@ -160,7 +164,7 @@ from monte.signals import PriceForSize, Midpoint, LinearCombination
 instr = 'KURU2.MONUSDC'
 
 weights = [0.8, 0.2]
-signals = [PriceForSize(instrument='COINBASE.MONUSD', target_qty=10000), Midpoint(instrument='OKX.MONUSDT')]
+signals = [PriceForSize(instrument='COINBASE.MONUSD', target_qty=10000, max_depth_bps=200), Midpoint(instrument='OKX.MONUSDT')]
 fair_value = LinearCombination(weights=weights, signals=signals)
 
 quoter = Quoter(

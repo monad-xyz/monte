@@ -131,6 +131,14 @@ impl WalletIntent {
         }
     }
 
+    /// Whether this intent may be re-signed and resent on a pre-broadcast
+    /// failure (`CONNECT`, upgrade 401, or allowlisted `RATE_LIMITED`).
+    /// `Batch` (IOC) intents are never automatically resent: a duplicate can
+    /// execute twice on the book, and a delayed IOC is stale anyway.
+    pub(crate) fn may_resend(&self) -> bool {
+        matches!(self, Self::Replace { .. })
+    }
+
     fn expected_order_ids(&self) -> Vec<u64> {
         match self {
             Self::Replace { ops } => vec![ANY_ORDER_ID; ops.len()],

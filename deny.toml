@@ -1,5 +1,6 @@
-# cargo-deny configuration. CI runs `cargo deny check advisories` on each
-# pull request, on each push to main, and daily (.github/workflows/advisories.yml).
+# cargo-deny configuration. CI runs `cargo deny check advisories bans sources`
+# on each pull request, on each push to main, and daily
+# (.github/workflows/advisories.yml).
 
 [advisories]
 # Each ignore names the reason the advisory does not apply or has no fix.
@@ -13,3 +14,17 @@ ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no vulnerability, no replacement version" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained; no vulnerability, no replacement version" },
 ]
+
+[bans]
+multiple-versions = "warn"
+# Workspace crates omit `publish = false` and depend on sibling crates by path
+# without a version requirement, which cargo-deny classifies as wildcard deps.
+wildcards = "allow"
+deny = [
+    { crate = "openssl-sys", reason = "workspace standardizes on rustls-tls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

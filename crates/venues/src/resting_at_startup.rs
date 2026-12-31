@@ -10,10 +10,11 @@
 //!
 //! A venue supplies only how to read its resting orders and how to cancel
 //! them; [`cancel_resting_at_startup`] decides everything else, so the venues
-//! cannot drift apart. An order the account rests in another market is an
-//! error from [`RestingAtStartup::resting_orders`]: one wallet trades one
-//! strategy, so such an order means the wallet is shared or misconfigured,
-//! which is for an operator to look at rather than for this to cancel.
+//! cannot drift apart. An order the account rests in another market is
+//! reported alongside the strategy's own orders in [`RestingOrders::other_market`]:
+//! one wallet trades one strategy, so startup cancels and confirms its own
+//! market first and then refuses to trade rather than leaving its own orders
+//! unmanaged or touching the foreign order.
 
 use monte_execution::ExecutionError;
 use std::fmt::Debug;
@@ -33,14 +34,37 @@ const SETTLE_AFTER_CANCEL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const SETTLE_AFTER_CANCEL: Duration = Duration::from_millis(10);
 
+/// What an account rests on a venue: its orders in this strategy's market (to
+/// cancel) and, when strict checking is enabled, the refusal error for any
+/// order resting in another market.
+#[derive(Debug)]
+pub struct RestingOrders<O> {
+    pub own: Vec<O>,
+    pub other_market: Option<ExecutionError>,
+}
+
+impl<O> RestingOrders<O> {
+    /// Only this strategy's market was checked, or no order rests elsewhere.
+    pub fn own_only(own: Vec<O>) -> Self {
+        Self {
+            own,
+            other_market: None,
+        }
+    }
+
+    pub fn with_other_market(own: Vec<O>, other_market: Option<ExecutionError>) -> Self {
+        Self { own, other_market }
+    }
+}
+
 /// A venue's view of the orders its account rests at startup.
 pub trait RestingAtStartup {
     /// What the venue needs to cancel one order, printed in the startup log.
     type Order: Debug;
 
-    /// The account's resting orders in the strategy's market. Errors on an
-    /// order in any other market.
-    fn resting_orders(&mut self) -> Result<Vec<Self::Order>, ExecutionError>;
+    /// The account's resting orders in the strategy's market, plus an optional
+    /// refusal error when an order rests in another market.
+    fn resting_orders(&mut self) -> Result<RestingOrders<Self::Order>, ExecutionError>;
 
     /// Cancel `orders`, returning once the venue has answered every cancel.
     /// A cancel the venue refuses because the order is already gone is not an
@@ -74,35 +98,74 @@ fn cancel_and_confirm<V: RestingAtStartup>(
     settle: Duration,
 ) -> Result<usize, ExecutionError> {
     let mut cancelled = 0;
+    let mut other_market: Option<ExecutionError> = None;
     for _ in 0..CANCEL_ROUNDS {
-        let orders = venue.resting_orders()?;
-        if orders.is_empty() {
-            if cancelled > 0 {
-                eprintln!("{venue_name}: no orders rest after {cancelled} {moment} cancels");
-            }
-            return Ok(cancelled);
+        let reading = venue.resting_orders()?;
+        if other_market.is_none() {
+            other_market = reading.other_market;
+        }
+        if reading.own.is_empty() {
+            return finish_empty(venue_name, moment, cancelled, other_market);
         }
         eprintln!(
-            "{venue_name}: cancelling {} orders resting at {moment}: {orders:?}",
-            orders.len()
+            "{venue_name}: cancelling {} orders resting at {moment}: {:?}",
+            reading.own.len(),
+            reading.own
         );
-        venue
-            .cancel(&orders)
-            .map_err(|error| left_resting(venue_name, moment, &orders, error.message()))?;
-        cancelled += orders.len();
+        if let Err(error) = venue.cancel(&reading.own) {
+            if let Some(foreign) = other_market.as_ref() {
+                warn_other_market(venue_name, moment, foreign);
+            }
+            return Err(left_resting(venue_name, moment, &reading.own, error.message()));
+        }
+        cancelled += reading.own.len();
         monte_core::clock::sleep(settle);
     }
     let left = venue.resting_orders()?;
-    if left.is_empty() {
-        eprintln!("{venue_name}: no orders rest after {cancelled} {moment} cancels");
-        return Ok(cancelled);
+    if other_market.is_none() {
+        other_market = left.other_market;
+    }
+    if left.own.is_empty() {
+        return finish_empty(venue_name, moment, cancelled, other_market);
+    }
+    if let Some(foreign) = other_market.as_ref() {
+        warn_other_market(venue_name, moment, foreign);
     }
     Err(left_resting(
         venue_name,
         moment,
-        &left,
+        &left.own,
         &format!("still resting after {CANCEL_ROUNDS} rounds of {moment} cancels"),
     ))
+}
+
+fn finish_empty(
+    venue_name: &str,
+    moment: &str,
+    cancelled: usize,
+    other_market: Option<ExecutionError>,
+) -> Result<usize, ExecutionError> {
+    if let Some(error) = other_market {
+        if cancelled > 0 {
+            eprintln!(
+                "{venue_name}: no orders rest in this market after {cancelled} {moment} cancels"
+            );
+        }
+        warn_other_market(venue_name, moment, &error);
+        return Err(error);
+    }
+    if cancelled > 0 {
+        eprintln!("{venue_name}: no orders rest after {cancelled} {moment} cancels");
+    }
+    Ok(cancelled)
+}
+
+fn warn_other_market(venue_name: &str, moment: &str, error: &ExecutionError) {
+    eprintln!(
+        "{venue_name}: WARNING: order resting in another market at {moment}; \
+         refusing to trade: {}",
+        error.message()
+    );
 }
 
 /// Warn, on a line of its own, that `orders` may still rest with nothing
@@ -135,10 +198,17 @@ mod tests {
     /// does to it.
     struct FakeVenue {
         resting: Vec<u64>,
-        /// Orders a cancel leaves resting, once each, as if a fill raced it.
+        /// Orders a cancel leaves resting, once each (or `survive_rounds`
+        /// times when > 1), as if a fill raced it.
         survive_once: Vec<u64>,
+        survive_rounds: usize,
         /// Orders that appear after each cancel, as if something kept placing.
         reappear: Vec<u64>,
+        /// Per-read foreign-market error, if any; when exhausted, falls back
+        /// to `other_market`.
+        other_market: Option<&'static str>,
+        other_market_per_read: Vec<Option<&'static str>>,
+        reads: usize,
         cancel_error: Option<&'static str>,
         cancels: Vec<Vec<u64>>,
     }
@@ -148,7 +218,11 @@ mod tests {
             Self {
                 resting: orders.to_vec(),
                 survive_once: Vec::new(),
+                survive_rounds: 1,
                 reappear: Vec::new(),
+                other_market: None,
+                other_market_per_read: Vec::new(),
+                reads: 0,
                 cancel_error: None,
                 cancels: Vec::new(),
             }
@@ -158,8 +232,17 @@ mod tests {
     impl RestingAtStartup for FakeVenue {
         type Order = u64;
 
-        fn resting_orders(&mut self) -> Result<Vec<u64>, ExecutionError> {
-            Ok(self.resting.clone())
+        fn resting_orders(&mut self) -> Result<RestingOrders<u64>, ExecutionError> {
+            let foreign = if self.reads < self.other_market_per_read.len() {
+                self.other_market_per_read[self.reads]
+            } else {
+                self.other_market
+            };
+            self.reads += 1;
+            Ok(RestingOrders::with_other_market(
+                self.resting.clone(),
+                foreign.map(ExecutionError::new),
+            ))
         }
 
         fn cancel(&mut self, orders: &[u64]) -> Result<(), ExecutionError> {
@@ -167,7 +250,12 @@ mod tests {
                 return Err(ExecutionError::new(message));
             }
             self.cancels.push(orders.to_vec());
-            let survivors = std::mem::take(&mut self.survive_once);
+            let survivors = if self.survive_rounds > 1 {
+                self.survive_rounds -= 1;
+                self.survive_once.clone()
+            } else {
+                std::mem::take(&mut self.survive_once)
+            };
             self.resting = orders
                 .iter()
                 .copied()
@@ -211,24 +299,87 @@ mod tests {
 
     #[test]
     fn refuses_to_start_when_orders_keep_resting() {
-        let mut venue = FakeVenue::resting(&[3]);
-        venue.reappear = vec![7];
-        let error = cancel_and_confirm(&mut venue, "Test", "startup", Duration::ZERO).unwrap_err();
-        assert_eq!(
-            error.message(),
-            "Test: still resting after 3 rounds of startup cancels; 1 orders may still rest: [7]"
-        );
-        assert_eq!(venue.cancels.len(), CANCEL_ROUNDS);
+        for other_market in [None, Some("order in another market")] {
+            let mut venue = FakeVenue::resting(&[3]);
+            venue.reappear = vec![7];
+            venue.other_market = other_market;
+            let error =
+                cancel_and_confirm(&mut venue, "Test", "startup", Duration::ZERO).unwrap_err();
+            assert_eq!(
+                error.message(),
+                "Test: still resting after 3 rounds of startup cancels; 1 orders may still rest: [7]",
+                "other_market={other_market:?}"
+            );
+            assert_eq!(
+                venue.cancels.len(),
+                CANCEL_ROUNDS,
+                "other_market={other_market:?}"
+            );
+        }
     }
 
     #[test]
     fn a_cancel_error_stops_startup() {
-        let mut venue = FakeVenue::resting(&[3]);
-        venue.cancel_error = Some("send refused");
+        for other_market in [None, Some("order in another market")] {
+            let mut venue = FakeVenue::resting(&[3]);
+            venue.cancel_error = Some("send refused");
+            venue.other_market = other_market;
+            let error =
+                cancel_and_confirm(&mut venue, "Test", "startup", Duration::ZERO).unwrap_err();
+            assert_eq!(
+                error.message(),
+                "Test: send refused; 1 orders may still rest: [3]",
+                "other_market={other_market:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancels_own_orders_before_refusing_for_other_market_order() {
+        let mut venue = FakeVenue::resting(&[3, 10]);
+        venue.other_market = Some("order in another market");
         let error = cancel_and_confirm(&mut venue, "Test", "startup", Duration::ZERO).unwrap_err();
-        assert_eq!(
-            error.message(),
-            "Test: send refused; 1 orders may still rest: [3]"
-        );
+        assert_eq!(error.message(), "order in another market");
+        assert_eq!(venue.cancels, [vec![3, 10]]);
+        assert!(venue.resting.is_empty());
+    }
+
+    #[test]
+    fn refuses_with_no_cancels_when_only_other_market_order_rests() {
+        let mut venue = FakeVenue::resting(&[]);
+        venue.other_market = Some("order in another market");
+        let error = cancel_and_confirm(&mut venue, "Test", "startup", Duration::ZERO).unwrap_err();
+        assert_eq!(error.message(), "order in another market");
+        assert!(venue.cancels.is_empty());
+    }
+
+    #[test]
+    fn refuses_when_other_market_order_disappears_during_cancels() {
+        let mut venue = FakeVenue::resting(&[3]);
+        venue.other_market_per_read = vec![Some("order in another market"), None];
+        let error = cancel_and_confirm(&mut venue, "Test", "startup", Duration::ZERO).unwrap_err();
+        assert_eq!(error.message(), "order in another market");
+        assert_eq!(venue.cancels, [vec![3]]);
+    }
+
+    #[test]
+    fn refuses_when_other_market_order_appears_on_confirm_read() {
+        let mut venue = FakeVenue::resting(&[3]);
+        venue.other_market_per_read = vec![None, Some("late foreign order")];
+        let error = cancel_and_confirm(&mut venue, "Test", "startup", Duration::ZERO).unwrap_err();
+        assert_eq!(error.message(), "late foreign order");
+        assert_eq!(venue.cancels, [vec![3]]);
+    }
+
+    #[test]
+    fn refuses_on_post_loop_confirm_read_after_all_cancel_rounds_clear_own_orders() {
+        let mut venue = FakeVenue::resting(&[3, 10]);
+        venue.survive_once = vec![10];
+        venue.survive_rounds = 2;
+        venue.other_market_per_read = vec![None, None, None, Some("foreign on final confirm")];
+        let error = cancel_and_confirm(&mut venue, "Test", "startup", Duration::ZERO).unwrap_err();
+        assert_eq!(error.message(), "foreign on final confirm");
+        assert_eq!(venue.cancels, [vec![3, 10], vec![10], vec![10]]);
+        assert!(venue.resting.is_empty());
     }
 }

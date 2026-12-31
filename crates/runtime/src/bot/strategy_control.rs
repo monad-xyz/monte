@@ -9,16 +9,17 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "strategy_control/feed_log.rs"]
+mod feed_log;
 #[path = "strategy_control/log.rs"]
 mod log;
 #[path = "strategy_control/log_file.rs"]
 mod log_file;
-#[path = "strategy_control/markouts.rs"]
-mod markouts;
 #[path = "strategy_control/snapshot.rs"]
 mod snapshot;
+pub(crate) use crate::markouts::{FillMarkouts, MARKOUT_TIMER_INTERVAL_NS, MARKOUT_TIMER_TOKEN};
+pub(crate) use feed_log::FeedLog;
 pub(crate) use log::{StrategyLog, StrategyLogEntry, order_event_entry};
-pub(crate) use markouts::{FillMarkouts, MARKOUT_TIMER_INTERVAL_NS, MARKOUT_TIMER_TOKEN};
 pub(crate) use snapshot::StrategyActionDiagnostics;
 pub(crate) use snapshot::{StrategyStatusContext, StrategyStatusSnapshot, build_status_snapshot};
 
@@ -216,7 +217,11 @@ pub(crate) fn apply_control_command(
             engine
                 .strategy
                 .state
-                .set_mode(parse_settable_mode(mode)?, "set by control command");
+                .set_mode(
+                    parse_settable_mode(mode)?,
+                    monte_strategy::ModeChangeCause::ControlCommand,
+                    "set by control command",
+                );
             Ok("mode updated")
         }
         StrategyControlCommand::SetDrawdownParams {
@@ -529,7 +534,7 @@ fn connect_publisher(nats_addr: &str) -> Option<NatsClient> {
     }
 }
 
-fn parse_settable_mode(value: &str) -> Result<StrategyMode, String> {
+pub(super) fn parse_settable_mode(value: &str) -> Result<StrategyMode, String> {
     match normalized_token(value).as_str() {
         "normal" => Ok(StrategyMode::Normal),
         "reduceposition" | "reduce_position" => Ok(StrategyMode::ReducePosition),
@@ -621,6 +626,10 @@ mod tests {
                 message: None,
                 transaction_hash: None,
                 reject_reason: None,
+                replaces_order_id: None,
+                fill_id: None,
+                mode_change: None,
+                feed_status: None,
             }],
         }
     }

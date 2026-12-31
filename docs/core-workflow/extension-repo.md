@@ -22,7 +22,8 @@ A complete working starter lives in
 ## How Registration And Validation Stay In Sync
 
 Every signal-running entrypoint (`monte_signal_sampling::run_cli`,
-`monte_runtime::strategy_simulation::run_cli`, and `monte_runtime::bot::run_cli`)
+`monte_runtime::strategy_simulation::run_cli`, `monte_runtime::candle_replay::run_cli`,
+and `monte_runtime::bot::run_cli`)
 accepts `&SignalRegistry` and derives its config `ValidationRegistry` directly
 from `registry.validation_registry()`. Registering a Signal once on your
 `SignalRegistry` enables it for config validation, signal sampling, strategy
@@ -30,7 +31,7 @@ simulation, dry-run, shadow-live, and live trading.
 
 `monte-signals` exports the same helpers built-in Signals use:
 
-- `Signal`, `SignalContext`, `SignalUpdate`, `SignalValue`, `Dependency`,
+- `Signal`, `SignalContext`, `SignalUpdate`, `SignalValue`, `ValueType`, `Dependency`,
   `BuildError`, `MutableSignalState`, `SignalConstructor`, `SignalRegistry`
 - Parameter parsers: `required_id`, `required_string_param`,
   `required_f64_param`, `optional_f64_param`, `optional_bool_param`,
@@ -80,15 +81,24 @@ pub fn signal_registry() -> SignalRegistry {
 }
 ```
 
-Then wrap the three binaries in `src/bin/`:
+Then wrap the three binaries in `src/bin/`, passing `ExtensionBuildInfo` so
+each binary's startup line records both Monte's commit and your extension
+repo's commit (`<binary> git_commit=<monte> ext=<crate>@<ext> exe=<path>`):
 
 - `src/bin/signal_sampling.rs`: calls
-  `monte_signal_sampling::run_cli(env::args().skip(1), &my_signals::signal_registry())`
+  `monte_signal_sampling::run_cli_with_extension(env::args().skip(1), &my_signals::signal_registry(), my_signals::EXTENSION_BUILD_INFO)`
 - `src/bin/strategy_simulation.rs`: calls
-  `monte_runtime::strategy_simulation::run_cli(env::args().skip(1), &my_signals::signal_registry())`
+  `monte_runtime::strategy_simulation::run_cli_with_extension(env::args().skip(1), &my_signals::signal_registry(), my_signals::EXTENSION_BUILD_INFO)`
 - `src/bin/monte_bot.rs`: calls
-  `monte_runtime::bot::run_cli(env::args().skip(1), &my_signals::signal_registry())`
+  `monte_runtime::bot::run_cli_with_extension(env::args().skip(1), &my_signals::signal_registry(), my_signals::EXTENSION_BUILD_INFO)`
 
+For [candle replay](candle-replay.md), an optional `src/bin/candle_replay.rs`
+calls `monte_runtime::candle_replay::run_cli(env::args_os().skip(1), &my_signals::signal_registry())`.
+Only Signals that can run on completed candles are available.
+
+`monte_runtime::MONTE_GIT_COMMIT` and `monte_signal_sampling::MONTE_GIT_COMMIT`
+also expose Monte's stamped commit directly, so your `build.rs` only needs to
+stamp your extension repo's own commit (see `examples/extension-repo/build.rs`).
 `live_viewer` and the market-data recorders do not evaluate configured Signals,
 so they do not need wrappers.
 
@@ -131,9 +141,10 @@ binaries:
 
 | Environment variable | Effect |
 | --- | --- |
-| `MONTE_CARGO_MANIFEST_PATH` | Path to your extension repo's `Cargo.toml`. Python auto-builds and runs your `signal_sampling` and `strategy_simulation` binaries (honoring `MONTE_CARGO_PROFILE`). |
+| `MONTE_CARGO_MANIFEST_PATH` | Path to your extension repo's `Cargo.toml`. Python auto-builds and runs your `signal_sampling`, `strategy_simulation`, and `candle_replay` binaries (honoring `MONTE_CARGO_PROFILE`). |
 | `MONTE_SIGNAL_SAMPLING_BINARY` | Path to a prebuilt `signal_sampling` binary (overrides auto-build). |
 | `MONTE_STRATEGY_SIMULATION_BINARY` | Path to a prebuilt `strategy_simulation` binary (overrides auto-build). |
+| `MONTE_CANDLE_REPLAY_BINARY` | Path to a prebuilt `candle_replay` binary. Set this if your extension manifest omits that binary and you want to replay candles. |
 | `MONTE_SIGNAL_MODULES` | Comma-separated Python modules to auto-import for `deserialize_signal`. |
 
 Example:

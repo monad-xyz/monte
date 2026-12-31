@@ -2,7 +2,8 @@ use crate::apply::apply_envelope;
 use crate::config::ViewerConfig;
 use crate::control::apply_control_response_status;
 use crate::http::{
-    StreamEncoding, cors_headers, handle_http_client, ladder_instruments, query_param,
+    StreamEncoding, allowed_hosts, cors_headers, handle_http_client,
+    handle_http_client_with_bound_ip, ladder_instruments, parse_host_header, query_param,
 };
 use crate::state::{LOG_EVENT_BACKLOG, SharedState, ViewerStrategy, ViewerStrategyMarkout};
 use crate::strategy_history::{HISTORY_CAPACITY, HISTORY_SAMPLE_INTERVAL_NS};
@@ -160,6 +161,8 @@ fn cors_headers_require_an_allowed_origin() {
         allowed_origins: Vec::new(),
         ui_from_source: false,
         read_only: false,
+        control_token: None,
+        embed_control_token: false,
         default_query: None,
         show_help: false,
     };
@@ -372,6 +375,293 @@ fn a_read_only_viewer_refuses_strategy_control() {
 }
 
 #[test]
+fn parses_read_only_env_var() {
+    for raw in ["1", "true", "TRUE", "yes"] {
+        let config = ViewerConfig::from_lookup_and_args(
+            |name| (name == "LIVE_VIEWER_READ_ONLY").then(|| raw.to_owned()),
+            Vec::<String>::new(),
+        )
+        .unwrap();
+        assert!(config.read_only, "{raw}");
+        assert!(config.control_token.is_none(), "{raw}");
+    }
+    for raw in ["", "0", "false", "no"] {
+        let config = ViewerConfig::from_lookup_and_args(
+            |name| (name == "LIVE_VIEWER_READ_ONLY").then(|| raw.to_owned()),
+            Vec::<String>::new(),
+        )
+        .unwrap();
+        assert!(!config.read_only, "{raw}");
+        assert!(config.control_token.is_some(), "{raw}");
+        assert!(config.embed_control_token, "{raw}");
+    }
+    let cli_override = ViewerConfig::from_lookup_and_args(
+        |name| (name == "LIVE_VIEWER_READ_ONLY").then(|| "false".to_owned()),
+        ["--read-only".to_owned()],
+    )
+    .unwrap();
+    assert!(cli_override.read_only);
+    assert!(
+        ViewerConfig::from_lookup_and_args(
+            |name| (name == "LIVE_VIEWER_READ_ONLY").then(|| "maybe".to_owned()),
+            Vec::<String>::new(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn the_docker_sandbox_starts_the_viewer() {
+    let compose = include_str!("../../../docker/docker-compose.yml");
+    let viewer = compose.split_once("\n  live-viewer:\n").unwrap().1;
+    let environment = viewer.split_once("    environment:\n").unwrap().1;
+    let variables: Vec<(&str, &str)> = environment
+        .lines()
+        .map_while(|line| line.strip_prefix("      ")?.split_once(": "))
+        .collect();
+    assert!(variables.contains(&("LIVE_VIEWER_BIND", "0.0.0.0:8787")));
+    ViewerConfig::from_lookup_and_args(
+        |name| {
+            let (_, value) = variables.iter().find(|(key, _)| *key == name)?;
+            Some(value.trim_matches('"').to_owned())
+        },
+        Vec::<String>::new(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn refuses_non_loopback_bind_without_read_only_or_control_token() {
+    for bind in ["0.0.0.0:8787", "[::]:8787", "10.0.0.5:8787"] {
+        let error = ViewerConfig::from_lookup_and_args(
+            |_| None,
+            ["--bind".to_owned(), bind.to_owned()],
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("refusing to bind"), "{bind}: {message}");
+
+        let read_only = ViewerConfig::from_lookup_and_args(
+            |name| (name == "LIVE_VIEWER_READ_ONLY").then(|| "true".to_owned()),
+            ["--bind".to_owned(), bind.to_owned()],
+        )
+        .unwrap();
+        assert!(read_only.read_only);
+
+        let with_token = ViewerConfig::from_lookup_and_args(
+            |name| (name == "LIVE_VIEWER_CONTROL_TOKEN").then(|| "s3cret-token".to_owned()),
+            ["--bind".to_owned(), bind.to_owned()],
+        )
+        .unwrap();
+        assert_eq!(with_token.control_token.as_deref(), Some("s3cret-token"));
+        assert!(!with_token.embed_control_token);
+        let debug = format!("{with_token:?}");
+        assert!(!debug.contains("s3cret-token"), "{debug}");
+    }
+
+    for bind in ["127.0.0.1:8787", "[::1]:8787"] {
+        let config = ViewerConfig::from_lookup_and_args(
+            |_| None,
+            ["--bind".to_owned(), bind.to_owned()],
+        )
+        .unwrap();
+        let token = config.control_token.as_deref().unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(config.embed_control_token);
+
+        let explicit = ViewerConfig::from_lookup_and_args(
+            |_| None,
+            [
+                "--bind".to_owned(),
+                bind.to_owned(),
+                "--control-token".to_owned(),
+                "cli-token".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(explicit.control_token.as_deref(), Some("cli-token"));
+        assert!(!explicit.embed_control_token);
+    }
+
+    for invalid in ["", "   ", "bad\ntoken", "bad\rtoken"] {
+        assert!(
+            ViewerConfig::from_lookup_and_args(
+                |_| None,
+                ["--control-token".to_owned(), invalid.to_owned()],
+            )
+            .is_err(),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn strategy_control_requires_matching_control_token_header() {
+    let body = r#"{"strategy_id":"Strategy:test","command":"set_mode","mode":"Stopped"}"#;
+
+    let missing = http_exchange(
+        test_config(),
+        &format!(
+            "POST /strategy-control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(missing.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{missing}");
+    assert!(missing.contains(r#""accepted":false"#));
+    assert!(missing.contains("X-Control-Token"));
+
+    let wrong = http_exchange(
+        test_config(),
+        &format!(
+            "POST /strategy-control HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Control-Token: wrong\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(wrong.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{wrong}");
+    assert!(wrong.contains(r#""accepted":false"#));
+
+    let unconfigured = http_exchange(
+        ViewerConfig {
+            control_token: None,
+            ..test_config()
+        },
+        &format!(
+            "POST /strategy-control HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Control-Token: test-control-token\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(
+        unconfigured.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{unconfigured}"
+    );
+
+    let read_only_with_valid_token = http_exchange(
+        ViewerConfig {
+            read_only: true,
+            ..test_config()
+        },
+        &format!(
+            "POST /strategy-control HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Control-Token: test-control-token\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(
+        read_only_with_valid_token.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{read_only_with_valid_token}"
+    );
+    assert!(read_only_with_valid_token.contains("--read-only"));
+
+    let preflight = http_exchange(
+        test_config(),
+        "OPTIONS /strategy-control HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\n\r\n",
+    );
+    assert!(preflight.starts_with("HTTP/1.1 204 No Content\r\n"), "{preflight}");
+    assert!(preflight.contains("X-Control-Token"), "{preflight}");
+}
+
+#[test]
+fn strategy_control_accepts_matching_control_token_header() {
+    use std::io::{BufRead, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = test_config();
+    config.nats_addr = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.write_all(b"INFO {}\r\n").unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut line = String::new();
+        while !line.starts_with("PUB ") {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let reply_subject = parts[2].to_owned();
+        let payload_len: usize = parts[3].parse().unwrap();
+        let mut payload = vec![0u8; payload_len];
+        reader.read_exact(&mut payload).unwrap();
+        let response = br#"{"accepted":true,"message":"mode updated"}"#;
+        write!(socket, "MSG {reply_subject} 1 {}\r\n", response.len()).unwrap();
+        socket.write_all(response).unwrap();
+        socket.write_all(b"\r\n").unwrap();
+        socket.flush().unwrap();
+        let mut rest = String::new();
+        while reader.read_line(&mut rest).is_ok_and(|read| read > 0) {}
+    });
+
+    let body = r#"{"strategy_id":"Strategy:test","command":"set_mode","mode":"Stopped"}"#;
+    let response = http_exchange(
+        config,
+        &format!(
+            "POST /strategy-control HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Control-Token: test-control-token\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.contains(r#""accepted":true"#), "{response}");
+    server.join().unwrap();
+}
+
+#[test]
+fn index_html_embeds_only_auto_generated_loopback_control_token() {
+    for host in ["127.0.0.1:8787", "localhost:8787", "[::1]:8787"] {
+        let embedded = http_exchange(
+            test_config(),
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        );
+        assert!(
+            embedded.contains(
+                r#"<meta name="live-viewer-control-token" content="test-control-token">"#
+            ),
+            "{host}: auto-generated loopback token is embedded for same-origin UI"
+        );
+    }
+
+    // DNS rebinding guard: non-loopback Host headers never receive the embedded token.
+    for host in ["attacker.example:8787", "[::ffff:127.0.0.1]:8787"] {
+        let rebind = http_exchange(
+            test_config(),
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        );
+        assert!(!rebind.contains(r#"<meta name="live-viewer-control-token""#), "{host}");
+        assert!(!rebind.contains("test-control-token"), "{host}");
+    }
+
+    // Reverse proxy with allowlisted origin still receives the embedded loopback token.
+    let proxied = http_exchange(
+        ViewerConfig {
+            allowed_origins: vec!["https://viewer.example.com".to_owned()],
+            ..test_config()
+        },
+        "GET / HTTP/1.1\r\nHost: viewer.example.com\r\n\r\n",
+    );
+    assert!(
+        proxied.contains(r#"<meta name="live-viewer-control-token" content="test-control-token">"#)
+    );
+
+    let explicit = http_exchange(
+        ViewerConfig {
+            embed_control_token: false,
+            ..test_config()
+        },
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    assert!(!explicit.contains(r#"<meta name="live-viewer-control-token""#));
+    assert!(!explicit.contains("test-control-token"));
+
+    let read_only = http_exchange(
+        ViewerConfig {
+            read_only: true,
+            ..test_config()
+        },
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    assert!(!read_only.contains(r#"<meta name="live-viewer-control-token""#));
+    assert!(!read_only.contains("test-control-token"));
+    assert!(read_only.contains(r#"class="read-only-tag">"#));
+    assert!(!read_only.contains(r#"class="read-only-tag" hidden"#));
+}
+
+#[test]
 fn keeps_strategy_log_lines_for_history_requests() {
     let shared = SharedState::new(test_config());
     let rx = shared.subscribe();
@@ -381,7 +671,7 @@ fn keeps_strategy_log_lines_for_history_requests() {
     assert!(event.starts_with("event: strategy_log\n"));
     let history = shared.strategy_log("Strategy:test");
     assert_eq!(history.lines.len(), 1);
-    assert_eq!(history.lines[0].text, "ACK SUB Bid 120 MON @ 0.0341 USDC");
+    assert_eq!(history.lines[0].price, Some(0.0341));
     assert_eq!(
         history.lines[0].transaction_hash.as_deref(),
         Some("0xsubmit")
@@ -618,6 +908,8 @@ fn test_config() -> ViewerConfig {
         allowed_origins: Vec::new(),
         ui_from_source: false,
         read_only: false,
+        control_token: Some("test-control-token".to_owned()),
+        embed_control_token: true,
         default_query: None,
         show_help: false,
     }
@@ -701,31 +993,31 @@ fn live_instruments_are_listed_until_unseen_for_the_ttl() {
     let start = Instant::now();
     let seen = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
 
-    shared.note_live_instruments_at(seen(&["PERPL.SOLAUSDP", "OKX.BTCUSDTP"]), start);
+    shared.note_live_instruments_at(seen(&["UPBIT.SOLKRW", "OKX.BTCUSDTP"]), start);
     assert_eq!(
         shared.snapshot().available_instruments,
-        ["OKX.BTCUSDTP", "PERPL.SOLAUSDP"]
+        ["OKX.BTCUSDTP", "UPBIT.SOLKRW"]
     );
     let event = rx.try_recv().unwrap();
     assert!(event.starts_with("event: instruments\n"), "{event}");
     assert!(
-        event.contains(r#"{"available_instruments":["OKX.BTCUSDTP","PERPL.SOLAUSDP"]}"#),
+        event.contains(r#"{"available_instruments":["OKX.BTCUSDTP","UPBIT.SOLKRW"]}"#),
         "{event}"
     );
 
     // Seeing the same instruments again changes nothing a client is sent.
     let later = start + Duration::from_secs(60);
-    shared.note_live_instruments_at(seen(&["PERPL.SOLAUSDP"]), later);
+    shared.note_live_instruments_at(seen(&["UPBIT.SOLKRW"]), later);
     assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
 
     // A quiet pass keeps both until the TTL from when each was last seen.
     shared.note_live_instruments_at(seen(&[]), start + LIVE_INSTRUMENT_TTL / 2);
     assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
     shared.note_live_instruments_at(seen(&[]), start + LIVE_INSTRUMENT_TTL);
-    assert_eq!(shared.snapshot().available_instruments, ["PERPL.SOLAUSDP"]);
+    assert_eq!(shared.snapshot().available_instruments, ["UPBIT.SOLKRW"]);
     let event = rx.try_recv().unwrap();
     assert!(
-        event.contains(r#"{"available_instruments":["PERPL.SOLAUSDP"]}"#),
+        event.contains(r#"{"available_instruments":["UPBIT.SOLKRW"]}"#),
         "{event}"
     );
     shared.note_live_instruments_at(seen(&[]), later + LIVE_INSTRUMENT_TTL);
@@ -815,12 +1107,12 @@ fn discovery_stays_subscribed_to_the_publishers_instrument_lists() {
     send_msg(&mut socket, "md.okx.instruments", json!("not a list"));
     send_msg(
         &mut socket,
-        "md.perpl.instruments",
+        "md.upbit.instruments",
         json!({"packet_type": "Heartbeat", "instruments": [
-            market("md.perpl.solausdp.default", "PERPL", "PERPL.SOLAUSDP"),
+            market("md.upbit.solkrw.default", "UPBIT", "UPBIT.SOLKRW"),
         ]}),
     );
-    wait_for(&["KURU1.MONUSDC", "PERPL.SOLAUSDP"]);
+    wait_for(&["KURU1.MONUSDC", "UPBIT.SOLKRW"]);
     // Still subscribed: a list long after the first is noted too.
     std::thread::sleep(Duration::from_millis(300));
     send_msg(
@@ -830,7 +1122,7 @@ fn discovery_stays_subscribed_to_the_publishers_instrument_lists() {
             market("md.okx.btcusdtp.default", "OKX", "BTCUSDTP"),
         ]}),
     );
-    wait_for(&["KURU1.MONUSDC", "OKX.BTCUSDTP", "PERPL.SOLAUSDP"]);
+    wait_for(&["KURU1.MONUSDC", "OKX.BTCUSDTP", "UPBIT.SOLKRW"]);
 
     // The server goes away; discovery reports it, having subscribed to
     // nothing but the lists.
@@ -1663,4 +1955,405 @@ fn bare_root_redirects_to_default_query_when_configured() {
         "{with_query}"
     );
     assert!(with_query.contains("LiveViewer"), "{with_query}");
+}
+
+#[test]
+fn parse_host_header_handles_loopback_ipv6_and_malformed_values() {
+    assert_eq!(
+        parse_host_header("127.0.0.1:8787"),
+        Some(("127.0.0.1".to_owned(), Some(8787)))
+    );
+    assert_eq!(
+        parse_host_header("LOCALHOST"),
+        Some(("localhost".to_owned(), None))
+    );
+    assert_eq!(
+        parse_host_header("[::1]:8787"),
+        Some(("::1".to_owned(), Some(8787)))
+    );
+    assert_eq!(parse_host_header("[::1]"), Some(("::1".to_owned(), None)));
+    assert_eq!(
+        parse_host_header("[0:0:0:0:0:0:0:1]:8787"),
+        Some(("::1".to_owned(), Some(8787)))
+    );
+    assert_eq!(
+        parse_host_header("[2001:0db8::1]:8787"),
+        Some(("2001:db8::1".to_owned(), Some(8787)))
+    );
+
+    for malformed in [
+        "",
+        "   ",
+        ":8787",
+        "127.0.0.1:",
+        "127.0.0.1:0",
+        "127.0.0.1:70000",
+        "127.0.0.1:notaport",
+        "127.0.0.1:+80",
+        "127.0.0.1:80:80",
+        "::1",
+        "[]",
+        "[127.0.0.1]:8787",
+        "[localhost]",
+        "[::1]extra",
+        "[::1]:",
+        "127.0.0.1/path",
+        "127.0.0.1?query",
+        "127.0.0.1#frag",
+        "127.0.0.1@attacker.example:8787",
+        "127.0.0.1\\evil",
+        "127.0.0.1 8787",
+    ] {
+        assert_eq!(parse_host_header(malformed), None, "{malformed}");
+    }
+}
+
+#[test]
+fn allowed_hosts_includes_loopback_explicit_bind_and_allowed_origin_hosts() {
+    let mut config = test_config();
+    let default_hosts = allowed_hosts(&config);
+    assert!(default_hosts.contains("127.0.0.1"));
+    assert!(default_hosts.contains("localhost"));
+    assert!(default_hosts.contains("::1"));
+    assert_eq!(default_hosts.len(), 3);
+
+    for wildcard in ["0.0.0.0:8787", "[::]:8787", ""] {
+        config.bind_addr = wildcard.to_owned();
+        let hosts = allowed_hosts(&config);
+        assert_eq!(hosts, default_hosts, "{wildcard}");
+    }
+
+    config.bind_addr = "10.0.0.5:8787".to_owned();
+    assert!(allowed_hosts(&config).contains("10.0.0.5"));
+
+    config.bind_addr = "[fe80::1]:8787".to_owned();
+    assert!(allowed_hosts(&config).contains("fe80::1"));
+
+    config.bind_addr = "mybox.lan:8787".to_owned();
+    assert!(allowed_hosts(&config).contains("mybox.lan"));
+
+    config.bind_addr = "127.0.0.1:8787".to_owned();
+    config
+        .allowed_origins
+        .push("https://viewer.example.com".to_owned());
+    config
+        .allowed_origins
+        .push("https://api.example.com:8443".to_owned());
+    let hosts = allowed_hosts(&config);
+    assert!(hosts.contains("viewer.example.com"));
+    assert!(hosts.contains("api.example.com"));
+}
+
+#[test]
+fn http_host_allowlist_rejects_dns_rebinding_missing_duplicate_and_malformed_hosts() {
+    let config = test_config();
+
+    for valid_host in [
+        "127.0.0.1:8787",
+        "localhost:8787",
+        "LOCALHOST:8787",
+        "[::1]:8787",
+        "[0:0:0:0:0:0:0:1]:8787",
+        "localhost:9999",
+        "127.0.0.1",
+    ] {
+        let response = http_exchange(
+            config.clone(),
+            &format!("GET /state.json HTTP/1.1\r\nHost: {valid_host}\r\n\r\n"),
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{valid_host}: {response}"
+        );
+    }
+
+    for path in ["/", "/state.json", "/healthz"] {
+        let missing = http_exchange(config.clone(), &format!("GET {path} HTTP/1.1\r\n\r\n"));
+        assert!(
+            missing.starts_with("HTTP/1.1 421 Misdirected Request\r\n"),
+            "missing Host on {path}: {missing}"
+        );
+
+        let duplicate = http_exchange(
+            config.clone(),
+            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nHost: localhost:8787\r\n\r\n"),
+        );
+        assert!(
+            duplicate.starts_with("HTTP/1.1 421 Misdirected Request\r\n"),
+            "duplicate Host on {path}: {duplicate}"
+        );
+
+        for bad_host in [
+            "",
+            "attacker.example:8787",
+            "attacker.example",
+            "127.0.0.1.attacker.example:8787",
+            "localhost.attacker.example:8787",
+            "127.0.0.1@attacker.example:8787",
+            "[127.0.0.1]:8787",
+            "127.0.0.1:notaport",
+            "127.0.0.1:0",
+            "127.0.0.1:70000",
+        ] {
+            let response = http_exchange(
+                config.clone(),
+                &format!("GET {path} HTTP/1.1\r\nHost: {bad_host}\r\n\r\n"),
+            );
+            assert!(
+                response.starts_with("HTTP/1.1 421 Misdirected Request\r\n"),
+                "{bad_host} on {path}: {response}"
+            );
+        }
+    }
+
+    // DNS rebinding with a matching Origin header is still blocked at the Host check.
+    let rebind = http_exchange(
+        config.clone(),
+        "POST /strategy-control HTTP/1.1\r\nHost: attacker.example:8787\r\nOrigin: http://attacker.example:8787\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(
+        rebind.starts_with("HTTP/1.1 421 Misdirected Request\r\n"),
+        "{rebind}"
+    );
+
+    // Explicit non-loopback bind_addr allows that host; wildcard bind_addr does not.
+    let mut explicit_bind = config.clone();
+    explicit_bind.bind_addr = "10.0.0.5:8787".to_owned();
+    let explicit_ok = http_exchange(
+        explicit_bind,
+        "GET /state.json HTTP/1.1\r\nHost: 10.0.0.5:8787\r\nOrigin: http://10.0.0.5:8787\r\n\r\n",
+    );
+    assert!(
+        explicit_ok.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{explicit_ok}"
+    );
+
+    let mut wildcard_bind = config;
+    wildcard_bind.bind_addr = "0.0.0.0:8787".to_owned();
+    let wildcard_rejected = http_exchange(
+        wildcard_bind,
+        "GET /state.json HTTP/1.1\r\nHost: 10.0.0.5:8787\r\n\r\n",
+    );
+    assert!(
+        wildcard_rejected.starts_with("HTTP/1.1 421 Misdirected Request\r\n"),
+        "{wildcard_rejected}"
+    );
+}
+
+#[test]
+fn http_strict_origin_check_rejects_malformed_cross_origin_and_duplicate_origins() {
+    let config = test_config();
+
+    for (host, origin) in [
+        ("127.0.0.1:8787", "http://127.0.0.1:8787"),
+        ("localhost:9999", "http://localhost:9999"),
+        ("127.0.0.1", "http://127.0.0.1:80"),
+        ("[::1]:8787", "http://[::1]:8787"),
+    ] {
+        let response = http_exchange(
+            config.clone(),
+            &format!("GET /state.json HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\r\n"),
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{host} / {origin}: {response}"
+        );
+    }
+
+    for bad_origin in [
+        "",
+        "null",
+        "https://attacker.example",
+        "http://attacker.example:8787",
+        "http://localhost:8787",
+        "http://127.0.0.1:8788",
+        "http://127.0.0.1:8787/",
+        "http://127.0.0.1:8787/extra",
+        "http://127.0.0.1:8787?foo=1",
+        "http://127.0.0.1:8787#frag",
+        "http://user@127.0.0.1:8787",
+        "http://[127.0.0.1]:8787",
+        "javascript://127.0.0.1:8787",
+        "ftp://127.0.0.1:8787",
+        "http:// 127.0.0.1:8787",
+    ] {
+        let response = http_exchange(
+            config.clone(),
+            &format!(
+                "GET /state.json HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: {bad_origin}\r\n\r\n"
+            ),
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{bad_origin}: {response}"
+        );
+    }
+
+    // Cross-origin POST /strategy-control with a valid loopback Host is blocked with 403.
+    let cross_origin_post = http_exchange(
+        config.clone(),
+        "POST /strategy-control HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://attacker.example\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(
+        cross_origin_post.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{cross_origin_post}"
+    );
+    assert!(
+        cross_origin_post.ends_with("\r\n\r\nforbidden\n"),
+        "{cross_origin_post}"
+    );
+
+    // OPTIONS preflight enforces both Host and Origin gates.
+    let preflight_ok = http_exchange(
+        config.clone(),
+        "OPTIONS /strategy-control HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: http://127.0.0.1:8787\r\n\r\n",
+    );
+    assert!(
+        preflight_ok.starts_with("HTTP/1.1 204 No Content\r\n"),
+        "{preflight_ok}"
+    );
+    assert!(
+        preflight_ok.contains("Access-Control-Allow-Origin: http://127.0.0.1:8787\r\n"),
+        "{preflight_ok}"
+    );
+    assert!(
+        preflight_ok.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"),
+        "{preflight_ok}"
+    );
+    let preflight_bad_origin = http_exchange(
+        config.clone(),
+        "OPTIONS /strategy-control HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://attacker.example\r\n\r\n",
+    );
+    assert!(
+        preflight_bad_origin.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{preflight_bad_origin}"
+    );
+    let preflight_bad_host = http_exchange(
+        config.clone(),
+        "OPTIONS /strategy-control HTTP/1.1\r\nHost: attacker.example:8787\r\nOrigin: http://attacker.example:8787\r\n\r\n",
+    );
+    assert!(
+        preflight_bad_host.starts_with("HTTP/1.1 421 Misdirected Request\r\n"),
+        "{preflight_bad_host}"
+    );
+
+    // Default port mismatch: https defaults to 443, bare Host defaults to 80.
+    let scheme_port_mismatch = http_exchange(
+        config.clone(),
+        "GET /state.json HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://127.0.0.1\r\n\r\n",
+    );
+    assert!(
+        scheme_port_mismatch.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{scheme_port_mismatch}"
+    );
+
+    // Duplicate Origin headers are rejected even when both would individually match.
+    let duplicate_origin = http_exchange(
+        config.clone(),
+        "GET /state.json HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: http://127.0.0.1:8787\r\nOrigin: http://127.0.0.1:8787\r\n\r\n",
+    );
+    assert!(
+        duplicate_origin.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{duplicate_origin}"
+    );
+
+    // cors_headers also rejects a matching Origin paired with a non-allowlisted Host.
+    assert!(
+        cors_headers(
+            &config,
+            Some("http://attacker.example:8787"),
+            Some("attacker.example:8787")
+        )
+        .is_err()
+    );
+
+    // Explicit allowed_origins normalizes case/default port and permits the proxy's forwarded
+    // Host and Origin without allowing a scheme downgrade on that host.
+    let mut proxy_config = test_config();
+    proxy_config
+        .allowed_origins
+        .push("https://Viewer.Example.com:443".to_owned());
+    let proxied = http_exchange(
+        proxy_config.clone(),
+        "GET /state.json HTTP/1.1\r\nHost: viewer.example.com\r\nOrigin: https://viewer.example.com\r\n\r\n",
+    );
+    assert!(proxied.starts_with("HTTP/1.1 200 OK\r\n"), "{proxied}");
+    assert!(
+        proxied.contains("Access-Control-Allow-Origin: https://viewer.example.com\r\n"),
+        "{proxied}"
+    );
+    let downgraded = http_exchange(
+        proxy_config,
+        "GET /state.json HTTP/1.1\r\nHost: viewer.example.com\r\nOrigin: http://viewer.example.com\r\n\r\n",
+    );
+    assert!(
+        downgraded.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{downgraded}"
+    );
+}
+
+#[test]
+fn http_handler_allows_resolved_non_unspecified_bound_ip() {
+    let exchange_with_bound_ip =
+        |config: ViewerConfig, bound_ip: std::net::IpAddr, request: &str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            client.write_all(request.as_bytes()).unwrap();
+            let handler = std::thread::spawn(move || {
+                handle_http_client_with_bound_ip(
+                    server,
+                    SharedState::new(config.clone()),
+                    config,
+                    Some(bound_ip),
+                )
+                .unwrap();
+            });
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            handler.join().unwrap();
+            response
+        };
+
+    // Hostname bind that resolves to 10.0.0.5 accepts requests targeting the printed IP.
+    let mut hostname_bind = test_config();
+    hostname_bind.bind_addr = "mybox.lan:8787".to_owned();
+    let ok = exchange_with_bound_ip(
+        hostname_bind,
+        "10.0.0.5".parse().unwrap(),
+        "GET /state.json HTTP/1.1\r\nHost: 10.0.0.5:8787\r\nOrigin: http://10.0.0.5:8787\r\n\r\n",
+    );
+    assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+
+    // Unspecified bound IP (0.0.0.0) does not allow non-loopback hosts.
+    let mut wildcard_bind = test_config();
+    wildcard_bind.bind_addr = "0.0.0.0:8787".to_owned();
+    let rejected = exchange_with_bound_ip(
+        wildcard_bind,
+        "0.0.0.0".parse().unwrap(),
+        "GET /state.json HTTP/1.1\r\nHost: 0.0.0.0:8787\r\n\r\n",
+    );
+    assert!(
+        rejected.starts_with("HTTP/1.1 421 Misdirected Request\r\n"),
+        "{rejected}"
+    );
+}
+
+#[test]
+fn empty_snapshot_removes_the_cached_ladder_until_reseeded() {
+    let graph = SignalGraph::from_configs(&[], &SignalRegistry::with_builtins()).unwrap();
+    let mut engine = MarketDataEngine::new(graph, Vec::<InstrumentId>::new());
+    let shared = SharedState::new(test_config());
+    let seed = trade_envelope(json!([]));
+    let mut reset = seed.clone();
+    reset["updates"] = json!([{"type":"BookSnapshot","bids":[],"asks":[]}]);
+    let mut empty = seed.clone();
+    empty["updates"] = json!([]);
+    for (payload, expected) in [(&seed, 1), (&empty, 1), (&reset, 0), (&seed, 1)] {
+        let envelope = parse_market_data_envelope(payload.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
+        shared.apply_books(apply_envelope(envelope, &mut engine, 10).unwrap().unwrap());
+        assert_eq!(shared.snapshot().books.len(), expected);
+    }
 }

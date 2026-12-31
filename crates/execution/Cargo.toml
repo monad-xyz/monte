@@ -10,7 +10,14 @@ name = "monte_execution"
 path = "src/lib.rs"
 
 [dependencies]
+smallvec = "1"
 monte-actors.workspace = true
 monte-core.workspace = true
 libc.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

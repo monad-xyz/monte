@@ -59,6 +59,7 @@ impl OnchainReplay for CrystalReplay {
             book: CrystalBookState::from_orders(self.market.clone(), &orders),
             snapshot: MarketDataUpdate::crystal_order_book_snapshot(seed),
             timestamp_ns: snapshot.snapshot_timestamp_ns,
+            received_ns: snapshot.received_timestamp_ns,
             // The snapshot already reflects every event through its block.
             position: (snapshot.block_number as u64, u64::MAX),
         })
@@ -127,7 +128,7 @@ impl CrystalHistoricalSource {
         end_ns: Timestamp,
         require_end_coverage: bool,
         continuation: Option<&mut ReplayContinuation>,
-        #[cfg(feature = "profiling")] _profile: Option<&mut HistoricalReplayProfile>,
+        #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
     ) -> Result<Vec<MarketDataPacket>> {
         let market = self.market(root, instrument)?;
         let venue = CrystalReplay {
@@ -142,6 +143,8 @@ impl CrystalHistoricalSource {
             end_ns,
             require_end_coverage,
             continuation,
+            #[cfg(feature = "profiling")]
+            profile,
         )
     }
 }

@@ -1,149 +1,125 @@
-//! Local order book kept by the Bitget recorder for minute book images and
-//! `seq`/`pseq` sequence tracking, built on the shared [`crate::local_book::LocalBook`].
+//! A single consumer's Bitget depth state for one instrument. Both replay
+//! and live decoding call this before constructing an engine packet.
+pub(crate) use super::config::BookChannel;
+use crate::local_book::PrevSequenceCheck;
+use crate::merged_book::{MergedBook, MergedUpdate};
+use crate::replay::level_archive::LevelEventKind as Row;
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
 
-use crate::level_events::{Level, LevelChange};
-use crate::local_book::LocalBook as SharedLocalBook;
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mode {
+    Start,
+    Feed,
+    Reset,
+    ImageStart,
+    ImagePart,
+    ImageEnd,
+    ImageOnly,
+}
 
-/// Outcome of applying a Bitget v3 incremental order-book update against `last_seq`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SequenceCheck {
-    /// Update connects cleanly to the previous `seq` (`pseq == last_seq`).
-    Apply,
-    /// Stale or duplicate update (`seq <= last_seq`); ignore without resyncing.
-    Stale,
-    /// Sequence gap (`pseq != last_seq`); caller must mark unsynced and resubscribe.
-    Gap { expected_pseq: i64, got_pseq: i64 },
+impl Mode {
+    pub(crate) fn seeds(self) -> bool {
+        matches!(
+            self,
+            Self::Start | Self::Reset | Self::ImageStart | Self::ImageOnly
+        )
+    }
+}
+
+// Other venues also use sourceChannel. Only Bitget rows carry a book mode.
+pub(crate) fn channel<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<BookChannel>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.and_then(|s| BookChannel::parse(&s).ok()))
 }
 
 #[derive(Default)]
-pub(crate) struct LocalBook {
-    inner: SharedLocalBook,
-    last_seq: Option<i64>,
+pub(crate) struct Book {
+    depths: Option<MergedBook>,
+    building_image: bool,
 }
 
-impl LocalBook {
-    pub(crate) fn is_synced(&self) -> bool {
-        self.last_seq.is_some()
+impl Book {
+    pub(crate) fn sequence(&self) -> Option<i64> {
+        self.depths.as_ref().and_then(MergedBook::seq)
     }
 
-    pub(crate) fn last_seq(&self) -> Option<i64> {
-        self.last_seq
-    }
-
-    /// Clear state after a sequence gap so subsequent incrementals are ignored
-    /// until a fresh `action: "snapshot"` arrives.
-    pub(crate) fn invalidate(&mut self) {
-        self.inner.clear();
-        self.last_seq = None;
-    }
-
-    /// Replace the book with a full venue snapshot.
-    pub(crate) fn reset(&mut self, bids: &[Level], asks: &[Level], seq: i64) {
-        self.inner.reset(bids, asks);
-        self.last_seq = Some(seq);
-    }
-
-    /// Check whether an incremental update `(pseq, seq)` connects to the
-    /// current book state. Because Bitget's `seq` advances by arbitrary
-    /// increments, `pseq` is required to prove continuity with `last_seq`.
-    pub(crate) fn check_sequence(&self, pseq: Option<i64>, seq: i64) -> Option<SequenceCheck> {
-        let prev = self.last_seq?;
-        if seq <= prev {
-            return Some(SequenceCheck::Stale);
+    pub(crate) fn apply(
+        &mut self,
+        mode: Mode,
+        channel: Option<BookChannel>,
+        seq: Option<i64>,
+        pseq: Option<i64>,
+        row: Row,
+    ) -> Result<Option<Row>> {
+        if matches!(mode, Mode::Reset) {
+            *self = Self::default();
+            return Ok(Some(Row::Snapshot {
+                snapshot_kind: 0,
+                bids: vec![],
+                asks: vec![],
+            }));
         }
-        match pseq {
-            Some(pseq) if pseq == prev => Some(SequenceCheck::Apply),
-            Some(pseq) => Some(SequenceCheck::Gap {
-                expected_pseq: prev,
-                got_pseq: pseq,
-            }),
-            None => Some(SequenceCheck::Gap {
-                expected_pseq: prev,
-                got_pseq: -1,
-            }),
+        let channel = channel.context("missing Bitget depth channel")?;
+        let depth = channel.depth();
+        let seq = seq.context("missing Bitget book sequence")?;
+        match mode {
+            Mode::Start | Mode::ImageStart | Mode::ImageOnly => {
+                self.depths = None;
+                self.building_image = matches!(mode, Mode::ImageStart);
+            }
+            Mode::ImagePart | Mode::ImageEnd => {
+                ensure!(self.building_image, "incomplete Bitget image")
+            }
+            // A late join or lost NATS packet can leave deeper levels unknown.
+            // Do not seed from a shallow snapshot alone until a complete image.
+            Mode::Feed if self.depths.is_none() => return Ok(None),
+            Mode::Feed => ensure!(!self.building_image, "interrupted Bitget image"),
+            Mode::Reset => unreachable!(),
         }
-    }
-
-    /// Apply incremental level changes and advance `last_seq`.
-    pub(crate) fn apply(&mut self, changes: &[LevelChange], seq: i64) {
-        self.inner.apply(changes);
-        self.last_seq = Some(seq);
-    }
-
-    /// Snapshot the book in canonical order: bids best-first (descending),
-    /// asks best-first (ascending).
-    pub(crate) fn image(&self) -> (Vec<Level>, Vec<Level>) {
-        self.inner.image()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use monte_core::Side;
-
-    #[test]
-    fn reset_apply_and_sequence_checks() {
-        let mut book = LocalBook::default();
-        assert!(!book.is_synced());
-        assert_eq!(book.check_sequence(Some(10), 12), None);
-
-        book.reset(
-            &[
-                Level { price: 100.0, size: 2.0 },
-                Level { price: 99.5, size: 5.0 },
-            ],
-            &[
-                Level { price: 100.5, size: 3.0 },
-                Level { price: 101.0, size: 4.0 },
-            ],
-            100,
-        );
-        assert!(book.is_synced());
-        assert_eq!(book.check_sequence(Some(99), 100), Some(SequenceCheck::Stale));
-        assert_eq!(book.check_sequence(Some(100), 105), Some(SequenceCheck::Apply));
-        assert_eq!(
-            book.check_sequence(Some(102), 105),
-            Some(SequenceCheck::Gap {
-                expected_pseq: 100,
-                got_pseq: 102,
-            })
-        );
-        assert_eq!(
-            book.check_sequence(None, 105),
-            Some(SequenceCheck::Gap {
-                expected_pseq: 100,
-                got_pseq: -1,
-            })
-        );
-
-        book.apply(
-            &[
-                LevelChange { side: Side::Buy, price: 100.0, size: 0.0 },
-                LevelChange { side: Side::Buy, price: 99.8, size: 1.5 },
-                LevelChange { side: Side::Sell, price: 100.5, size: 2.5 },
-            ],
-            105,
-        );
-        assert_eq!(book.last_seq(), Some(105));
-        let (bids, asks) = book.image();
-        assert_eq!(
-            bids,
-            vec![
-                Level { price: 99.8, size: 1.5 },
-                Level { price: 99.5, size: 5.0 },
-            ]
-        );
-        assert_eq!(
-            asks,
-            vec![
-                Level { price: 100.5, size: 2.5 },
-                Level { price: 101.0, size: 4.0 },
-            ]
-        );
-
-        book.invalidate();
-        assert!(!book.is_synced());
-        assert_eq!(book.image(), (vec![], vec![]));
+        let book = self.depths.get_or_insert_with(|| {
+            use BookChannel::*;
+            MergedBook::new(&[Books1, Books5, Books50, Books].map(BookChannel::depth_spec))
+        });
+        let update = match row {
+            Row::Snapshot { bids, asks, .. } => {
+                if channel.is_incremental() {
+                    book.apply_incremental_snapshot(depth, seq, &bids, &asks)?
+                } else {
+                    book.apply_fast_snapshot(depth, seq, &bids, &asks)?.update
+                }
+            }
+            Row::L2Update { changes } => match book.check_prev_sequence(depth, pseq, seq) {
+                None | Some(PrevSequenceCheck::Stale) => return Ok(None),
+                Some(PrevSequenceCheck::Gap { .. }) => book.invalidate_depth(depth)?,
+                Some(PrevSequenceCheck::Apply) => {
+                    book.apply_incremental_delta(depth, seq, &changes)?
+                }
+            },
+            Row::Trade { .. } => bail!("trade in Bitget book row"),
+        };
+        // All depths in a synthetic minute image form a single atomic seed.
+        if matches!(mode, Mode::ImageEnd) {
+            self.building_image = false;
+            return Ok(book.image().map(|(bids, asks)| Row::Snapshot {
+                snapshot_kind: 0,
+                bids,
+                asks,
+            }));
+        }
+        if self.building_image {
+            return Ok(None);
+        }
+        Ok(match update {
+            MergedUpdate::Changes(changes) if changes.is_empty() => None,
+            MergedUpdate::Changes(changes) => Some(Row::L2Update { changes }),
+            MergedUpdate::Snapshot { bids, asks } => Some(Row::Snapshot {
+                snapshot_kind: 0,
+                bids,
+                asks,
+            }),
+        })
     }
 }

@@ -14,9 +14,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from monte._hashing import file_sha256
 from monte.deployment.hosts import HostDeployConfig
 from monte.deployment.release_ship import (
     build_release_ship_plan,
+    execute_release_ship_plan,
     install_bundle_script,
     main,
 )
@@ -107,7 +109,7 @@ class ReleaseShipPlanTests(unittest.TestCase):
         )
         bundle_inner = _service_user_command("sudo -u monte" + bundle_part)
         self.assertIn(
-            "tar -czf target/ship-release.tar.gz -C target/ship-release COMMIT bin",
+            "tar -czf target/ship-release.tar.gz -C target/ship-release COMMIT SHA256SUMS bin",
             bundle_inner,
         )
 
@@ -242,14 +244,34 @@ class InstallBundleScriptTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _write_bundle(self, commit: str) -> None:
+    def _write_bundle(
+        self,
+        commit: str,
+        *,
+        include_sha256sums: bool = True,
+        sha256sums_override: str | None = None,
+        extra_unlisted_binary: str | None = None,
+    ) -> None:
         stage = Path(self._tmp.name) / "stage"
-        (stage / "bin").mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(stage, ignore_errors=True)
+        (stage / "bin").mkdir(parents=True)
         (stage / "COMMIT").write_text(commit + "\n")
         # A real dynamic executable, so the real ldd resolves it.
-        shutil.copy(shutil.which("true"), stage / "bin" / "monte_bot")
+        bot = stage / "bin" / "monte_bot"
+        shutil.copy(shutil.which("true"), bot)
+        if include_sha256sums:
+            manifest = (
+                sha256sums_override
+                if sha256sums_override is not None
+                else f"{file_sha256(bot)}  bin/monte_bot\n"
+            )
+            (stage / "SHA256SUMS").write_text(manifest)
+        if extra_unlisted_binary is not None:
+            shutil.copy(shutil.which("true"), stage / "bin" / extra_unlisted_binary)
         with tarfile.open(self.bundle, "w:gz") as tar:
             tar.add(stage / "COMMIT", "COMMIT")
+            if include_sha256sums:
+                tar.add(stage / "SHA256SUMS", "SHA256SUMS")
             tar.add(stage / "bin", "bin")
 
     def _install(self) -> subprocess.CompletedProcess[str]:
@@ -281,6 +303,40 @@ class InstallBundleScriptTests(unittest.TestCase):
         self.assertNotEqual(installed.stat().st_ino, old_inode)
         self.assertEqual(self._release("untouched").read_text(), "keep")
         self.assertFalse((self.checkout / "target" / "ship-incoming").exists())
+
+    def test_refuses_bundle_missing_sha256sums(self) -> None:
+        self._write_bundle(self.second, include_sha256sums=False)
+
+        result = self._install()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing SHA256SUMS", result.stderr)
+        self.assertEqual(_git(self.checkout, "rev-parse", "HEAD"), self.first)
+        self.assertEqual(self._release("monte_bot").read_text(), "old")
+
+    def test_refuses_bundle_with_mismatched_sha256sum(self) -> None:
+        self._write_bundle(
+            self.second,
+            sha256sums_override=("0" * 64) + "  bin/monte_bot\n",
+        )
+
+        result = self._install()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAILED", result.stdout + result.stderr)
+        self.assertEqual(_git(self.checkout, "rev-parse", "HEAD"), self.first)
+        self.assertEqual(self._release("monte_bot").read_text(), "old")
+
+    def test_refuses_bundle_with_unlisted_binary(self) -> None:
+        self._write_bundle(self.second, extra_unlisted_binary="sneaky_bin")
+
+        result = self._install()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bin/sneaky_bin is not listed in SHA256SUMS", result.stderr)
+        self.assertEqual(_git(self.checkout, "rev-parse", "HEAD"), self.first)
+        self.assertEqual(self._release("monte_bot").read_text(), "old")
+        self.assertFalse(self._release("sneaky_bin").exists())
 
     def test_refuses_a_checkout_ahead_of_the_bundle(self) -> None:
         _git(self.checkout, "reset", "-q", "--hard", self.second)
@@ -364,13 +420,24 @@ class BuildReleaseStageTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _stage(self) -> subprocess.CompletedProcess[str]:
+    def _stage(self, *extra_args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(self.script), "--stage", str(Path(self._tmp.name) / "stage")],
+            [str(self.script), *extra_args, "--stage", str(Path(self._tmp.name) / "stage")],
             capture_output=True,
             text=True,
             env={**os.environ, "HOME": str(self.home)},
         )
+
+    def _init_extension_repo(self) -> Path:
+        ext = Path(self._tmp.name) / "ext"
+        (ext / "src").mkdir(parents=True)
+        (ext / "src" / "lib.rs").write_text("")
+        (ext / "Cargo.toml").write_text("")
+        (ext / "README.md").write_text("")
+        _git(ext, "init", "-q", "-b", "main")
+        _git(ext, "add", ".")
+        _git(ext, "commit", "-qm", "init ext")
+        return ext
 
     def test_refuses_an_untracked_file_binaries_are_built_from(self) -> None:
         (self.repo / "crates" / "scratch.rs").write_text("fn main() {}")
@@ -395,6 +462,135 @@ class BuildReleaseStageTests(unittest.TestCase):
 
         self.assertNotIn("uncommitted changes", result.stderr)
         self.assertIn("cargo reported no binaries to stage", result.stderr)
+
+    def test_refuses_dirty_extension_repo_when_staging(self) -> None:
+        ext = self._init_extension_repo()
+        (ext / "Cargo.toml").write_text("# dirty\n")
+
+        result = self._stage("--extension-manifest", str(ext / "Cargo.toml"))
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("extension repo with uncommitted changes", result.stderr)
+
+    def test_refuses_untracked_source_file_in_extension_repo_when_staging(self) -> None:
+        ext = self._init_extension_repo()
+        (ext / "src" / "extra.rs").write_text("pub fn f() {}\n")
+
+        result = self._stage("--extension-manifest", str(ext / "Cargo.toml"))
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("extension repo with uncommitted changes", result.stderr)
+
+    def test_allows_untracked_non_source_file_in_extension_repo_when_staging(self) -> None:
+        ext = self._init_extension_repo()
+        (ext / "notes.txt").write_text("research\n")
+
+        result = self._stage("--extension-manifest", str(ext / "Cargo.toml"))
+
+        self.assertNotIn("uncommitted changes", result.stderr)
+        self.assertIn("produced no binaries", result.stderr)
+
+    def test_stage_writes_commit_and_verifiable_sha256sums(self) -> None:
+        built_dir = self.repo / "target" / "release"
+        built_dir.mkdir(parents=True)
+        bot = built_dir / "monte_bot"
+        bot.write_bytes(b"fake-bot-binary")
+        bot.chmod(0o755)
+        cargo = self.home / ".cargo" / "bin" / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            'for arg in "$@"; do\n'
+            '  if [ "$arg" = "--message-format=json-render-diagnostics" ]; then\n'
+            f'    printf \'{{"executable":"{bot}"}}\\n\'\n'
+            "  fi\n"
+            "done\n"
+        )
+        cargo.chmod(0o755)
+
+        result = self._stage()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stage_dir = Path(self._tmp.name) / "stage"
+        self.assertEqual(
+            (stage_dir / "COMMIT").read_text().strip(),
+            _git(self.repo, "rev-parse", "HEAD"),
+        )
+        sums_path = stage_dir / "SHA256SUMS"
+        self.assertEqual(
+            sums_path.read_text(),
+            f"{file_sha256(bot)}  bin/monte_bot\n",
+        )
+        check = subprocess.run(
+            ["sha256sum", "-c", "SHA256SUMS"],
+            cwd=stage_dir,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(check.returncode, 0, check.stderr)
+
+
+class ExecuteReleaseShipPlanTests(unittest.TestCase):
+    def test_records_bundle_sha256_and_verifies_before_each_upload(self) -> None:
+        services = DeploymentConfig.from_dict(SERVICES)
+        build = HostDeployConfig.from_dict({"host": "build.example"})
+        targets = [
+            HostDeployConfig.from_dict({"host": "prod-a.example"}),
+            HostDeployConfig.from_dict({"host": "prod-b.example"}),
+        ]
+        with TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "release.tar.gz"
+            plan = build_release_ship_plan(
+                build_host=build,
+                target_hosts=targets,
+                services_config=services,
+                local_bundle=str(bundle),
+                staging_token="exec",
+            )
+            seen: list[list[str]] = []
+
+            def fake_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                seen.append(argv)
+                if argv[0] == "scp" and argv[-1] == str(bundle):
+                    bundle.write_bytes(b"downloaded-bundle-bytes")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            shipped = execute_release_ship_plan(plan, local_bundle=bundle, runner=fake_runner)
+
+            self.assertEqual(shipped.bundle_sha256, file_sha256(bundle))
+            self.assertEqual(len(shipped.results), len(plan.actions))
+            self.assertEqual(len(seen), len(plan.actions) + len(plan.cleanup))
+
+    def test_refuses_upload_when_local_bundle_changes_after_download(self) -> None:
+        services = DeploymentConfig.from_dict(SERVICES)
+        build = HostDeployConfig.from_dict({"host": "build.example"})
+        targets = [
+            HostDeployConfig.from_dict({"host": "prod-a.example"}),
+            HostDeployConfig.from_dict({"host": "prod-b.example"}),
+        ]
+        with TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "release.tar.gz"
+            plan = build_release_ship_plan(
+                build_host=build,
+                target_hosts=targets,
+                services_config=services,
+                local_bundle=str(bundle),
+                staging_token="tamper",
+            )
+            cleanup_ran: list[list[str]] = []
+
+            def fake_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                if argv[0] == "scp" and argv[-1] == str(bundle):
+                    bundle.write_bytes(b"original-bundle")
+                elif argv[0] == "ssh" and "mkdir -m 0700" in argv[-1]:
+                    # Simulate tampering with the local bundle before upload.
+                    bundle.write_bytes(b"tampered-bundle-contents")
+                elif argv[0] == "ssh" and "rm -rf /tmp/monte-deploy-tamper" in argv[-1]:
+                    cleanup_ran.append(argv)
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with self.assertRaisesRegex(RuntimeError, "changed between download and upload"):
+                execute_release_ship_plan(plan, local_bundle=bundle, runner=fake_runner)
+            self.assertEqual(len(cleanup_ran), 2)
 
 
 if __name__ == "__main__":
