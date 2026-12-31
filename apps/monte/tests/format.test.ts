@@ -57,3 +57,10 @@ test("limits read off at 0, and log times keep milliseconds", () => {
   assert.equal(f.limit(null), "—");
   assert.equal(f.clockMs(Date.UTC(2026, 0, 2, 14, 3, 7, 412)), "14:03:07.412");
 });
+
+test("a countdown rounds up and stops at zero", () => {
+  assert.equal(f.countdown(300_000), "5:00");
+  assert.equal(f.countdown(59_100), "1:00");
+  assert.equal(f.countdown(1), "0:01");
+  assert.equal(f.countdown(-5), "0:00");
+});

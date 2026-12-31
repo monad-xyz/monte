@@ -1,6 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-// The console's faces, bundled: Allo and Roboto Mono.
+// The console's faces, bundled: Inter and Roboto Mono.
 import "./ds/fonts.css";
 import "./ds/base.css";
 import { App } from "./app/App.tsx";

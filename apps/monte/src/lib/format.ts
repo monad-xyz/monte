@@ -125,6 +125,12 @@ export function duration(ms: unknown): string {
   return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
+/** "4:32", for a time that is running out; never below zero. */
+export function countdown(ms: number): string {
+  const seconds = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
 export function age(ms: unknown): string {
   const number = finite(ms);
   if (number == null) return "never";

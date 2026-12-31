@@ -36,6 +36,8 @@ export interface TimeChartProps {
   height?: number;
   /** Values in the readout and the tag. */
   format: (value: number) => string;
+  /** The value in the tag at a line's end, where a unit has no room; `format` otherwise. */
+  formatTag?: (value: number) => string;
   /** Time on the axis; round clock times by default. */
   formatTime?: (t: number) => string;
   /**
@@ -109,7 +111,7 @@ const tipTime = (t: number) => new Date(t).toISOString().slice(11, 19);
 
 /** Lines over time with a right-hand value axis, an end dot and a hover readout. */
 export function TimeChart({
-  series, bands = [], height = 240, format, formatTime, formatTipTime, label, empty, markers = [],
+  series, bands = [], height = 240, format, formatTag, formatTime, formatTipTime, label, empty, markers = [],
   baseline, hideTime = false, compact = false, emphasis = null, hoverT, onHover,
 }: TimeChartProps) {
   const [ref, width] = useWidth<HTMLDivElement>();
@@ -324,7 +326,7 @@ export function TimeChart({
         {tags.map(tag => (
           <g key={tag.s.key} className="ds-chart__tag" transform={`translate(${width - pad.right + 8},${tag.y})`}>
             <rect x={0} y={-9} rx={4} width={pad.right - 8} height={18} style={{ "--tag": strokeOf(tag.s, tag.v) } as CSSProperties} />
-            <text x={6} y={4}>{format(tag.v)}</text>
+            <text x={6} y={4}>{(formatTag ?? format)(tag.v)}</text>
           </g>
         ))}
         {hoverPoint ? (

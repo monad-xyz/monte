@@ -2,7 +2,7 @@ import { state, type StrategyTab } from "../../lib/store.ts";
 import { sortedStrategies } from "../strategies/model.tsx";
 
 export const STRATEGY_TABS: { value: StrategyTab; label: string }[] = [
-  { value: "performance", label: "Performance" },
+  { value: "performance", label: "Markouts" },
   { value: "orders", label: "Orders" },
   { value: "log", label: "Log" },
   { value: "controls", label: "Controls" },

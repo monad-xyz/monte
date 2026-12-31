@@ -1,24 +1,15 @@
 /* The console's type, bundled so it never asks a font server.
-   Allo (SIL OFL 1.1, fonts/OFL.txt): the variable face cut to Latin,
-   punctuation, arrows and symbols, roundness pinned at its default (950 KB
-   down to 250 KB), and its regular oblique; the other obliques are unused.
-   Glyphs outside the cut (⌘, ⌥) come from the system font as before.
+   Inter 4.1 (SIL OFL 1.1, fonts/OFL.txt): one variable face, weight and
+   optical size, so large figures take their own drawing. The same family
+   the backend's own page uses.
    Roboto Mono 400 and 500 (SIL OFL 1.1, Fontsource 5.2.7), embedded as in
    crates/live_viewer/src/ui/fonts.css, whose licences are listed beside it. */
 
 @font-face {
-  font-family: "Allo";
-  src: url("./fonts/AlloVariable-latin.woff2") format("woff2");
+  font-family: "Inter";
+  src: url("./fonts/InterVariable.woff2") format("woff2");
   font-weight: 100 900;
   font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Allo";
-  src: url("./fonts/Allo-Oblique-latin.woff2") format("woff2");
-  font-weight: 100 900;
-  font-style: italic;
   font-display: swap;
 }
 

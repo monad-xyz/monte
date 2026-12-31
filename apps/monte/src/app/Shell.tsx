@@ -2,7 +2,7 @@
 // with search, fleet health and connection.
 
 import { useState, type ReactNode } from "react";
-import { Button, Popover, cx, Icon, IconButton, KeyCombo, StatusDot, type IconName, EmptyState } from "../ds/index.ts";
+import { Button, Popover, cx, useHoverGlide, Icon, IconButton, KeyCombo, Name, StatusDot, type IconName, EmptyState } from "../ds/index.ts";
 import * as f from "../lib/format.ts";
 import { controlsEnabled } from "../lib/api.ts";
 import { setArmed, trading } from "../lib/clickTrading.ts";
@@ -11,6 +11,7 @@ import { countBySeverity, dataFrozen, setHealthFilter, setInstrumentFilter, work
 import type { Severity } from "../lib/types.ts";
 import { sortedStrategies } from "../features/strategies/model.tsx";
 import { SEVERITY_ICON, SEVERITY_LABEL } from "../features/strategies/bits.tsx";
+import { useHeldOrder } from "./heldOrder.ts";
 import { navigate, routeHref, type Route } from "./router.ts";
 import { BrandMark } from "./BrandMark.tsx";
 import { goBack, goForward, useHistoryReach } from "./history.ts";
@@ -75,7 +76,10 @@ export function SideNav({ route }: { route: Route }) {
   // Read on every store change, so the dots turn grey once the freeze's grace runs out.
   const unknown = useStore(healthUnknown);
   const folded = state.prefs.navCollapsed;
-  const strategies = sortedStrategies(null);
+  const { sort } = state.prefs;
+  const order = useHeldOrder(sortedStrategies(null), s => s.strategy_id, `${sort.key}|${sort.dir}`);
+  const strategies = order.rows;
+  const { glide, box } = useHoverGlide(".sidenav__link, .sidenav__fold", ".sidenav__link--active");
   const brand = (
     <a href="#/overview" className="brand sidenav__brand" aria-label="monte overview">
       <BrandMark />
@@ -85,7 +89,8 @@ export function SideNav({ route }: { route: Route }) {
     <aside className="sidenav" aria-label="Navigation">
       {/* In the app the window's buttons sit up here, and the mark moves into the card. */}
       {isDesktop ? <div className="sidenav__titlebar" {...DRAG} /> : brand}
-      <nav className="sidenav__card" aria-label="Pages">
+      <nav className="sidenav__card" aria-label="Pages" {...box}>
+        <span ref={glide} className="sidenav__glide" aria-hidden="true" />
         {isDesktop ? brand : null}
         <NavLink route={route} to={{ page: "overview" }} icon="overview" label="Overview" kbd="g o" />
         <NavLink route={route} to={{ page: "markets" }} icon="markets" label="Instruments" kbd="g i">
@@ -96,7 +101,7 @@ export function SideNav({ route }: { route: Route }) {
           <span className="sidenav__heading">Strategies</span>
           <span className="sidenav__count">{strategies.length}</span>
         </div>
-        <div className="sidenav__strategies" role="list" aria-labelledby="sidenav-strategies">
+        <div className="sidenav__strategies" role="list" aria-labelledby="sidenav-strategies" {...order.handlers()}>
           {strategies.map(s => {
             const active = route.page === "strategy" && route.id === s.strategy_id;
             // Frozen data keeps its last colours; they would claim a health nobody knows.
@@ -110,7 +115,7 @@ export function SideNav({ route }: { route: Route }) {
                   data-tip={folded ? `${f.strategyName(s.strategy_id)} · ${f.signed(s.pnl, 2)}` : undefined}
                 >
                   <span className="sidenav__dot"><StatusDot tone={severity ?? "neutral"} /></span>
-                  <span className="sidenav__label">{f.strategyName(s.strategy_id)}</span>
+                  <Name className="sidenav__label">{f.strategyName(s.strategy_id)}</Name>
                   {/* The dot's colour, in words, for a screen reader. */}
                   {severity === "critical" || severity === "warning" ? <span className="sr-only">, {SEVERITY_LABEL[severity]}</span>
                     : unknown ? <span className="sr-only">, health unknown</span> : null}

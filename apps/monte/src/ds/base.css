@@ -11,8 +11,8 @@ body {
   font-family: var(--font-sans);
   font-size: var(--text-base);
   line-height: var(--leading-normal);
-  /* Single-storey a and open 4, 6, 9. */
-  font-feature-settings: "ss01", "ss03", "tnum" 0;
+  letter-spacing: var(--tracking-text);
+  font-optical-sizing: auto;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -55,7 +55,7 @@ svg { display: block; }
 .ds-section-label, .ds-table th, .ladder__head, .ds-menu__label, .ds-command__group, .stats-strip dt, .ds-tag--caps {
   font-family: var(--font-label);
   font-size: var(--text-xs);
-  font-weight: var(--weight-medium);
+  font-weight: var(--weight-regular);
   letter-spacing: var(--tracking-caps);
 }
 
@@ -65,11 +65,16 @@ svg { display: block; }
 .motion-enter, .frame__page > .page { animation: motion-enter var(--duration-move) var(--ease-drawer) backwards; }
 
 /* Reduced motion: nothing moves. Overlays keep the short fade they define
-   for this case (tooltips, menus, the side panel's peek), which shows what
+   for this case (tooltips, menus), which shows what
    appeared without any travel. */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
-  :not(.ds-tooltip, .ds-popover, .rail-peek, .rail-peek__body),
-  :not(.ds-tooltip, .ds-popover, .rail-peek, .rail-peek__body)::before,
-  :not(.ds-tooltip, .ds-popover, .rail-peek, .rail-peek__body)::after { animation: none !important; }
+  :not(.ds-tooltip, .ds-popover),
+  :not(.ds-tooltip, .ds-popover)::before,
+  :not(.ds-tooltip, .ds-popover)::after { animation: none !important; }
 }
+
+/* A key that opens a panel moves focus to it. A ring around a whole page of
+   cards shouts, so the line under the tab that names it takes the focus colour. */
+[role="tabpanel"]:focus-visible { outline: 0; }
+:has(> [role="tabpanel"]:focus-visible) > .ds-tabs .ds-tabs__indicator { background: var(--color-focus); }

@@ -4,7 +4,7 @@
 
 import { useEffect, useRef } from "react";
 import {
-  LEVELS, MARKET_VIEWS, MARKET_WINDOWS, STRATEGY_TABS, TABLE_VIEWS, setHealthFilter, setInstrumentFilter, workspace, setPref, state, ui, useTopics, STRATEGY_VIEWS,
+  LEVELS, LOG_FILTERS, MARKET_VIEWS, MARKET_WINDOWS, STRATEGY_TABS, TABLE_VIEWS, setHealthFilter, setInstrumentFilter, setLogFilter, workspace, setPref, state, ui, useTopics, STRATEGY_VIEWS,
   type StrategyView,
 } from "../lib/store.ts";
 import { openLinkedView } from "../lib/instrumentViews.ts";
@@ -40,6 +40,8 @@ function applyFromUrl(hash: string) {
   } else if (route.page === "strategy") {
     const tab = pick(params.get("tab"), STRATEGY_TABS);
     if (tab && tab !== state.prefs.strategyTab) setPref("strategyTab", tab);
+    const log = pick(params.get("log"), LOG_FILTERS) ?? "all";
+    if (tab === "log" && log !== ui.logFilter) setLogFilter(log);
   } else if (route.page === "simulations") {
     if (route.id) {
       const tab = pick(params.get("tab"), SIM_TABS);
@@ -85,6 +87,7 @@ function currentParams(hash: string): URLSearchParams {
     if (ui.instrumentFilter) params.set("market", [...ui.instrumentFilter].sort().join(","));
   } else if (route.page === "strategy") {
     params.set("tab", state.prefs.strategyTab);
+    if (state.prefs.strategyTab === "log" && ui.logFilter !== "all") params.set("log", ui.logFilter);
   } else if (route.page === "simulations") {
     if (route.id) {
       if (!isImported(route.id)) params.set("tab", simView().tab);

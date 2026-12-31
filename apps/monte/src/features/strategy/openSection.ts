@@ -1,13 +1,9 @@
 import { prefersReducedMotion } from "../../ds/motion.ts";
 import { setPref, state, type StrategyTab } from "../../lib/store.ts";
 
-/** Where the open side panel floats over the books (shell.css). */
-export const NARROW_RAIL = "(max-width: 1100px)";
-
 /** Reveal the tab strip below the sticky strategy header, even when it wraps. */
 export function openSection(tab: StrategyTab, { focusMode = false } = {}) {
   const panel = document.getElementById("strategy-section");
-  if (!state.prefs.railCollapsed && window.matchMedia?.(NARROW_RAIL).matches) setPref("railCollapsed", true);
   setPref("strategyTab", tab);
   requestAnimationFrame(() => {
     if (!panel?.isConnected || state.prefs.strategyTab !== tab) return;
@@ -15,7 +11,7 @@ export function openSection(tab: StrategyTab, { focusMode = false } = {}) {
     const tabs = panel.closest(".strategy__sections");
     if (!page || !tabs) return;
 
-    // scrollIntoView can move the enclosing sheet too, taking the rail with it.
+    // scrollIntoView can move the enclosing sheet too, taking the top bar with it.
     // The page clamps the target to the new tab's actual scroll range.
     const header = page.querySelector<HTMLElement>(".ds-page-header");
     const viewport = page.getBoundingClientRect();

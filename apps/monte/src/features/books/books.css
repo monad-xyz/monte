@@ -17,6 +17,10 @@
   overflow: hidden;
 }
 .ladder-card__head { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4) var(--space-3) var(--space-3) var(--space-4); }
+/* On the strategy's page the chart beside it names the market: one line, as its card header. */
+.ladder-card__bare { display: flex; align-items: center; gap: var(--space-2); min-height: 56px; padding: var(--space-2) var(--space-3) var(--space-2) var(--space-5); }
+.ladder-card__bare h2 { font-size: var(--text-lg); font-weight: var(--weight-semibold); letter-spacing: -0.01em; }
+.ladder-card__bare .ladder-card__end { align-self: center; margin: 0; }
 /* Logo, then pair over venue, then the buttons hugging the top right corner. */
 .ladder-card__title { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
 .ladder-card__logo { flex: none; display: inline-flex; }
@@ -39,7 +43,9 @@
 .ladder-card__facts { display: flex; align-items: center; gap: var(--space-3); min-width: 0; height: 24px; color: var(--color-text-subtle); font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ladder-card__fact { flex: none; }
 .ladder-card__fact--mid { color: var(--color-text); font-size: var(--text-base); font-weight: var(--weight-medium); }
-.ladder-card__ours { flex: 1 1 0; min-width: 0; justify-content: flex-end; gap: var(--space-1); margin-left: var(--space-2); }
+.ladder-card__ours { flex: 1 1 0; min-width: 0; gap: var(--space-1); margin-left: var(--space-2); }
+/* Pushed right by a margin, not by flex-end: what overflows an end-aligned row cannot be scrolled to. */
+.ladder-card__ours > :first-child { margin-left: auto; }
 .ladder-card__none { color: var(--color-text-subtle); font-size: var(--text-sm); line-height: 22px; }
 .fv-offset { font-style: normal; opacity: 0.75; margin-left: var(--space-1); }
 

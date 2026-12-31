@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_PREFS, LEVELS, RAIL_WIDTH, loadPrefs, validPrefs, type Prefs } from "../src/lib/prefs.ts";
+import { DEFAULT_PREFS, LEVELS, loadPrefs, validPrefs, type Prefs } from "../src/lib/prefs.ts";
 
 const prefs = (over: Record<string, unknown>) => validPrefs({ ...DEFAULT_PREFS, ...over } as Prefs);
 
@@ -19,38 +19,23 @@ test("validPrefs puts back unknown choices", () => {
 
 test("validPrefs clamps numbers and drops malformed lists", () => {
   const out = prefs({
-    levels: 9999, bookLevels: "abc", railWidth: 10,
+    levels: 9999, bookLevels: "abc",
     instrumentViews: { active: "A", items: [{ name: "A", panels: [{ instrument: "a" }, null, { instrument: 3 }] }] },
     layouts: { ok: ["x", "y"], bad: [1], worse: "z" },
     expanded: "no",
   });
   assert.equal(out.levels, LEVELS.max);
   assert.equal(out.bookLevels, DEFAULT_PREFS.bookLevels);
-  assert.equal(out.railWidth, RAIL_WIDTH.min);
   assert.deepEqual(out.instrumentViews.items[0].panels, [{ instrument: "a" }]);
   assert.deepEqual(out.layouts, { ok: ["x", "y"] });
   assert.deepEqual(out.expanded, []);
 });
 
 test("validPrefs reads booleans strictly where off is the default, loosely where on is", () => {
-  const out = prefs({ notify: "yes", characterKeys: undefined, overviewBooks: 0, marketOrders: null });
+  const out = prefs({ notify: "yes", characterKeys: undefined, marketOrders: null });
   assert.equal(out.notify, false);
   assert.equal(out.characterKeys, true);
-  assert.equal(out.overviewBooks, true);
   assert.equal(out.marketOrders, true);
-});
-
-test("validPrefs keeps each strategy's book choices and drops malformed ones", () => {
-  const out = prefs({
-    strategyBooks: {
-      s1: { hidden: ["A"], shown: ["B", 3] },
-      s2: { hidden: [], shown: [] },
-      s3: "nope",
-      s4: { shown: ["C"] },
-    },
-  });
-  assert.deepEqual(out.strategyBooks, { s1: { hidden: ["A"], shown: ["B"] }, s4: { hidden: [], shown: ["C"] } });
-  assert.deepEqual(prefs({ strategyBooks: ["x"] }).strategyBooks, {});
 });
 
 test("a light OS only affects the initial theme when System was chosen", () => {

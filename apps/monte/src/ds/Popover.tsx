@@ -98,8 +98,9 @@ function useMenuKeys() {
 }
 
 /** A pill that opens a list of options: "Columns  Overview ⌄". */
-export function Select<T extends string>({ label, value, options, onChange, align = "end", action }: {
+export function Select<T extends string>({ label, value, options, onChange, align = "end", action, size = "md" }: {
   label: string;
+  size?: "sm" | "md";
   value: T;
   options: SelectOption<T>[];
   onChange: (value: T) => void;
@@ -128,7 +129,7 @@ export function Select<T extends string>({ label, value, options, onChange, alig
       trigger={
         <Button
           ref={trigger}
-          size="md"
+          size={size}
           iconRight="chevronDown"
           aria-haspopup="menu"
           aria-expanded={open}

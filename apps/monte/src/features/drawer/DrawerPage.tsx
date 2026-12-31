@@ -4,7 +4,7 @@
 // limits stays in the main window, with its confirmations.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Button, Icon, IconButton, RollingNumber, RollingText, Sparkline, cx, reducedMotion, prefersReducedMotion, EmptyState } from "../../ds/index.ts";
+import { Button, Icon, IconButton, Name, RollingNumber, RollingText, Sparkline, cx, reducedMotion, prefersReducedMotion, EmptyState } from "../../ds/index.ts";
 import { clamp01, riskInk } from "../strategies/riskInk.ts";
 import { focusMain, toggleDrawer } from "../../lib/desktop.ts";
 import * as f from "../../lib/format.ts";
@@ -213,7 +213,7 @@ function Total({ currency, amount }: { currency: string; amount: number }) {
 }
 
 /**
- * Drawdown against the shutdown limit, as in the side panel: the fill updates
+ * Drawdown against the shutdown limit: the fill updates
  * immediately and its colour warms continuously towards each limit.
  */
 function Gauge({ strategy }: { strategy: Strategy }) {
@@ -330,7 +330,7 @@ function Row({ strategy, open, index, onToggle }: { strategy: Strategy; open: bo
       <button type="button" className="drawer-row__main" aria-expanded={open} onClick={onToggle}>
         <SeverityDot severity={severityOf(id)} />
         <span className="drawer-row__name">
-          <span className="drawer-row__title">{f.strategyName(id)}</span>
+          <Name className="drawer-row__title">{f.strategyName(id)}</Name>
           {mode || alert || quiet ? (
             <span className="drawer-row__sub">
               {quiet ? <span className="drawer-row__quiet">{quiet}</span> : null}

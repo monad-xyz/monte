@@ -4,9 +4,9 @@ import { canAdd, PRESETS, PRESET_KEYS, readColumns, visibleColumns } from "../sr
 import { DEFAULT_PREFS, validPrefs, type Prefs } from "../src/lib/prefs.ts";
 import { moved } from "../src/lib/layout.ts";
 
-test("Overview keeps the execution pairs, position and PnL trend together", () => {
+test("Overview leads with PnL and its last hour, then what it cost", () => {
   assert.deepEqual(visibleColumns(DEFAULT_PREFS), [
-    "pnl", "position", "activity", "rejections", "fills", "volume", "mo16", "trend",
+    "pnl", "trend", "position", "volume", "fees", "activity", "fills", "mo16",
   ]);
   assert.deepEqual(PRESET_KEYS, ["overview", "risk", "execution", "markouts"]);
   for (const key of PRESET_KEYS) {
@@ -26,7 +26,7 @@ test("a paired counter and its parts cannot appear twice", () => {
 });
 
 test("a local custom layout survives preset changes and keeps its order", () => {
-  const customColumns = moved(PRESETS.overview.columns, 7, 0, false);
+  const customColumns = moved(PRESETS.overview.columns, 1, 0, false);
   const saved = validPrefs({ ...DEFAULT_PREFS, tableView: "risk", customColumns });
   assert.deepEqual(visibleColumns(saved), PRESETS.risk.columns);
   const restored = validPrefs({ ...JSON.parse(JSON.stringify(saved)), tableView: "custom" });
@@ -53,4 +53,6 @@ test("only sort by visible columns, including a custom layout with mid offsets",
   assert.deepEqual(validPrefs({ ...saved, customColumns: ["pnl"] }).sort, DEFAULT_PREFS.sort);
   assert.deepEqual(validPrefs({ ...saved, tableView: "overview" }).sort, DEFAULT_PREFS.sort);
   assert.deepEqual(validPrefs({ ...saved, tableView: "risk" }).sort, sort);
+  const status = { key: "telemetry", dir: 1 } as const;
+  assert.deepEqual(validPrefs({ ...DEFAULT_PREFS, sort: status }).sort, DEFAULT_PREFS.sort, "status is no longer a column");
 });

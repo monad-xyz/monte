@@ -84,7 +84,7 @@
   border: 0;
   background: transparent;
   color: var(--color-text-muted);
-  font-size: var(--text-base);
+  font-size: var(--text-md);
   font-weight: var(--weight-medium);
   white-space: nowrap;
   transition: color var(--duration-fast) var(--ease-out);
@@ -146,6 +146,39 @@
 .ds-switch input:checked { background: var(--color-accent); }
 .ds-switch input:checked::after { transform: translateX(14px); background: var(--color-bg); }
 
+/* ---- Checkbox ---- */
+.ds-check {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  border-radius: var(--radius-2xs);
+  background: var(--color-surface-active);
+  box-shadow: inset 0 0 0 1px var(--color-border-strong, var(--color-divider));
+  cursor: pointer;
+  transition: background var(--duration-fast), box-shadow var(--duration-fast);
+}
+.ds-check::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 2.5px;
+  width: 5px;
+  height: 9px;
+  border: solid var(--color-bg);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg) scale(0.6);
+  opacity: 0;
+  transition: opacity var(--duration-fast), transform var(--duration-fast) var(--ease-out);
+}
+@media (hover: hover) { .ds-check:not(:checked, :disabled, [aria-disabled="true"]):hover { box-shadow: inset 0 0 0 1px var(--color-text-subtle); } }
+.ds-check:checked { background: var(--color-accent); box-shadow: none; }
+.ds-check:checked::after { opacity: 1; transform: rotate(45deg); }
+.ds-check:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+.ds-check:disabled, .ds-check[aria-disabled="true"] { cursor: not-allowed; opacity: var(--opacity-disabled); }
+
 /* ---- Meter: a share of a limit, with an optional mark ---- */
 .ds-meter {
   --meter-fill: var(--color-accent);
@@ -164,8 +197,11 @@
 /* ---- Text field ---- */
 .ds-field { display: flex; flex-direction: column; gap: var(--space-1-5); font-size: var(--text-sm); color: var(--color-text-muted); }
 .ds-field input {
-  height: var(--control-height-lg);
-  padding: 0 var(--space-4);
+  width: 100%;
+  min-width: 0;
+  /* As tall as the button that goes beside it. */
+  height: var(--control-height-md);
+  padding: 0 var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background: var(--color-surface-sunken);

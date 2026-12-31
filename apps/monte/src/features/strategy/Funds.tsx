@@ -103,25 +103,3 @@ export function FundsCard({ strategy }: { strategy: Strategy }) {
     </div>
   );
 }
-
-/** Deposit value and gas at a glance: for the side panel. */
-export function FundsSummary({ strategy }: { strategy: Strategy }) {
-  const list = wallets(strategy);
-  const t = dataNow();
-  if (!list.length) return <EmptyState size="inline" title="No wallet reported" />;
-  return (
-    <div className="funds-summary">
-      {list.map(wallet => {
-        const ws = walletState(wallet, t);
-        const deposit = wallet.deposit_value;
-        return (
-          <div key={`${wallet.address}|${wallet.instrument ?? ""}`} className="rail__kv">
-            <span>{wallet.instrument ? <MarketName instrument={wallet.instrument} size="sm" /> : f.shortHash(wallet.address)}</span>
-            <b>{deposit ? <Amount ws={ws}>{`${f.compact(deposit.amount)} ${deposit.currency}`}</Amount> : <span className="muted">—</span>}</b>
-          </div>
-        );
-      })}
-      <GasLine strategy={strategy} />
-    </div>
-  );
-}

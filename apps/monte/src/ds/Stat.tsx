@@ -17,12 +17,13 @@ export interface StatProps {
   info?: string;
   sub?: ReactNode;
   tone?: "pos" | "neg" | "warning" | "critical" | "";
-  small?: boolean;
+  /** The value's unit, said quietly after it. */
+  unit?: string;
   /** Anything under the value: a meter, a trend line. */
   extra?: ReactNode;
 }
 
-export function Stat({ label, value, info, sub, tone, small, extra }: StatProps) {
+export function Stat({ label, value, info, sub, tone, unit, extra }: StatProps) {
   const toneClass = tone === "warning" ? "warning-text" : tone === "critical" ? "critical-text" : tone;
   return (
     <div className="ds-stat">
@@ -31,7 +32,7 @@ export function Stat({ label, value, info, sub, tone, small, extra }: StatProps)
             hover or focus says there is more, with no icon beside every figure. */}
         {info ? <span className="ds-term" data-tip={info} tabIndex={0}>{label}<span className="sr-only">: {info}</span></span> : label}
       </div>
-      <div className={cx("ds-stat__value", small && "ds-stat__value--sm", toneClass)}>{value}</div>
+      <div className={cx("ds-stat__value", toneClass)}>{value}{unit ? <span className="ds-stat__unit">{unit}</span> : null}</div>
       {sub != null && sub !== "" ? <div className="ds-stat__sub">{sub}</div> : null}
       {extra ? <div className="ds-stat__extra">{extra}</div> : null}
     </div>

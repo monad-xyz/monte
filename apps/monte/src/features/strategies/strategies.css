@@ -6,8 +6,12 @@
 
 .strategy-title { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
 .strategy-title__text { display: flex; flex-direction: column; gap: var(--space-0-5); min-width: 0; }
-.strategy-title__name { font-weight: var(--weight-medium); font-size: var(--text-base); color: var(--color-text); }
-.strategy-title__markets { color: var(--color-text-muted); font-size: var(--text-sm); max-width: 32ch; overflow: hidden; text-overflow: ellipsis; }
+/* A name is one word: it is cut with an ellipsis, never broken onto a second line. */
+.strategy-title__name, .strategy-title__markets { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strategy-title__name { font-weight: var(--weight-medium); font-size: var(--text-md); color: var(--color-text); }
+.strategy-title__markets { color: var(--color-text-muted); font-size: var(--text-sm); }
+.strategy-title__note--critical { color: var(--color-critical); }
+.strategy-title__note--warning { color: var(--color-warning); }
 
 .meter-cell { display: inline-flex; align-items: center; gap: var(--space-3); min-width: 140px; width: 100%; }
 .meter-cell .ds-meter { flex: 1; }
@@ -23,4 +27,5 @@ a.strategy-title__name:focus-visible { outline: var(--focus-ring); outline-offse
 .severity-mark { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; }
 .severity-mark--critical { color: var(--color-critical); }
 .severity-mark--warning { color: var(--color-warning); }
-.severity-mark--ok { color: var(--color-ok); opacity: 0.7; }
+/* Healthy is the expected state: it is marked, in grey, so colour is left for what needs a look. */
+.severity-mark--ok { color: var(--color-text-subtle); }

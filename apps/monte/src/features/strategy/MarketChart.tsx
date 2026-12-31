@@ -5,22 +5,17 @@
 // Prices are steps: a value holds from the moment it was seen until the next
 // one replaces it, so the line moves only flat and straight up or down.
 
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Button, Card, CardHeader, Legend, Segmented } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
-import { MARKET_WINDOWS, now, setPref, state, tradedInstruments, useTopics } from "../../lib/store.ts";
+import { MARKET_WINDOWS, now, setPref, state, useTopics } from "../../lib/store.ts";
 import type { Strategy } from "../../lib/types.ts";
 import { parseMarket, venueName } from "../../lib/market.ts";
 import { MarketCanvas } from "../books/MarketCanvas.tsx";
 import { bookDecimals } from "../books/Ladder.tsx";
 
-export function MarketChart({ strategy, move }: { strategy: Strategy; move?: ReactNode }) {
+export function MarketChart({ strategy, instrument, picker }: { strategy: Strategy; instrument: string; picker?: ReactNode }) {
   useTopics("books", "tick", "prefs");
-  const markets = tradedInstruments(strategy);
-  const [chosen, setChosen] = useState<string | null>(null);
-  const instrument = chosen && markets.includes(chosen) ? chosen : markets[0];
-  if (!instrument) return null;
-
   const entry = state.market.get(instrument);
   const decimals = bookDecimals(state.books.get(instrument), entry?.tick);
   const market = parseMarket(instrument);
@@ -33,9 +28,7 @@ export function MarketChart({ strategy, move }: { strategy: Strategy; move?: Rea
         subtitle={`${market.pair || instrument} · ${venueName(market.venue)}`}
         actions={
           <>
-            {markets.length > 1 ? (
-              <Segmented label="Instrument" value={instrument} onChange={setChosen} options={markets.map(m => ({ value: m, label: parseMarket(m).pair || m, title: m }))} />
-            ) : null}
+            {picker}
             <Segmented label="Chart window" value={state.prefs.marketWindow} onChange={value => setPref("marketWindow", value)} options={MARKET_WINDOWS.map(w => ({ ...w, title: `The last ${w.label.replace("m", " min")}` }))} />
             <Button
               size="sm"
@@ -47,7 +40,6 @@ export function MarketChart({ strategy, move }: { strategy: Strategy; move?: Rea
             >
               Orders
             </Button>
-            {move}
           </>
         }
       />

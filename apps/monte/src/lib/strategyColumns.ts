@@ -1,8 +1,8 @@
-// The first three columns and alert indicator stay in place in every layout.
+// The strategy, its mode and its alert indicator stay in place in every layout.
 export const PRESETS = {
   overview: {
-    label: "Overview", hint: "Position, activity, rejects, fills and trend",
-    columns: ["pnl", "position", "activity", "rejections", "fills", "volume", "mo16", "trend"],
+    label: "Overview", hint: "PnL and its last hour, volume, fees, activity",
+    columns: ["pnl", "trend", "position", "volume", "fees", "activity", "fills", "mo16"],
   },
   risk: {
     label: "Risk", hint: "Limits, high water, fair value",
@@ -21,13 +21,14 @@ export const PRESETS = {
 export const PRESET_KEYS = Object.keys(PRESETS) as (keyof typeof PRESETS)[];
 export const TABLE_VIEWS = [...PRESET_KEYS, "custom"] as const;
 export type TableView = (typeof TABLE_VIEWS)[number];
-export type MetricKey = (typeof PRESETS)[keyof typeof PRESETS]["columns"][number];
-export const METRICS = [...new Set<MetricKey>(PRESET_KEYS.flatMap(key => PRESETS[key].columns))];
+export type MetricKey = (typeof PRESETS)[keyof typeof PRESETS]["columns"][number] | "rejections";
+/** Every column a custom layout can take: those of the presets, and rejects with cancel rejects in one. */
+export const METRICS = [...new Set<MetricKey>([...PRESET_KEYS.flatMap(key => PRESETS[key].columns), "rejections"])];
 
 // Include padding and the sort arrow. Each layout keeps its column widths
 // as live counts, signs and decimal places change.
 const widths: Partial<Record<MetricKey, number>> = {
-  position: 94, activity: 90, fills: 80, volume: 120, trend: 112,
+  pnl: 92, position: 92, activity: 90, fills: 72, fees: 76, volume: 88, trend: 116, mo16: 88,
   drawdown: 170, midOffset: 114, fairValue: 116, hwm: 108, errors: 116, gas: 128,
 };
 
@@ -65,6 +66,6 @@ export function readColumns(value: unknown): MetricKey[] | null {
 }
 
 export function validSort(layout: Layout, sort: { key: string; dir: 1 | -1 }) {
-  const keys: readonly string[] = ["severity", "name", "telemetry", "mode", ...visibleColumns(layout)];
+  const keys: readonly string[] = ["severity", "name", "mode", ...visibleColumns(layout)];
   return keys.includes(sort?.key) && (sort.dir === 1 || sort.dir === -1) ? sort : { key: "severity", dir: 1 as const };
 }

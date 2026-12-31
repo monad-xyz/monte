@@ -52,7 +52,9 @@ export function baselineOf(cases: SimulationCase[], choice?: string) {
   return cases.find(sim => sim.id === choice) ?? (declared.length === 1 ? declared[0] : cases[0]);
 }
 
-const deltaFormat = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 8, signDisplay: "exceptZero" });
+const deltaFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2, signDisplay: "exceptZero" });
+// Under one, decimals are all there is to read.
+const smallDelta = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 4, signDisplay: "exceptZero" });
 
 export function deltaText(value: number | null, base: number | null, unit: string) {
   if (value == null || base == null) return null;
@@ -60,7 +62,7 @@ export function deltaText(value: number | null, base: number | null, unit: strin
   if (!Number.isFinite(difference)) return null;
   if (Math.abs(difference) <= Number.EPSILON * Math.max(Math.abs(value), Math.abs(base))) return "No change";
   const delta = unit === "pp" ? difference * 100 : difference;
-  const formatted = Math.abs(delta) < 1e-7 ? (delta > 0 ? "+" : "") + delta.toExponential(3) : deltaFormat.format(delta);
+  const formatted = Math.abs(delta) < 1e-7 ? (delta > 0 ? "+" : "") + delta.toExponential(3) : (Math.abs(delta) < 1 ? smallDelta : deltaFormat).format(delta);
   return formatted.replace(/^-/, "−") + (unit ? " " + unit : "");
 }
 

@@ -12,7 +12,7 @@ import { quoteOf } from "../lib/market.ts";
 import { alertIdentity, dataFrozen, notConnected, openAlerts, severityOf, state, tradedInstruments } from "../lib/store.ts";
 import type { Alert } from "../lib/types.ts";
 import { GLYPH_PATH, GLYPH_VIEWBOX } from "./BrandMark.tsx";
-import { navigate } from "./router.ts";
+import { openAlert } from "../features/strategy/openAlert.ts";
 
 const BASE = "monte";
 
@@ -99,7 +99,7 @@ function canNotify(): boolean {
   return state.prefs.notify && typeof Notification !== "undefined" && Notification.permission === "granted";
 }
 
-function notify(title: string, body: string, tag: string, strategyId?: string) {
+function notify(title: string, body: string, tag: string, alert?: Alert) {
   if (desktop.isDesktop) {
     desktop.notify(title, body);
     return;
@@ -108,7 +108,7 @@ function notify(title: string, body: string, tag: string, strategyId?: string) {
     const notice = new Notification(title, { body, tag, icon: "/mark.svg" });
     notice.onclick = () => {
       window.focus();
-      if (strategyId) navigate({ page: "strategy", id: strategyId });
+      if (alert) openAlert(alert);
       notice.close();
     };
   } catch {
@@ -143,7 +143,7 @@ function updateNotifications(open: Alert[], frozen: boolean) {
   for (const alert of critical) {
     if (announced.has(alertIdentity(alert))) continue;
     announced.add(alertIdentity(alert));
-    if (away && canNotify()) notify(`${alert.title} · ${f.strategyName(alert.strategyId)}`, alert.detail, alert.key, alert.strategyId);
+    if (away && canNotify()) notify(`${alert.title} · ${f.strategyName(alert.strategyId)}`, alert.detail, alert.key, alert);
   }
 }
 

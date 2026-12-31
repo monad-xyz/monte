@@ -26,7 +26,7 @@ function segments(marks: Mark[], nowMs: number): UptimeSegment[] {
 
 function summary(marks: Mark[]): string {
   const share = healthyShare(marks);
-  return share == null ? "Nothing recorded yet" : `${Math.round(share * 100)} % healthy`;
+  return share == null ? "Nothing recorded yet" : `${Math.round(share * 100)}% healthy`;
 }
 
 /** One row's last hour: a strategy's, or with `key` BACKEND_KEY the connection's. */

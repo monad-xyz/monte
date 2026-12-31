@@ -14,7 +14,7 @@ import {
 } from "../lib/store.ts";
 import * as f from "../lib/format.ts";
 import { STRATEGY_TABS, neighbour } from "../features/strategy/navigation.ts";
-import { NARROW_RAIL, openSection } from "../features/strategy/openSection.ts";
+import { openSection } from "../features/strategy/openSection.ts";
 import { sortedStrategies } from "../features/strategies/model.tsx";
 import { PRESET_KEYS, PRESETS } from "../lib/strategyColumns.ts";
 import { toggleExpanded } from "../features/books/Ladder.tsx";
@@ -118,7 +118,7 @@ function stepLevels(pref: "levels" | "bookLevels", step: number) {
 }
 
 /** The landmarks F6 moves between, in reading order. */
-const REGIONS = [".sidenav", ".topbar", ".frame__page", ".right-panel"];
+const REGIONS = [".sidenav", ".topbar", ".frame__page"];
 
 function cycleRegion(step: number) {
   const regions = REGIONS.map(s => document.querySelector<HTMLElement>(s)).filter((el): el is HTMLElement => el != null && el.offsetParent !== null);
@@ -205,7 +205,7 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
     { id: "sheet", keys: "?", label: "Keyboard shortcuts", group: "General", scope: "global", run: () => deps.toggleSheet(), command: { icon: "info", label: "Show keyboard shortcuts" } },
     { id: "attention-next", keys: "n", label: "Next strategy needing attention", group: "General", scope: "global", run: () => goToAttention(1, deps), command: { icon: "alert" } },
     { id: "attention-prev", keys: "shift+n", label: "Previous strategy needing attention", group: "General", scope: "global", run: () => goToAttention(-1, deps) },
-    { id: "region", keys: "F6", also: ["shift+F6"], label: "Move between top bar, page and side panel", group: "General", scope: "global", run: event => cycleRegion(event.shiftKey ? -1 : 1) },
+    { id: "region", keys: "F6", also: ["shift+F6"], label: "Move between navigation, top bar and page", group: "General", scope: "global", run: event => cycleRegion(event.shiftKey ? -1 : 1) },
     ...(canPopOut ? [{
       id: "go-connection", keys: "mod+shift+,", label: "Connection settings", group: "Go to", scope: "global" as const,
       run: openConnectionSettings, inFields: true, command: { icon: "sliders" as const },
@@ -263,7 +263,6 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
     },
     { id: "ov-scope-next", keys: "]", label: "Next list: online, running, all", group: "Strategies table", scope: "overview", run: () => setPref("strategyView", cycle(STRATEGY_VIEWS, state.prefs.strategyView, 1)) },
     { id: "ov-scope-prev", keys: "[", label: "Previous list", group: "Strategies table", scope: "overview", run: () => setPref("strategyView", cycle(STRATEGY_VIEWS, state.prefs.strategyView, -1)) },
-    { id: "ov-books", keys: "b", label: "Show or hide the selected strategy's books", group: "Strategies table", scope: "overview", run: () => setPref("overviewBooks", !state.prefs.overviewBooks), command: { icon: "book", label: "Show or hide books under the table" } },
     { id: "ov-filter", keys: "f", label: "Filter by health or instrument", group: "Strategies table", scope: "overview", run: () => { if (!press(".strategy-filter__trigger .ds-filter")) return false; }, command: { icon: "sliders" } },
     {
       id: "ov-clear", keys: "Escape", label: "Clear filters", group: "Strategies table", scope: "overview",
@@ -293,7 +292,6 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
         openSection(cycle(STRATEGY_TABS, STRATEGY_TABS[index], event.key === "]" ? 1 : -1).value);
       },
     },
-    { id: "st-panel", keys: "p", label: "Open or fold the side panel", group: "Strategy", scope: "strategy", run: () => setPref("railCollapsed", !state.prefs.railCollapsed), command: { icon: "panelRight", label: "Toggle side panel" } },
     { id: "st-controls", keys: "c", label: "Controls", group: "Strategy", scope: "strategy", run: () => openSection("controls"), command: { icon: "sliders", label: "Open controls" } },
     {
       id: "st-mode", keys: "m", label: "Change mode (asks to confirm)", group: "Strategy", scope: "strategy", command: { icon: "bolt", label: "Change mode…" },
@@ -313,17 +311,16 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
     { id: "st-more", keys: "+", also: ["="], label: "More book levels", group: "Strategy", scope: "strategy", run: () => stepLevels("bookLevels", 1) },
     { id: "st-fewer", keys: "-", label: "Fewer book levels", group: "Strategy", scope: "strategy", run: () => stepLevels("bookLevels", -1) },
     {
-      id: "st-back", keys: "Escape", label: "Fold the floating panel, then back to Overview", group: "Strategy", scope: "strategy",
+      id: "st-back", keys: "Escape", label: "Back to Overview", group: "Strategy", scope: "strategy",
       run: () => {
         // Only when nothing has focus: Esc on a control or menu is for that.
         if (document.querySelector('[data-phase="holding"]')) return false;
         const active = document.activeElement;
-        if (active && active !== document.body && !active.matches(".frame__page, .topbar, .right-panel, #strategy-section")) {
+        if (active && active !== document.body && !active.matches(".frame__page, .topbar, #strategy-section")) {
           (active as HTMLElement).blur();
           return;
         }
-        if (!state.prefs.railCollapsed && window.matchMedia?.(NARROW_RAIL).matches) setPref("railCollapsed", true);
-        else navigate({ page: "overview" });
+        navigate({ page: "overview" });
       },
     },
 

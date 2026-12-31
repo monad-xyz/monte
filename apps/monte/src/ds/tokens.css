@@ -80,24 +80,27 @@
   --radius-xl: 26px;
   --radius-pill: 999px;
 
-  --font-sans: "Allo", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Roboto Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
   /* Small labels: section names, table and ladder headers, counts. */
   --font-label: var(--font-sans);
 
-  --text-xs: 12px;
-  --text-sm: 13px;
-  --text-md: 14px;
-  --text-base: 15px;
-  --text-lg: 17px;
-  /* The strategy's key figures, and the one figure that leads the side panel. */
-  --text-stat-sm: 24px;
-  --text-stat: 30px;
-  --text-hero: 36px;
-  --text-xl: 22px;
-  --text-2xl: 26px;
-  --text-3xl: 34px;
+  /* Reading sizes sit a pixel apart and tell nothing by size alone: weight and
+     ink do that. Then a real step to figures, and another to the one that leads. */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-base: 14px;
+  --text-lg: 15px;
+  /* Figures that lead a card. */
+  --text-stat-sm: 22px;
+  --text-stat: 28px;
+  --text-hero: 40px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --text-3xl: 32px;
 
+  /* Regular is the voice; medium names a thing or marks what is active; semibold titles. */
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
@@ -105,6 +108,10 @@
   --leading-tight: 1.2;
   --leading-normal: 1.45;
   --tracking-caps: 0;
+  /* Tighter as text grows. */
+  --tracking-text: -0.006em;
+  --tracking-figure: -0.018em;
+  --tracking-hero: -0.028em;
 
   /*
    * Motion. Fast and restrained: a strong ease-out for nearly everything,
@@ -144,13 +151,18 @@
   --z-tooltip: 1000;
 
   /* Layout */
-  --topbar-height: 76px;
+  --topbar-height: 68px;
   --desktop-titlebar-height: 46px;
   --frame-inset: var(--space-2);
   --page-gutter: var(--space-8);
-  --control-height-sm: 34px;
-  --control-height-md: 42px;
-  --control-height-lg: 50px;
+  /* Tables: one height for headers and one for rows, two lines of text included. */
+  --table-head: 40px;
+  --table-row: 52px;
+  --table-row-dense: 40px;
+
+  --control-height-sm: 30px;
+  --control-height-md: 36px;
+  --control-height-lg: 44px;
 }
 
 /* ---- 2. Semantic, dark (default) ---- */
@@ -161,21 +173,24 @@
   /* Everything sits on one black ground; surfaces lift off it by lightness, not by borders. */
   --color-chrome: #000;
   --color-sidebar: #000;
-  --color-surface: oklch(0.185 0 0);
-  --color-surface-raised: oklch(0.235 0 0);
-  --color-surface-sunken: oklch(0.145 0 0);
+  --color-surface: oklch(0.178 0.004 280);
+  --color-surface-raised: oklch(0.225 0.005 280);
+  --color-surface-sunken: oklch(0.142 0.004 280);
   --color-surface-hover: rgba(255, 255, 255, 0.05);
   --color-surface-active: rgba(255, 255, 255, 0.09);
   --color-overlay: rgba(0, 0, 0, 0.7);
   --color-border: rgba(255, 255, 255, 0.08);
   --color-border-strong: rgba(255, 255, 255, 0.15);
-  --color-divider: rgba(255, 255, 255, 0.05);
+  --color-divider: rgba(255, 255, 255, 0.055);
+  /* The edge of a surface on the black ground: just enough to finish it. */
+  --color-edge: rgba(255, 255, 255, 0.045);
 
-  --color-text: var(--gray-50);
+  /* Ink a breath cooler than grey, in three steps far enough apart to rank by. */
+  --color-text: oklch(0.955 0.003 280);
   /* Subtle is used for the smallest labels (12px), so it still clears 4.5:1 on every surface;
      muted stays a clear step above it. */
-  --color-text-muted: oklch(0.72 0 0);
-  --color-text-subtle: oklch(0.65 0 0);
+  --color-text-muted: oklch(0.71 0.008 280);
+  --color-text-subtle: oklch(0.615 0.009 280);
   --color-text-inverse: var(--gray-950);
 
   /* The brand colour leads: active states, focus, the primary action, links. */
@@ -191,8 +206,9 @@
   --color-primary-text: #000;
   --color-primary-hover: var(--gray-150);
 
-  --color-pos: var(--green-400);
-  --color-neg: var(--red-400);
+  /* Gains and losses: saturated enough to be colours, not tints. */
+  --color-pos: oklch(0.77 0.155 157);
+  --color-neg: oklch(0.7 0.165 20);
   --color-critical: var(--red-500);
   /* Behind white text (danger button, badge, hold fill): 5.2:1, where red-500 is 3.4. */
   --color-critical-fill: #c93434;
@@ -201,8 +217,8 @@
   --color-critical-soft: rgba(242, 85, 85, 0.13);
   --color-warning: var(--amber-400);
   --color-warning-soft: rgba(247, 195, 95, 0.12);
-  --color-ok: var(--green-400);
-  --color-ok-soft: rgba(95, 214, 155, 0.12);
+  --color-ok: oklch(0.77 0.155 157);
+  --color-ok-soft: oklch(0.77 0.155 157 / 0.12);
   --color-info-soft: rgba(164, 175, 253, 0.12);
 
   --color-bid: var(--blue-400);
@@ -257,7 +273,8 @@
   --color-overlay: rgba(20, 20, 20, 0.35);
   --color-border: rgba(0, 0, 0, 0.08);
   --color-border-strong: rgba(0, 0, 0, 0.15);
-  --color-divider: rgba(0, 0, 0, 0.05);
+  --color-divider: rgba(0, 0, 0, 0.06);
+  --color-edge: transparent;
   --shadow-card: none;
 
   --color-text: var(--gray-900);
@@ -333,10 +350,11 @@
    Compact (Settings › Appearance) fits more on a screen: shorter table rows
    and book levels, tighter cards and page gutters. Type sizes stay. */
 [data-density="compact"] {
+  --table-head: 36px;
+  --table-row: 44px;
+  --table-row-dense: 34px;
   --page-gutter: var(--space-5);
 }
-[data-density="compact"] .ds-table td { --row-height: 46px; }
-[data-density="compact"] .ds-table--dense td { --row-height: 36px; }
 [data-density="compact"] .ds-card { --card-pad: var(--space-4); }
 [data-density="compact"] .ds-card--flush { --card-pad: 0; }
 [data-density="compact"] .ladder { --ladder-row: 20px; }

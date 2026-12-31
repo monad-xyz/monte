@@ -1,15 +1,16 @@
 // A market over the last minutes: the spread as a shaded band between best
 // bid and ask, each strategy's fair value, our orders as lines for as long as
 // they rested (ending where they filled, were canceled or moved), and our
-// fills as arrows, partial ones hollow. Time before the page opened is
-// hatched: the history is kept in the page, so it starts there. Beside a price grid it uses the grid's rows as its price axis, so a
+// fills as arrows, partial ones hollow. The history is kept in the page, so a
+// chart reaches back as far as it goes, up to the window chosen; in its first
+// minute the time before the page opened is hatched. Beside a price grid it uses the grid's rows as its price axis, so a
 // line on the chart sits on the row of its price.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as f from "../../lib/format.ts";
 import { priceTicks, quoteTags } from "../../lib/priceAxis.ts";
 import { timeTicks } from "../../lib/timeTicks.ts";
-import type { InstrumentHistory, MarketSample } from "../../lib/marketHistory.ts";
+import { chartStart, type InstrumentHistory, type MarketSample } from "../../lib/marketHistory.ts";
 import { lowerBound } from "../../lib/search.ts";
 
 export type ChartLayout =
@@ -79,7 +80,7 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
 
   const { entry, windowMs, nowMs } = o;
   const t1 = nowMs;
-  const t0 = nowMs - windowMs;
+  const t0 = chartStart(entry?.samples[0]?.t, nowMs, windowMs);
   const aligned = o.layout.kind === "aligned";
   const pad = aligned
     ? { top: o.layout.kind === "aligned" ? o.layout.top : 0, right: 0, bottom: 0, left: 4 }

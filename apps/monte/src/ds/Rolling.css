@@ -7,7 +7,7 @@
  */
 .rolling {
   font-kerning: none;
-  font-feature-settings: "ss01", "ss03", "kern" 0, "calt" 0;
+  font-feature-settings: "kern" 0, "calt" 0;
   font-variant-ligatures: none;
 }
 

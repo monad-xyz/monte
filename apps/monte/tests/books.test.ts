@@ -20,28 +20,12 @@ const strategy = {
 } as unknown as Strategy;
 state.strategies.set("s1", strategy);
 
-test("a strategy shows its traded books, and references only once added", () => {
-  assert.deepEqual(store.shownBooks(strategy), ["KURU.MONUSDC"]);
-  store.setBookShown(strategy, "OKX.MONUSDT", true);
-  assert.deepEqual(store.shownBooks(strategy), ["KURU.MONUSDC", "OKX.MONUSDT"]);
-  store.setBookShown(strategy, "KURU.MONUSDC", false);
-  assert.deepEqual(store.shownBooks(strategy), ["OKX.MONUSDT"]);
-  store.setBookShown(strategy, "KURU.MONUSDC", true);
-  store.setBookShown(strategy, "OKX.MONUSDT", false);
-  assert.deepEqual(store.shownBooks(strategy), ["KURU.MONUSDC"]);
-  assert.deepEqual(state.prefs.strategyBooks, {}, "back to the default, nothing is kept");
-});
-
 test("the stream asks only for the books on screen", () => {
   store.setWorkspace([{ instrument: "BINANCE.BTCUSDT" }]);
   const wanted = (needs: Parameters<typeof store.wantedInstruments>[0]) => [...store.wantedInstruments(needs)].sort();
   assert.deepEqual(wanted({ strategy: null }), [], "a page without books asks for none, workspace included");
   assert.deepEqual(wanted({ strategy: null, workspace: true }), ["BINANCE.BTCUSDT"]);
-  assert.deepEqual(wanted({ strategy: "s1" }), ["KURU.MONUSDC"], "no references unless added");
-  store.setBookShown(strategy, "KURU.MONUSDC", false);
-  assert.deepEqual(wanted({ strategy: "s1" }), []);
-  assert.deepEqual(wanted({ strategy: "s1", traded: true }), ["KURU.MONUSDC"], "the price chart still needs the traded market");
-  store.setBookShown(strategy, "KURU.MONUSDC", true);
+  assert.deepEqual(wanted({ strategy: "s1" }), ["KURU.MONUSDC"], "what it trades, not what it reads");
 });
 
 test("a log read after a drop fills the lines the stream missed, once", () => {

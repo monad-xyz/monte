@@ -3,13 +3,14 @@
 // a row grows a second line only when it has an open alert, and the mode
 // shows only when it is not Normal.
 
-import { Meter, cx, EmptyState } from "../../ds/index.ts";
+import { Meter, Name, cx, EmptyState } from "../../ds/index.ts";
 import { focusMain, isDesktop } from "../../lib/desktop.ts";
 import * as f from "../../lib/format.ts";
 import { SEVERITY_RANK } from "../../lib/health.ts";
 import { dataFrozen, notConnected, openAlerts, severityOf, state, useTopics } from "../../lib/store.ts";
-import type { Strategy } from "../../lib/types.ts";
+import type { Alert, Strategy } from "../../lib/types.ts";
 import { navigate, routeHref } from "../../app/router.ts";
+import { alertHref, openAlert } from "../strategy/openAlert.ts";
 import { SeverityDot } from "../strategies/bits.tsx";
 import { drawdownGauge } from "../strategies/model.tsx";
 import "./watch.css";
@@ -17,9 +18,11 @@ import "./watch.css";
 /** In the app, the status line is where the window is dragged from (it has no title bar). */
 const DRAG = isDesktop ? { "data-tauri-drag-region": "" } : {};
 
-function open(id: string) {
+/** Opens a strategy, at what its alert is about if it has one. */
+function open(id: string, alert?: Alert) {
   // In the app the main window comes forward on that strategy; this one stays as it is.
-  if (isDesktop) focusMain(routeHref({ page: "strategy", id }));
+  if (isDesktop) focusMain(alert ? alertHref(alert) : routeHref({ page: "strategy", id }));
+  else if (alert) openAlert(alert);
   else navigate({ page: "strategy", id });
 }
 
@@ -60,9 +63,9 @@ function Row({ strategy }: { strategy: Strategy }) {
   const mode = strategy.mode && strategy.mode !== "Normal" ? strategy.mode : null;
   return (
     <li>
-      <button type="button" className={cx("watch__row", alert && `watch__row--${alert.severity}`)} onClick={() => open(id)}>
+      <button type="button" className={cx("watch__row", alert && `watch__row--${alert.severity}`)} onClick={() => open(id, alert)}>
         <SeverityDot severity={severityOf(id)} />
-        <span className="watch__name">{f.strategyName(id)}</span>
+        <Name className="watch__name">{f.strategyName(id)}</Name>
         {mode ? <span className={cx("watch__mode", `watch__mode--${MODE_TONE[mode] ?? "warning"}`)}>{f.modeLabel(mode)}</span> : <span />}
         <span className={cx("watch__pnl", f.tone(pnl))}>{pnl == null ? "—" : f.signed(pnl, 2)}</span>
         <span className="watch__gauge">
