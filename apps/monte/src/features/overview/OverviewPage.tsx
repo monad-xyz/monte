@@ -3,7 +3,7 @@
 
 import { useState, type ReactNode } from "react";
 import {
-  useArrivals, Button, Card, CardHeader, DataTable, NativeSelect, EmptyState, FilterPill, Icon, IconButton, Popover, SearchField, Segmented, StatusDot, cx, useAutoHeight, SectionLabel, moveRadioFocus,
+  useArrivals, Button, Card, CardHeader, Checkbox, DataTable, NativeSelect, EmptyState, FilterPill, Icon, IconButton, Popover, SearchField, Segmented, StatusDot, cx, useAutoHeight, SectionLabel, moveRadioFocus,
   type Column,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
@@ -265,7 +265,7 @@ function StrategyFilter({ shown, counts, total }: { shown: StrategyView; counts:
               return (
                 <div key={instrument} className="instrument-filter__option">
                   <label>
-                    <input type="checkbox" checked={chosen == null || chosen.has(instrument)} onChange={event => toggle(instrument, event.target.checked)} />
+                    <Checkbox checked={chosen == null || chosen.has(instrument)} onChange={event => toggle(instrument, event.target.checked)} />
                     <MarketName instrument={instrument} size="sm" />
                     <span className="instrument-filter__venue">{venueName(parseMarket(instrument).venue)}</span>
                     <span className="instrument-filter__count">{count}</span>

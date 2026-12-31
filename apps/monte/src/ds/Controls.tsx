@@ -185,6 +185,11 @@ export function Switch({ checked, onChange, disabled, children }: { checked: boo
   );
 }
 
+/** A box to tick. Its label is the caller's: a <label> around it, or an aria-label. */
+export function Checkbox({ className, ...input }: Omit<InputHTMLAttributes<HTMLInputElement>, "type">) {
+  return <input {...input} type="checkbox" className={cx("ds-check", className)} />;
+}
+
 /** A share of a limit, 0 to 1, with an optional mark (another limit) on the track. */
 export function Meter({ value, mark, tone, label }: {
   value: number | null;

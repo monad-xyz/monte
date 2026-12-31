@@ -6,15 +6,6 @@
 
 /* ---- Picking cases ---- */
 .sims__pick { display: inline-flex; align-items: center; gap: var(--space-2); }
-.sims__pick input {
-  width: 20px;
-  height: 20px;
-  margin: 0;
-  border-radius: var(--radius-2xs);
-  accent-color: var(--color-accent);
-  cursor: pointer;
-}
-.sims__pick input[aria-disabled="true"] { cursor: not-allowed; opacity: var(--opacity-disabled); }
 .sims__swatch { width: 14px; flex: none; }
 .sims__table .ds-swatch--line { height: 3px; }
 

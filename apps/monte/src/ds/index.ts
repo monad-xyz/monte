@@ -9,7 +9,7 @@ export { Card, CardHeader, CardBody, type Reorderable } from "./Card.tsx";
 export { StatusDot, Tag, Badge, Kbd, KeyCombo, keyName, keysForAria, type StatusTone } from "./Status.tsx";
 export { StatGroup, Stat } from "./Stat.tsx";
 export {
-  Segmented, FilterPill, Tabs, SearchField, Stepper, Switch, Meter, TextField, Notice, EmptyState, NativeSelect,
+  Segmented, FilterPill, Tabs, SearchField, Stepper, Switch, Checkbox, Meter, TextField, Notice, EmptyState, NativeSelect,
   type Option, type TabItem,
 } from "./Controls.tsx";
 export { MenuItem, MenuLabel, Popover, Select, useDismiss, type SelectOption } from "./Popover.tsx";

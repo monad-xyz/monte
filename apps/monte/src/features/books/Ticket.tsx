@@ -5,7 +5,7 @@
 // settled, every ticket on that market offers only that same request again.
 
 import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from "react";
-import { Button, Segmented, TextField, cx, useDismiss, useToast } from "../../ds/index.ts";
+import { Button, Checkbox, Segmented, TextField, cx, useDismiss, useToast } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import {
   draftProblem, forgetUnanswered, parseAmount, place, placeRequest, postOnlyOnly, touch, tradeBlock, trading, type Draft,
@@ -161,7 +161,7 @@ export function Ticket({ instrument, strategy, book, tick, tickGuessed, decimals
           <TextField ref={sizeRef} label={`Size, ${base}`} inputMode="decimal" value={sizeText} disabled={locked} onChange={event => edit(() => setSizeText(event.target.value))} />
         </div>
         <label className="ticket__check">
-          <input type="checkbox" checked={amm || postOnly} disabled={amm || locked} onChange={event => edit(() => setPostOnly(event.target.checked))} />
+          <Checkbox checked={amm || postOnly} disabled={amm || locked} onChange={event => edit(() => setPostOnly(event.target.checked))} />
           Post-only{amm ? <span className="ticket__muted"> · the only kind this venue takes</span> : null}
         </label>
         <dl className="ticket__facts">

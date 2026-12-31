@@ -6,7 +6,7 @@
 
 import { useEffect, useState, type CSSProperties } from "react";
 import {
-  Button, Card, CardHeader, DataTable, EmptyState, IconButton, Legend, Notice, PageHeader, Segmented, Select, Sparkline, Tag, TimeChart, cx,
+  Button, Card, Checkbox, CardHeader, DataTable, EmptyState, IconButton, Legend, Notice, PageHeader, Segmented, Select, Sparkline, Tag, TimeChart, cx,
   prefersReducedMotion, useToast, type Column, type Series, type ToastFn,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
@@ -80,8 +80,7 @@ function columns(run: SimulationRun, chosen: string[], toast: ToastFn): Column<R
           // The row ticks it too; the box is there for the keyboard and to show the state.
           // Full, it stays focusable (aria-disabled, not disabled): its tip is reachable, and a press says why.
           <span className="sims__pick" onClick={event => event.stopPropagation()}>
-            <input
-              type="checkbox"
+            <Checkbox
               checked={on}
               aria-disabled={!on && full ? true : undefined}
               aria-label={`Compare ${sim.name}${context}`}
