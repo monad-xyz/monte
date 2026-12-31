@@ -169,15 +169,19 @@ function openPicker(trigger, options, choose, viewport, register) {
 
 // These are editable example values for required parameters, not runtime defaults.
 // Optional scalar defaults come directly from the Python Signal constructors.
-function newSignal(type, name, schema, strategy) {
+function newSignal(type, name, schema, strategy, eligible = () => true) {
   const signals = strategy.signals ?? [];
   const id = type + ":" + name;
   if (!/^[A-Za-z0-9_-]+$/.test(name)) throw Error("Use letters, numbers, underscores or hyphens.");
   if (signals.some(item => item.id === id)) throw Error("That Signal ID already exists. Choose another name.");
-  const first = kind => signals.find(s => s.type === kind)?.id;
-  const price = first("Microprice") ?? first("Midpoint") ?? signals[0]?.id;
+  // A new input must not use its consumer or anything downstream of it.
+  const inputs = signals.filter(s => eligible(s.id));
+  const first = kind => inputs.find(s => s.type === kind)?.id;
+  const price = first("Microprice") ?? first("Midpoint") ?? inputs[0]?.id;
   // A graph without an input can still start with a computed Signal.
-  const fallback = () => price ?? constantId(strategy, 1);
+  // Stage fallback Constants until all required parameters are available.
+  const draft = { signals: signals.slice() };
+  const fallback = () => price ?? constantId(draft, 1);
   const examples = {
     instrument: strategy.actors?.[0]?.instrument ?? strategy.feeds?.[0]?.instrument,
     expression: "s0", weights: [1], interval_seconds: 1,
@@ -201,5 +205,6 @@ function newSignal(type, name, schema, strategy) {
       if (signal[key] === undefined) throw Error("Set " + key + " in JSON for this Signal type.");
     }
   }
+  if (draft.signals.length > signals.length) (strategy.signals ??= []).push(...draft.signals.slice(signals.length));
   return signal;
 }

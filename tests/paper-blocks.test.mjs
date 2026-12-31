@@ -96,7 +96,8 @@ test("all input menus offer one Constant even if no eligible nodes remain", () =
     { type: "Constant", id: "Constant:other", value: 5 },
   ] });
   const choices = StrategyGraph.prototype.choices.call(view, owner, "Constant:length");
-  assert.equal(choices.length, 1);
+  assert.equal(choices.length, 2);
+  assert.equal(choices[1].label, "Add Signal");
   assert.equal(choices[0].constant, true);
   assert.equal(choices[0].selected, true);
 });
@@ -256,4 +257,18 @@ test("New strategy lists MON markets first and sorts each group by full name", (
   assert.deepEqual(Array.from(sorted(markets), ([name]) => name), ["BYBIT.MONUSDTP", "COINBASE.MONUSD",
     "LIGHTER.MONUSDCP", "OKX.MONTRY", "BINANCE.ADAUSDT", "HYPERLIQUID.MONADUSDC", "KRAKEN.BTCUSD"]);
   assert.deepEqual([...markets.keys()], names);
+});
+
+test("Add Signal avoids circular inputs and leaves failed additions out of the draft", () => {
+  const owner = { type: "EMA", id: "EMA:one" };
+  const strategy = { actors: [], signals: [owner, { type: "EMA", id: "EMA:two", input: owner.id }] };
+  const eligible = id => !graph(strategy).dependsOn(id, owner.id);
+  const input = { kind: "Signal" };
+  assert.throws(() => create("EMA", "new", { params: { input, unknown: {} } }, strategy, eligible));
+  assert.equal(strategy.signals.length, 2);
+  const added = create("EMA", "new", { params: { input } }, strategy, eligible);
+  strategy.signals.push(added);
+  setReference(strategy, owner, "input", added.id);
+  assert.equal(added.input, "Constant:1");
+  assert.equal(graph(strategy).dependsOn("EMA:two", added.id), true);
 });

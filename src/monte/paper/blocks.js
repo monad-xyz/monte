@@ -160,12 +160,7 @@ class StrategyGraph {
       const options = this.feedChoices().filter(item => !this.feedRows.has(item.label));
       openPicker(get("add-feed"), options, item => this.addFeed(item.label), this.viewport, this.registerFeed);
     };
-    get("add-signal").onclick = () => {
-      const options = Object.entries(this.catalog.signals)
-        .filter(([type]) => !["Constant", "CandleField", "BlockchainAttr", "ExternalScalar"].includes(type))
-        .map(([label, schema]) => ({ label, detail: schema.summary, schema }));
-      openPicker(get("add-signal"), options, item => this.askSignal(item), this.viewport);
-    };
+    get("add-signal").onclick = () => this.pickSignalType(get("add-signal"));
     get("cancel-signal").onclick = () => get("signal-dialog").close();
     get("pane").addEventListener("close", () => { get("parameter-tip").hidden = true; });
     this.viewport.addEventListener("scroll", () => { get("parameter-tip").hidden = true; });
@@ -185,7 +180,21 @@ class StrategyGraph {
     new ResizeObserver(() => this.layout()).observe(this.canvas);
   }
 
-  askSignal({ label: type, detail, schema }) {
+  pickSignalType(trigger, owner, connect) {
+    const options = Object.entries(this.catalog.signals)
+      .filter(([type]) => !["Constant", "CandleField", "BlockchainAttr", "ExternalScalar"].includes(type))
+      .map(([label, schema]) => ({ label, detail: schema.summary, schema }));
+    openPicker(trigger, options, item => this.askSignal(item, owner, connect), this.viewport);
+  }
+
+  pickInput(trigger, choices, owner, connect) {
+    openPicker(trigger, choices, item => {
+      if (item.add) this.pickSignalType(trigger, owner, connect);
+      else connect(item);
+    }, this.viewport);
+  }
+
+  askSignal({ label: type, detail, schema }, owner, connect) {
     const get = this.get;
     get("signal-title").textContent = "Add " + type;
     get("signal-summary").textContent = detail;
@@ -199,10 +208,12 @@ class StrategyGraph {
     get("signal-form").onsubmit = event => {
       event.preventDefault();
       try {
-        const signal = newSignal(type, get("signal-name").value.trim(), schema, this.strategy);
+        const eligible = id => !owner || !this.dependsOn(id, owner);
+        const signal = newSignal(type, get("signal-name").value.trim(), schema, this.strategy, eligible);
         (this.strategy.signals ??= []).push(signal);
         get("signal-dialog").close();
-        this.rebuild({ label: "Signal", before: "None", after: signal.id });
+        if (connect) connect(signal);
+        else this.rebuild({ label: "Signal", before: "None", after: signal.id });
         this.focusBlock(this.nodes.get(signal.id).card);
       } catch (error) {
         get("signal-error").textContent = error.message;
@@ -463,7 +474,7 @@ class StrategyGraph {
     const options = [{
       constant: true, label: "Constant", detail: "Enter a number here",
       selected: isConstant(this.nodes.get(selected)?.signal),
-    }];
+    }, { add: true, label: "Add Signal", detail: "Create and connect a new Signal" }];
     for (const [id, node] of this.nodes) {
       if (isConstant(node.signal)) continue;
       if (owner && this.dependsOn(id, owner)) continue;
@@ -486,7 +497,7 @@ class StrategyGraph {
     select.setAttribute("aria-haspopup", "listbox");
     select.setAttribute("aria-label", title);
     select.onclick = () => {
-      openPicker(select, this.choices(owner, value), item => {
+      this.pickInput(select, this.choices(owner, value), owner, item => {
         if (item.constant && inline) {
           row.querySelector(".constant-field input").select();
           return;
@@ -497,7 +508,7 @@ class StrategyGraph {
         const change = { label: block + " · " + title, before: this.referenceName(object[key]), after: this.referenceName(id) };
         setReference(this.strategy, object, key, id);
         this.rebuild(change, item.constant ? { object, key } : null);
-      }, this.viewport);
+      });
     };
     if (inline) {
       const field = element("div", "constant-field");
@@ -544,14 +555,14 @@ class StrategyGraph {
     add.setAttribute("aria-haspopup", "listbox");
     add.onclick = () => {
       const choices = this.choices(owner).filter(item => item.constant || !signal.signals.includes(item.id));
-      openPicker(add, choices, item => {
+      this.pickInput(add, choices, owner, item => {
         const key = signal.signals.length;
         signal.signals.push(item.constant ? constantId(this.strategy, 0) : item.id);
         signal.weights.push(0);
         const change = { label: shortId(owner) + " · Input " + (key + 1), before: "None",
           after: "0 × " + this.referenceName(signal.signals[key]) };
         this.rebuild(change, item.constant ? { object: signal.signals, key } : null);
-      }, this.viewport);
+      });
     };
     slots.append(add);
   }
