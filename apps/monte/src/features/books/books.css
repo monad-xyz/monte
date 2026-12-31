@@ -47,8 +47,7 @@
 .ladder-card__ours { flex: 1 1 0; min-width: 0; gap: var(--space-1); margin-left: var(--space-2); }
 /* Pushed right by a margin, not by flex-end: what overflows an end-aligned row cannot be scrolled to. */
 .ladder-card__ours > :first-child { margin-left: auto; }
-.ladder-card__none { color: var(--color-text-subtle); font-size: var(--text-sm); line-height: 22px; }
-.fv-offset { font-style: normal; opacity: 0.75; margin-left: var(--space-1); }
+.fv-offset { color: var(--color-text-muted); font-style: normal; margin-left: var(--space-1); }
 
 /* ---- Ladder ---- */
 .ladder {
