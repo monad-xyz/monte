@@ -151,7 +151,7 @@
   --z-tooltip: 1000;
 
   /* Layout */
-  --topbar-height: 76px;
+  --topbar-height: 68px;
   --desktop-titlebar-height: 46px;
   --frame-inset: var(--space-2);
   --page-gutter: var(--space-8);
@@ -160,9 +160,9 @@
   --table-row: 52px;
   --table-row-dense: 40px;
 
-  --control-height-sm: 34px;
-  --control-height-md: 42px;
-  --control-height-lg: 50px;
+  --control-height-sm: 30px;
+  --control-height-md: 36px;
+  --control-height-lg: 44px;
 }
 
 /* ---- 2. Semantic, dark (default) ---- */
@@ -181,7 +181,9 @@
   --color-overlay: rgba(0, 0, 0, 0.7);
   --color-border: rgba(255, 255, 255, 0.08);
   --color-border-strong: rgba(255, 255, 255, 0.15);
-  --color-divider: rgba(255, 255, 255, 0.05);
+  --color-divider: rgba(255, 255, 255, 0.055);
+  /* The edge of a surface on the black ground: just enough to finish it. */
+  --color-edge: rgba(255, 255, 255, 0.045);
 
   /* Ink a breath cooler than grey, in three steps far enough apart to rank by. */
   --color-text: oklch(0.955 0.003 280);
@@ -271,7 +273,8 @@
   --color-overlay: rgba(20, 20, 20, 0.35);
   --color-border: rgba(0, 0, 0, 0.08);
   --color-border-strong: rgba(0, 0, 0, 0.15);
-  --color-divider: rgba(0, 0, 0, 0.05);
+  --color-divider: rgba(0, 0, 0, 0.06);
+  --color-edge: transparent;
   --shadow-card: none;
 
   --color-text: var(--gray-900);
