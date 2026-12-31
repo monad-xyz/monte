@@ -160,14 +160,8 @@ export function cardStrategy(instrument: string, fixed?: string): string | undef
   return on.length === 1 ? on[0].strategy_id : undefined;
 }
 
-/** Per side, our open orders and what remains of them; fair values; our position here. */
-function OursLine({ instrument, book, strategyId }: { instrument: string; book?: Book; strategyId?: string }) {
-  let bidCount = 0, bidQty = 0, askCount = 0, askQty = 0;
-  for (const level of ownOrdersAt(instrument, strategyId).values()) {
-    if (level.side === "buy") { bidCount += level.count; bidQty += level.remaining; }
-    else { askCount += level.count; askQty += level.remaining; }
-  }
-  // One tag per distinct value; the actors holding it in its tip.
+/** One tag per distinct fair value and how far it is from the mid; the actors holding it in its tip. */
+function fairTags(instrument: string, book?: Book, strategyId?: string): ReactNode[] {
   const fair = new Map<string, { value: number; who: string[] }>();
   const decimals = bookDecimals(book, state.market.get(instrument)?.tick);
   for (const item of fairValuesFor(instrument, strategyId)) {
@@ -176,12 +170,35 @@ function OursLine({ instrument, book, strategyId }: { instrument: string; book?:
     entry.who.push(strategyId ? item.actor : `${f.strategyName(item.strategy)} · ${item.actor}`);
     fair.set(label, entry);
   }
+  return Array.from(fair, ([label, item]) => {
+    const offset = book?.mid ? ((item.value - book.mid) / book.mid) * 1e4 : null;
+    return (
+      <Tag key={label} dot="accent" title={`${item.who.join(", ")} fair value${offset != null ? `, ${f.signed(offset, 1)} bps from the mid` : ""}`}>
+        FV {label}
+        {offset != null ? <em className="fv-offset">{f.signed(offset, 1)}</em> : null}
+      </Tag>
+    );
+  });
+}
+
+function FairTags({ instrument, book, strategyId }: { instrument: string; book?: Book; strategyId?: string }) {
+  return <ScrollRow className="ladder-card__ours" data-selectable>{fairTags(instrument, book, strategyId)}</ScrollRow>;
+}
+
+/** Per side, our open orders and what remains of them; fair values; our position here. */
+function OursLine({ instrument, book, strategyId }: { instrument: string; book?: Book; strategyId?: string }) {
+  let bidCount = 0, bidQty = 0, askCount = 0, askQty = 0;
+  for (const level of ownOrdersAt(instrument, strategyId).values()) {
+    if (level.side === "buy") { bidCount += level.count; bidQty += level.remaining; }
+    else { askCount += level.count; askQty += level.remaining; }
+  }
+  const fair = fairTags(instrument, book, strategyId);
   const strategy = strategyId ? state.strategies.get(strategyId) : undefined;
   const position = strategy?.positions?.find(p => p.instrument === instrument);
   const held = position ? Number(position.position) : null;
   const traded = held != null;
   const tip = "Open orders: count and remaining quantity, including those sent and not yet acknowledged and pending cancels";
-  if (!bidCount && !askCount && !traded && fair.size === 0) return null;
+  if (!bidCount && !askCount && !traded && fair.length === 0) return null;
   return (
     <ScrollRow className="ladder-card__ours" data-selectable>
       {/* A reference book has none of ours: "0 bid · 0" there is noise. */}
@@ -194,15 +211,7 @@ function OursLine({ instrument, book, strategyId }: { instrument: string; book?:
       {held != null && Number.isFinite(held) ? (
         <Tag title={`${f.strategyName(strategyId!)} position on this instrument: ${f.quantity(held)}`}>Pos {held > 0 ? "+" : ""}{f.compact(held)}</Tag>
       ) : null}
-      {Array.from(fair, ([label, item]) => {
-        const offset = book?.mid ? ((item.value - book.mid) / book.mid) * 1e4 : null;
-        return (
-          <Tag key={label} dot="accent" title={`${item.who.join(", ")} fair value`}>
-            FV {label}
-            {offset != null ? <em className="fv-offset">{f.signed(offset, 1)}</em> : null}
-          </Tag>
-        );
-      })}
+      {fair}
     </ScrollRow>
   );
 }
@@ -306,7 +315,7 @@ function GridBody({ instrument, levels, strategyId, traded }: { instrument: stri
 }
 
 /** A market card: what it is, mid and spread with our orders, position and fair value beside them, the book. */
-export function LadderCard({ instrument, levels, role, actions, reorder, strategyId: fixed, expanded, onToggleChart }: {
+export function LadderCard({ instrument, levels, role, actions, reorder, strategyId: fixed, expanded, onToggleChart, bare }: {
   instrument: string;
   /** Shows only this strategy's orders and fair values, with no picker. */
   strategyId?: string;
@@ -319,6 +328,8 @@ export function LadderCard({ instrument, levels, role, actions, reorder, strateg
   expanded?: boolean;
   /** Shows the chart button; absent when the page decides for every card. */
   onToggleChart?: () => void;
+  /** Beside its own chart, on the strategy's page: the market, mid and position are already said there. */
+  bare?: boolean;
 }) {
   const book = state.books.get(instrument);
   const feed = state.feeds.get(instrument);
@@ -339,9 +350,38 @@ export function LadderCard({ instrument, levels, role, actions, reorder, strateg
   const channel = feed?.channel && feed.channel.toLowerCase() !== "default" ? feed.channel : null;
   const stop = (event: { stopPropagation: () => void }) => event.stopPropagation();
   const market = parseMarket(instrument);
+  const status = <StatusDot tone={health.tone} title={`${health.title}${book?.publisher_sequence != null ? `\nPublisher sequence #${String(book.publisher_sequence)}` : ""}`} />;
+  const buttons = (
+    <span className="ladder-card__end">
+      {fixed ? null : <StrategyPicker instrument={instrument} />}
+      {onToggleChart ? (
+        <IconButton
+          size="sm"
+          variant={expanded ? "secondary" : "ghost"}
+          icon="chart"
+          className="ladder-card__chart"
+          label={expanded ? "Back to the level list" : "Price grid with the instrument's chart"}
+          aria-pressed={!!expanded}
+          onClick={onToggleChart}
+          onPointerDown={stop}
+        />
+      ) : null}
+      {canPopOut ? (
+        <IconButton size="sm" variant="ghost" icon="popout" label="Open this book in a new window" onClick={() => popOutMarket(instrument)} onPointerDown={stop} />
+      ) : null}
+      {actions}
+    </span>
+  );
   return (
     <section className={cx("ladder-card", role && `ladder-card--${role}`, expanded && "ladder-card--expanded")} data-instrument={instrument} aria-label={instrument}>
-      <header className={cx("ladder-card__head", reorder && "ds-movable")} {...reorder?.handle}>
+      {bare ? (
+        <header className="ladder-card__bare">
+          {status}
+          <h2>Book</h2>
+          <FairTags instrument={instrument} book={book} strategyId={strategyId} />
+          {buttons}
+        </header>
+      ) : <header className={cx("ladder-card__head", reorder && "ds-movable")} {...reorder?.handle}>
         <div className="ladder-card__title">
           {reorder ? <Grip {...reorder.grip} /> : null}
           <span className="ladder-card__logo"><MarketLogo instrument={instrument} size={28} /></span>
@@ -354,28 +394,10 @@ export function LadderCard({ instrument, levels, role, actions, reorder, strateg
               {[market.venue ? venueName(market.venue) : null, role === "traded" ? "Traded" : role === "reference" ? "Reference" : null].filter(Boolean).join(" · ")}
             </span>
           </span>
-          <span className="ladder-card__end">
-            {fixed ? null : <StrategyPicker instrument={instrument} />}
-            {onToggleChart ? (
-              <IconButton
-                size="sm"
-                variant={expanded ? "secondary" : "ghost"}
-                icon="chart"
-                className="ladder-card__chart"
-                label={expanded ? "Back to the level list" : "Price grid with the instrument's chart"}
-                aria-pressed={!!expanded}
-                onClick={onToggleChart}
-                onPointerDown={stop}
-              />
-            ) : null}
-            {canPopOut ? (
-              <IconButton size="sm" variant="ghost" icon="popout" label="Open this book in a new window" onClick={() => popOutMarket(instrument)} onPointerDown={stop} />
-            ) : null}
-            {actions}
-          </span>
+          {buttons}
         </div>
         <div className="ladder-card__facts" data-selectable>
-          <StatusDot tone={health.tone} title={`${health.title}${book?.publisher_sequence != null ? `\nPublisher sequence #${String(book.publisher_sequence)}` : ""}`} />
+          {status}
           <span className="ladder-card__fact ladder-card__fact--mid" data-tip="Mid price"><span className="sr-only">Mid </span>{book ? midText(book.mid, decimals) : "—"}</span>
           {book?.spread_bps != null ? <span className="ladder-card__fact" data-tip="Spread"><span className="sr-only">Spread </span>{f.bps(book.spread_bps, 2)}</span> : null}
           {latencyMs != null ? <span className="ladder-card__fact ladder-card__fact--extra" data-tip="Venue to recorder latency"><span className="sr-only">Latency </span>{latencyMs.toFixed(0)} ms</span> : null}
@@ -383,7 +405,7 @@ export function LadderCard({ instrument, levels, role, actions, reorder, strateg
           {/* Ours on the same line, right-aligned: the card is as tall as any other. */}
           <OursLine instrument={instrument} book={book} strategyId={strategyId} />
         </div>
-      </header>
+      </header>}
       {problems.length ? (
         <div className="ladder-card__note ladder-card__note--critical" role="note">
           Feed {problems.join(", ")} · these prices may not be the venue's now
