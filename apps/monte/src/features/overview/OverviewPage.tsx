@@ -7,6 +7,7 @@ import {
   type Column,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
+import { modeTone } from "../../lib/health.ts";
 import {
   countBySeverity, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, workspace, setPref, severityOf, state, strategyInstruments, tradedInstruments, ui, useTopics,
   STRATEGY_VIEWS, type StrategyView,
@@ -26,32 +27,79 @@ import { ColumnPicker } from "./ColumnPicker.tsx";
 import { FleetCard } from "./FleetCard.tsx";
 import "./overview.css";
 
+/** How long the table stays unlocked: enough to work through the fleet, not enough to be forgotten open. */
+const UNLOCK_MS = 5 * 60_000;
+
 /**
- * The mode, and with controls on, a menu to change it from the fleet view:
- * the same confirmation, and the same rules on old data, as anywhere else.
+ * The mode as its tag, and with the table unlocked the same tag as a menu.
+ * A change asks for the same confirmation, and follows the same rules on old
+ * data, as anywhere else.
  */
-function ModeCell({ strategy }: { strategy: Strategy }) {
+function ModeCell({ strategy, unlocked }: { strategy: Strategy; unlocked: boolean }) {
   const control = useStrategyControl();
-  if (!controlsEnabled) return <ModeState strategy={strategy} />;
+  const pending = state.pending.get(strategy.strategy_id);
   const gate = controlState(strategy);
   const current = settableMode(strategy.mode);
+  if (!unlocked) return <ModeState strategy={strategy} />;
   const name = f.strategyName(strategy.strategy_id);
+  const own = { onClick: (event: { stopPropagation: () => void }) => event.stopPropagation(), onKeyDown: (event: { stopPropagation: () => void }) => event.stopPropagation() };
+  if (pending) {
+    return (
+      <span className="mode-cell" {...own}>
+        <ModeState strategy={strategy} />
+        {/* A change on its way still leaves the way out open. */}
+        {gate.busy && gate.allows("Stopped") && !(pending.kind === "mode" && pending.mode === "Stopped")
+          ? <Button size="sm" variant="danger" onClick={() => void control.setMode(strategy, "Stopped")}>Stop</Button> : null}
+      </span>
+    );
+  }
   return (
-    <span className="mode-cell" onClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
-      <ModeState strategy={strategy} />
-      {current === "Stopped" && gate.busy && gate.allows("Stopped")
-        ? <Button size="sm" variant="danger" onClick={() => void control.setMode(strategy, "Stopped")}>Stop</Button>
-        : <NativeSelect
-        className="mode-cell__select"
+    <span className="mode-cell" {...own}>
+      <NativeSelect
+        className={cx("mode-select", `mode-select--${modeTone(strategy.mode)}`)}
         label={`Change mode of ${name}`}
         tip={gate.reason || undefined}
         value={current}
         disabled={!gate.allows("Stopped") && !gate.allows("Normal")}
         onChange={mode => { void control.setMode(strategy, mode); }}
-        options={MODE_CHOICES.map(choice => ({ value: choice.mode, label: choice.label, disabled: choice.mode !== current && !gate.allows(choice.mode) }))}
-      />}
+        options={[
+          // Off hours, paused: a mode the strategy is in but a control cannot set.
+          ...(current ? [] : [{ value: "", label: f.modeLabel(strategy.mode), disabled: true }]),
+          ...MODE_CHOICES.map(choice => ({ value: choice.mode as string, label: choice.mode === "Stopped" && current === "Stopped" ? "Stopped" : choice.label, disabled: choice.mode !== current && !gate.allows(choice.mode) })),
+        ]}
+      />
     </span>
   );
+}
+
+/**
+ * Modes are locked until asked for, so a stray click on the table cannot
+ * reach a strategy. Unlocking lasts a few minutes, or until the page is left.
+ */
+function useModeLock() {
+  const [until, setUntil] = useState(0);
+  const refused = controlsEnabled && Boolean(state.controlsRefused);
+  const left = until - Date.now();
+  const unlocked = controlsEnabled && !refused && left > 0;
+  const tip = !controlsEnabled ? "This console is read-only. Start it with controls on to change modes here."
+    : refused ? "The backend refuses controls, so modes cannot be changed."
+      : unlocked ? "Lock modes again" : "Change modes from this table. Each change still asks to confirm.";
+  const button = (
+    <span data-tip={tip}>
+      <Button
+        size="sm"
+        variant={unlocked ? "secondary" : "ghost"}
+        icon={unlocked ? "unlock" : "lock"}
+        disabled={!controlsEnabled || refused}
+        aria-pressed={unlocked}
+        aria-label={unlocked ? "Lock modes" : "Unlock modes"}
+        onClick={() => setUntil(unlocked ? 0 : Date.now() + UNLOCK_MS)}
+      >
+        {unlocked ? <>Unlocked <span className="mode-lock__left">{f.countdown(left)}</span></> : "Modes locked"}
+      </Button>
+    </span>
+  );
+  return { unlocked, button };
 }
 
 /** Opens the markets a strategy trades and reads on the Markets page. */
@@ -249,6 +297,7 @@ function StrategiesCard({ acked }: { acked: ReactNode }) {
   const metrics = visibleColumns(state.prefs);
   useTopics("status", "history", metrics.includes("midOffset") ? "books" : "strategies");
   const { prefs } = state;
+  const lock = useModeLock();
   // A filter or another list changes the row count: the table eases to it.
   const tableBox = useAutoHeight();
   const filter = ui.healthFilter;
@@ -267,7 +316,7 @@ function StrategiesCard({ acked }: { acked: ReactNode }) {
       key: "name", header: "Strategy", sortable: true, width: 256,
       render: s => <span className="name-cell"><StrategyTitle strategy={s} markets={tradedInstruments(s)} link /><LadderButton strategy={s} /></span>,
     },
-    { key: "mode", header: "Mode", sortable: true, width: controlsEnabled ? 192 : 92, render: s => <ModeCell strategy={s} /> },
+    { key: "mode", header: "Mode", sortable: true, width: 104, render: s => <ModeCell strategy={s} unlocked={lock.unlocked} /> },
     ...metrics.map(key => {
       const column = COLUMNS[key];
       return {
@@ -291,6 +340,7 @@ function StrategiesCard({ acked }: { acked: ReactNode }) {
         subtitle={acked}
         actions={
           <>
+            {lock.button}
             <Segmented<StrategyView>
               label="Show strategies"
               value={shown}

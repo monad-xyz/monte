@@ -80,10 +80,24 @@
 
 
 .mode-cell { display: inline-flex; align-items: center; gap: var(--space-2); }
-/* The mode menu (ds NativeSelect) shows on the row's hover, its selection or its own focus. */
-.mode-cell__select { height: 24px; font-size: var(--text-xs); opacity: 0; transition: opacity var(--duration-fast) var(--ease-out); }
-tr:hover .mode-cell__select, tr[aria-selected="true"] .mode-cell__select, .mode-cell__select:focus-visible { opacity: 1; }
-@media (hover: none) { .mode-cell__select { opacity: 1; } }
+/* Unlocked, the mode's tag becomes a menu in place: same words, same colour, same spot. */
+.mode-select {
+  --mode-bg: var(--color-surface-active); --mode-fg: var(--color-text);
+  height: 26px; margin-left: -1px;
+  padding: 0 22px 0 var(--space-2);
+  border-color: color-mix(in oklab, var(--mode-fg) 28%, transparent);
+  border-radius: var(--radius-xs);
+  background-color: var(--mode-bg);
+  background-position: right 11px center, right 7px center;
+  --chevron-ink: var(--mode-fg);
+  color: var(--mode-fg);
+  font-size: var(--text-xs); font-weight: var(--weight-medium);
+}
+@media (hover: hover) { .mode-select:hover:not(:disabled) { border-color: var(--mode-fg); } }
+.mode-select--ok { --mode-bg: var(--color-ok-soft); --mode-fg: var(--color-ok); }
+.mode-select--warning { --mode-bg: var(--color-warning-soft); --mode-fg: var(--color-warning); }
+.mode-select--critical { --mode-bg: var(--color-critical-soft); --mode-fg: var(--color-critical); }
+.mode-lock__left { color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
 
 /* The row's own action, at the end of its name: there when the row is looked at, over the end of a long name. */
 .name-cell { position: relative; display: flex; align-items: center; min-width: 0; }
