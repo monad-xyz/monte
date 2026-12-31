@@ -159,7 +159,18 @@
   flex: none;
 }
 .sidenav__link > .ds-icon { flex: none; }
-@media (hover: hover) { .sidenav__link:hover { color: var(--color-text); background: var(--color-surface-hover); } }
+@media (hover: hover) { .sidenav__link:hover { color: var(--color-text); } }
+/* One hover mark for the whole navigation, fainter than the current page's own ground. */
+.sidenav__card { position: relative; isolation: isolate; }
+.sidenav__glide {
+  position: absolute; top: 0; left: 0; z-index: -1;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-hover);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform var(--duration-base) var(--ease-out), height var(--duration-base) var(--ease-out), width var(--duration-base) var(--ease-out), opacity var(--duration-fast) var(--ease-out);
+}
+.sidenav__glide[data-on="true"] { opacity: 1; }
 .sidenav__link--active { color: var(--color-text); background: var(--color-surface-active); }
 .sidenav__link:focus-visible, .sidenav__fold:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset-inset); }
 .sidenav__label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; transition: opacity var(--duration-base) var(--ease-out); }
@@ -201,7 +212,7 @@
   color: var(--color-text-subtle);
   cursor: pointer;
 }
-@media (hover: hover) { .sidenav__fold:hover { color: var(--color-text); background: var(--color-surface-hover); } }
+@media (hover: hover) { .sidenav__fold:hover { color: var(--color-text); } }
 
 /*
  * In the desktop app the bar is the window's title bar, a little shorter:

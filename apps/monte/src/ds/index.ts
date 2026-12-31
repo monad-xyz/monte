@@ -29,6 +29,7 @@ export { useArrivals, FeedList } from "./arrivals.tsx";
 export { PageHeader, SectionLabel, Stack } from "./Page.tsx";
 export { List, ListItem } from "./List.tsx";
 export { RadioCards, moveRadioFocus, type RadioCard } from "./RadioCards.tsx";
+export { useHoverGlide } from "./hoverGlide.ts";
 export { animateLayout, animateCards, useAutoHeight, useIndicator, reducedMotion, prefersReducedMotion, holdHeight } from "./motion.ts";
 export { RollingNumber, RollingText } from "./Rolling.tsx";
 export { UptimeBar, type UptimeSegment, type UptimeTone } from "./UptimeBar.tsx";

@@ -16,11 +16,11 @@ export function useHeldOrder<Row>(rows: readonly Row[], rowKey: (row: Row) => st
   const kept = held && shown.current?.scope === scope ? keepOrder(rows, rowKey, shown.current.keys) : rows;
   shown.current = { scope, keys: kept.map(rowKey) };
   const waiting = kept.some((row, i) => rowKey(row) !== rowKey(rows[i]));
-  /** The rows' parent, found from the element the handlers are on. */
-  const release = (box: HTMLElement, list: string) => { if (waiting) animateLayout([box.querySelector(list)]); };
+  const release = (box: HTMLElement, list?: string) => { if (waiting && list) animateLayout([box.querySelector(list)]); };
   return {
     rows: kept, held, waiting,
-    handlers: (list: string) => ({
+    /** For the element around the rows; `list` finds their parent in it, for them to glide when let go. */
+    handlers: (list?: string) => ({
       onPointerEnter: () => setPointing(true),
       onPointerLeave: (event: { currentTarget: HTMLElement }) => { if (!focused) release(event.currentTarget, list); setPointing(false); },
       onFocus: (event: { target: Element }) => setFocused(event.target.matches(":focus-visible")),
