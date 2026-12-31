@@ -21,6 +21,11 @@ test("AUSD is a quote only where it is one", () => {
   assert.equal(parseMarket("KURU1.AUSDUSDC").pair, "AUSD/USDC");
 });
 
+test("stocks in USDG and coins in won have their quote", () => {
+  assert.deepEqual([parseMarket("ARCUS.AAPLUSDGP").pair, parseMarket("ARCUS.AAPLUSDGP").perp], ["AAPL/USDG", true]);
+  assert.equal(parseMarket("UPBIT.MONKRW").pair, "MON/KRW");
+});
+
 test("a pool is named by its pair, without its chain and its fee", () => {
   const pool = parseMarket("UNIV3.8453.ETHUSDC_500");
   assert.deepEqual([pool.pair, pool.quote, pool.perp, venueName(pool.venue)], ["ETH/USDC", "USDC", false, "Uniswap v3"]);
