@@ -1,6 +1,7 @@
-"""Use published release binaries so the local examples need no Rust build.
+"""Use published release binaries so local tools need no Rust build.
 
-The examples run two Rust binaries, `signal_sampling` and `strategy_simulation`.
+The examples run two Rust binaries, `signal_sampling` and `strategy_simulation`;
+`monte paper` runs others through `install_release_binaries`.
 Compiling them takes several minutes on a fresh checkout. Each release publishes
 them, so `use_release_binaries` downloads the release named by this checkout's
 `pyproject.toml`, checks its SHA-256 digest, and points the Python wrappers at it.
@@ -132,7 +133,8 @@ def source_build_reason(
     """Why this checkout should build from source, or None if it need not."""
     source = _wrapper_env(repo_root) if env is None else env
     names = tuple(names)
-    for name in (*(BINARY_ENV_VARS[name] for name in names), CARGO_MANIFEST_PATH_ENV, CARGO_PROFILE_ENV):
+    overrides = [BINARY_ENV_VARS[name] for name in names if name in BINARY_ENV_VARS]
+    for name in (*overrides, CARGO_MANIFEST_PATH_ENV, CARGO_PROFILE_ENV):
         if source.get(name, "").strip():
             return f"{name} is set"
     target_dir = Path(source.get("CARGO_TARGET_DIR", "").strip() or "target")
@@ -190,32 +192,34 @@ def default_cache_dir() -> Path:
 
 def install_release_binaries(
     version: str,
+    names: Iterable[str] = tuple(BINARY_ENV_VARS),
     *,
     cache_dir: Path | None = None,
     fetch: Callable[[str, Path], None] | None = None,
 ) -> dict[str, Path]:
-    """Paths of the release's binaries, downloading them on first use."""
+    """Paths of the release's `names`, downloading them on first use."""
+    names = tuple(names)
     stage = f"monte-v{version}-{release_target()}"
     root = default_cache_dir() if cache_dir is None else cache_dir
     installed = root / stage
-    if not installed.is_dir():
+    if not all((installed / name).is_file() for name in names):
         try:
             root.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".download-", dir=root) as tmp:
-                _download(version, stage, Path(tmp), fetch or _curl)
-                # A rename, so an interrupted download never looks installed.
-                try:
-                    (Path(tmp) / "bin").rename(installed)
-                except OSError:
-                    if not installed.is_dir():  # Another run may have installed it.
-                        raise
+                bin_dir = _download(version, stage, names, Path(tmp), fetch or _curl)
+                installed.mkdir(exist_ok=True)
+                # Renames, so an interrupted download never looks installed.
+                for name in names:
+                    (bin_dir / name).replace(installed / name)
         except OSError as error:
             raise ReleaseBinariesUnavailable(f"installing v{version} failed: {error}") from error
     print(f"Using monte v{version} release binaries from {installed}", flush=True)
-    return {name: installed / name for name in BINARY_ENV_VARS}
+    return {name: installed / name for name in names}
 
 
-def _download(version: str, stage: str, tmp: Path, fetch: Callable[[str, Path], None]) -> None:
+def _download(
+    version: str, stage: str, names: tuple[str, ...], tmp: Path, fetch: Callable[[str, Path], None]
+) -> Path:
     archive_name = f"{stage}.tar.gz"
     url = f"{RELEASES_URL}/v{version}"
     sums = tmp / "SHA256SUMS"
@@ -229,37 +233,44 @@ def _download(version: str, stage: str, tmp: Path, fetch: Callable[[str, Path], 
     print(f"Downloading monte v{version} release binaries (about 90 MB, first run only)...", flush=True)
     archive = tmp / archive_name
     fetch(f"{url}/{archive_name}", archive)
+    bin_dir = tmp / "bin"
+    unpack_verified(archive, digests[archive_name], {f"{stage}/bin/{name}": bin_dir / name for name in names})
+    for name in names:
+        _check_runs(bin_dir / name)
+    return bin_dir
+
+
+def unpack_verified(archive: Path, sha256: str, members: Mapping[str, Path]) -> None:
+    """Check the archive's digest, then write each member to its path as an executable."""
     digest = hashlib.sha256()
     with archive.open("rb") as handle:
         while chunk := handle.read(1 << 20):
             digest.update(chunk)
-    if digest.hexdigest() != digests[archive_name]:
-        raise ReleaseBinariesUnavailable(f"{archive_name} does not match its published SHA-256 digest")
-
-    bin_dir = tmp / "bin"
-    bin_dir.mkdir()
+    if digest.hexdigest() != sha256:
+        raise ReleaseBinariesUnavailable(f"{archive.name} does not match its published SHA-256 digest")
     try:
         with tarfile.open(archive) as tar:
-            for name in BINARY_ENV_VARS:
-                member = tar.extractfile(f"{stage}/bin/{name}")
+            for name, path in members.items():
+                member = tar.extractfile(name)
                 if member is None:
-                    raise ReleaseBinariesUnavailable(f"{archive_name} has no usable {name}")
-                path = bin_dir / name
+                    raise ReleaseBinariesUnavailable(f"{archive.name} has no usable {name}")
+                path.parent.mkdir(parents=True, exist_ok=True)
                 with member, path.open("wb") as out:
                     shutil.copyfileobj(member, out)
                 path.chmod(0o755)
     except (KeyError, tarfile.TarError) as error:
-        raise ReleaseBinariesUnavailable(f"{archive_name} could not be unpacked: {error}") from error
-    for name in BINARY_ENV_VARS:
-        _check_runs(bin_dir / name)
+        raise ReleaseBinariesUnavailable(f"{archive.name} could not be unpacked: {error}") from error
 
 
 def _check_runs(binary: Path) -> None:
-    result = subprocess.run([str(binary), "--help"], capture_output=True, text=True)
-    # Not the exit status: `strategy_simulation` prints its usage as an error.
-    if "usage:" not in result.stdout + result.stderr:
-        detail = (result.stderr.strip().splitlines() or [f"exit status {result.returncode}"])[0]
-        raise ReleaseBinariesUnavailable(f"{binary.name} does not run here: {detail}")
+    # Only the dynamic loader's own failure matters: the binaries disagree on
+    # `--help`, and recorders ignore it, so ask for a missing library or glibc.
+    if platform.system() != "Linux" or shutil.which("ldd") is None:
+        return
+    result = subprocess.run(["ldd", str(binary)], capture_output=True, text=True)
+    missing = [line.strip() for line in (result.stdout + result.stderr).splitlines() if "not found" in line]
+    if missing:
+        raise ReleaseBinariesUnavailable(f"{binary.name} does not run here: {missing[0]}")
 
 
 def _curl(url: str, path: Path) -> None:

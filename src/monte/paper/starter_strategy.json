@@ -1,0 +1,94 @@
+{
+  "actors": [
+    {
+      "id": "Quoter:quoter",
+      "type": "Quoter",
+      "instrument": "HYPERLIQUID.MONUSDCP",
+      "valuation": "LinearCombination:fair_value",
+      "quantity": 2000,
+      "baseline_edge_bps": 2,
+      "iterations_widen": 5,
+      "iterations_max": 10,
+      "prop_skew_entry": 0.5,
+      "prop_skew_exit": 0.5,
+      "prop_maintain": 0.3,
+      "price_change_mode": "cancel_and_submit",
+      "post_only": true
+    }
+  ],
+  "signals": [
+    {
+      "id": "Microprice:hyperliquid_price",
+      "type": "Microprice",
+      "instrument": "HYPERLIQUID.MONUSDCP",
+      "exclude_own_orders": true
+    },
+    {
+      "id": "PriceForSize:hyperliquid_deep_price",
+      "type": "PriceForSize",
+      "instrument": "HYPERLIQUID.MONUSDCP",
+      "target_qty": 100000,
+      "metric": "mean",
+      "invalid_if_out_of_size": true,
+      "exclude_own_orders": true
+    },
+    {
+      "id": "Midpoint:coinbase_price",
+      "type": "Midpoint",
+      "instrument": "COINBASE.MONUSD"
+    },
+    {
+      "id": "TimeClock:half_second",
+      "type": "TimeClock",
+      "interval_seconds": 0.5
+    },
+    {
+      "id": "Constant:60_ticks",
+      "type": "Constant",
+      "value": 60
+    },
+    {
+      "id": "EMA:coinbase_average",
+      "type": "EMA",
+      "input": "Midpoint:coinbase_price",
+      "clock": "TimeClock:half_second",
+      "length": "Constant:60_ticks"
+    },
+    {
+      "id": "LinearCombination:coinbase_move",
+      "type": "LinearCombination",
+      "weights": [1, -1],
+      "signals": ["Midpoint:coinbase_price", "EMA:coinbase_average"]
+    },
+    {
+      "id": "LinearCombination:depth_lean",
+      "type": "LinearCombination",
+      "weights": [1, -1],
+      "signals": ["PriceForSize:hyperliquid_deep_price", "Microprice:hyperliquid_price"]
+    },
+    {
+      "id": "LinearCombination:fair_value",
+      "type": "LinearCombination",
+      "weights": [1, 0.5, 0.2],
+      "signals": [
+        "Microprice:hyperliquid_price",
+        "LinearCombination:coinbase_move",
+        "LinearCombination:depth_lean"
+      ]
+    }
+  ],
+  "feeds": [
+    {
+      "instrument": "COINBASE.MONUSD"
+    },
+    {
+      "instrument": "HYPERLIQUID.MONUSDCP"
+    }
+  ],
+  "pnl_mark_signal": "Microprice:hyperliquid_price",
+  "pnl_monitor_params": {
+    "drawdown_reduce": 50,
+    "drawdown_shutdown": 100,
+    "pnl_mark_resume_delay_seconds": 1
+  }
+}

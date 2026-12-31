@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>monte paper</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: dark; /* LiveViewer's default */
+  --bg: #111114; --panel: #1a1a1f;
+  --line: #33333d; --text: #ececf1;
+  --muted: #a3a3b3; --accent: #a99bff;
+  --on-accent: #16122e; --good: #4ade80;
+  --bad: #f87171; --mono: "Roboto Mono", ui-monospace, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: grid; grid-template: auto minmax(0, 1fr) 260px / minmax(0, 1fr) 460px;
+  background: var(--bg); color: var(--text); font: 14px/1.45 Inter, system-ui, sans-serif; }
+header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center;
+  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+h1 { margin: 0; font-size: 16px; }
+h2 { margin: 0 0 4px; font-size: 14px; }
+.tag { padding: 2px 8px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); font-size: 12px; }
+dl { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 0; }
+dl div { display: flex; gap: 6px; }
+dt { color: var(--muted); }
+dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.controls { display: flex; gap: 8px; margin-left: auto; }
+button { padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel);
+  color: var(--text); font: inherit; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+iframe { width: 100%; height: 100%; border: 0; }
+aside { grid-area: 2 / 2 / 4 / 3; display: flex; flex-direction: column; gap: 14px; min-height: 0; padding: 14px 16px; overflow: auto;
+  background: var(--panel); border-left: 1px solid var(--line); }
+.orders { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-top: 1px solid var(--line); }
+[role=tablist] { display: flex; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--line); }
+[role=tab] { padding: 7px 10px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); }
+[role=tab][aria-selected=true] { border-color: var(--accent); color: var(--text); }
+[role=tab]:focus-visible { outline-offset: -2px; }
+[role=tabpanel] { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; }
+table { width: 100%; border-collapse: collapse; font: 12px/1.6 var(--mono); font-variant-numeric: tabular-nums; }
+th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 400; }
+th, td { padding: 2px 16px; text-align: left; white-space: nowrap; }
+.number { text-align: right; }
+.fill { background: #ffffff0d; }
+.empty { padding: 12px 16px; }
+p { margin: 0 0 8px; color: var(--muted); }
+.weight { display: grid; grid-template-columns: 1fr 110px; gap: 8px; align-items: center; margin-bottom: 6px; }
+.weight label { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+input, textarea { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--text); font: 13px/1.5 var(--mono); }
+.json { display: flex; flex: 1; flex-direction: column; min-height: 280px; }
+textarea { flex: 1; resize: none; white-space: pre; tab-size: 2; }
+#message { margin: 0; min-height: 1.5em; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
+#message.bad { color: var(--bad); }
+.good { color: var(--good); } .bad { color: var(--bad); }
+@media (max-width: 900px) {
+  body { height: auto; grid-template: auto 60vh 260px auto / minmax(0, 1fr); }
+  aside { grid-area: auto; border-left: 0; border-top: 1px solid var(--line); }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>monte paper</h1>
+  <span class="tag">Live prices, simulated orders</span>
+  <dl>
+    <div><dt>Strategy</dt><dd id="state">…</dd></div>
+    <div><dt title="Profit and loss in USD, including the value of the current position">PnL</dt><dd id="pnl">–</dd></div>
+    <div><dt title="MON held. Negative means short.">Position</dt><dd id="position">–</dd></div>
+    <div><dt title="Number of simulated trades">Fills</dt><dd id="fills">–</dd></div>
+    <div><dt title="The price the strategy thinks MON is worth">Fair value</dt><dd id="fair-value">–</dd></div>
+  </dl>
+  <div class="controls">
+    <button id="stop" disabled>Stop</button>
+    <button id="start" class="primary" disabled>Start</button>
+  </div>
+</header>
+<iframe id="viewer" title="Live order books"></iframe>
+<section class="orders" aria-label="Orders and fills">
+  <div role="tablist" aria-label="Orders and fills">
+    <button role="tab" id="updates-tab" aria-controls="updates-panel" aria-selected="true"
+      title="Every order placed, canceled, rejected or filled">Updates</button>
+    <button role="tab" id="fills-tab" aria-controls="fills-panel" aria-selected="false" tabindex="-1"
+      title="Only the trades">Fills</button>
+  </div>
+  <div role="tabpanel" id="updates-panel" aria-labelledby="updates-tab" tabindex="0">
+    <table><thead><tr><th>Time</th><th>Update</th><th>Side</th><th class="number">Price</th>
+      <th class="number">MON</th><th>Reason</th></tr></thead><tbody></tbody></table>
+    <p class="empty">No orders yet. Press Start.</p>
+  </div>
+  <div role="tabpanel" id="fills-panel" aria-labelledby="fills-tab" tabindex="0" hidden>
+    <table><thead><tr><th>Time</th><th>Side</th><th class="number">Price</th><th class="number">MON</th>
+      <th class="number">Fee</th><th class="number" title="MON held after this fill">Position after</th></tr></thead><tbody></tbody></table>
+    <p class="empty">No fills yet. An order fills when the market reaches its price.</p>
+  </div>
+</section>
+<aside>
+  <section>
+    <h2>Fair value weights</h2>
+    <p id="weights-help">The strategy buys below its fair value and sells above it. Fair value is each signal below
+      times its weight, added up. Try raising <code>coinbase_move</code> to follow Coinbase more closely.</p>
+    <div id="weights"></div>
+  </section>
+  <section class="json">
+    <h2><label for="strategy">Strategy JSON</label></h2>
+    <textarea id="strategy" spellcheck="false" autocomplete="off" wrap="off"></textarea>
+  </section>
+  <p id="message" role="status"></p>
+  <div class="controls" style="margin-left:0">
+    <button id="restore">Restore starter</button>
+    <button id="reset" title="Stop, and set position, PnL and fills to zero">Reset PnL and position</button>
+  </div>
+</aside>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const editor = $("strategy");
+let starter = "", applied = null, status = {}, busy = false, validateTimer = 0, validation = 0;
+
+async function api(path, body) {
+  const options = body === undefined ? {} : { method: "POST", headers: { "X-Monte-Paper": "1" }, body };
+  const response = await fetch(path, options);
+  const payload = await response.json();
+  if (!response.ok) throw new Error(payload.error);
+  return payload;
+}
+
+function say(text, bad = false) {
+  $("message").textContent = text;
+  $("message").classList.toggle("bad", bad);
+}
+
+const sayFailed = () => say(status.error || "The strategy stopped unexpectedly.", true);
+
+function parsed() {
+  try { return JSON.parse(editor.value); } catch { return null; }
+}
+
+// The weighted sum the first actor uses as its fair value, if it is one.
+function fairValue(strategy) {
+  const id = strategy?.actors?.[0]?.valuation;
+  const signal = Array.isArray(strategy?.signals) ? strategy.signals.find((item) => item?.id === id) : null;
+  return signal?.type === "LinearCombination" && Array.isArray(signal.weights) && Array.isArray(signal.signals)
+    && signal.signals.every((name) => typeof name === "string") ? signal : null;
+}
+
+// Like JSON.stringify, but keeps short arrays of plain values on one line.
+function format(strategy) {
+  return JSON.stringify(strategy, null, 2).replace(/\[\n\s+([^[\]{}]*?)\n\s+\]/g, (whole, items) => {
+    const line = `[${items.replace(/\n\s+/g, " ")}]`;
+    return line.length <= 90 ? line : whole;
+  });
+}
+
+function drawWeights() {
+  const signal = fairValue(parsed());
+  $("weights-help").hidden = !signal;
+  if (!signal) {
+    $("weights").textContent = parsed() ? "This strategy's fair value is not a weighted sum; edit the JSON below." : "";
+    return;
+  }
+  $("weights").replaceChildren(...signal.signals.map((name, index) => {
+    const row = document.createElement("div");
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    row.className = "weight";
+    label.textContent = name.slice(name.indexOf(":") + 1);
+    label.title = name;
+    label.htmlFor = input.id = `weight-${index}`;
+    input.type = "number";
+    input.step = "0.1";
+    input.value = signal.weights[index];
+    input.addEventListener("input", () => {
+      const strategy = parsed();
+      if (!strategy || !Number.isFinite(input.valueAsNumber)) return;
+      fairValue(strategy).weights[index] = input.valueAsNumber;
+      editor.value = format(strategy);
+      edited();
+    });
+    row.append(label, input);
+    return row;
+  }));
+}
+
+function edited() {
+  drawButtons();
+  clearTimeout(validateTimer);
+  const mine = ++validation;
+  validateTimer = setTimeout(async () => {
+    try {
+      await api("/api/validate", editor.value);
+      if (mine === validation) say(changed() ? "Valid. Press Apply to use it." : "");
+    } catch (error) {
+      if (mine === validation) say(error.message, true);
+    }
+  }, 500);
+}
+
+const active = () => status.state === "running" || status.state === "starting";
+const changed = () => active() && applied !== null && editor.value !== applied;
+
+function drawButtons() {
+  $("start").textContent = active() ? "Apply" : "Start";
+  $("start").disabled = busy || !status.state || (active() && !changed());
+  $("stop").disabled = busy || !active();
+  $("restore").disabled = busy;
+  $("reset").disabled = busy;
+}
+
+function drawStatus() {
+  const waiting = status.waiting_for ?? [];
+  const names = { running: "Running", starting: "Starting", stopped: "Stopped", failed: "Failed" };
+  let state = names[status.state] ?? "Not connected";
+  if (status.state === "running" && waiting.length) state = `Waiting for ${waiting.join(", ")}`;
+  else if (status.state === "running" && status.mode === "NormalPaused") state = "Waiting for prices";
+  else if (status.state === "running" && status.mode !== "Normal") state = `Running (${status.mode})`;
+  $("state").textContent = state;
+  $("state").className = state === "Running" ? "good" : status.state === "failed" ? "bad" : "";
+  const pnl = status.pnl ?? 0;
+  $("pnl").textContent = `${pnl < 0 ? "−" : ""}$${Math.abs(pnl).toFixed(2)}`;
+  $("pnl").className = pnl > 0.005 ? "good" : pnl < -0.005 ? "bad" : "";
+  $("position").textContent = `${(status.position ?? 0).toLocaleString()} MON`;
+  $("fills").textContent = (status.fills ?? 0).toLocaleString();
+  $("fair-value").textContent = status.fair_value ? Number(status.fair_value).toFixed(7) : "–";
+  drawButtons();
+}
+
+const UPDATE_NAMES = { accepted: "Placed", cancel_accepted: "Canceled", rejected: "Rejected",
+  cancel_rejected: "Cancel rejected", expired: "Expired" };
+const MAX_ROWS = 500;
+let lastOrder = 0;
+
+function updateName(event) {
+  if (event.type === "fill") return event.remaining > 0 ? "Partly filled" : "Filled";
+  return UPDATE_NAMES[event.type] ?? event.type.replaceAll("_", " ");
+}
+
+function orderRow(event, cells) {
+  const row = document.createElement("tr");
+  row.dataset.id = event.id;
+  row.append(...cells.map(([text, style = ""]) => {
+    const cell = document.createElement("td");
+    cell.textContent = text;
+    cell.className = style;
+    return cell;
+  }));
+  return row;
+}
+
+function updateRow(event) {
+  const style = event.type.endsWith("rejected") ? "bad" : "";
+  const row = orderRow(event, [timeCell(event), [updateName(event), style], sideCell(event), [event.price, "number"],
+    [amount(event.quantity), "number"], [event.detail.replaceAll("_", " ")]]);
+  if (event.type === "fill") row.className = "fill";
+  return row;
+}
+
+const fillRow = (event) => orderRow(event, [timeCell(event), sideCell(event), [event.price, "number"],
+  [amount(event.quantity), "number"], [event.fee === null ? "" : `$${event.fee.toFixed(4)}`, "number"],
+  [amount(event.position), "number"]]);
+
+const amount = (value) => value === null ? "" : value.toLocaleString();
+const sideCell = (event) => [event.side === "buy" ? "Buy" : event.side === "sell" ? "Sell" : "",
+  event.side === "buy" ? "good" : "bad"];
+function timeCell(event) {
+  const time = new Date(event.time_ms);
+  const pad = (value, length = 2) => String(value).padStart(length, "0");
+  return [`${pad(time.getHours())}:${pad(time.getMinutes())}:${pad(time.getSeconds())}.${pad(time.getMilliseconds(), 3)}`];
+}
+
+// Newest first. Rows being read stay where they are as new ones arrive above.
+function addRows(panel, events, toRow, cleared) {
+  const body = panel.querySelector("tbody");
+  for (const row of [...body.rows]) if (Number(row.dataset.id) <= cleared) row.remove();
+  const first = body.rows[0], before = first?.offsetTop;
+  body.prepend(...events.map(toRow).reverse());
+  if (first && panel.scrollTop > 0) panel.scrollTop += first.offsetTop - before;
+  while (body.rows.length > MAX_ROWS) body.lastElementChild.remove();
+  panel.querySelector("table").hidden = body.rows.length === 0;
+  panel.querySelector(".empty").hidden = body.rows.length > 0;
+}
+
+async function pollOrders() {
+  const orders = await api(`/api/orders?after=${lastOrder}`);
+  // From zero, the reply is everything there is to show.
+  const cleared = lastOrder === 0 ? Infinity : orders.cleared;
+  addRows($("updates-panel"), orders.updates, updateRow, cleared);
+  addRows($("fills-panel"), orders.fills, fillRow, cleared);
+  lastOrder = orders.last;
+}
+
+const tabs = [...document.querySelectorAll("[role=tab]")];
+function selectTab(tab) {
+  for (const other of tabs) {
+    other.setAttribute("aria-selected", other === tab);
+    other.tabIndex = other === tab ? 0 : -1;
+    $(other.getAttribute("aria-controls")).hidden = other !== tab;
+  }
+}
+for (const [index, tab] of tabs.entries()) {
+  tab.addEventListener("click", () => selectTab(tab));
+  tab.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const next = tabs[(index + 1) % tabs.length]; // There are two.
+    selectTab(next);
+    next.focus();
+  });
+}
+
+let polling = null;
+// One at a time, so no reply is added twice.
+function poll() {
+  return polling ??= pollOnce().finally(() => { polling = null; });
+}
+
+async function pollOnce() {
+  const before = status.state;
+  try {
+    status = await api("/api/status");
+    await pollOrders();
+    if (status.state === "failed" && before !== "failed") sayFailed();
+    else if (status.stopped_streams.length) say(`Restarting ${status.stopped_streams.join(", ")}…`, true);
+  } catch {
+    status = {};
+    lastOrder = 0; // A restarted server numbers them afresh.
+    say("monte paper is not running. Start it again in the terminal.", true);
+  }
+  drawStatus();
+}
+
+async function act(path, body, before, after) {
+  busy = true;
+  clearTimeout(validateTimer);
+  validation++;
+  say(before);
+  drawButtons();
+  try {
+    await api(path, body);
+    if (path === "/api/start") applied = body;
+    await polling; // It may have asked before the action.
+    await poll();
+    if (status.state === "failed") sayFailed();
+    else if (status.state) say(after);
+  } catch (error) {
+    say(error.message, true);
+  }
+  busy = false;
+  drawButtons();
+}
+
+$("start").addEventListener("click", () => act("/api/start", editor.value,
+  active() ? "Restarting with your changes…" : "Starting…",
+  active() ? "Applied. The position carried over." : "Started. The first quotes can take a few seconds."));
+$("stop").addEventListener("click", () => act("/api/stop", "", "Canceling orders…", "Stopped. Start resumes from this position."));
+$("reset").addEventListener("click", () => act("/api/reset", "", "Resetting…", "Position, PnL and fills are zero."));
+$("restore").addEventListener("click", () => {
+  if (editor.value !== starter && !confirm("Replace the strategy in the editor with the starter?")) return;
+  editor.value = starter;
+  drawWeights();
+  edited();
+});
+editor.addEventListener("input", () => { drawWeights(); edited(); });
+
+(async () => {
+  const setup = await api("/api/setup");
+  starter = setup.starter;
+  editor.value = setup.strategy;
+  $("viewer").src = `${setup.viewer_url}/?strategies=collapsed&view=both&markets=HYPERLIQUID.MONUSDCP,COINBASE.MONUSD`;
+  drawWeights();
+  await poll();
+  if (active()) applied = setup.strategy;
+  drawButtons();
+  setInterval(poll, 1000);
+})();
+</script>
+</body>
+</html>

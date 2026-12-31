@@ -77,6 +77,7 @@ test checks that the two agree.
 | | `market-data-quality` | The [checks](../market-data-quality.md) that decide whether a recording is sound |
 | | `segments` | Recorded files after they are written: the segment index, upload, and download |
 | Tools | `live-viewer`, `signal-viewer`, `data-dashboard` | That tool |
+| | `paper` | `monte paper`, the page for [paper trading on a laptop](../core-workflow/paper-trading.md) |
 | | `deployment` | Deploying and operating Monte |
 | | `research-host` | Sending jobs to a [research host](../glossary.md#hosts) and running them there. If the change affects only signal sampling or only simulation, use that scope |
 | Other | `release`, `changelog` | Release automation, or `docs/changelog.md` |
