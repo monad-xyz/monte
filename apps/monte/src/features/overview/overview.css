@@ -1,6 +1,4 @@
 .overview { display: flex; flex-direction: column; gap: var(--space-4); }
-.fleet-stats { --card-pad: var(--space-2); }
-.fleet-stats__of { font-size: var(--text-lg); font-weight: var(--weight-regular); }
 
 /* Sized to its alerts, up to five rows; more than five scroll inside. */
 .alert-list { list-style: none; margin: 0; padding: 0 var(--space-2) var(--space-2); max-height: calc(5 * 48px + var(--space-2)); overflow: auto; overscroll-behavior: contain; }
@@ -75,8 +73,6 @@
   .alert-row__detail, .alert-row__go { display: none; }
 }
 
-.fleet-stats__unit { color: var(--color-text-muted); font-size: 0.6em; font-weight: var(--weight-regular); letter-spacing: 0; }
-.fleet-stats__multi { display: flex; flex-direction: column; gap: var(--space-0-5); font-size: 0.72em; line-height: 1.2; }
 
 .mode-cell { display: inline-flex; align-items: center; gap: var(--space-2); }
 /* The mode menu (ds NativeSelect) shows on the row's hover, its selection or its own focus. */

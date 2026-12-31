@@ -3,8 +3,13 @@
 
 export interface RunPoint { t: number; v: number }
 
+// A history's points are replaced, never edited, so each list is read once.
+const read = new WeakMap<object, RunPoint[]>();
+
 /** A run's PnL in time order, without the moments its mark was invalid. */
-export function pnlPoints(points: readonly { timestamp_ns: unknown; pnl: unknown }[]): RunPoint[] {
+export function pnlPoints(points: readonly { timestamp_ns?: unknown; pnl?: unknown }[]): readonly RunPoint[] {
+  const known = read.get(points);
+  if (known) return known;
   const out: RunPoint[] = [];
   for (const point of points) {
     // Null is how the backend sends an invalid mark; Number(null) would read it as 0.
@@ -13,6 +18,7 @@ export function pnlPoints(points: readonly { timestamp_ns: unknown; pnl: unknown
     const v = Number(point.pnl);
     if (Number.isFinite(t) && Number.isFinite(v)) out.push({ t, v });
   }
+  read.set(points, out);
   return out;
 }
 

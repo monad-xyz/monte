@@ -3,16 +3,15 @@
 
 import { useState, type ReactNode } from "react";
 import {
-  useArrivals, Button, Card, CardHeader, DataTable, NativeSelect, EmptyState, FilterPill, Icon, IconButton, PageHeader, Popover, SearchField, Segmented, Select, Stat, StatGroup, StatusDot, Tag, cx, useAutoHeight, SectionLabel, moveRadioFocus,
+  useArrivals, Button, Card, CardHeader, DataTable, NativeSelect, EmptyState, FilterPill, Icon, IconButton, Popover, SearchField, Segmented, Select, StatusDot, cx, useAutoHeight, SectionLabel, moveRadioFocus,
   type Column,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
-import { feedProblems, telemetry } from "../../lib/health.ts";
 import {
-  countBySeverity, dataFrozen, dataNow, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, workspace, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, ui, useTopics,
+  countBySeverity, dataFrozen, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, workspace, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, ui, useTopics,
   STRATEGY_VIEWS, type StrategyView,
 } from "../../lib/store.ts";
-import { parseMarket, quoteOf, sumByCurrency, venueName } from "../../lib/market.ts";
+import { parseMarket, quoteOf, venueName } from "../../lib/market.ts";
 import type { Alert, Severity, Strategy } from "../../lib/types.ts";
 import { backendLabel, checkStrategyCount, controlsEnabled } from "../../lib/api.ts";
 import { connectionActions } from "../../app/connection.ts";
@@ -25,96 +24,8 @@ import { MODE_CHOICES, controlState, settableMode, useStrategyControl } from "..
 import { addPanels } from "../markets/panels.ts";
 import { metricWidth, visibleColumns } from "../../lib/strategyColumns.ts";
 import { ColumnPicker } from "./ColumnPicker.tsx";
+import { FleetCard } from "./FleetCard.tsx";
 import "./overview.css";
-
-function fleetTotals() {
-  const counts: Record<Severity, number> = { critical: 0, warning: 0, ok: 0 };
-  let fills = 0;
-  const pnl: { currency: string; amount: number | null }[] = [];
-  const volume: { currency: string; amount: number | null }[] = [];
-  const feeds = new Map<string, boolean>();
-  let offline = 0;
-  const at = dataNow();
-  for (const s of state.strategies.values()) {
-    counts[severityOf(s.strategy_id)] += 1;
-    // The backend keeps a strategy that stopped reporting: its last numbers are
-    // history, not part of the fleet now. Its alert still counts above.
-    if (telemetry(s, at).state === "offline") {
-      offline += 1;
-      continue;
-    }
-    // Strategies quote in different currencies; amounts are only added up within one.
-    const currency = quoteOf(tradedInstruments(s));
-    pnl.push({ currency, amount: f.finite(s.pnl) });
-    volume.push({ currency, amount: f.finite(s.fill_volume_quote) });
-    fills += Number(s.fills) || 0;
-    for (const feed of s.feeds ?? []) feeds.set(feed.instrument, (feeds.get(feed.instrument) ?? false) || feedProblems(feed).length > 0);
-  }
-  const badFeeds = Array.from(feeds.values()).filter(Boolean).length;
-  return { counts, pnl: sumByCurrency(pnl), volume: sumByCurrency(volume), fills, feeds: feeds.size, badFeeds, offline, reporting: state.strategies.size - offline };
-}
-
-/** One amount per currency: a single figure when there is one, a short list when there are several. */
-function PerCurrency({ totals, format, toned }: { totals: Map<string, number>; format: (v: number, currency: string) => string; toned?: boolean }) {
-  if (totals.size === 0) return <>—</>;
-  const entries = Array.from(totals);
-  if (entries.length === 1) {
-    const [currency, amount] = entries[0];
-    return <span className={toned ? f.tone(amount) : undefined}>{format(amount, "")}{currency ? <span className="fleet-stats__unit"> {currency}</span> : null}</span>;
-  }
-  return (
-    <span className="fleet-stats__multi">
-      {entries.map(([currency, amount]) => (
-        <span key={currency} className={toned ? f.tone(amount) : undefined}>
-          {format(amount, "")}<span className="fleet-stats__unit"> {currency || "?"}</span>
-        </span>
-      ))}
-    </span>
-  );
-}
-
-function FleetStats() {
-  const t = fleetTotals();
-  const attention = t.counts.critical + t.counts.warning;
-  // An empty snapshot cannot establish that the fleet has no alerts.
-  const waiting = state.strategies.size === 0;
-  const single = t.pnl.size === 1 ? Array.from(t.pnl.values())[0] : null;
-  return (
-    <Card className="fleet-stats">
-      <StatGroup label="Fleet totals" min={160}>
-        <Stat
-          label="Net PnL"
-          info="Each strategy's PnL, net of fees, added up per quote currency"
-          value={<PerCurrency totals={t.pnl} format={v => f.signed(v, 2)} toned />}
-          tone={single != null ? f.tone(single) : ""}
-          sub={t.offline ? `${t.reporting} reporting · ${t.offline} offline not counted` : `${t.reporting} strategies`}
-        />
-        <Stat
-          label="Needs attention"
-          info="Strategies with at least one critical or warning alert not yet acknowledged"
-          value={waiting ? "—" : attention}
-          tone={waiting ? "" : t.counts.critical ? "critical" : attention ? "warning" : ""}
-          sub={waiting ? state.connection.state === "live" ? "Waiting for strategies" : "Waiting for the backend"
-            : <>{t.counts.critical} critical · {t.counts.warning} warning</>}
-        />
-        <Stat
-          label="Feeds valid"
-          info="Market data feeds the strategies read, counted once each"
-          value={t.feeds ? <>{t.feeds - t.badFeeds}<span className="muted fleet-stats__of"> / {t.feeds}</span></> : "—"}
-          tone={t.badFeeds ? "critical" : ""}
-          sub={t.badFeeds ? `${t.badFeeds} invalid` : t.feeds ? "All books trusted" : "No feeds reported yet"}
-        />
-        <Stat label="Fills" value={t.reporting ? t.fills.toLocaleString("en-US") : "—"} sub={t.offline ? `This run · ${t.offline} offline not counted` : "This run"} />
-        <Stat
-          label="Volume"
-          info="Quote amount filled this run, per quote currency"
-          value={<PerCurrency totals={t.volume} format={v => f.compact(v)} />}
-          sub={t.offline ? `Quote filled · ${t.offline} offline not counted` : "Quote filled"}
-        />
-      </StatGroup>
-    </Card>
-  );
-}
 
 /**
  * The mode, and with controls on, a menu to change it from the fleet view:
@@ -521,23 +432,11 @@ function SelectedBooks() {
 
 export function OverviewPage() {
   useTopics("strategies", "alerts", "tick", "prefs");
-  const instruments = new Set(Array.from(state.strategies.values()).flatMap(s => strategyInstruments(s)));
   return (
     <div className="page">
-      <PageHeader
-        title="Overview"
-        subtitle={
-          <>
-            <span>{state.strategies.size} strateg{state.strategies.size === 1 ? "y" : "ies"}</span>
-            <span className="dot-sep" />
-            <span>{instruments.size} {f.plural(instruments.size, "instrument")}</span>
-            <span className="dot-sep" />
-            <Tag outline>{backendLabel}</Tag>
-          </>
-        }
-      />
+      <h1 className="sr-only">Overview</h1>
       <div className="overview">
-        <FleetStats />
+        <FleetCard />
         <AlertsCard />
         <StrategiesCard />
         <SelectedBooks />

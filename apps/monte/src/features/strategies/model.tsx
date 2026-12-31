@@ -4,7 +4,7 @@
 import type { ReactNode } from "react";
 import { Meter, Sparkline } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
-import { netMarkouts, telemetry, SEVERITY_RANK, DRAWDOWN_WARN_SHARE, strategyLists } from "../../lib/health.ts";
+import { feesPaid, netMarkouts, telemetry, SEVERITY_RANK, DRAWDOWN_WARN_SHARE, strategyLists } from "../../lib/health.ts";
 import { changeKey, dataLive, dataNow, midOffsets, severityOf, state, onlyPosition, tradedInstruments, ui, type StrategyView } from "../../lib/store.ts";
 import type { Strategy } from "../../lib/types.ts";
 import { parseMarket, quoteOf } from "../../lib/market.ts";
@@ -184,11 +184,7 @@ export const COLUMNS: Record<string, MetricColumn> = {
   cancelRejects: numeric("Cxl rejects", s => f.finite(s.cancel_rejects), count, "Cancels the venue refused, mostly orders that filled first"),
   errors: numeric("Unread errors", s => state.unreadErrors.get(s.strategy_id) ?? 0, v => (v ? <span className="warning-text">{v}</span> : <span className="subtle">—</span>), "Errors in the strategy log since you last read it"),
   gas: numeric("Gas", s => f.finite(s.gas_spent_mon), v => `${f.fixed(v, 3)} MON`, "MON paid for gas this run"),
-  // Read at the fill (horizon 0); older bots send no horizon 0, then the shortest one.
-  fees: numeric("Fees", s => {
-    const markouts = (s.markouts ?? []).slice().sort((a, b) => a.horizon_seconds - b.horizon_seconds);
-    return f.finite((markouts.find(m => m.horizon_seconds === 0) ?? markouts[0])?.fee_quote);
-  }, v => f.fixed(v, 2), "Fees paid on fills"),
+  fees: numeric("Fees", feesPaid, v => f.fixed(v, 2), "Fees paid on fills"),
   ...Object.fromEntries(HORIZONS.map(h => [`mo${h}`, numeric(
     h === 0 ? "MO at fill" : `MO ${h}s`,
     s => netMarkouts(s).get(h) ?? null,

@@ -1,7 +1,8 @@
 // What needs an operator's attention. Pure functions of strategy status, so
 // the same rules can be tested without a browser.
 
-import { duration } from "./format.ts";
+
+import { duration, finite } from "./format.ts";
 import type { StrategyView } from "./prefs.ts";
 import type { Alert, Feed, LogLine, Severity, Strategy, Wallet } from "./types.ts";
 
@@ -77,6 +78,12 @@ export function strategyLists(strategies: Iterable<Strategy>, liveNow: number | 
 export function countsAsError(line: LogLine | null | undefined): boolean {
   if (line?.level !== "error") return false;
   return !(FILL_RACE_KINDS.has(line.kind ?? "") && FILL_RACE_REASONS.has(line.reject_reason ?? ""));
+}
+
+/** Fees paid on fills this run. Read at the fill (horizon 0); older bots send no horizon 0, then the shortest one. */
+export function feesPaid(strategy: Strategy): number | null {
+  const markouts = (strategy.markouts ?? []).slice().sort((a, b) => a.horizon_seconds - b.horizon_seconds);
+  return finite((markouts.find(m => m.horizon_seconds === 0) ?? markouts[0])?.fee_quote);
 }
 
 /** Markouts net of fees, keyed by horizon in seconds. */
