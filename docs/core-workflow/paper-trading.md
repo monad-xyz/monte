@@ -61,6 +61,81 @@ permits. Gaps indicate periods without samples.
 - **Paper strategies:** select a row and press **Edit** to open the
   **Strategy editor** over the page.
 
+## Watch live Signal values
+
+Open **Strategies**, select **MON · Simple Microprice**, and press **Start**.
+Press **Edit** while it runs. Follow the Quoter's valuation arrow to the
+Microprice block. It estimates a price from the best bid and ask and the
+quantity on each side. A smaller quantity on the ask side moves the estimate
+closer to the ask. See [Microprice](../signals/microprice.md) for the formula.
+
+Paper checks the running engine once per second. Point to a reading for
+more detail. Short events such as clock ticks can occur between updates.
+
+| Label | Meaning |
+| --- | --- |
+| Live | The latest valid value from the running strategy. Zero is a valid reading. |
+| Invalid | Check the indicated feed or input. If the engine gives no specific cause, Paper suggests a check. |
+| Draft | The block or an input differs from the running strategy. Undo the change or close the editor and select **Apply**. |
+| Waiting for status | Paper has no recent update from the bot. It hides values after five seconds. |
+| Values unavailable | The running binaries did not report Signal values. Restart with `./monte paper --build` to build this checkout. |
+
+## Compare the MON examples
+
+Both saved examples quote `LIGHTER.MONUSDCP` with the same Quoter settings.
+Paper adds them once. You can edit, clone or rename either example.
+The **Starter** strategy remains available through **Restore starter**.
+
+**MON · Fitted fair value** estimates the Lighter Microprice one second
+ahead. It starts at the Lighter midpoint, halfway between the best bid and
+ask, then adds three weighted price differences.
+
+| Input | Calculation | Weight |
+| --- | --- | ---: |
+| `book_lean` | Lighter Microprice minus Lighter midpoint | 0.88724922 |
+| `depth_lean` | Mean buy and sell price for 100,000 MON minus Lighter midpoint | 0.07829275 |
+| `relative_move` | Coinbase midpoint minus Lighter midpoint, less the exponential moving average of that gap | 0.07044366 |
+
+The depth calculation uses orders within 200 basis points (2%) of each
+side's best price. The average updates every half second with a length of
+60 ticks. A persistent price gap between the venues then has less influence
+than a recent change in the gap.
+
+### How the weights were fitted
+
+Monte v0.16.0 replayed recorded Lighter and Coinbase prices at 100 ms
+sample intervals. The target was the next second's Lighter Microprice
+minus the current Lighter midpoint. All three inputs and the target were
+divided by that midpoint and multiplied by 10,000 to express them in basis
+points. Ordinary least squares fitted the three weights without an intercept.
+Only the valuation weights were fitted.
+
+The fit used 112,369 valid samples on December 30, 2026 UTC, with 11,238
+non-overlapping one-second windows. The test used 65,535 valid samples on
+December 31 with 6,556 non-overlapping windows. Each replay started with
+55 seconds of warmup. More than a minute separated training and test samples.
+
+The training replays ran from 20:11–20:49, 20:51–21:25, 21:26–22:03,
+22:34–23:40 and 23:42–23:59 UTC. The test replays ran from 00:00–01:02,
+01:04–01:15, 01:17–01:21 and 01:23–01:59 UTC. These times include warmup.
+The recordings are local and are not distributed with Monte.
+
+| Held-out result | Simple Microprice | Fitted fair value |
+| --- | ---: | ---: |
+| Forward R² relative to predicting the current midpoint | 0.5534 | 0.5656 |
+| Simulated fills | 91 | 88 |
+| Simulated profit after fees (USDC) | 4.59 | 2.24 |
+| Net one-second markout (basis points) | −3.48 | −3.64 |
+
+The fitted price had 2.7% less mean squared prediction error. The simple
+strategy earned more in this short simulation. Each of four test intervals
+started flat. Both used 400 ms delays, Lighter Premium fees and the Lighter
+Microprice excluding own orders for profit and [markouts](post-trade-analysis.md#fill-edge-vs-markouts).
+One fill per strategy lacked a one-second mark. Most fills came from the
+book crossing a simulated order. The results depend on the fill model and
+cover less than two hours of test data. Use the examples to study how
+forecasts and execution interact.
+
 ## Quote another instrument
 
 To try Bitcoin perpetual futures on Extended, open **Strategies** and select
@@ -113,7 +188,7 @@ supplies its value. Several arrows can point to the same Signal.
 Select the box with an outward arrow in a block header or beside a Constant
 to open its documentation in a new tab.
 
-For example, follow the green dot next to the Quoter's `valuation` to
+In **Starter**, follow the green dot next to the Quoter's `valuation` to
 `fair_value`. Each row of this **LinearCombination** pairs a weight with
 a Signal. Change the weight beside `coinbase_move` from 0.5 to 0 to remove
 its effect. **Last change** shows the old and new values (0.5 → 0).
