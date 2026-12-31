@@ -330,7 +330,8 @@ account balances on each venue (with a block explorer link for on-chain wallets)
   `strategy_log` server-sent event streams new ones. A line about an
   order has the order's fields, such as `kind`, `internal_order_id`,
   `instrument`, `price`, and `replaces_order_id`, and a blank `text`: the page
-  builds the wording above from the fields. Errors, warnings, and notes have
+  builds the wording above from the fields. Mode changes and feed statuses
+  have both their fields and `text`. Errors, warnings, and notes have only
   `text`. See
   [strategy log file](../../operations/live-strategies.md#strategy-log-file)
   for what they mean. Fields a strategy did not send are `null`.

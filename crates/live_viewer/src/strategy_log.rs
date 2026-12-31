@@ -2,6 +2,7 @@
 //! `strategy.<id>.log`; the viewer keeps the most recent `LOG_CAPACITY` lines
 //! per strategy and notes session restarts and dropped batches inline.
 
+use monte_core::strategy_telemetry::{FeedStatusChange, StrategyModeChange};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -36,6 +37,10 @@ pub(crate) struct StrategyLogEntry {
     /// The fill a `fill` reports or a `warn` takes back; older bots send none.
     #[serde(default)]
     pub(crate) fill_id: Option<String>,
+    #[serde(default)]
+    pub(crate) mode_change: Option<StrategyModeChange>,
+    #[serde(default)]
+    pub(crate) feed_status: Option<FeedStatusChange>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -65,6 +70,8 @@ pub(crate) struct ViewerLogLine {
     pub(crate) replaces_order_id: Option<String>,
     /// Carried through so the client can match a cancelled fill to its fill.
     pub(crate) fill_id: Option<String>,
+    pub(crate) mode_change: Option<StrategyModeChange>,
+    pub(crate) feed_status: Option<FeedStatusChange>,
 }
 
 #[derive(Default)]
@@ -122,13 +129,15 @@ impl StrategyLogs {
                 reject_reason: None,
                 replaces_order_id: None,
                 fill_id: None,
+                mode_change: None,
+                feed_status: None,
             });
         }
         for entry in batch.entries {
             added.push(ViewerLogLine {
                 id: self.next_line_id(),
                 timestamp_ns: entry.timestamp_ns,
-                level: entry_level(&entry.kind),
+                level: entry_level(&entry),
                 text: entry_text(&entry),
                 session_id: None,
                 kind: entry.kind,
@@ -142,6 +151,8 @@ impl StrategyLogs {
                 reject_reason: entry.reject_reason,
                 replaces_order_id: entry.replaces_order_id,
                 fill_id: entry.fill_id,
+                mode_change: entry.mode_change,
+                feed_status: entry.feed_status,
             });
         }
 
@@ -174,10 +185,14 @@ impl StrategyLogs {
     }
 }
 
-fn entry_level(kind: &str) -> &'static str {
-    match kind {
+fn entry_level(entry: &StrategyLogEntry) -> &'static str {
+    match entry.kind.as_str() {
         "reject" | "cancel_reject" | "modify_reject" | "error" => "error",
         "warn" => "warn",
+        // A stopped strategy needs an operator.
+        "mode_change" if matches!(&entry.mode_change, Some(change) if change.to == "Stopped") => {
+            "error"
+        }
         _ => "info",
     }
 }
@@ -185,15 +200,28 @@ fn entry_level(kind: &str) -> &'static str {
 /// `WARN feed ... removed 1 stale bid`. Blank for an order's line, which the
 /// client words from its fields.
 fn entry_text(entry: &StrategyLogEntry) -> String {
+    let message = entry.message.as_deref().unwrap_or_default();
+    if let Some(change) = &entry.mode_change {
+        let level = entry_level(entry).to_ascii_uppercase();
+        let StrategyModeChange { from, to, .. } = change;
+        return format!("{level} strategy mode {from} -> {to}: {message}");
+    }
+    if let Some(status) = &entry.feed_status {
+        let instrument = entry.instrument.as_deref().unwrap_or("unknown");
+        return if status.valid {
+            format!("INFO feed {instrument} valid")
+        } else {
+            format!(
+                "INFO feed {instrument} invalid: {}",
+                status.problems.join(", ")
+            )
+        };
+    }
     match entry.kind.as_str() {
         "ack" | "cancel_ack" | "modify_ack" | "submit" | "cancel" | "modify" | "fill"
         | "expired" | "reject" | "cancel_reject" | "modify_reject" => String::new(),
         "error" => format!("ERROR {}", entry.message.as_deref().unwrap_or("unknown")),
-        other => format!(
-            "{} {}",
-            other.to_ascii_uppercase(),
-            entry.message.as_deref().unwrap_or_default()
-        ),
+        other => format!("{} {message}", other.to_ascii_uppercase()),
     }
 }
 
@@ -215,6 +243,8 @@ mod tests {
             reject_reason: None,
             replaces_order_id: None,
             fill_id: None,
+            mode_change: None,
+            feed_status: None,
         }
     }
 
@@ -268,8 +298,47 @@ mod tests {
             let mut other = entry(kind, "", 0.0, 0.0);
             other.message = Some("nonce too low".to_owned());
             assert_eq!(entry_text(&other), text);
-            assert_eq!(entry_level(kind), kind);
+            assert_eq!(entry_level(&other), kind);
         }
+    }
+
+    #[test]
+    fn mode_changes_and_feed_statuses_are_sent_as_fields_and_text() {
+        let line = |json| {
+            let entry = serde_json::from_value(json).unwrap();
+            let lines = StrategyLogs::default().apply(batch("s1", 1, vec![entry]));
+            serde_json::to_value(&lines[0]).unwrap()
+        };
+        let mode = |to| {
+            line(serde_json::json!({
+                "timestamp_ns": 1, "kind": "mode_change", "message": "set by control command",
+                "mode_change": {"from": "Normal", "to": to, "reason": "control_command"}
+            }))
+        };
+        let stopped = mode("Stopped");
+        assert_eq!(
+            stopped["text"],
+            "ERROR strategy mode Normal -> Stopped: set by control command"
+        );
+        assert_eq!(stopped["level"], "error");
+        assert_eq!(stopped["mode_change"]["reason"], "control_command");
+        assert_eq!(mode("ReducePosition")["level"], "info");
+
+        let feed = |valid, problems: &[&str]| {
+            line(serde_json::json!({
+                "timestamp_ns": 1, "kind": "feed_status", "instrument": "KURU2.MONUSDC",
+                "feed_status": {"valid": valid, "problems": problems}
+            }))
+        };
+        let invalid = feed(false, &["stale", "gapped"]);
+        assert_eq!(
+            invalid["text"],
+            "INFO feed KURU2.MONUSDC invalid: stale, gapped"
+        );
+        assert_eq!(invalid["level"], "info");
+        assert_eq!(invalid["instrument"], "KURU2.MONUSDC");
+        assert_eq!(invalid["feed_status"]["valid"], false);
+        assert_eq!(feed(true, &[])["text"], "INFO feed KURU2.MONUSDC valid");
     }
 
     /// The client colours a line from `kind` and `side`, so both have to

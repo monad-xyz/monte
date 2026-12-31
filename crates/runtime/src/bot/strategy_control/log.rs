@@ -1,6 +1,8 @@
 use super::StrategyTelemetryHandle;
 use monte_core::Timestamp;
+use monte_core::strategy_telemetry::{FeedStatusChange, StrategyModeChange};
 use monte_execution::{OrderEvent, OrderManager};
+use monte_strategy::ModeChange;
 use serde::Serialize;
 use std::time::Duration;
 
@@ -30,6 +32,9 @@ pub(crate) enum StrategyLogKind {
     /// The order left the book unfilled or part filled without a cancel, such
     /// as an IOC order's remainder.
     Expired,
+    ModeChange,
+    /// A feed became valid or invalid, or is invalid for other reasons.
+    FeedStatus,
     Error,
     /// The runtime repaired something that should not have happened, such as
     /// a feed removing stale orders a trade crossed, and carried on.
@@ -62,6 +67,12 @@ pub(crate) struct StrategyLogEntry {
     /// On a fill, and on the warning that the venue cancelled that fill.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) fill_id: Option<String>,
+    /// On a `mode_change`, whose `message` says more about the reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mode_change: Option<StrategyModeChange>,
+    /// On a `feed_status`, about the feed of `instrument`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) feed_status: Option<FeedStatusChange>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -127,6 +138,10 @@ impl StrategyLog {
         self.message(timestamp_ns, StrategyLogKind::Info, message);
     }
 
+    pub(crate) fn mode_change(&mut self, timestamp_ns: Timestamp, change: &ModeChange) {
+        self.publish(vec![mode_change_entry(timestamp_ns, change)]);
+    }
+
     fn message(
         &mut self,
         timestamp_ns: Timestamp,
@@ -134,6 +149,16 @@ impl StrategyLog {
         message: impl Into<String>,
     ) {
         self.publish(vec![StrategyLogEntry {
+            message: Some(message.into()),
+            ..StrategyLogEntry::new(timestamp_ns, kind)
+        }]);
+    }
+}
+
+impl StrategyLogEntry {
+    /// An entry with only its time and kind.
+    pub(crate) fn new(timestamp_ns: Timestamp, kind: StrategyLogKind) -> Self {
+        Self {
             timestamp_ns,
             kind,
             internal_order_id: None,
@@ -141,12 +166,26 @@ impl StrategyLog {
             side: None,
             price: None,
             quantity: None,
-            message: Some(message.into()),
+            message: None,
             transaction_hash: None,
             reject_reason: None,
             replaces_order_id: None,
             fill_id: None,
-        }]);
+            mode_change: None,
+            feed_status: None,
+        }
+    }
+}
+
+fn mode_change_entry(timestamp_ns: Timestamp, change: &ModeChange) -> StrategyLogEntry {
+    StrategyLogEntry {
+        message: Some(change.reason.clone()),
+        mode_change: Some(StrategyModeChange {
+            from: format!("{:?}", change.from),
+            to: format!("{:?}", change.to),
+            reason: change.cause.code().to_owned(),
+        }),
+        ..StrategyLogEntry::new(timestamp_ns, StrategyLogKind::ModeChange)
     }
 }
 
@@ -230,6 +269,8 @@ pub(crate) fn order_event_entry(
                 reject_reason: None,
                 replaces_order_id: None,
                 fill_id: Some(fill_id.clone()),
+                mode_change: None,
+                feed_status: None,
             });
         }
         OrderEvent::FillReversed {
@@ -254,6 +295,8 @@ pub(crate) fn order_event_entry(
                 reject_reason: None,
                 replaces_order_id: None,
                 fill_id: Some(fill_id.clone()),
+                mode_change: None,
+                feed_status: None,
             });
         }
         OrderEvent::GroupFill { .. } => return None,
@@ -287,6 +330,8 @@ pub(crate) fn order_event_entry(
         reject_reason,
         replaces_order_id,
         fill_id: None,
+        mode_change: None,
+        feed_status: None,
     })
 }
 
@@ -311,6 +356,8 @@ mod tests {
             (StrategyLogKind::CancelReject, "cancel_reject"),
             (StrategyLogKind::ModifyReject, "modify_reject"),
             (StrategyLogKind::Expired, "expired"),
+            (StrategyLogKind::ModeChange, "mode_change"),
+            (StrategyLogKind::FeedStatus, "feed_status"),
             (StrategyLogKind::Error, "error"),
             (StrategyLogKind::Warn, "warn"),
             (StrategyLogKind::Info, "info"),
@@ -365,6 +412,8 @@ mod tests {
                 reject_reason: Some("reverted"),
                 replaces_order_id: None,
                 fill_id: None,
+                mode_change: None,
+                feed_status: None,
             })
         );
     }
@@ -391,6 +440,8 @@ mod tests {
                 reject_reason: Some("order_already_filled"),
                 replaces_order_id: None,
                 fill_id: None,
+                mode_change: None,
+                feed_status: None,
             }],
         };
         assert_eq!(
@@ -414,6 +465,29 @@ mod tests {
                     "reject_reason": "order_already_filled"
                 }]
             })
+        );
+    }
+
+    #[test]
+    fn mode_change_wire_format() {
+        let entry = mode_change_entry(
+            200,
+            &ModeChange {
+                from: monte_actors::StrategyMode::Normal,
+                to: monte_actors::StrategyMode::Stopped,
+                cause: monte_strategy::ModeChangeCause::DrawdownShutdown,
+                reason: "drawdown 12.0000 reached drawdown_shutdown 10".to_owned(),
+            },
+        );
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["kind"], "mode_change");
+        assert_eq!(
+            json["mode_change"],
+            serde_json::json!({"from": "Normal", "to": "Stopped", "reason": "drawdown_shutdown"})
+        );
+        assert_eq!(
+            json["message"],
+            "drawdown 12.0000 reached drawdown_shutdown 10"
         );
     }
 
@@ -511,6 +585,8 @@ mod tests {
                 reject_reason: None,
                 replaces_order_id: None,
                 fill_id: None,
+                mode_change: None,
+                feed_status: None,
             })
         );
     }
@@ -590,6 +666,8 @@ mod tests {
                 reject_reason: None,
                 replaces_order_id: Some(BID.to_owned()),
                 fill_id: None,
+                mode_change: None,
+                feed_status: None,
             }]
         );
     }

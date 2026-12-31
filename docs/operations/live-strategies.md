@@ -842,7 +842,8 @@ Each line is one JSON entry tagged with its batch `sequence`:
 ```
 
 - **`kind`:** `ack`, `cancel_ack`, `modify_ack`, `fill`, `reject`,
-  `cancel_reject`, `modify_reject`, `expired`, `error`, `warn`, or `info`.
+  `cancel_reject`, `modify_reject`, `expired`, `mode_change`,
+  `feed_status`, `error`, `warn`, or `info`.
 - **Modifies:** a modify replaces an order with a new one that has its own ID.
   It logs once, as the new order's `modify_ack` or `modify_reject`, and
   `replaces_order_id` is the old order's ID. After a `modify_ack` the old order
@@ -857,10 +858,25 @@ Each line is one JSON entry tagged with its batch `sequence`:
 - **Rejects:** `reject`, `cancel_reject`, and `modify_reject` include a stable
   `reject_reason` code (such as `order_already_filled`, `replaced_order_gone`,
   `post_only_would_cross`, or `reverted`) alongside the venue's raw `message`.
-- **Mode transitions:** logged as `strategy mode <from> -> <to>: <reason>`
-  (also printed to the journal) with the cause (startup, control command,
-  invalid/recovered PnL marks, drawdown, submit reject policy, or shutdown).
-  Transitions to `Stopped` log as `error`; others as `info`.
+- **Mode transitions:** `mode_change` has an object of the same name, such as
+  `{"from":"Normal","to":"Stopped","reason":"drawdown_shutdown"}`, and a
+  `message` with the details. `reason` is one of `startup`, `control_command`,
+  `shutdown`, `reset`, `pnl_marks_invalid`, `pnl_marks_valid`,
+  `drawdown_reduce`, `drawdown_shutdown`, `trading_hours`, `flat`,
+  `fill_reversed`, `submit_rejects`, or `rate_limited`. LiveViewer shows a
+  change to `Stopped` as an error and others as info. The journal has them as
+  `strategy mode <from> -> <to>: <message>`.
+- **Feed validity:** `feed_status` says when a feed becomes
+  [valid or invalid](../architecture/feed-validity.md), meaning whether the
+  strategy can price against it. It has the feed's `instrument` and an object
+  such as `{"valid":false,"problems":["stale","gapped"]}`. `problems` lists
+  every reason that applies: `stale` (data arrived too old, or none did),
+  `gapped` (messages were lost), `crossed` (best bid above best ask), or
+  `unseeded` (no book yet, or it was lost). A new entry is logged whenever the
+  list changes, and the feed is valid again only at `"valid":true`. Every feed
+  starts invalid, so its first entry is usually the one that makes it valid.
+  Separate `error`, `warn`, and `info` messages explain most problems in more
+  detail.
 - **Non-blocking I/O:** the status-publisher thread writes and flushes after
   each batch, never the trading loop. A full telemetry queue drops a whole batch
   (visible as a gap in `sequence`), and disk write failures log once without
