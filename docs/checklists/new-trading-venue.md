@@ -263,8 +263,7 @@ cannot apply to the venue, and say why in the PR description.
   - Send requests for different orders concurrently, up to a documented limit
     (Hyperliquid allows 64). Batching helps, but one batch at a time still makes
     the next request wait.
-  - [Nonces](../glossary.md#orders) (numbers that go up with each request a key
-    signs) are not a reason to wait for replies.
+  - [Nonces](../glossary.md#orders) are not a reason to wait for replies.
     Assign them locally and send in order, as Lighter does, or use several keys,
     as KURU2 Relay does.
   - Keep only the ordering that correctness needs, and only between the requests

@@ -1,16 +1,16 @@
 # HelloTrade Order Entry
 
 Live trading on HelloTrade, an exchange that matches orders off chain and settles trades
-on the Monad blockchain (chain 143). It lists cross-margin perpetuals: one shared
-balance backs every position. Each order is a message signed with the strategy's wallet
-key and sent over a WebSocket, with no gas. Order updates and fills come back on the
-same WebSocket as execution reports.
+on Monad (chain 143). It lists cross-margin perpetuals: one shared balance backs every
+position. Each order is a message signed with the strategy's wallet key and sent over a
+WebSocket, with no gas. Order updates and fills come back on the same WebSocket as
+execution reports.
 
 | | |
 | --- | --- |
 | **Products & IDs** | Cross-margin perpetuals (`HELLOTRADE.BTCUSDCP`, `BTC`) |
 | **Transport** | Trading WebSocket, with REST at startup and in recovery (`hellotrade-oe` worker) |
-| **Auth & gas** | Strategy wallet key, signing EIP-712 messages (Ethereum's standard for signed data; `HelloVault` domain) · no gas |
+| **Auth & gas** | Strategy wallet key, signing EIP-712 messages (`HelloVault` domain) · no gas |
 | **Order types** | Limit `Gtc`, post-only, `Ioc` (`post_only` not required) |
 | **Client order IDs** | Yes (trader order ID, centiseconds since 2026; pre-ack cancels supported) |
 | **Native modify** | No (`price_change_mode: modify` refused at startup) |

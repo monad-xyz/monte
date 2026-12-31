@@ -6,7 +6,7 @@ adding a venue, see [New Trading Venues](new-trading-venue.md). The page is the
 only place for details specific to the venue; see
 [Where venue details go](new-market-data-source.md#where-venue-details-go).
 
-Write for an engineer new to trading:
+Write for a software engineer who knows crypto but not high-frequency trading:
 
 - Open with a short paragraph: what the venue is, how orders reach it, and where
   its answers come from.
@@ -20,8 +20,9 @@ Write for an engineer new to trading:
   defines the terms every page shares. Link any others to the
   [Trading Primer](../trading-primer.md) or the [Glossary](../glossary.md), or
   explain them where they first appear.
-- Do not explain what the primer covers, such as what a perpetual is, or common assets
-  such as USDG. Explain only what is specific to this venue.
+- Do not explain crypto basics, such as perpetuals, stablecoins, gas, nonces, receipts
+  or EIP-712. Do explain trading behavior, such as why a late cancel costs money, and
+  anything specific to this venue or to a non-EVM chain.
 
 Use [Binance Order Entry](../venues/order-entry/binance.md) as the model.
 Start with `# <Venue> Order Entry` and the opening paragraph described above.

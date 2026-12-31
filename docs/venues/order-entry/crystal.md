@@ -1,10 +1,9 @@
 # Crystal Order Entry
 
-Live trading on Crystal, a spot exchange whose order book (a Central Limit Order Book, or
-CLOB) runs in smart contracts on the Monad blockchain (chain 143). Each order is a
-transaction that the strategy's own wallet sends to Crystal's router contract, and the
-wallet pays the transaction fee (gas). Answers and fills come from the chain, by reading
-transaction results (**receipts**) and the event logs Crystal writes.
+Live trading on Crystal, a spot exchange whose order book runs in smart contracts on
+Monad (chain 143). Each order is a transaction that the strategy's own wallet sends to
+Crystal's router contract, and the wallet pays gas. Answers and fills come from the
+chain, from transaction receipts and Crystal's event logs.
 
 | | |
 | --- | --- |

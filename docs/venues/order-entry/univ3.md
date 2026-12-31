@@ -1,11 +1,9 @@
 # Uniswap v3 (UNIV3) Order Entry
 
-Live trading on Uniswap v3, an exchange made of smart contracts. There is no order book:
-traders swap against a pool of tokens, and the pool's price moves as they do. Monte sends
-transactions from its own wallet (an externally owned account, or EOA) to our
-`MonteClmmExecutor` contract, which only its owner can use. The contract holds the tokens,
-makes swaps for IOC orders, and places liquidity in a narrow price range to act as a limit
-order. Answers and fills come from the results of those transactions (their **receipts**).
+Live trading on Uniswap v3. Monte sends transactions from its own wallet (EOA) to our
+`MonteClmmExecutor` contract, which only its owner can use. The contract holds the
+tokens, makes swaps for IOC orders, and places liquidity in a narrow price range to act
+as a limit order. Answers and fills come from the receipts of those transactions.
 
 Supported chains, by chain ID: Ethereum `1`, Monad `143`, HyperEVM `999`, Base `8453`,
 Arbitrum One `42161`, and Elysium `99901`.

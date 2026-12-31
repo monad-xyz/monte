@@ -411,9 +411,9 @@ telemetry, and accepting control commands, but not trading.
   new order's ack arrives, we do not know whether it is on the book, and it can
   already have filled. An order is **pre-ack** during that wait.
 - **In flight**: sent, with no answer from the venue yet.
-- **Nonce**: a number that goes up with each request a key signs, so the venue or
-  chain can refuse a repeated request. Some also refuse one that arrives out of
-  order.
+- **Nonce**: a transaction nonce, or the same idea on an off-chain venue: a number
+  that goes up with each request a key signs. Some venues need no gaps, and others
+  only refuse a nonce that is not above the last.
 - **Resting**: an order on the book.
   - Replaces: the `Live` variant of `OrderStatus` and `ActorOrderStatus`.
 - **Iterations**: a position measured in orders: `abs(position) / quantity`. An

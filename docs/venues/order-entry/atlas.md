@@ -81,7 +81,7 @@ Startup, before any order:
 2. Checks that the instruction key is bound to the account with the Full scope and increasing nonces (`atlas.getKeys`).
 3. Cancels the orders this writer has resting on the market over HTTP, and confirms none is left. It knows them by their client order IDs, which carry its tag and nonce channel.
 4. Looks at other writers' orders. One on this strategy's market stops startup, after our own orders are canceled. Those on other markets are logged and left.
-5. Subscribes to `stream.orders`, and opens the trading websocket (`/seq/ws`). Its first message is a handshake the instruction key signs (`RetailWsHandshake`, in EIP-712, a standard format for signing structured data).
+5. Subscribes to `stream.orders`, and opens the trading websocket (`/seq/ws`). Its first message is a handshake the instruction key signs (`RetailWsHandshake`, EIP-712).
 
 Shutdown:
 

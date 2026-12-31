@@ -7,9 +7,8 @@ Polymarket matches orders off-chain in a central limit order book (CLOB), so pla
 canceling an order costs no gas. Orders go over REST. Order updates and fills come back on
 a private stream, the User WebSocket.
 
-Trading needs two kinds of credential. The wallet key signs every order, in a
-standard Ethereum format called EIP-712 (Polymarket calls wallet signatures L1). An API
-key signs every private request (HMAC-SHA256, which Polymarket calls L2).
+Trading needs two kinds of credential. The wallet key signs every order
+(EIP-712; Polymarket calls wallet signatures L1). An API key signs every private request (HMAC-SHA256, which Polymarket calls L2).
 
 | | |
 | --- | --- |

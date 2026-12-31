@@ -1,11 +1,11 @@
 # KURU2 Order Entry
 
 Live trading on KURU2, the second version of Kuru's spot exchange. Its order book is a
-set of smart contracts on the Monad blockchain (chain 143). By default we sign each
-request as a message (an **intent**), and a service called Kuru Relay puts it on chain
-and pays the transaction fee (gas). Orders can also go straight to the chain from our own
-wallet (`direct`). Answers come from the chain: a transaction's result (its **receipt**)
-settles our requests, and the KURU2 market data stream reports fills of our resting orders.
+set of smart contracts on Monad (chain 143). By default we sign each request as a
+message (an **intent**), and a service called Kuru Relay puts it on chain and pays the
+gas. Orders can also go straight to the chain from our own wallet (`direct`). Answers
+come from the chain: a transaction's receipt settles our requests, and the KURU2 market
+data stream reports fills of our resting orders.
 
 | | |
 | --- | --- |

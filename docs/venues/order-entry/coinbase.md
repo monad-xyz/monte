@@ -1,9 +1,9 @@
 # Coinbase Order Entry
 
-Live trading on Coinbase, a centralized exchange, in the spot products of its Advanced
-Trade API. Orders and cancels are REST calls, each signed with a short-lived token (a JWT)
-made from a Coinbase Developer Platform (CDP) API key. Order updates and fills come back in
-real time on a private websocket channel called `user`.
+Live trading on Coinbase, in the spot products of its Advanced Trade API. Orders and
+cancels are REST calls, each signed with a short-lived token (a JWT) made from a
+Coinbase Developer Platform (CDP) API key. Order updates and fills come back in real
+time on a private websocket channel called `user`.
 
 | | |
 | --- | --- |

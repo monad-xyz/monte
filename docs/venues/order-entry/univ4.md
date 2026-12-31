@@ -1,13 +1,10 @@
 # Uniswap v4 (UNIV4) Order Entry
 
-Live trading on Uniswap v4, an exchange made of smart contracts. There is no order book:
-traders swap against a pool of tokens, and the pool's price moves as they do. Monte sends
-transactions from its own wallet (an externally owned account, or EOA) to our
-`MonteClmmExecutor` contract. That contract holds
-the tokens and calls `PoolManager`, the one Uniswap contract that holds every v4 pool on a
-chain (e.g. Monad's `0x188d586ddcf52439676ca21a244753fa19f9ea8e`), through `unlock` /
-`unlockCallback`. Answers and fills come from the results of those transactions (their
-**receipts**).
+Live trading on Uniswap v4. Monte sends transactions from its own wallet (EOA) to our
+`MonteClmmExecutor` contract. That contract holds the tokens and calls `PoolManager`,
+the one Uniswap contract that holds every v4 pool on a chain (e.g. Monad's
+`0x188d586ddcf52439676ca21a244753fa19f9ea8e`), through `unlock` / `unlockCallback`.
+Answers and fills come from the receipts of those transactions.
 
 Supported chains, by chain ID: Ethereum `1`, Monad `143`, HyperEVM `999`, Base `8453`,
 Arbitrum One `42161`, and Elysium `99901`.

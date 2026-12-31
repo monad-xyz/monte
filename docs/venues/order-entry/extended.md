@@ -1,10 +1,10 @@
 # Extended Order Entry
 
 Live trading on Extended, an exchange that matches orders off-chain and settles trades
-on Starknet, a blockchain. Monte trades its perpetuals and its spot markets. Orders go
-over REST, each signed with the account's Starknet ("Stark") key in the format Extended
-requires (SNIP-12). Placing or canceling an order costs no gas. Order updates and fills
-come back on a private stream, Extended's account WebSocket.
+on Starknet. Monte trades its perpetuals and its spot markets. Orders go over REST, each
+signed with the account's Starknet ("Stark") key in the format Extended requires
+(SNIP-12). Placing or canceling an order costs no gas. Order updates and fills come back
+on a private stream, Extended's account WebSocket.
 
 | | |
 | --- | --- |

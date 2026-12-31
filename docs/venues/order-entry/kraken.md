@@ -1,10 +1,10 @@
 # Kraken Order Entry
 
-Live trading on Kraken, a centralized exchange, in its Spot pairs. Orders go over Kraken's
-authenticated WebSocket v2 (`wss://ws-auth.kraken.com/v2`), and order updates and fills come
-back on it, on a channel called `executions`. REST v0, signed with HMAC-SHA512, supplies the
-token that opens the WebSocket and handles startup checks and recovery. For perpetuals, see
-[Kraken Futures](kraken-futures.md).
+Live trading on Kraken, in its Spot pairs. Orders go over Kraken's authenticated
+WebSocket v2 (`wss://ws-auth.kraken.com/v2`), and order updates and fills come back on
+it, on a channel called `executions`. REST v0, signed with HMAC-SHA512, supplies the
+token that opens the WebSocket and handles startup checks and recovery. For perpetuals,
+see [Kraken Futures](kraken-futures.md).
 
 | | |
 | --- | --- |

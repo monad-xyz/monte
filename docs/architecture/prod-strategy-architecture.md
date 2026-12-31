@@ -76,7 +76,7 @@ Production artifacts belong in the owning team's repo, not this one; see
 | Artifact | Contents | Notes |
 | --- | --- | --- |
 | `strategy.json` | Behavior only: feeds, signals, actors, PnL mark, drawdown defaults. | Shared by simulation, shadow live, and live. Its canonical JSON hash is the strategy identity across runs. |
-| `runtime.json` | Venue wiring (`venue`, or `venues` for several), strategy id, tick size, runtime limits and order guardrails, and `onchain_blocks`: whether on-chain feeds wait for `finalized` blocks, which cannot be undone (the default), or use `proposed` ones, which are earlier but can still change. | Does not embed the strategy and must not contain `strategy_path`. Output files go to `monte_bot --output-dir`, not here. |
+| `runtime.json` | Venue wiring (`venue`, or `venues` for several), strategy id, tick size, runtime limits and order guardrails, and `onchain_blocks`: whether on-chain feeds follow `finalized` blocks (the default) or `proposed` ones, which are earlier but can still change. | Does not embed the strategy and must not contain `strategy_path`. Output files go to `monte_bot --output-dir`, not here. |
 | `secrets.env` | `STRATEGY_PRIVATE_KEY`, RPC URL, chain settings, fee overrides. | Host-local, never in a repo. |
 
 The strategy process takes each separately, so the same strategy payload runs in simulation
@@ -190,8 +190,8 @@ worker and transport.
 
 #### Threads for EVM venues
 
-On an EVM chain, an order is a transaction. Its result, the **receipt**, exists
-only once a block includes it, so sending one can take a while.
+On an EVM chain, an order is a transaction. Its receipt exists only once a block
+includes it, so a send can take a while.
 
 - **Send threads:** each send has a thread to itself, so a slow one does not hold
   up the next. A thread that finishes is reused for a later send. A send takes at
@@ -310,9 +310,8 @@ see [LiveViewer](../core-workflow/live-viewer/README.md) for running it.
 The strategy loop hands an order over and moves on. Other threads send it, and the
 answer comes back later as an **order event**.
 
-This section follows an order on KURU2, an order book that runs on the Monad
-blockchain, where each request is a **transaction** and the answer is its
-**receipt**. Its code keeps the Kuru names (`KuruAsyncExecutionClient` and the
+This section follows an order on KURU2, an on-chain order book on Monad, where each
+request is a transaction and the answer is its receipt. Its code keeps the Kuru names (`KuruAsyncExecutionClient` and the
 like). Where it says "signer", it describes KURU2's direct sends; by default, KURU2
 sends through [Kuru Relay](kuru-relay.md) instead.
 
@@ -353,11 +352,8 @@ If a send goes wrong:
 
 ### Nonces
 
-A nonce numbers an account's transactions: 10, 11, 12. The chain runs them strictly
-in order, and each number once.
-
 - The signer asks the node for the next nonce once, then counts by itself.
-- **A rejected send leaves a gap.** Say 11 is rejected while 12 and 13 are already on
+- **A rejected send leaves a gap.** Say nonce 11 is rejected while 12 and 13 are already on
   their way. They cannot run until some transaction uses 11, so the signer gives 11
   to its next send. It does not ask the node, which would answer 11 and then lead it
   to hand out 12 and 13 again. One of each duplicate pair would be dropped, with
@@ -379,17 +375,14 @@ numbered slot, and a new order takes the slot of the one it replaces (see
   - A [post-only](../trading-primer.md#7-quant-jargon-cheat-sheet) order would trade
     immediately. It is rejected with `post-only order would cross`. This is expected
     whenever the on-chain book has moved ahead of our copy of it.
-- **If the whole call fails (reverts),** every part is rejected and the old quote
+- **If the whole call reverts,** every part is rejected and the old quote
   stays on the book. The strategy retries those cancels one by one. It places no new
   limit orders on that side until the old ones are canceled, filled or expired.
 - Decisions that only cancel, such as at shutdown, are not batched.
 
 ### Gas
 
-Gas is the fee paid to run a transaction. Each one states the most it may use, its
-**gas limit**.
-
-- Each call has a fixed limit. For a packed call it depends on the number of orders,
+- Each call has a fixed gas limit. For a packed call it depends on the number of orders,
   and an IOC has its own. Per-venue values are in the
   [venue table](../venues/order-entry/README.md#comparison). Through Kuru Relay,
   Relay pays.
@@ -465,7 +458,7 @@ A submit is `Rejected` when:
 
 - it is a post-only order that would cross (`post-only order would cross`),
   usually because our copy of the book was behind the chain;
-- its transaction fails (**reverts**). Monte finds out why with
+- its transaction reverts. Monte finds out why with
   `debug_traceTransaction` and decodes Kuru's error. Otherwise the reason is the
   tracer's own error, such as `out of gas`;
 - the call succeeds but has no result for that order.

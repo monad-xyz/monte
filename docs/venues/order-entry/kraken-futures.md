@@ -1,8 +1,7 @@
 # Kraken Futures
 
-Live trading on Kraken Futures, the derivatives market of the centralized exchange
-Kraken. Each worker trades a single linear perpetual, priced and settled in USD. Orders
-go over Kraken’s [Unified
+Live trading on Kraken Futures, Kraken's derivatives market. Each worker trades a single
+linear perpetual, priced and settled in USD. Orders go over Kraken’s [Unified
 WebSocket](https://docs.kraken.com/exchange/api-reference/unified-websocket). Fills and
 position updates come back on two of its private channels, `executions` and `positions`.
 

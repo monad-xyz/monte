@@ -42,7 +42,7 @@ These Solana terms come up throughout:
 | **Land** | A transaction lands when it is included in the chain. It can land and still fail |
 | **Slot**, **block height** | The chain's clock: a slot is a short time window for one block, and the height counts blocks |
 | **Blockhash** | A recent block's ID, put in each transaction. It has a last valid block height, after which the transaction can no longer land |
-| **`processed`, `confirmed`, `finalized`** | How settled a transaction is. `processed` can still be undone |
+| **`processed`, `confirmed`, `finalized`** | How settled a transaction is, from least to most |
 | **Preflight** | The node's trial run of a transaction before it forwards it |
 | **Compute units (CU)** | The work a transaction may use. It fails if it goes over its limit |
 | **Lamport** | The smallest unit of SOL: 1 SOL is 1,000,000,000 lamports |

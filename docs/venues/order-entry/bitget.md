@@ -1,11 +1,10 @@
 # Bitget Order Entry
 
-Live trading on Bitget, a centralized exchange, in its USDT-settled linear perpetuals:
-margin, profit and loss are all in USDT. Orders and cancels go over Bitget's v3 private
-websocket, and order updates and fills come back on it. Signed REST calls handle startup
-checks, looking up orders that went unanswered, recovery, and sweeps. The account must
-be a unified trading account (UTA), Bitget's account type that keeps one balance for all
-its markets.
+Live trading on Bitget, in its USDT-settled linear perpetuals: margin, profit and loss
+are all in USDT. Orders and cancels go over Bitget's v3 private websocket, and order
+updates and fills come back on it. Signed REST calls handle startup checks, looking up
+orders that went unanswered, recovery, and sweeps. The account must be a unified trading
+account (UTA), Bitget's account type that keeps one balance for all its markets.
 
 ## At a Glance
 

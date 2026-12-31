@@ -278,9 +278,9 @@ not over a websocket. To compare the two, use
   `send_start_ts` or `send_done_ts`.
 - `venue_ts` is empty for a local refusal, and wherever the venue gave no time.
 
-These venues differ. On KURU2 and Phoenix, the worker asks the chain repeatedly
-whether a transaction has landed (**receipt polling**), and
-`receipt_poll_start_ts` is when that starts. It is empty on every other venue:
+These venues differ. On KURU2 and Phoenix, the worker polls the chain until a
+transaction has landed, and `receipt_poll_start_ts` is when that starts. It is empty
+on every other venue:
 
 | Venue | Difference |
 | --- | --- |
