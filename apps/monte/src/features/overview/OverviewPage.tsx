@@ -138,7 +138,9 @@ function AlertRow({ alerts, fresh }: { alerts: Alert[]; fresh: boolean }) {
         <span className="alert-row__source">{f.strategyName(worst.strategyId)}</span>
         <span className="alert-row__title">{titles}</span>
         <span className="alert-row__detail" data-tip={alerts.map(alert => (alerts.length > 1 ? `${alert.title}: ${alert.detail}` : alert.detail)).join("\n")}>{worst.detail}</span>
-        <span className="alert-row__age">{worst.acked ? "Acknowledged" : worst.since ? f.duration(now() - worst.since) : ""}</span>
+        <span className="alert-row__age" data-tip={!worst.acked && worst.atLeast ? "Already so when this console opened" : undefined}>
+          {worst.acked ? "Acknowledged" : worst.since ? `${f.duration(now() - worst.since)}${worst.atLeast ? "+" : ""}` : ""}
+        </span>
       </button>
       <IconButton
         icon={worst.acked ? "undo" : "check"}

@@ -220,6 +220,8 @@ export interface ModeChange {
   manual: boolean;
   /** The mode it was started in. */
   atStart: boolean;
+  /** When, in Unix ms; null for a line without its time. */
+  at: number | null;
 }
 
 const MODE_CHANGE = /strategy mode (\w+) -> (\w+): (.+)$/;
@@ -227,13 +229,14 @@ const MODE_CHANGE = /strategy mode (\w+) -> (\w+): (.+)$/;
 /** From its fields, or from `strategy mode Normal -> Stopped: <reason>` where a strategy only sent that. */
 export function modeChangeOf(line: LogLine): ModeChange | null {
   const sent = line.mode_change;
+  const at = line.timestamp_ns == null ? null : finite(Number(line.timestamp_ns) / 1e6);
   if (sent) {
-    return { from: sent.from, to: sent.to, reason: line.message?.trim() || sent.reason, manual: sent.reason === "control_command", atStart: sent.reason === "startup" };
+    return { from: sent.from, to: sent.to, reason: line.message?.trim() || sent.reason, manual: sent.reason === "control_command", atStart: sent.reason === "startup", at };
   }
   const match = MODE_CHANGE.exec(line.text ?? "");
   if (!match) return null;
   const reason = match[3].trim();
-  return { from: match[1], to: match[2], reason, manual: reason.startsWith("set by control command"), atStart: reason === "initial mode at startup" };
+  return { from: match[1], to: match[2], reason, manual: reason.startsWith("set by control command"), atStart: reason === "initial mode at startup", at };
 }
 
 export interface AlertContext {
@@ -254,14 +257,14 @@ export interface AlertContext {
 export function strategyAlerts(strategy: Strategy, nowMs: number, context: AlertContext = {}): Alert[] {
   const id = strategy.strategy_id;
   const alerts: Alert[] = [];
-  const add = (key: string, severity: Severity, title: string, detail: string) =>
-    alerts.push({ key: `${id}|${key}`, strategyId: id, severity, title, detail });
+  const add = (key: string, severity: Severity, title: string, detail: string, since?: number | null) =>
+    alerts.push({ key: `${id}|${key}`, strategyId: id, severity, title, detail, ...(since != null ? { since: Math.min(since, nowMs) } : null) });
 
   const tele = telemetry(strategy, nowMs);
   if (tele.state === "offline") {
-    add("telemetry", "critical", "Telemetry lost", "No status from the strategy for over 10 s");
+    add("telemetry", "critical", "Telemetry lost", "No status from the strategy for over 10 s", nowMs - (tele.ageMs ?? 0));
   } else if (tele.state === "stale" && (tele.ageMs ?? 0) > TELEMETRY_DELAYED_MS) {
-    add("telemetry", "warning", "Telemetry delayed", `Last status is more than ${TELEMETRY_DELAYED_MS / 1000} s old`);
+    add("telemetry", "warning", "Telemetry delayed", `Last status is more than ${TELEMETRY_DELAYED_MS / 1000} s old`, nowMs - (tele.ageMs ?? 0));
   }
 
   for (const feed of strategy.feeds ?? []) {
@@ -295,17 +298,18 @@ export function strategyAlerts(strategy: Strategy, nowMs: number, context: Alert
   // (a limit, its reject policy, a restart) is news; one an operator made is not.
   const change = context.modeChange && sameMode(context.modeChange.to, String(strategy.mode ?? "")) ? context.modeChange : null;
   const automatic = change != null && !change.manual;
+  const since = change?.at != null ? { since: Math.min(change.at, nowMs) } : null;
   if (isStopped(strategy.mode)) {
     if (automatic) {
-      alerts.push({ key: `${id}|mode`, strategyId: id, severity: "critical", title: change.atStart ? "Started in Stopped" : "Switched to Stopped by itself", detail: change.reason, notify: true });
+      alerts.push({ key: `${id}|mode`, strategyId: id, severity: "critical", title: change.atStart ? "Started in Stopped" : "Switched to Stopped by itself", detail: change.reason, notify: true, ...since });
     } else {
-      add("mode", "warning", "Stopped", change ? "Not quoting; set to Stopped by a control" : "The strategy is not quoting");
+      add("mode", "warning", "Stopped", change ? "Not quoting; set to Stopped by a control" : "The strategy is not quoting", change?.at);
     }
   } else if (isReduceMode(strategy.mode)) {
     if (automatic) {
-      alerts.push({ key: `${id}|mode`, strategyId: id, severity: "warning", title: change.atStart ? "Started reducing position" : "Reducing position by itself", detail: change.reason, notify: true });
+      alerts.push({ key: `${id}|mode`, strategyId: id, severity: "warning", title: change.atStart ? "Started reducing position" : "Reducing position by itself", detail: change.reason, notify: true, ...since });
     } else {
-      add("mode", "warning", "Reducing position", "Only orders that reduce the position are placed");
+      add("mode", "warning", "Reducing position", "Only orders that reduce the position are placed", change?.at);
     }
   }
 
@@ -349,19 +353,33 @@ export function worstSeverity(alerts: Alert[]): Severity {
   return "ok";
 }
 
-/** Remembers when each alert first fired, so the list can say "for 2m". */
+/**
+ * Remembers when each alert first fired, for those that do not say since when
+ * they hold. One that was there the first time its strategy was seen began at
+ * some point before: its age is only the least it can be.
+ */
 export class AlertClock {
-  since = new Map<string, number>();
+  private since = new Map<string, number>();
+  private before = new Set<string>();
+  private seen = new Set<string>();
 
-  stamp(alerts: Alert[], nowMs: number): Alert[] {
+  stamp(alerts: Alert[], nowMs: number, strategies: Iterable<string>): Alert[] {
     const active = new Set<string>();
     for (const alert of alerts) {
       active.add(alert.key);
-      if (!this.since.has(alert.key)) this.since.set(alert.key, nowMs);
+      if (!this.since.has(alert.key)) {
+        this.since.set(alert.key, nowMs);
+        if (!this.seen.has(alert.strategyId)) this.before.add(alert.key);
+      }
+      if (alert.since != null) continue;
       alert.since = this.since.get(alert.key);
+      if (this.before.has(alert.key)) alert.atLeast = true;
     }
+    for (const id of strategies) this.seen.add(id);
     for (const key of this.since.keys()) {
-      if (!active.has(key)) this.since.delete(key);
+      if (active.has(key)) continue;
+      this.since.delete(key);
+      this.before.delete(key);
     }
     return alerts;
   }

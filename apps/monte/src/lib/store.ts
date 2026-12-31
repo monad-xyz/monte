@@ -862,7 +862,7 @@ function recomputeAlerts() {
     state.alertsByStrategy.set(id, alerts);
     all.push(...alerts);
   }
-  alertClock.stamp(all, now());
+  alertClock.stamp(all, now(), state.strategies.keys());
   // Retire a known occurrence as soon as it resolves. Only acknowledgements
   // restored before rules have enough local history need the warm-up grace.
   if (dataLive() && state.acks.size && state.strategies.size) {
