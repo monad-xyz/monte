@@ -62,10 +62,22 @@ class ListingTests(unittest.TestCase):
             "tokens": [{"name": "USDC", "index": 0}, {"name": "FOO", "index": 1}],
             "universe": [{"tokens": [1, 0], "name": "@7"}],
         }, [{"universe": [{"name": "xyz:BAR"}, {"name": "OLD", "isDelisted": True}]}],
-            {"outcomes": [{"description": "short:A", "outcome": 2, "sideSpecs": [{"name": "template:{short}"}]}]})
+            {}, {"outcomes": [{"description": "short:A", "outcome": 2, "sideSpecs": [{"name": "template:{short}"}]}]})
         self.assertEqual(result, {"HYPERLIQUID.FOOUSDC": {"coin": "@7"},
                                   "HYPERLIQUID.XYZ.BARUSDCP": {"coin": "xyz:BAR"},
                                   "HYPERLIQUID.OUTCOME.2_A": {"coin": "#20"}})
+
+    def test_paper_rules_do_not_change_recorder_settings(self):
+        btc = dict(active=True, assetName="BTC", collateralAssetName="USD", type="PERPETUAL", name="BTC-USD")
+        for tick in ("0.1", "nan", "0", None):
+            config = dict(minPriceChange=tick, minOrderSizeChange="0.00001", minOrderSize="0.0001")
+            market = self.listing("extended", {"data": [dict(btc, tradingConfig=config)]})["EXTENDED.BTCUSDCP"]
+            self.assertEqual(json.loads(json.dumps(market)), {"market": "BTC-USD"})
+            if tick == "0.1":
+                self.assertEqual(market.rules.venue, dict(type="Extended", market_name="BTC-USD", tick_size=0.1))
+                self.assertEqual((market.rules.step, market.rules.minimum), (0.00001, 0.0001))
+            else:
+                self.assertIsNone(market.rules)
 
     def test_extended_excludes_rfq_and_preserves_native_name(self):
         btc = dict(active=True, assetName="BTC", collateralAssetName="USD", type="PERPETUAL", name="BTC-USD")

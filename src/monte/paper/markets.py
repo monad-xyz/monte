@@ -17,6 +17,7 @@ import urllib.request
 from monte.deployment.recorded_instruments import NATIVE_ID_RECORDERS, parse_instruments
 from monte.paper.listings import LISTINGS, PRESETS, Entry, _pair, _part
 from monte.paper.sources import FIELDS
+from monte.paper.trading import Market
 
 Streams = dict[str, tuple[str, Entry]]
 BUILTIN_LISTINGS = ("lighter", "coinbase", "kraken", "kraken_futures", "binance", "bybit", "okx", "hyperliquid")
@@ -66,7 +67,7 @@ def _spot_and_perps(venue: str, perp: bool) -> Iterator[tuple[str, Entry]]:
                 continue
             if perp and row.get("marginAsset") != row["quoteAsset"]:
                 continue
-            yield row["symbol"], {"category": "perp" if perp else "spot", "symbol": row["symbol"]}
+            yield row["symbol"], Market({"category": "perp" if perp else "spot", "symbol": row["symbol"]}, venue, row)
     elif venue == "bybit":
         category = "linear" if perp else "spot"
         url = "https://api.bybit.com/v5/market/instruments-info?category=" + category
@@ -78,7 +79,7 @@ def _spot_and_perps(venue: str, perp: bool) -> Iterator[tuple[str, Entry]]:
                     continue
                 if perp and (row["contractType"] != "LinearPerpetual" or row["settleCoin"] != row["quoteCoin"]):
                     continue
-                yield row["symbol"], {"category": category, "symbol": row["symbol"]}
+                yield row["symbol"], Market({"category": category, "symbol": row["symbol"]}, venue, row)
             if not page.get("nextPageCursor"):
                 break
             cursor = "&" + urllib.parse.urlencode({"cursor": page["nextPageCursor"]})
@@ -94,7 +95,7 @@ def _spot_and_perps(venue: str, perp: bool) -> Iterator[tuple[str, Entry]]:
             else:
                 base, quote = row["baseCcy"], row["quoteCcy"]
             if row["instId"] == base + "-" + quote + ("-SWAP" if perp else "") and (perp or not quote.endswith("P")):
-                yield base + quote, {"inst_id": row["instId"]}
+                yield base + quote, Market({"inst_id": row["instId"]}, venue, row)
 
 
 def _listing(venue: str) -> Iterator[tuple[str, Entry]]:
@@ -107,13 +108,13 @@ def _listing(venue: str) -> Iterator[tuple[str, Entry]]:
             if row["market_type"] == "perp":
                 symbol = _pair(row["symbol"], "USDC")
                 if symbol:
-                    yield symbol + "P", {"market_index": row["market_id"]}
+                    yield symbol + "P", Market({"market_index": row["market_id"]}, venue, row)
             elif row["market_type"] == "spot" and row["symbol"].count("/") == 1:
-                yield _pair(*row["symbol"].split("/")), {"market_index": row["market_id"]}
+                yield _pair(*row["symbol"].split("/")), Market({"market_index": row["market_id"]}, venue, row)
     elif venue == "coinbase":
         for row in _json("https://api.exchange.coinbase.com/products"):
             if row["status"] == "online" and not row.get("trading_disabled"):
-                yield _pair(row["base_currency"], row["quote_currency"]), {"product_id": row["id"]}
+                yield _pair(row["base_currency"], row["quote_currency"]), Market({"product_id": row["id"]}, venue, row)
     elif venue == "kraken":
         for row in _json("https://api.kraken.com/0/public/AssetPairs")["result"].values():
             if row.get("status") != "online" or not re.fullmatch("unit[0-9]*", row.get("lot", "")):
@@ -121,7 +122,7 @@ def _listing(venue: str) -> Iterator[tuple[str, Entry]]:
             if row.get("lot_multiplier") != 1 or "/" not in row.get("wsname", ""):
                 continue
             base, quote = ("BTC" if token == "XBT" else token for token in row["wsname"].split("/"))
-            yield _pair(base, quote), {"pair": base + "/" + quote}
+            yield _pair(base, quote), Market({"pair": base + "/" + quote}, venue, row)
     elif venue == "kraken_futures":
         for row in _json("https://futures.kraken.com/derivatives/api/v3/instruments")["instruments"]:
             if (row["symbol"].startswith("PF_") and row["type"] == "flexible_futures"
@@ -129,7 +130,7 @@ def _listing(venue: str) -> Iterator[tuple[str, Entry]]:
                     and not row["isExpired"] and row["quote"] == "USD" and row["tickSize"] > 0
                     and 0 <= (row.get("contractValueTradePrecision") or 0) <= 12
                     and row.get("contractValueTradePrecision") is not None and re.fullmatch("[A-Za-z0-9]+", row["base"])):
-                yield row["base"].upper() + "USDP", {"pair": row["symbol"]}
+                yield row["base"].upper() + "USDP", Market({"pair": row["symbol"]}, venue, row)
     elif venue == "hyperliquid":
         url = "https://api.hyperliquid.xyz/info"
         spot = _json(url, {"type": "spotMeta"})
@@ -137,13 +138,21 @@ def _listing(venue: str) -> Iterator[tuple[str, Entry]]:
         for row in spot["universe"]:
             base, quote = row["tokens"]
             yield _pair(tokens[base], tokens[quote]), {"coin": row["name"]}
-        for meta in _json(url, {"type": "allPerpMetas"}):
+        metas = _json(url, {"type": "allPerpMetas"})
+        try:
+            mids = _json(url, {"type": "allMids"})
+        except (OSError, ValueError):
+            mids = {}
+        for meta in metas:
             quote = tokens.get(meta.get("collateralToken", 0), "")
             for row in meta["universe"]:
                 dex, _, base = row["name"].rpartition(":")
                 symbol = _pair(base, quote)
                 if not row.get("isDelisted") and symbol and (not dex or _part(dex) not in ("", "OUTCOME")):
-                    yield (_part(dex) + "." if dex else "") + symbol + "P", {"coin": row["name"]}
+                    entry = {"coin": row["name"]}
+                    if not dex and row["name"] in mids:
+                        entry = Market(entry, venue, dict(row, mid=mids[row["name"]]))
+                    yield (_part(dex) + "." if dex else "") + symbol + "P", entry
         try:
             outcomes = _json(url, {"type": "outcomeMeta"})["outcomes"]
         except (OSError, ValueError, KeyError):

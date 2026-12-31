@@ -8,6 +8,8 @@ import json
 import os
 import re
 
+from monte.paper.trading import Market
+
 Entry = dict[str, str | int]
 
 
@@ -46,7 +48,7 @@ def extended(get):
         # Extended drops non-ASCII characters, including ₮.
         base = re.sub("[^A-Za-z0-9]", "", asset).upper()
         if base:
-            yield base + ("USDC" if spot else "USDCP"), {"market": row["name"]}
+            yield base + ("USDC" if spot else "USDCP"), Market({"market": row["name"]}, "extended", row)
 
 
 def gate(get):
@@ -73,7 +75,7 @@ def bitget(get):
                 continue
             if perp and (row["quoteCoin"] != "USDT" or row["type"] != "perpetual"):
                 continue
-            yield symbol + ("P" if perp else ""), _category(symbol, perp)
+            yield symbol + ("P" if perp else ""), Market(_category(symbol, perp), "bitget", row)
 
 
 def kucoin(get):
@@ -116,7 +118,7 @@ def edgex(get):
         name = row["contractName"]
         if (row["enableTrade"] and row["quoteCoinId"] in usdc and name.endswith("USDC")
                 and _symbols(name) and re.fullmatch("[0-9]+", row["contractId"])):
-            yield name + "P", {"contract_id": row["contractId"]}
+            yield name + "P", Market({"contract_id": row["contractId"]}, "edgex", row)
 
 
 def _linear(rows):
@@ -124,17 +126,17 @@ def _linear(rows):
         if (row["status"] == "TRADING" and row["contractType"] == "PERPETUAL"
                 and row["marginAsset"] == row["quoteAsset"] and _symbols(row["symbol"])
                 and row["symbol"] == row["baseAsset"] + row["quoteAsset"]):
-            yield row["symbol"] + "P", row["symbol"]
+            yield row["symbol"] + "P", row
 
 
 def aster(get):
-    for name, symbol in _linear(get("https://fapi.asterdex.com/fapi/v3/exchangeInfo")["symbols"]):
-        yield name, {"symbol": symbol}
+    for name, row in _linear(get("https://fapi.asterdex.com/fapi/v3/exchangeInfo")["symbols"]):
+        yield name, {"symbol": row["symbol"]}
 
 
 def based(get):
-    for name, symbol in _linear(get("https://api.based.trade/fapi/v1/exchangeInfo")["symbols"]):
-        yield name, _category(symbol, True)
+    for name, row in _linear(get("https://api.based.trade/fapi/v1/exchangeInfo")["symbols"]):
+        yield name, Market(_category(row["symbol"], True), "based", row)
 
 
 def atlas(get):
@@ -145,7 +147,7 @@ def atlas(get):
                 and (row["kind"], market >> 32) in (("spot", 0), ("perp", 1))):
             pair = _pair(row["baseAsset"], row["quoteAsset"])
             if pair:
-                yield pair + ("P" if row["kind"] == "perp" else ""), {"market_id": market}
+                yield pair + ("P" if row["kind"] == "perp" else ""), Market({"market_id": market}, "atlas", row)
 
 
 def arcus(get):
@@ -153,7 +155,7 @@ def arcus(get):
         base = row["baseAsset"].upper()
         if (row["status"] in ("ONLINE", "POST_ONLY") and row["type"] == "PERPETUAL"
                 and row["quoteAsset"] == "USD" and _symbols(base)):
-            yield base + "USDGP", {"market": row["marketDisplayName"]}
+            yield base + "USDGP", Market({"market": row["marketDisplayName"]}, "arcus", row)
 
 
 def bulk(get):
@@ -185,7 +187,7 @@ def ondo(get):
         if row.get("disabled") or row["tradingState"] != "TRADING":
             continue
         if name.endswith("-USD.P") and _symbols(name[:-6].upper()):
-            yield name[:-6].upper() + "USDP", {"market": name}
+            yield name[:-6].upper() + "USDP", Market({"market": name}, "ondo", row)
 
 
 def phoenix(get):
@@ -199,7 +201,7 @@ def qfex(get):
     for row in get("https://api.qfex.com/refdata")["data"]:
         pair = _pair(row["base_asset"], row["quote_asset"])
         if pair and row["status"] == "ACTIVE":
-            yield pair + "P", {"symbol": row["symbol"]}
+            yield pair + "P", Market({"symbol": row["symbol"]}, "qfex", row)
 
 
 def travix(get):
