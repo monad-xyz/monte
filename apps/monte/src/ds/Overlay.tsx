@@ -138,7 +138,8 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 // ---------- Toasts ----------
 
 export type ToastKind = "ok" | "error" | "info";
-export type ToastFn = (message: string, kind?: ToastKind, ms?: number) => void;
+/** `about` names what the message is on: a later one on the same thing takes its place. */
+export type ToastFn = (message: string, kind?: ToastKind, ms?: number, about?: string) => void;
 const ToastContext = createContext<ToastFn>(() => {});
 
 export function useToast(): ToastFn {
@@ -154,7 +155,7 @@ const TOAST_ICONS: Record<ToastKind, IconName> = { ok: "check", error: "critical
  * pass `ms` to go on their own.
  */
 export function ToastProvider({ children }: { children: ReactNode }) {
-  const [toasts, setToasts] = useState<{ id: number; message: string; kind: ToastKind }[]>([]);
+  const [toasts, setToasts] = useState<{ id: number; message: string; kind: ToastKind; about?: string }[]>([]);
   const nextId = useRef(0);
   const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
   const dismiss = useCallback((id: number) => {
@@ -162,12 +163,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     timers.current.delete(id);
     setToasts(list => list.filter(item => item.id !== id));
   }, []);
-  const toast = useCallback<ToastFn>((message, kind = "info", ms) => {
+  const toast = useCallback<ToastFn>((message, kind = "info", ms, about) => {
     const id = (nextId.current += 1);
     setToasts(list => {
       // At most four, but the cap never takes an error: the oldest note or
       // confirmation goes first, and errors stay until closed, however many.
-      const next = list.concat({ id, message, kind });
+      const next = (about ? list.filter(item => item.about !== about) : list).concat({ id, message, kind, about });
       while (next.length > 4) {
         const oldest = next.findIndex(item => item.kind !== "error");
         if (oldest < 0) break;

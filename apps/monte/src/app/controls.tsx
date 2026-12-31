@@ -68,7 +68,7 @@ export function useStrategyControl() {
         toast(`${name} · ${what} may have applied (${message}). Check its status and log before retrying.`, "error");
         return false;
       case "refused": toast(`${name} · ${what} refused. ${message}`, "error"); return false;
-      case "waiting": toast(`${what} sent to ${name}. Waiting for status.`, "info"); return true;
+      case "waiting": toast(`${what} sent to ${name}. Waiting for status.`, "info", undefined, `control:${strategy.strategy_id}`); return true;
       case "applied": toast(`${name} · ${what} applied`, "ok"); return true;
     }
   }
@@ -157,12 +157,12 @@ export function PendingWatcher() {
       if (dataLive() && strategy && pendingDone(strategy, pending)) {
         setPending(id, null);
         pending.settle?.("applied");
-        toast(pending.kind === "mode" ? `${name} is now ${f.modeLabel(strategy.mode)}` : `${name} limits applied`, "ok");
+        toast(pending.kind === "mode" ? `${name} is now ${f.modeLabel(strategy.mode)}` : `${name} limits applied`, "ok", undefined, `control:${id}`);
       } else if (Date.now() - pending.since > CONFIRM_TIMEOUT_MS) {
         setPending(id, null);
         const still = "no matching status received. The result is unknown";
         pending.settle?.("unconfirmed", still);
-        toast(`${name} has not confirmed the change: ${still}. Check its log.`, "error");
+        toast(`${name} has not confirmed the change: ${still}. Check its log.`, "error", undefined, `control:${id}`);
       }
     }
   });
