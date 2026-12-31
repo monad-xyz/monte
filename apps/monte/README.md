@@ -29,9 +29,11 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   changes or clears. Acknowledged alerts leave the list; **Show acknowledged**
   by the table's title brings them back, to be undone. A strategy stopped on purpose or
   retired is the usual case.
-- **Strategies table.** Overview pairs submits with cancels and order
-  rejects with cancel rejects. Each pair sorts by the top number. Execution
-  exposes the individual counters. Drawdown stays available in Risk.
+- **Strategies table.** Overview shows each strategy's drawdown on the way
+  to its stop limit: the mark is the reduce limit, and past it the track is
+  hatched. Execution has the counters of orders; a custom layout can also
+  pair submits with cancels and order rejects with cancel rejects, sorted by
+  the top number.
   Narrow the table by market (search, `Only`, counts per market). Δ mid is each
   actor's fair value against its book's mid, one figure per value. With controls
   on, each row's mode can be changed from the table, behind the same
@@ -67,7 +69,10 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   orders, and its problems, each cause once with how often it happened in
   the last hour. With controls on, the header switches its mode and holds to
   stop, and the drawdown figure opens its limits. Under it are the tabs:
-  markouts, every order, the log and the controls.
+  markouts, every order, the log and the controls. A strip over the log
+  shows when its lines were written, with the errors in red: dragging across
+  it, or a press on a bar, leaves the lines of that time. Hours of silence
+  before the rest are left off the strip, not off the log.
 - **Book.** The strategy's orders on each price as `remaining / filled`,
   market trades, and its fair value against the midpoint. **Chart** opens it
   to the full width with its price grid and chart, and lists the open orders
@@ -230,7 +235,8 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   limits and immediate effect before sending. Every confirmation
   says how old the status it is based on is, and new drawdown limits at or
   below the current drawdown are flagged as acting the moment they apply.
-  The Controls tab lists what this console sent and how each one ended.
+  The form shows the distance to each limit as it is typed. The Controls tab
+  lists what this console sent, from what to what, and how each one ended.
   The top bar separates connection health from execution mode. The mock
   identifies itself. Missing execution metadata displays Unknown and must
   be treated as potentially real.
@@ -926,6 +932,12 @@ where it went, that a press registered. The rules, all in `src/ds/`:
   whose content changes height (the alert list, the strategies table, a
   tab) ease to the new height, so what sits below glides (`useAutoHeight`).
   New content fades in over the old (`.motion-enter`).
+- Waiting looks like what is coming. Pages are fetched shortly after the
+  first one is up (`src/app/deferred.tsx`), so going to one does not wait;
+  when it does, a skeleton has the page's own layout and the words already
+  known, with bones only where data goes (`Skeleton`, `Bone`). It is shown
+  after 120 ms, and the page takes its place without an entrance. A change
+  to a page's layout goes to its skeleton too.
 - A tab underline or segmented pill moved from the keyboard lands at once;
   the user is already looking at the result. Every animation has a
   `prefers-reduced-motion` path.

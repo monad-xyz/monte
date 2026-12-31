@@ -15,6 +15,7 @@ import { RANGES } from "../strategy/ranges.ts";
 import { preloadSounds } from "../../lib/sounds.ts";
 import { IDLE_DISARM_MS, armable, setArmed, trading } from "../../lib/clickTrading.ts";
 import { AppearanceSettings } from "./Appearance.tsx";
+import { SETTINGS_TABS, settingsTab } from "./tabs.ts";
 import { showIntro } from "../onboarding/intro.ts";
 import "./settings.css";
 
@@ -32,11 +33,11 @@ function Group({ children }: { children: ReactNode }) {
   return <SectionLabel as="h2" className="settings__group">{children}</SectionLabel>;
 }
 
-export function SettingsPage({ tab: requested = "general", onShortcuts }: { tab?: SettingsTab; onShortcuts: () => void }) {
+export function SettingsPage({ tab: requested, onShortcuts }: { tab?: SettingsTab; onShortcuts: () => void }) {
   useTopics("prefs", "status", "trading");
   const waiting = useStore(waitingForStrategies);
   const toast = useToast();
-  const tab = requested === "desktop" && !isDesktop ? "general" : requested;
+  const tab = settingsTab(requested);
   const tabBar = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (tab !== "connection") return;
@@ -45,14 +46,7 @@ export function SettingsPage({ tab: requested = "general", onShortcuts }: { tab?
     selected?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [tab]);
   const prefs = state.prefs;
-  const tabs: { value: SettingsTab; label: string }[] = [
-    { value: "general", label: "General" },
-    { value: "appearance", label: "Appearance" },
-    { value: "keyboard", label: "Keyboard" },
-    { value: "views", label: "Views" },
-    ...(isDesktop ? [{ value: "desktop" as const, label: "Desktop" }] : []),
-    { value: "connection", label: "Connection" },
-  ];
+  const tabs = SETTINGS_TABS;
   return (
     <div className="page settings">
       <PageHeader title="Settings" />

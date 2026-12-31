@@ -190,7 +190,10 @@ export function Checkbox({ className, ...input }: Omit<InputHTMLAttributes<HTMLI
   return <input {...input} type="checkbox" className={cx("ds-check", className)} />;
 }
 
-/** A share of a limit, 0 to 1, with an optional mark (another limit) on the track. */
+/**
+ * A share of a limit, 0 to 1, with an optional mark on the track: an earlier
+ * limit, past which what is left of the track is hatched.
+ */
 export function Meter({ value, mark, tone, label }: {
   value: number | null;
   mark?: number | null;
@@ -208,6 +211,7 @@ export function Meter({ value, mark, tone, label }: {
       aria-valuenow={share}
       data-tip={label}
     >
+      {mark != null && mark < 1 ? <span className="ds-meter__past" style={{ left: `${(Math.max(0, mark) * 100).toFixed(1)}%` }} /> : null}
       <span className="ds-meter__fill" style={{ width: `${(share * 100).toFixed(1)}%` }} />
       {mark != null && Number.isFinite(mark) ? <span className="ds-meter__mark" style={{ left: `${Math.min(100, mark * 100).toFixed(1)}%` }} /> : null}
     </div>

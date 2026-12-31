@@ -76,14 +76,14 @@ export function ModalNote({ tone = "note", children }: { tone?: "note" | "age" |
   return <p className={`ds-modal__${tone}`}>{children}</p>;
 }
 
-/** Values now and after a change, a row for each: the new value in bold. */
+/** Values now and after a change, a row for each: the ones that change in bold. */
 export function CompareTable({ rows, before = "Now", after = "New" }: { rows: { label: ReactNode; before: ReactNode; after: ReactNode }[]; before?: string; after?: string }) {
   return (
     <table className="ds-compare">
       <thead><tr><td /><th scope="col">{before}</th><th scope="col">{after}</th></tr></thead>
       <tbody>
         {rows.map((row, i) => (
-          <tr key={i}><th scope="row">{row.label}</th><td>{row.before}</td><td><b>{row.after}</b></td></tr>
+          <tr key={i}><th scope="row">{row.label}</th><td>{row.before}</td><td>{row.after === row.before ? row.after : <b>{row.after}</b>}</td></tr>
         ))}
       </tbody>
     </table>

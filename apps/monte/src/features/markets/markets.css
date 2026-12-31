@@ -96,3 +96,8 @@
   .view-tip p { margin-inline-end: 0; }
   .view-tip .ds-button--icon { grid-area: 1 / 2; }
 }
+
+/* ---- Its skeleton: the grid of books.css, which comes with the books ---- */
+.markets--bones { display: grid; gap: var(--space-4); }
+.markets__slot--wide-bones { grid-column: 1 / -1; order: -1; }
+.markets-empty--bones { min-height: 260px; }

@@ -124,7 +124,16 @@ export function ControlsTab({ strategy }: { strategy: Strategy }) {
           {actions.map(action => (
             <li key={`${action.at}-${action.what}`} className="actions-log__item">
               <span className="actions-log__time">{f.clock(action.at)}</span>
-              <span className="actions-log__what">{action.what}</span>
+              <span className="actions-log__what">
+                {action.changes.length ? action.changes.map(change => (
+                  <span key={change.label} className="actions-log__change">
+                    {change.label}{" "}
+                    {change.after == null ? <span className="subtle">was {change.before}</span> : (
+                      <><s>{change.before}</s><span className="actions-log__arrow" aria-hidden="true"> → </span><span className="sr-only"> to </span><b>{change.after}</b></>
+                    )}
+                  </span>
+                )) : action.what}
+              </span>
               <span className={cx("actions-log__outcome", OUTCOME_TONE[action.outcome] && `actions-log__outcome--${OUTCOME_TONE[action.outcome]}`)}>
                 {OUTCOME_LABEL[action.outcome]}{action.detail ? `: ${action.detail}` : ""}
               </span>

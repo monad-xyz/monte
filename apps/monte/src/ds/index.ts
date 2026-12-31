@@ -33,4 +33,6 @@ export { RadioCards, moveRadioFocus, type RadioCard } from "./RadioCards.tsx";
 export { useHoverGlide } from "./hoverGlide.ts";
 export { animateLayout, animateCards, useAutoHeight, useIndicator, reducedMotion, prefersReducedMotion, holdHeight } from "./motion.ts";
 export { RollingNumber, RollingText } from "./Rolling.tsx";
+export { Bone, ChartBone, Skeleton } from "./Skeleton.tsx";
+export { usePaced } from "./usePaced.ts";
 export { UptimeAxis, UptimeBar, type UptimeSegment, type UptimeTone } from "./UptimeBar.tsx";

@@ -3,7 +3,7 @@
 // what has gone wrong. Everything deeper is in the tabs under it.
 
 import { useState } from "react";
-import { Button, Card, CardHeader, EmptyState, FeedList, Icon, IconButton, Segmented, TimeChart, ScrollArea, cx, useArrivals } from "../../ds/index.ts";
+import { Button, Card, CardHeader, EmptyState, FeedList, Icon, IconButton, Segmented, Skeleton, TimeChart, ScrollArea, cx, useArrivals } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { parseMarket } from "../../lib/market.ts";
 import { latest } from "../../lib/orderLog.ts";
@@ -13,6 +13,7 @@ import type { Strategy } from "../../lib/types.ts";
 import { LadderCard, bookDecimals, toggleExpanded } from "../books/Ladder.tsx";
 import { MarketChart } from "./MarketChart.tsx";
 import { FillHeight } from "./FillHeight.tsx";
+import { ProblemBones, StreamBones } from "./StrategySkeleton.tsx";
 import { openAlert } from "./openAlert.ts";
 import { openSection } from "./openSection.ts";
 import { RANGES } from "./ranges.ts";
@@ -95,6 +96,9 @@ function Pnl({ strategy }: { strategy: Strategy }) {
 const decimalsOf = (instrument: string | null) =>
   (instrument && state.books.has(instrument) ? bookDecimals(state.books.get(instrument), state.market.get(instrument)?.tick) : undefined);
 
+/** Its log has been asked for and has not come. */
+const reading = (id: string) => (state.logStatus.get(id) ?? "loading") === "loading";
+
 const STREAM_ROWS = 8;
 const STREAM_ROW_PX = 28;
 
@@ -120,7 +124,7 @@ function Stream({ strategy }: { strategy: Strategy }) {
         rowHeight={STREAM_ROW_PX}
         scope={id}
         keyOf={event => event.key}
-        empty={state.logStatus.get(id) !== "ready" ? "Loading log…" : show === "fills" ? "No fills in the log yet" : "No orders in the log yet"}
+        empty={reading(id) ? <Skeleton label="the log"><StreamBones /></Skeleton> : state.logStatus.get(id) === "error" ? "Log unavailable" : show === "fills" ? "No fills in the log yet" : "No orders in the log yet"}
         render={event => (
           <div className={cx("stream__row", show === "orders" && "stream__row--orders")}>
             {show === "orders" ? <span className={cx("stream__action", event.action === "Rejected" && "critical-text")}>{event.action}</span> : null}
@@ -180,8 +184,8 @@ function Problems({ strategy }: { strategy: Strategy }) {
             </li>
           ))}
         </ScrollArea>
-      ) : (
-        <div className="problems-none"><Icon name="check" size={16} />{state.logStatus.get(id) === "ready" ? "Nothing in the last hour" : "Loading log…"}</div>
+      ) : reading(id) ? <Skeleton label="problems"><ProblemBones /></Skeleton> : (
+        <div className="problems-none">{state.logStatus.get(id) === "ready" ? <><Icon name="check" size={16} />Nothing in the last hour</> : "Log unavailable"}</div>
       )}
     </Card>
   );

@@ -12,7 +12,7 @@ import { useEffect, useRef, useState } from "react";
 import { Grip, Icon, IconButton, NativeSelect, ScrollRow, StatusDot, Tag, cx, useToast, type Reorderable } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { feedProblems } from "../../lib/health.ts";
-import { ZOOM_STEPS } from "../../lib/priceGrid.ts";
+import { ZOOM_STEPS, gridHeight } from "../../lib/priceGrid.ts";
 import { fairValuesFor, now, setCardStrategy, setPref, setZoom, state, ui, useTopics } from "../../lib/store.ts";
 import { controlsEnabled } from "../../lib/api.ts";
 import { cancellable, cancelManualOrders, manualOrders, tradeBlock, tradeTarget, trading } from "../../lib/clickTrading.ts";
@@ -267,15 +267,6 @@ function ZoomControls({ instrument, step, manual, held, guessed, onRecenter }: {
     </span>
   );
 }
-
-/**
- * Height of the grid's rows: as tall as a level list of the same depth,
- * spread included, up to a cap. The grid's zoom decides how many prices fit,
- * so more height adds nothing but a canvas too large for the browser
- * (200 levels would be close to 10,000 px).
- */
-const GRID_MAX_PX = 720;
-const gridHeight = (levels: number) => Math.min(GRID_MAX_PX, (2 * levels + 1) * 24);
 
 function GridBody({ instrument, levels, strategyId, traded }: { instrument: string; levels: number; strategyId?: string; traded?: boolean }) {
   const book = state.books.get(instrument);

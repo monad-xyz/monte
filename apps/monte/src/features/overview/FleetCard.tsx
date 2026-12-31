@@ -3,7 +3,7 @@
 // one quote currency; with several, one is on show and the others a click away.
 
 import { useMemo, useState, type ReactNode } from "react";
-import { Card, Segmented, TimeChart, cx, type Series } from "../../ds/index.ts";
+import { Card, RollingNumber, Segmented, TimeChart, cx, usePaced, type Series } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { feesPaid, telemetry } from "../../lib/health.ts";
 import { pnlPoints, rangeStart, sumRuns } from "../../lib/fleetHistory.ts";
@@ -56,6 +56,15 @@ function Fact({ label, info, children }: { label: string; info?: string; childre
   );
 }
 
+/** The least time between two values of the large figure. */
+const FIGURE_MS = 1000;
+
+/** As `f.signed` writes it, the digits rolling to each new value. The sign does not roll: it is the console's own minus. */
+function Figure({ value }: { value: number }) {
+  const cents = Math.round(value * 100) / 100;
+  return <span>{cents > 0 ? "+" : cents < 0 ? "−" : ""}<RollingNumber value={Math.abs(cents)} /></span>;
+}
+
 export function FleetCard() {
   useTopics("strategies", "history", "tick", "prefs", "status");
   const { totals, offline } = byCurrency();
@@ -73,7 +82,8 @@ export function FleetCard() {
   const loading = runs.some(run => !run.length);
   const to = now();
   const from = loading ? null : rangeStart(runs, to, range);
-  const pnl = money?.pnl ?? null;
+  // The chart ends at it and the facts divide by it, so all of them keep its pace.
+  const pnl = usePaced(money?.pnl ?? null, FIGURE_MS, currency);
   const points = from == null || pnl == null ? [] : sumRuns(runs, from, to);
   // The histories are a few seconds old; the line ends at the figure beside it.
   if (points.length) points[points.length - 1] = { t: to, v: pnl! };
@@ -98,7 +108,7 @@ export function FleetCard() {
             <span className="ds-term" tabIndex={0} data-tip="Each reporting strategy's PnL this run, net of fees, added up within one quote currency">Net PnL</span>
           </div>
           <div className="fleet__pnl">
-            {pnl == null ? "—" : f.signed(pnl, 2)}
+            {pnl == null ? "—" : <Figure key={currency} value={pnl} />}
             {pnl != null && currency ? <span className="fleet__unit">{currency}</span> : null}
           </div>
           <div className="fleet__change">

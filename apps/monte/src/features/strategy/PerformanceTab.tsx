@@ -65,7 +65,7 @@ export function PerformanceTab({ strategyId }: { strategyId: string }) {
       baseline={0}
       series={markoutSeries}
       emphasis={focus}
-      empty="Markouts appear after the first fills"
+      empty={state.history.has(strategyId) ? "Markouts appear after the first fills" : "Loading history…"}
     />
   );
   const markoutCard = (
@@ -103,8 +103,7 @@ export function PerformanceTab({ strategyId }: { strategyId: string }) {
   return (
     <div className="performance">
       {state.historyErrors.has(strategyId)
-        ? <Notice live tone="warning">History unavailable. Charts may be incomplete. Retrying automatically.</Notice>
-        : !state.history.has(strategyId) ? <p role="status">Loading strategy history…</p> : null}
+        ? <Notice live tone="warning">History unavailable. Charts may be incomplete. Retrying automatically.</Notice> : null}
       <div ref={sortable.container} className="performance__cards">
         {sortable.order.map(id => <div key={id} {...sortable.slot()}>{cards[id]}</div>)}
       </div>

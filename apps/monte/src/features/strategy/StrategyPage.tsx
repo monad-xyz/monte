@@ -1,13 +1,14 @@
 // One strategy, to operate it: its mode and figures, the market it trades and
 // how the run goes on one screen, then its markouts, orders, log and controls.
 
-import { Badge, Button, EmptyState, IconButton, PageHeader, Tabs, type TabItem } from "../../ds/index.ts";
-import { lazy, Suspense, useEffect } from "react";
+import { Badge, Button, EmptyState, IconButton, PageHeader, Skeleton, Tabs, type TabItem } from "../../ds/index.ts";
+import { Suspense, useEffect } from "react";
 import * as f from "../../lib/format.ts";
 import { telemetry } from "../../lib/health.ts";
 import { dataFrozen, dataNow, now, setPref, severityOf, state, ui, useTopics, type StrategyTab } from "../../lib/store.ts";
 import type { Strategy } from "../../lib/types.ts";
 import { navigate } from "../../app/router.ts";
+import { deferred } from "../../app/deferred.tsx";
 import { canPopOut, popOut } from "../../app/popout.ts";
 import { ModeState, SeverityDot, TelemetryLabel, statusClock } from "../strategies/bits.tsx";
 import { STRATEGY_TABS, neighbour } from "./navigation.ts";
@@ -17,11 +18,13 @@ import { ModeControl, canControl } from "./ModeControl.tsx";
 import { OrdersTab } from "./OrdersTab.tsx";
 import { LogTab } from "./LogTab.tsx";
 import { ControlsTab } from "./ControlsTab.tsx";
+import { PerformanceBones, StrategySkeleton } from "./StrategySkeleton.tsx";
 import { openSection } from "./openSection.ts";
 import "../charts.css";
 import "./strategy.css";
 
-const PerformanceTab = lazy(() => import("./PerformanceTab.tsx").then(m => ({ default: m.PerformanceTab })));
+const PerformanceTab = deferred(() => import("./PerformanceTab.tsx").then(m => m.PerformanceTab));
+PerformanceTab.preload();
 
 /** What the cockpit has no room for: markouts, every order, the whole log and the controls. */
 function SectionTabs({ strategy }: { strategy: Strategy }) {
@@ -38,7 +41,7 @@ function SectionTabs({ strategy }: { strategy: Strategy }) {
       <div className="strategy__tab" role="tabpanel" id="strategy-section" tabIndex={-1} aria-label={STRATEGY_TABS.find(item => item.value === tab)?.label as string | undefined}>
         {/* Fade the contents without reserving the previous tab's scroll range. */}
         <div key={tab} className="motion-enter">
-          {tab === "performance" ? <Suspense fallback={<p role="status">Loading charts…</p>}><PerformanceTab strategyId={id} /></Suspense> : null}
+          {tab === "performance" ? <Suspense fallback={<Skeleton label="charts"><PerformanceBones /></Skeleton>}><PerformanceTab strategyId={id} /></Suspense> : null}
           {tab === "orders" ? <OrdersTab strategy={strategy} /> : null}
           {tab === "log" ? <LogTab strategyId={id} /> : null}
           {tab === "controls" ? <ControlsTab strategy={strategy} /> : null}
@@ -64,7 +67,7 @@ function runStart(strategyId: string): { at: number; exact: boolean } | null {
 const FRESH_MS = 2000;
 
 export function StrategyPage({ id }: { id: string }) {
-  useTopics("strategies", "alerts", "tick", "prefs", "history");
+  useTopics("strategies", "alerts", "tick", "prefs", "history", "status");
   const strategy = state.strategies.get(id);
   const ready = strategy != null;
   // Opened by an alert: go on to what it is about.
@@ -74,6 +77,8 @@ export function StrategyPage({ id }: { id: string }) {
     ui.arriveAt = null;
     openSection(at.section);
   }, [ready, id]);
+  // On the way: its place is kept until the first status, or until there is no connection to wait for.
+  if (!strategy && !state.strategies.size && state.connection.state === "connecting") return <StrategySkeleton id={id} />;
   if (!strategy) {
     return (
       <div className="page">
