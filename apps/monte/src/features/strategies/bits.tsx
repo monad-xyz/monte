@@ -66,7 +66,8 @@ export function TelemetryLabel({ strategy, pulse = false }: { strategy: Strategy
 
 export function ModeTag({ mode }: { mode: unknown }) {
   const tone = modeTone(mode);
-  return <Tag tone={tone}>{f.modeLabel(mode)}</Tag>;
+  // Normal is the expected mode: only a departure from it takes a colour.
+  return <Tag tone={tone === "ok" ? "neutral" : tone}>{f.modeLabel(mode)}</Tag>;
 }
 
 /** The strategy's mode, and the mode it is being switched to while that waits for confirmation. */

@@ -89,7 +89,7 @@
   font-size: var(--text-xs); font-weight: var(--weight-medium);
 }
 @media (hover: hover) { .mode-select:hover:not(:disabled) { border-color: var(--mode-fg); } }
-.mode-select--ok { --mode-bg: var(--color-ok-soft); --mode-fg: var(--color-ok); }
+.mode-select--ok { --mode-fg: var(--color-text-muted); }
 .mode-select--warning { --mode-bg: var(--color-warning-soft); --mode-fg: var(--color-warning); }
 .mode-select--critical { --mode-bg: var(--color-critical-soft); --mode-fg: var(--color-critical); }
 .mode-lock__left { color: var(--color-text-muted); font-variant-numeric: tabular-nums; }

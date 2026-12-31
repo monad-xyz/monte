@@ -97,7 +97,7 @@ export function FleetCard() {
           <div className="fleet__label">
             <span className="ds-term" tabIndex={0} data-tip="Each reporting strategy's PnL this run, net of fees, added up within one quote currency">Net PnL</span>
           </div>
-          <div className={cx("fleet__pnl", f.tone(pnl))}>
+          <div className="fleet__pnl">
             {pnl == null ? "—" : f.signed(pnl, 2)}
             {pnl != null && currency ? <span className="fleet__unit">{currency}</span> : null}
           </div>

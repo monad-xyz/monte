@@ -183,6 +183,7 @@
 .sidenav__strategy { min-height: 32px; font-size: var(--text-sm); font-weight: var(--weight-regular); }
 .sidenav__strategy.sidenav__link--active { font-weight: var(--weight-medium); }
 /* The dot sits in the icons' column, so the names line up with the pages'. */
+.sidenav__dot .ds-dot--ok { --dot-size: 6px; }
 .sidenav__dot { flex: none; display: inline-flex; justify-content: center; width: 18px; }
 
 .sidenav__foot { flex: none; display: flex; align-items: center; gap: var(--space-0-5); padding-top: var(--space-2); }
@@ -243,7 +244,7 @@
 .pulse__item--zero { color: var(--color-text-subtle); }
 .pulse__icon--critical { color: var(--color-critical); }
 .pulse__icon--warning { color: var(--color-warning); }
-.pulse__icon--ok { color: var(--color-ok); }
+.pulse__icon--ok { color: var(--color-text-subtle); }
 .pulse__item--zero .pulse__icon { opacity: 0.35; }
 /* Frozen data: the counts are unknown, so neither they nor their icons carry a colour. */
 .pulse--unknown .pulse__item { color: var(--color-text-subtle); }

@@ -173,9 +173,9 @@
   /* Everything sits on one black ground; surfaces lift off it by lightness, not by borders. */
   --color-chrome: #000;
   --color-sidebar: #000;
-  --color-surface: oklch(0.185 0 0);
-  --color-surface-raised: oklch(0.235 0 0);
-  --color-surface-sunken: oklch(0.145 0 0);
+  --color-surface: oklch(0.178 0.004 280);
+  --color-surface-raised: oklch(0.225 0.005 280);
+  --color-surface-sunken: oklch(0.142 0.004 280);
   --color-surface-hover: rgba(255, 255, 255, 0.05);
   --color-surface-active: rgba(255, 255, 255, 0.09);
   --color-overlay: rgba(0, 0, 0, 0.7);
@@ -183,11 +183,12 @@
   --color-border-strong: rgba(255, 255, 255, 0.15);
   --color-divider: rgba(255, 255, 255, 0.05);
 
-  --color-text: var(--gray-50);
+  /* Ink a breath cooler than grey, in three steps far enough apart to rank by. */
+  --color-text: oklch(0.955 0.003 280);
   /* Subtle is used for the smallest labels (12px), so it still clears 4.5:1 on every surface;
      muted stays a clear step above it. */
-  --color-text-muted: oklch(0.72 0 0);
-  --color-text-subtle: oklch(0.65 0 0);
+  --color-text-muted: oklch(0.71 0.008 280);
+  --color-text-subtle: oklch(0.615 0.009 280);
   --color-text-inverse: var(--gray-950);
 
   /* The brand colour leads: active states, focus, the primary action, links. */
@@ -203,8 +204,9 @@
   --color-primary-text: #000;
   --color-primary-hover: var(--gray-150);
 
-  --color-pos: var(--green-400);
-  --color-neg: var(--red-400);
+  /* Gains and losses: saturated enough to be colours, not tints. */
+  --color-pos: oklch(0.77 0.155 157);
+  --color-neg: oklch(0.7 0.165 20);
   --color-critical: var(--red-500);
   /* Behind white text (danger button, badge, hold fill): 5.2:1, where red-500 is 3.4. */
   --color-critical-fill: #c93434;
@@ -213,8 +215,8 @@
   --color-critical-soft: rgba(242, 85, 85, 0.13);
   --color-warning: var(--amber-400);
   --color-warning-soft: rgba(247, 195, 95, 0.12);
-  --color-ok: var(--green-400);
-  --color-ok-soft: rgba(95, 214, 155, 0.12);
+  --color-ok: oklch(0.77 0.155 157);
+  --color-ok-soft: oklch(0.77 0.155 157 / 0.12);
   --color-info-soft: rgba(164, 175, 253, 0.12);
 
   --color-bid: var(--blue-400);

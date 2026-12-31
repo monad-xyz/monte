@@ -27,4 +27,5 @@ a.strategy-title__name:focus-visible { outline: var(--focus-ring); outline-offse
 .severity-mark { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; }
 .severity-mark--critical { color: var(--color-critical); }
 .severity-mark--warning { color: var(--color-warning); }
-.severity-mark--ok { color: var(--color-ok); opacity: 0.7; }
+/* Healthy is the expected state: it is marked, in grey, so colour is left for what needs a look. */
+.severity-mark--ok { color: var(--color-text-subtle); }
