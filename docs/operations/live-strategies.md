@@ -497,6 +497,7 @@ locks only the key. Don't give two strategies different keys for one account:
 | --- | --- |
 | [Based](../venues/order-entry/based.md), [Kalshi](../venues/order-entry/kalshi.md), [Kraken](../venues/order-entry/kraken.md) spot | Always |
 | [Binance](../venues/order-entry/binance.md) perpetuals | The key cannot read the spot account |
+| [Coinbase](../venues/order-entry/coinbase.md) | Coinbase returns no portfolio ID |
 | [QFEX](../venues/order-entry/qfex.md) | `account_id` is not set |
 
 ### Several Venues
