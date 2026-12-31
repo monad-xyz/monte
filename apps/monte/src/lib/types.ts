@@ -130,6 +130,8 @@ export interface LogLine {
   timestamp_ns?: Num;
   level?: "info" | "warn" | "error" | string;
   kind?: string;
+  /** The market of an order or a fill. */
+  instrument?: string | null;
   text?: string;
   reject_reason?: string;
   transaction_hash?: string;
