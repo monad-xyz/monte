@@ -1,0 +1,142 @@
+{
+  "actors": [
+    {
+      "id": "Quoter:quoter",
+      "type": "Quoter",
+      "instrument": "LIGHTER.MONUSDCP",
+      "valuation": "LinearCombination:fair_value",
+      "quantity": 2000,
+      "baseline_edge_bps": 2,
+      "iterations_widen": 5,
+      "iterations_max": 10,
+      "prop_skew_entry": 0.5,
+      "prop_skew_exit": 0.5,
+      "prop_maintain": 0.3,
+      "price_change_mode": "cancel_and_submit",
+      "post_only": true
+    }
+  ],
+  "signals": [
+    {
+      "id": "Midpoint:lighter_mid",
+      "type": "Midpoint",
+      "instrument": "LIGHTER.MONUSDCP",
+      "exclude_own_orders": true
+    },
+    {
+      "id": "Microprice:lighter_price",
+      "type": "Microprice",
+      "instrument": "LIGHTER.MONUSDCP",
+      "exclude_own_orders": true
+    },
+    {
+      "id": "PriceForSize:depth_price",
+      "type": "PriceForSize",
+      "instrument": "LIGHTER.MONUSDCP",
+      "target_qty": 100000,
+      "metric": "mean",
+      "invalid_if_out_of_size": true,
+      "max_depth_bps": 200,
+      "exclude_own_orders": true
+    },
+    {
+      "id": "Midpoint:coinbase_mid",
+      "type": "Midpoint",
+      "instrument": "COINBASE.MONUSD"
+    },
+    {
+      "id": "LinearCombination:gap",
+      "type": "LinearCombination",
+      "weights": [
+        1,
+        -1
+      ],
+      "signals": [
+        "Midpoint:coinbase_mid",
+        "Midpoint:lighter_mid"
+      ]
+    },
+    {
+      "id": "TimeClock:half_second",
+      "type": "TimeClock",
+      "interval_seconds": 0.5
+    },
+    {
+      "id": "Constant:ticks",
+      "type": "Constant",
+      "value": 60
+    },
+    {
+      "id": "EMA:average_gap",
+      "type": "EMA",
+      "input": "LinearCombination:gap",
+      "clock": "TimeClock:half_second",
+      "length": "Constant:ticks"
+    },
+    {
+      "id": "LinearCombination:book_lean",
+      "type": "LinearCombination",
+      "weights": [
+        1,
+        -1
+      ],
+      "signals": [
+        "Microprice:lighter_price",
+        "Midpoint:lighter_mid"
+      ]
+    },
+    {
+      "id": "LinearCombination:depth_lean",
+      "type": "LinearCombination",
+      "weights": [
+        1,
+        -1
+      ],
+      "signals": [
+        "PriceForSize:depth_price",
+        "Midpoint:lighter_mid"
+      ]
+    },
+    {
+      "id": "LinearCombination:relative_move",
+      "type": "LinearCombination",
+      "weights": [
+        1,
+        -1
+      ],
+      "signals": [
+        "LinearCombination:gap",
+        "EMA:average_gap"
+      ]
+    },
+    {
+      "id": "LinearCombination:fair_value",
+      "type": "LinearCombination",
+      "weights": [
+        1,
+        0.88724922,
+        0.07829275,
+        0.07044366
+      ],
+      "signals": [
+        "Midpoint:lighter_mid",
+        "LinearCombination:book_lean",
+        "LinearCombination:depth_lean",
+        "LinearCombination:relative_move"
+      ]
+    }
+  ],
+  "feeds": [
+    {
+      "instrument": "COINBASE.MONUSD"
+    },
+    {
+      "instrument": "LIGHTER.MONUSDCP"
+    }
+  ],
+  "pnl_monitor_params": {
+    "drawdown_reduce": 50,
+    "drawdown_shutdown": 100,
+    "pnl_mark_resume_delay_seconds": 1
+  }
+}

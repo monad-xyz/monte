@@ -113,6 +113,26 @@ class PaperSessionTests(unittest.TestCase):
         self.assertEqual(self.session.strategy_text(), saved)
         self.assertEqual((self.session._bot_dir / "strategy.json").read_text(), saved)
 
+    def test_examples_are_editable_and_seeded_once(self):
+        self.session.save_strategy("Existing", STARTER, create=True)
+        self.session._seed_examples()
+        simple, fitted = paper.EXAMPLES
+        library = self.session.strategies()
+        self.assertEqual(list(library), [simple, fitted, "Existing"])
+        self.assertEqual(library["Existing"], STARTER)
+        simple_config = paper.parse_strategy(library[simple])
+        fitted_config = paper.parse_strategy(library[fitted])
+        self.assertEqual(len(simple_config["signals"]), 1)
+        self.assertEqual(simple_config["actors"][0]["valuation"], simple_config["signals"][0]["id"])
+        self.assertEqual(simple_config["signals"][0]["type"], "Microprice")
+        self.assertEqual(fitted_config["signals"][-1]["weights"], [1, 0.88724922, 0.07829275, 0.07044366])
+        self.assertEqual(fitted_config["actors"][0]["valuation"], fitted_config["signals"][-1]["id"])
+        self.assertNotIn("pnl_mark_signal", fitted_config)
+        self.session.rename_strategy(simple, "My version")
+        self.session.save_strategy(fitted, STARTER, create=False)
+        self.session._seed_examples()
+        self.assertEqual(self.session.strategies(), {"My version": library[simple], fitted: STARTER, "Existing": STARTER})
+
     def test_named_strategies_are_independent_of_the_running_bot(self) -> None:
         self.start()
         bot = self.session._bot

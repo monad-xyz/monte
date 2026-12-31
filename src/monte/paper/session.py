@@ -45,6 +45,10 @@ CONTROL_SUBJECT = "strategy.strategy_paper_sim.control"
 # Assumed delay for paper orders and cancels.
 LATENCY_MS = 400
 STARTER_PATH = Path(__file__).with_name("starter_strategy.json")
+EXAMPLES = {
+    "MON · Simple Microprice": STARTER_PATH.with_name("simple_strategy.json"),
+    "MON · Fitted fair value": STARTER_PATH.with_name("fitted_strategy.json"),
+}
 # These recorders watch the instruments file and subscribe to additions in place.
 HOT_ADD = frozenset({
     "based", "binance", "bitget", "bybit", "cdc", "coinbase", "gate", "hyperliquid",
@@ -459,6 +463,7 @@ class PaperSession:
     # Price streams
 
     def open(self) -> None:
+        self._seed_examples()
         nats, *others = self.streams
         nats.start()
         deadline = time.monotonic() + 10
@@ -505,6 +510,21 @@ class PaperSession:
             legacy = self.data_dir / f"strategy-{TRADED_INSTRUMENT}.json"
             path = legacy if legacy.is_file() else STARTER_PATH
         return path.read_text(encoding="utf-8")
+
+    def _seed_examples(self) -> None:
+        """Copy editable examples once, including into existing libraries."""
+        marker = self.data_dir / ".paper-examples-v1"
+        with self._lock:
+            if marker.exists() and self.library_path.exists():
+                return
+            library = self.strategies()
+            existing = {key.casefold() for key in library}
+            examples = {
+                name: path.read_text(encoding="utf-8")
+                for name, path in EXAMPLES.items() if name.casefold() not in existing
+            }
+            self._write_library(examples | library)
+            marker.touch()
 
     def strategies(self) -> dict[str, str]:
         if not self.library_path.exists():

@@ -1,0 +1,37 @@
+{
+  "actors": [
+    {
+      "id": "Quoter:quoter",
+      "type": "Quoter",
+      "instrument": "LIGHTER.MONUSDCP",
+      "valuation": "Microprice:lighter_price",
+      "quantity": 2000,
+      "baseline_edge_bps": 2,
+      "iterations_widen": 5,
+      "iterations_max": 10,
+      "prop_skew_entry": 0.5,
+      "prop_skew_exit": 0.5,
+      "prop_maintain": 0.3,
+      "price_change_mode": "cancel_and_submit",
+      "post_only": true
+    }
+  ],
+  "signals": [
+    {
+      "id": "Microprice:lighter_price",
+      "type": "Microprice",
+      "instrument": "LIGHTER.MONUSDCP",
+      "exclude_own_orders": true
+    }
+  ],
+  "feeds": [
+    {
+      "instrument": "LIGHTER.MONUSDCP"
+    }
+  ],
+  "pnl_monitor_params": {
+    "drawdown_reduce": 50,
+    "drawdown_shutdown": 100,
+    "pnl_mark_resume_delay_seconds": 1
+  }
+}
