@@ -3,7 +3,8 @@
  * the settings as list rows (ds ListItem), each what it is and what it does
  * on the left and its control on the right, divided by hairlines.
  */
-.settings__panel { border-radius: var(--radius-lg); background: var(--color-surface); overflow: hidden; }
+/* As wide as a setting and its control read as one line. */
+.settings__panel { max-width: 880px; border-radius: var(--radius-lg); background: var(--color-surface); overflow: hidden; }
 .settings__tabs { padding: var(--space-2) var(--space-6) 0; }
 .settings__tabs .ds-tabs { border-bottom: 0; }
 .settings__rows { display: flex; flex-direction: column; border-top: 1px solid var(--color-divider); }
