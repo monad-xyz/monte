@@ -55,11 +55,35 @@ permits. Gaps indicate periods without samples.
 - **Strategy log:** LiveViewer opens the log beside the order books. **Updates**
   shows all events. Select **Fills** for individual trades or **Problems** for
   warnings and errors.
-- **Top:** the strategy's **PnL** (profit and loss), its **position** (MON held,
+- **Top:** the strategy's **PnL** (profit and loss), its **position** (quantity held,
   negative when short), its number of **fills** (simulated trades), and its
-  **fair value**, the price it thinks MON is worth.
+  **fair value**, the estimated price of the traded instrument.
 - **Paper strategies:** select a row and press **Edit** to open the
   **Strategy editor** over the page.
+
+## Quote another instrument
+
+To try Bitcoin perpetual futures on Extended, open **Strategies** and select
+**New strategy**. Search for `EXTENDED.BTCUSDCP`. Enter a name and an order
+quantity, for example `0.001` BTC. Select **Create** to inspect the strategy
+before you run it.
+
+The Quoter uses one Signal, the Microprice of the selected order book.
+The Microprice estimates the price from the best bid and ask and their quantities.
+Close the editor and press **Start** or **Apply**. The bot needs a full order
+book before it can quote. On Extended this can take a minute.
+
+The **New strategy** list includes markets with simulation settings from
+public listings. Paper uses the venue's price increment and quantity step.
+Check the minimum order value when you choose a quantity. Multiply the
+quantity by the current price to estimate the order value.
+For Hyperliquid perpetuals, Paper fixes the price increment at the value
+calculated when it loads the market list.
+
+All Actors in a strategy must trade the same instrument. You can change
+an Actor's instrument in the editor. This adds the feed and preserves the
+other settings. Check the order quantity, price Signals and any explicit
+profit and loss mark before you apply the change.
 
 ## Save and switch strategies
 
@@ -76,8 +100,9 @@ while you prepare another one.
 - **Save** updates a named copy. **Save as** gives the session settings a name.
 
 Press **Start** or **Apply** to run the selected row. Only one strategy runs at
-a time. Position, profit and loss, and fill counts carry over when you apply
-new settings. Use **Reset PnL and position** for a fresh run.
+a time. Paper keeps the position, profit and loss, and fill count for each
+instrument during the session. Returning to an instrument restores its totals.
+**Reset PnL and position** clears the totals for the current instrument.
 
 ## Follow the blocks
 
@@ -165,7 +190,8 @@ Simulated fills are estimates:
 
 - Your orders do not affect other traders, as real ones would.
 - Orders and cancels take 400 ms. Your real delay may differ.
-- The simulator uses [Lighter Premium fees](../venues/order-entry/lighter.md#fills-and-fees).
+- The simulator uses the default fees for each venue, including
+  [Lighter Premium fees](../venues/order-entry/lighter.md#fills-and-fees).
   Funding payments, which holders of a perpetual future pay each other, are not included.
 - A laptop that sleeps or loses its connection stops getting prices.
 
@@ -184,8 +210,8 @@ quote without Binance if the venue blocks market data in your location.
 Use **+ Add market** in Watch or **Add Feed** in the strategy editor.
 Both search the same directory. For example, search for `EXTENDED.BTCUSDCP`
 to watch Extended's Bitcoin perpetual contract. Its native name on Extended
-is `BTC-USD`. You can use this feed in a signal. Paper still simulates
-orders only on `LIGHTER.MONUSDCP`.
+is `BTC-USD`. You can use more markets as Signal inputs than you can trade.
+A cached market can supply prices while Paper waits for its trading rules.
 
 Use **Refresh market listings** to update the directory. If a request fails,
 Paper keeps the last local list for that venue. **On demand** means that
@@ -262,7 +288,7 @@ passed as `--data-dir`:
 | `data-sources.json` | Disabled sources and credentials you chose to remember |
 | `watchlists.json` | Named watchlists, active list and chart settings |
 | `strategies.json` | Named strategies saved in the editor |
-| `strategy-LIGHTER.MONUSDCP.json` | The last strategy you started on Lighter |
+| `last-strategy.json` | The last strategy you started |
 | `market_data/` | Recorded prices, which you can [replay](build-a-strategy.md) |
 | `runs/` | Each run's config, orders, and fills |
 | `logs/` | Output of the background processes |
