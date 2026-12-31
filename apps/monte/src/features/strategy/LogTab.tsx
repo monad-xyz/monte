@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { loadLog } from "../../lib/log.ts";
-import { Button, useArrivals, Card, CardHeader, EmptyState, Icon, IconButton, SearchField, Segmented, Switch, cx, useToast } from "../../ds/index.ts";
+import { Button, useArrivals, Card, CardHeader, EmptyState, Icon, IconButton, SearchField, Segmented, Skeleton, Switch, cx, useToast } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { countsAsError } from "../../lib/health.ts";
 import { inWindow, lineMs, type TimeWindow } from "../../lib/logActivity.ts";
@@ -8,6 +8,7 @@ import { groupProblems } from "../../lib/problems.ts";
 import { setLogFilter, setReadingLog, showLogBurst, state, ui, useTopics, type LogFilter } from "../../lib/store.ts";
 import type { LogLine } from "../../lib/types.ts";
 import { LogStrip, windowLabel } from "./LogStrip.tsx";
+import { LogBones, LogStripBone } from "./StrategySkeleton.tsx";
 
 /** The most lines on screen at once: the latest of those that match. */
 const SHOWN = 600;
@@ -133,6 +134,9 @@ export const LogTab = memo(function LogTab({ strategyId }: { strategyId: string 
   const matching = useMemo(() => (log ?? []).filter(line => visible(line, filter, query)), [log, filter, query]);
   const found = useMemo(() => (chosen ? matching.filter(line => inWindow(lineMs(line), chosen)) : matching), [matching, chosen]);
   const lines = useMemo(() => found.slice(-SHOWN), [found]);
+  // Live lines can come before the stored log: they are shown, but are not yet a history to draw.
+  const reading = (status ?? "loading") === "loading";
+  const waiting = reading && !log?.length;
   // A chosen window is read from its start; following resumes when it is let go.
   const following = follow && !chosen;
   const burst = ui.logBurst?.id === strategyId ? ui.logBurst : null;
@@ -178,11 +182,13 @@ export const LogTab = memo(function LogTab({ strategyId }: { strategyId: string 
         }
       />
       {status === "error" ? <div role="alert">Stored log unavailable. Live lines may be incomplete. <Button size="sm" onClick={() => void loadLog(strategyId)}>Retry</Button></div> : null}
-      {log?.length ? <LogStrip log={log} matching={matching} chosen={chosen} onChoose={window => setStretch(window && { id: strategyId, window })} /> : null}
+      {reading ? <Skeleton label="the log's times"><LogStripBone /></Skeleton> : null}
+      {!reading && log?.length ? <LogStrip log={log} matching={matching} chosen={chosen} onChoose={window => setStretch(window && { id: strategyId, window })} /> : null}
       {burst ? <Burst lines={log ?? []} sinceMs={burst.sinceMs} untilMs={burst.untilMs} /> : null}
       {/* A busy strategy writes several lines a second: not read out as they arrive. */}
-      <div className="log" ref={list} onScroll={onScroll} role="log" aria-live="off" aria-label="Strategy log">
-        {lines.length === 0 && status !== "error" ? <EmptyState size="inline" title={status !== "ready" ? "Loading log…" : chosen && !query && filter === "all" ? "Nothing was logged then" : query || chosen || filter !== "all" ? "No matching lines" : "No lines yet"} /> : null}
+      <div className={cx("log", waiting && "log--waiting")} ref={list} onScroll={onScroll} role="log" aria-live="off" aria-label="Strategy log">
+        {waiting ? <Skeleton label="the log"><LogBones /></Skeleton> : null}
+        {lines.length === 0 && status === "ready" ? <EmptyState size="inline" title={chosen && !query && filter === "all" ? "Nothing was logged then" : query || chosen || filter !== "all" ? "No matching lines" : "No lines yet"} /> : null}
         {lines.map((line, index) => (
           <LogRow key={keys[index]} line={line} fresh={fresh.has(keys[index])} pointed={burst != null && within(line, burst.sinceMs, burst.untilMs)} onCopy={copy} />
         ))}

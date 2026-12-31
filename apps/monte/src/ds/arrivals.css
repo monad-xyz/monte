@@ -24,6 +24,8 @@
   color: var(--color-text-subtle);
   font-size: var(--text-md);
 }
+/* Bones stand where the rows will be, not in the middle. */
+.ds-feed__empty > .ds-skeleton { place-self: start stretch; }
 
 @media (prefers-reduced-motion: reduce) {
   .ds-feed__list { transition: none; }
