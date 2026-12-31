@@ -42,7 +42,6 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Modify** | `POST /api/v1/user/order` with `cancelId: <parent_external_id>` submits a new signed order under a fresh `externalId`. A synchronous local or REST reject (other than `ReplacedOrderGone`) never reaches the matching engine and keeps the parent resting (`CancelRejected(BatchRolledBack)` for parent, `Rejected` for child); once accepted into the matching engine, a matching-engine reject (such as crossing `POST_ONLY_FAILED`) cancels both parent and child (`rejected_modify_keeps_parent: false`) |
 | **Price grid** | Startup checks `tick_size` is a positive integer multiple of `minPriceChange` (`price_tick`); off-tick orders are rejected locally without hitting the network |
 | **Size & notional limits** | Whole steps of `minOrderSizeChange` (`size_step`), >= `minOrderSize`, and <= `maxLimitOrderValue` (when set); checked locally before signing (`order_rules.rs` uses `units_per_step`, matching simulation) |
-| **Send times** | `send_start_ts` (immediately before HTTP dispatch, after signing) and `send_done_ts` (on HTTP reply) recorded on every submit, replace, cancel, and `massCancel` ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)) |
 | **Rate limits** | HTTP `429` (even with an empty body) and rate-limit error codes map to `RejectReason::RateLimited` -> strategy backoff |
 
 ## Fills and Fees
@@ -101,6 +100,17 @@ Shutdown:
 | **Unknown fill on strategy market** | Fatal | Sends best-effort `massCancel` and stops |
 | **Account liquidation, ADL (Auto-Deleveraging), force-close, or negative equity (any market)** | Fatal | Checked before market filter; sends best-effort `massCancel` and stops |
 | **Post-reconnect perp position mismatch** | Fatal | Sends best-effort `massCancel` and stops |
+
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the REST call, once signed, to its response |
+| `answer_observed_ts` | When the worker had the REST reply or account WebSocket `ORDER` / `TRADE` |
+| `venue_ts` | An `ORDER` update's `updatedTime` or a `TRADE`'s `createdTime`. None for a REST refusal or local check |
 
 ## Configuration
 

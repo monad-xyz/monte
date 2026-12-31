@@ -70,7 +70,14 @@ If cleanup cannot be confirmed, check the account directly before restarting. Th
 
 ## Timestamps
 
-The worker records socket write start and completion, answer observation and Kraken’s `time_in` on replies or `timestamp` on executions. Fills received before the acknowledgment retain their original observation time.
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the `add_order` or `cancel_order` frame's WebSocket write |
+| `answer_observed_ts` | When the worker had the answer. A fill received before its order's acknowledgment keeps its own time |
+| `venue_ts` | A reply's `time_in` or an execution's `timestamp` |
 
 ## Configuration
 

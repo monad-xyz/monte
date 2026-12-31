@@ -75,10 +75,14 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Timestamps
 
-See [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) for stage definitions:
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
 
-- Send (#7, #8): the signed transaction's write to `/seq/ws`; a write resent in recovery keeps its first timing.
-- Answer (#10): when the worker had the answer (a write's reply or a `stream.orders` report). Venue time (#11): a fill report's `timestamp`; a write's reply carries no time.
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the signed transaction's write to `/seq/ws`. A write resent in recovery keeps its first timing |
+| `answer_observed_ts` | When the worker had the answer: a write's reply or a `stream.orders` report |
+| `venue_ts` | A fill report's `timestamp`. A write's reply carries no time |
 
 ## Configuration
 

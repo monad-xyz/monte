@@ -91,6 +91,17 @@ Shutdown:
 | **RPC poll failures** | Retry | Retried by shared [`evm::transport`](../../../crates/venues/src/evm/transport.rs) and [`evm::live`](../../../crates/venues/src/evm/live.rs) worker (off-thread reads, block-cursor polling) |
 | **External nonce move or unhealthy state** | Fatal | Runs `sweep_after_fatal` + `v3CancelAll` and stops |
 
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the `eth_sendRawTransactionSync` call, which returns the receipt |
+| `answer_observed_ts` | When the worker had the answer: the call's return, or the log poll that found a fill |
+| `venue_ts` | The block time of what a receipt or log shows, in whole seconds. None for a refusal before the chain |
+
 ## Configuration
 
 `chain_id` is optional and inferred from `UNIV3.<chain_id>.<PAIR>_<fee>` (defaulting to `143` if omitted); `factory_address` optionally overrides the chain's default factory:

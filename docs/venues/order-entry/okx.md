@@ -94,10 +94,14 @@ Shutdown:
 
 ## Timestamps
 
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around WS text frame write (local/unsent requests timed via `UntimedRequests`) |
-| `venue_ts` | OKX millisecond timestamps: `ts` on order/amend replies, `fillTime` on fills, `cTime` / `uTime` on `orders` updates; local refusals and untimed replies carry none |
+| `send_start_ts` / `send_done_ts` | Around the batch's write to the private WebSocket |
+| `answer_observed_ts` | When the worker had the reply or `orders` push |
+| `venue_ts` | OKX milliseconds: `ts` on order and amend replies (or the reply's `outTime`), `fillTime` on fills, `cTime` / `uTime` on `orders` updates. None for a local refusal or untimed reply |
 
 ## Configuration
 

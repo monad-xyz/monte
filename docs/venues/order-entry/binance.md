@@ -101,6 +101,17 @@ Shutdown:
 | **Balance or position mismatch** | Fatal | Final REST cancel-all sweep for the symbol and stop |
 | **Failed recovery** | Fatal | Final REST cancel-all sweep for the symbol and stop |
 
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the signed request's write to the WebSocket API. The USD-M cancel-all is a REST call, timed to its response |
+| `answer_observed_ts` | When the worker had the WebSocket API reply, Spot `executionReport`, or USD-M `ORDER_TRADE_UPDATE` |
+| `venue_ts` | `transactTime`, `updateTime`, or `T` / `E`. None for a refusal |
+
 ## Configuration
 
 Spot example (`runtime.json`):

@@ -56,7 +56,14 @@ When the runtime closes the command queue, the worker finishes the in-flight req
 
 ## Timestamps
 
-The worker records dispatch as `send_start_ts`. The HTTP client does not expose socket write completion, so `send_done_ts` stays unset. The worker records the response arrival and the venue's creation, cancellation or fill time when available.
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | `send_start_ts` when the REST request is dispatched. `send_done_ts` stays empty: the HTTP client does not report when the write finished |
+| `answer_observed_ts` | When the worker had the REST body or private frame |
+| `venue_ts` | The venue's creation, cancellation or fill time, when available |
 
 ## Configuration
 

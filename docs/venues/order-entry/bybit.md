@@ -93,11 +93,14 @@ Shutdown:
 
 ## Timestamps
 
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around Trade WS frame write (or REST `cancel-all` on graceful shutdown) |
-| `answer_observed_ts` | When `bybit-oe` received the Trade WS reply or Private WS message |
-| `venue_ts` | `updatedTime` (or `createdTime`) on `order` updates and `execTime` on `execution` messages (ms); Trade WS error replies carry no `venue_ts` |
+| `send_start_ts` / `send_done_ts` | Around the Trade WS frame's write, or the REST `cancel-all` call on graceful shutdown |
+| `answer_observed_ts` | When the worker had the Trade WS reply or Private WS message |
+| `venue_ts` | `updatedTime` (or `createdTime`) on an `order` update, `execTime` on an `execution`, and `header.Timenow` on a Trade WS error reply |
 
 ## Configuration
 

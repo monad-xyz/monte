@@ -69,10 +69,14 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Timestamps
 
-See [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) for stage definitions:
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
 
-- **Send (#7, #8):** `send_start_ts` and `send_done_ts` bracket the signed HTTPS REST request; locally refused or recovery-dropped requests get default timing so every action record is closed.
-- **Answer (#10) & Venue time (#11):** `answer_observed_ts` is set when the worker receives the REST reply or WS frame; `venue_ts` maps `updateTime` / `transactTime` (REST) and `T` / `E` (`ORDER_TRADE_UPDATE`).
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the signed REST call |
+| `answer_observed_ts` | When the worker had the REST reply or `ORDER_TRADE_UPDATE` |
+| `venue_ts` | `updateTime` or `transactTime` on a REST reply, `T` or `E` on `ORDER_TRADE_UPDATE`. None for a refusal |
 
 ## Configuration
 

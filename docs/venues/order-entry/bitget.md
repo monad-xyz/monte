@@ -80,6 +80,17 @@ A graceful shutdown cancels over the WS, waits up to 2 s for the answers, and sw
 
 Every 23 h the private WS is replaced before Bitget's 24 h limit: the new connection logs in and subscribes while the old one keeps trading, both are read, and orders move once nothing is outstanding (at the latest after 23 h 30 min, through recovery).
 
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the frame's write to the private WebSocket |
+| `answer_observed_ts` | When the worker had the answer: a `trade` or `error` reply, an `order` or `fill` push, or a watchdog or recovery REST read |
+| `venue_ts` | A reply's `ts` (`cTime` when a `gtc` order is accepted), an `order` push's `updatedTime` or `createdTime`, or a fill's `execTime`. None for a local refusal |
+
 ## Configuration
 
 Example `runtime.json` for an ETH perpetual

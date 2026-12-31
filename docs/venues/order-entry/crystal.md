@@ -90,6 +90,17 @@ Shutdown:
 | **Reorg after reporting** | Fatal | Detected by polling; not undone; worker sweeps and stops |
 | **Silent cancel/replace of live order** | Fatal | Proves missed on-chain event; worker sweeps and stops |
 
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the `eth_sendRawTransactionSync` call, which returns the receipt |
+| `answer_observed_ts` | When the worker had the answer: the call's return, or the log poll that found a fill |
+| `venue_ts` | The block time of what a receipt or log shows, in whole seconds. None for a refusal before the chain |
+
 ## Configuration
 
 ```json

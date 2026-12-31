@@ -86,7 +86,14 @@ On shutdown, the strategy waits up to `shutdown_grace_secs` for cancels. Allow a
 
 ## Timestamps
 
-`send_start_ts` follows signing. For a successful HTTP exchange, `send_done_ts` includes the response round trip. A create acknowledgment uses local observation time. Order status uses `updatedTime` and fills use `createdTime` for `venue_ts`. Polling delay contributes to the time between execution and local observation. See [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps).
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the signed REST call, to its response |
+| `answer_observed_ts` | When the worker had the response. Status and fills are polled, so this includes the wait for the next poll |
+| `venue_ts` | `updatedTime` on an order status, `createdTime` on a fill. None for a create's acknowledgment |
 
 ## Configuration
 

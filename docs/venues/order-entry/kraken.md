@@ -87,10 +87,14 @@ Shutdown:
 
 ## Timestamps
 
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around WS frame write ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)) |
-| `venue_ts` | `time_in` on WS `add_order` / `cancel_order` replies; `timestamp` on `executions` (`new`, `trade`, `canceled`, `expired`); `time` / `closetm` on REST recovery (`TradesHistory` / `QueryOrders` / `ClosedOrders`). Local refusals and untimed recovery entries carry none |
+| `send_start_ts` / `send_done_ts` | Around the `add_order` or `cancel_order` frame's WebSocket write |
+| `answer_observed_ts` | When the worker had the reply, `executions` update, or REST recovery result |
+| `venue_ts` | `time_in` on a WS reply, `timestamp` on `executions` (`new`, `trade`, `canceled`, `expired`), and `time` / `closetm` on REST recovery (`TradesHistory` / `QueryOrders` / `ClosedOrders`). None for a local refusal or an untimed recovery entry |
 
 ## Configuration
 

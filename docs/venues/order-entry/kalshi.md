@@ -39,7 +39,6 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Cancellation** | `DELETE /trade-api/v2/portfolio/events/orders/{order_id}` (event) or `DELETE /trade-api/v2/margin/orders/{order_id}` (perp) |
 | **Modify (Amend)** | `POST .../orders/{order_id}/amend` with new `price`, total `count` (including already-filled quantity), `client_order_id`, and `updated_client_order_id`. Updates the tracked venue `order_id` on acceptance; rejected amends leave the parent resting |
 | **Local checks** | GTC requires `OrderType::Limit`. IOC accepts `OrderType::Limit` or `OrderType::Ioc`. `post_only` requires GTC. Invalid combinations return `InvalidOrder`. Before sending, the adapter checks tapered `price_ranges` (events) or uniform `tick_size` (perps) (`InvalidPrice`), and whole vs fractional `count` and `min_order_size` (`InvalidSize`) |
-| **Send times** | `send_start_ts` (after signing) and `send_done_ts` recorded around every REST call via `UntimedRequests` (`sent: false` on local reject or signing failure) |
 | **Reject mapping** | `429` / `too_many_requests` → `RateLimited`; `pre_open_cross` / `invalid_order` (post-only or cross) → `PostOnlyWouldCross`; `invalid_price` (or `invalid_order` price details) → `InvalidPrice`; `invalid_order_size` / `invalid_amend_quantity_for_order` (or `invalid_order` count/size details) → `InvalidSize`; `not_found` / other `404` → `OrderNotLive`; `too_many_open_orders` → `NoFreeSlot`; `invalid_parameters` / `pre_open_order_type_not_allowed` / `order_already_exists` / other `invalid_order` → `InvalidOrder`; other non-ambiguous errors (including insufficient balance/margin and `404` `insufficient_shard_balance` / `market_not_found`) → `VenueError`; `408` / `5xx` / transport errors are ambiguous and trigger reconnect reconciliation |
 
 ## Fills and Fees
@@ -84,6 +83,17 @@ The worker makes up to five attempts within 10 seconds of resubscribing. This in
 | **Ambiguous REST reply (`408`/`5xx`/transport) or User WS disconnect/silence (>45 s)** | Recoverable | Reconnects User WS, reconciles `GET .../fills` and `GET .../orders`, settles any filled/canceled orders, and verifies position against `GET .../positions`. If an order still rests after an ambiguous cancel, the worker emits `CancelRejected` so the caller can retry |
 | **Unconfirmed create or amend after reconnect** | Fatal after retries | Rechecks fills and resting orders until the specific client order ID is resting or terminal. A partial fill alone leaves the remainder unconfirmed. The worker checks order details for missing client IDs, including when an amend reuses a venue ID. If the outcome stays unknown, the worker stops and attempts cleanup |
 | **Post-reconnect position mismatch** | Fatal | Cancels open orders and stops |
+
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the REST call, after signing, to its response |
+| `answer_observed_ts` | When the worker had the REST response or User WS `fill` / `user_orders` frame |
+| `venue_ts` | `ts_ms` or `ts` on a fill, and `last_updated_ts_ms` or `created_ts_ms` on a `user_orders` update, when reported. None for a local refusal |
 
 ## Configuration
 

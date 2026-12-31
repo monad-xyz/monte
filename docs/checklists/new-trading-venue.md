@@ -76,7 +76,8 @@ for an on-chain one.
   `WorkerOutput::funding`, including one that settles while disconnected.
 - Record every
   [latency timestamp](../core-workflow/post-trade-analysis.md#latency-timestamps),
-  and add the venue to "What each venue sets" there.
+  and say what each holds under **Timestamps** on the venue's page. Add a row to
+  "These venues differ" there only if none of its transport patterns fits.
   - Time every request (`WorkerOutput::time`), or its action record is never
     written: `send_start_ts` (after signing) and `send_done_ts` around the send,
     plus `receipt_poll_start_ts` when polling receipts. Use default timing when

@@ -39,7 +39,6 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Cancellation** | WS `cancel_order` using `order_id` (`cancel_order_id_type: "order_id"`) after ACK, or `client_order_id` (`cancel_order_id_type: "client_order_id"`) before ACK or when canceling the child of an unanswered modify |
 | **Modify** | WS `modify_order` using parent's venue `order_id`, `side`, `order_type`, `price`, `quantity`, and current `reduce_only`. Replaces `order_id` on `MODIFIED`; rejected modifies leave the parent resting |
 | **Local checks** | Validates `instrument`, `tick_size` (`InvalidPrice`), `quantity_step` / `[min_quantity, max_quantity]` (`InvalidSize`), and `ALO` requires `GTC` (`InvalidOrder`) before WS send |
-| **Send times** | `send_start_ts` and `send_done_ts` recorded around each WS send (`sent: false` on local reject or recovery drop) |
 | **Reject mapping** | Price/band statuses → `InvalidPrice`; quantity/lot statuses → `InvalidSize`; `REJECTED_LESS_THAN_MIN_NOTIONAL` → `BelowMinimumValue`; `CANNOT_MODIFY_ALO_WOULD_CROSS` → `PostOnlyWouldCross`; `NO_SUCH_ORDER`/`NOT_FOUND`/`CANNOT_MODIFY_NO_SUCH_ORDER` → `OrderNotLive`; `RATE_LIMITED`/`RateLimited` → `RateLimited`; margin/other → `VenueError` |
 
 ## Fills and Fees
@@ -91,6 +90,17 @@ cancel targets the child. After a disconnect, seeing the parent alone
 leaves the modify unresolved. If recovery confirms the child is still
 resting, the strategy can retry its cancel after the position check.
 Shutdown cleanup also uses the shared client ID while the modify is pending.
+
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the Trade WS message's write |
+| `answer_observed_ts` | When the worker received the `order_response`, `fill_response`, or `err` frame |
+| `venue_ts` | `update_time` on an `order_response`, `timestamp` on a `fill_response`. None for a local refusal or `err` frame |
 
 ## Configuration
 

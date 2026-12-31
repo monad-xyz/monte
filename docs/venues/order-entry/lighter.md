@@ -43,7 +43,6 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Modify** | Refused (`price_change_mode: modify`): `ModifyOrder` reuses the order index (incompatible with order manager's parent/child) and waits as long as a cancel on Standard/Plus |
 | **Price grid** | `tick_size` must be a multiple of `10^-price_decimals` (0.00001 on MON, ~10 bps); off-tick rejected locally, never rounded |
 | **Size & notional limits** | Whole steps of `10^-size_decimals` (0.1 MON), ≥ `min_base_amount` (250 MON), and ≥ `min_quote_amount` (10 USDC). Off-grid or under-min fails fast (local check; 3 in a row stop strategy; simulation reads same limits from market definition) |
-| **Send times** | `send_start_ts` (after signing) and `send_done_ts` (after the WebSocket send) per batch ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)) |
 | **Rate limits** | No local pacing; WS code `23000` and HTTP `429` map to `rate_limited` → strategy backoff |
 
 ## Fills and Fees
@@ -146,6 +145,17 @@ position. It checks late transaction reports even after an order leaves
 the book. Monte stops if two distinct transactions appear to have consumed
 a tracked placement’s nonce on its key, or if any order remains unresolved
 at the deadline.
+
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the batch's WebSocket write (`jsonapi/sendtx` or `jsonapi/sendtxbatch`), after signing |
+| `answer_observed_ts` | When the worker had the order update, trade, or transaction outcome |
+| `venue_ts` | An order update's `transaction_time` or a trade's `timestamp`. None for a refused transaction |
 
 ## Configuration
 

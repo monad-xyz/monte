@@ -60,7 +60,10 @@ Use these level-two headings in order.
    when trading resumes or stops and what happens to open orders. For rate
    limits, document which requests share a quota, how the worker handles
    queued requests and restarts, and when cancels can still go out.
-6. **Timestamps** is optional for venue-specific timing details.
+6. **Timestamps** is a table of what `send_start_ts`, `send_done_ts`,
+   `answer_observed_ts` and `venue_ts` hold on this venue, and when `venue_ts` is
+   empty. Add `receipt_poll_start_ts` if the worker polls for receipts. See
+   [Latency Timestamps](../core-workflow/post-trade-analysis.md#latency-timestamps).
 7. **Configuration** gives copyable `runtime.json` examples for each distinct
    configuration, a **Config fields** table with requirements and defaults,
    and a **Secrets (`secrets.env`)** table with variable names and overrides.

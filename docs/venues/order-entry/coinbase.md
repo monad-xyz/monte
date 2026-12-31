@@ -39,7 +39,6 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Cancel batching** | Queued cancels go in one `POST /api/v3/brokerage/orders/batch_cancel` (up to **50** order IDs per call) |
 | **Modify** | Refused by strategy validation (`price_change_mode: modify`), live and in simulation |
 | **Price & size checks** | Startup reads `quote_increment`, `base_increment`, `base_min_size`, `base_max_size`, `quote_min_size`, `quote_max_size` from `GET /api/v3/brokerage/products/{product_id}`; `tick_size` must be a multiple of `quote_increment`. Off-grid/under-minimum orders fail fast (`InvalidPrice`, `InvalidSize`, `BelowMinimumValue`) |
-| **Send times** | `send_start_ts` after JWT signing (before HTTP send); `send_done_ts` on HTTP response |
 | **Rate limits** | HTTP `429` maps to `rate_limited` → strategy [rate-limit backoff](../../architecture/prod-strategy-architecture.md#rate-limits) |
 
 ## Fills and Fees
@@ -84,6 +83,17 @@ Shutdown:
 | **Unknown order or fill on `product_id`** | Fatal | REST `batch_cancel` sweep on `product_id` and stop |
 | **Unsettled acknowledged order** | Fatal | REST `batch_cancel` sweep on `product_id` and stop |
 | **Base balance mismatch** | Fatal | REST `batch_cancel` sweep on `product_id` and stop |
+
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the REST call, after JWT signing, to its response |
+| `answer_observed_ts` | When the worker had the REST reply or `user` WebSocket update |
+| `venue_ts` | The `user` message's `timestamp`, or `last_fill_time` when recovery settles a filled order over REST. None for a REST submit or cancel reply, or an unfilled order settled in recovery |
 
 ## Configuration
 

@@ -41,7 +41,6 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Modify** | Refused before anything is signed (`InvalidOrder`); the parent keeps resting |
 | **Cancel-all** | `CancelAll` names the market's orderbook, so it cancels only this instrument. Each order ends with its own `CancelAccepted` from the stream's closed rows. Every `CancelAll` lowers the compute-unit limit by a step of its own, so two cancel-alls under one blockhash (a startup and a shutdown sweep) are distinct transactions, not one signature |
 | **Local checks** | Instrument, tick grid (`InvalidPrice`), lot grid (`InvalidSize`), and post-only with IOC (`InvalidOrder`), before anything is signed |
-| **Send times** | `send_start_ts` just before `sendTransaction`, after the blockhash fetch and signing. `send_done_ts` when a node answers, which a transport error leaves unset. A cancel waiting for its order's row starts when it goes out |
 | **Landing** | Only a `confirmed` or `finalized` status decides: a `processed` status, error or not, may be on a fork that never confirms. A transaction is lost once the chain's confirmed block height passes its blockhash's last valid height and a history search at or beyond that confirmed slot returns an explicit miss |
 | **Reject mapping** | Preflight or on-chain `InstructionError` codes map to reasons in `reconcile.rs`: 24577 → `PostOnlyWouldCross`; 24579, 24586, 24596 → `NoFreeSlot`; price-band codes → `InvalidPrice`; 24592 → `InvalidSize`; margin, state, and trader codes → `VenueError`; others → `Reverted`. A blockhash the node does not know is `NotSent`; a JSON-RPC `-32429` is `RateLimited`. The error's instruction index names the failing order, and the transaction's other orders are `BatchRolledBack` |
 
@@ -101,6 +100,18 @@ stops because it cannot infer the execution prices or fees.
 | **Status unknown for 150 s** | Fatal | Cancels and stops |
 | **Unknown resting row, unexplained position, or foreign taker fill** | Fatal | Cancels and stops |
 | **Liquidation or ADL fill** | Fatal | Cancels and stops |
+
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the `sendTransaction` call, after the blockhash fetch and signing, to the node's reply. A transport error leaves `send_done_ts` empty. A cancel waiting for its order's row starts when it goes out |
+| `receipt_poll_start_ts` | The first poll of the transaction's signature status |
+| `answer_observed_ts` | When the worker had the answer: a `traderState` row or trade, a confirmed signature status, or the node's refusal |
+| `venue_ts` | A fill's `tradeHistory` `timestamp`, in whole seconds. None for an acknowledgment, cancel, expiry, a fill read only from an order row's size, or a local refusal |
 
 ## Configuration
 

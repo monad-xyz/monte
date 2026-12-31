@@ -83,6 +83,18 @@ Shutdown:
 | **`StaleAuthorizationEpoch`** | Fatal | Root grant/revocation occurred; restart to read new epoch |
 | **In-run reconciliation divergence (`kuru2-reconcile`)** | Fatal | Mismatch in 62 slots (`getOrderId`) or AccountCore base balance persisting across 5 confirmation reads (20 s), 3 consecutive `RECONCILE_RPC_URL` failures, or thread exit triggers graceful shutdown (opt out via `--disable-kuru2-reconcile`). Each read keeps its Multicall3 block height: a persistent-mismatch fatal reason says how many distinct heights the confirmation reads covered and how many reads this run repeated or went below the highest height |
 
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Through Relay | Direct |
+| --- | --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the Relay call, once the intent is first signed (a resend keeps it), to its answer with the transaction hash. Older files start before signing | Around the `eth_sendRawTransactionSync` call, which returns the receipt |
+| `receipt_poll_start_ts` | Every order's receipt is polled | Only when the send returns no receipt |
+| `answer_observed_ts` | When the poll found the receipt | Equal to `send_done_ts`, or when the poll found the receipt |
+| `venue_ts` | The receipt's block time, in whole seconds | The block time on the receipt's logs, in whole seconds |
+
 ## Configuration
 
 ```json

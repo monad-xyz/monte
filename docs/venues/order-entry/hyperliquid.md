@@ -214,9 +214,12 @@ funded testnet signer in `HYPERLIQUID_TESTNET_KEY`. These orders can fill.
 
 ## Timestamps
 
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
 | Field | Source |
 | --- | --- |
-| `send_start_ts` / `send_done_ts` | Around writing the `post` to the WebSocket ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)) |
+| `send_start_ts` / `send_done_ts` | Around the `post`'s WebSocket write, once signed |
 | `answer_observed_ts` | When the worker received the post reply, order update, or fill |
 | `venue_ts` | Hyperliquid milliseconds (same clock as market data): fill `time`, and `statusTimestamp` of order updates (`open`, terminal, rejected). Post replies carry no time; `accepted` records wait up to 200 ms for the `open` update to attach `venue_ts` (omitted if later or after fill/end) |
 

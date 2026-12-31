@@ -42,7 +42,6 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Modify** | Unsupported (`ModifySupport::Unsupported`); `Replace` requests are rejected locally with `InvalidOrder` |
 | **Price grid** | Supports Polymarket's six tick sizes (`0.1`, `0.01`, `0.005`, `0.0025`, `0.001`, `0.0001`) with prices strictly in `(0, 1)`; off-tick or out-of-range prices are rejected locally (`InvalidPrice`) |
 | **Size limits** | Must be aligned to `0.01`-share lots (`100` units/share) and `>= min_order_size` locally before signing (`InvalidSize`), matching `recorded_size_rules` in simulation |
-| **Send times** | `send_start_ts` (immediately before HTTP dispatch, after EIP-712 signing) and `send_done_ts` (on HTTP reply) recorded on every submit, cancel, and cancel-all ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)) |
 | **Rate limits & restarts** | HTTP `429`, HTTP `425 Too Early` (NEX engine restart), and rate-limit responses map to `RejectReason::RateLimited` -> strategy backoff |
 
 ## Fills and Fees
@@ -91,6 +90,17 @@ Shutdown:
 | **Unknown placement or fill on strategy `token_id`** | Fatal | Cancels market orders and stops. This includes unknown maker orders identified by the configured API key on Mint/Merge trades, even when the taker trades the complementary token. |
 | **Tracked trade reports `FAILED`** | Warning / Recovery | Non-terminal on NEX (may retry to `CONFIRMED`); triggers recovery after 90 s without confirmation. Recovery extends its normal 30 s settlement deadline to at least 90 s after the oldest pending failure. The extension covers retries after transient REST errors and the balance check after confirmation. Recovery stops if settlement remains unresolved at the deadline. |
 | **Post-reconnect `CONDITIONAL` share balance mismatch** | Fatal | Cancels market orders and stops |
+
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the REST call, once EIP-712 signed, to its response |
+| `answer_observed_ts` | When the worker had the REST reply or User WebSocket `order` / `trade` |
+| `venue_ts` | `match_time_micro` on a trade (or `matchtime` / `timestamp`), and `timestamp` on an order. None for a REST reply or local check |
 
 ## Configuration
 

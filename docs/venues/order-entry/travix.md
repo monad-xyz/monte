@@ -41,7 +41,6 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Concurrency** | Up to `max_requests_in_flight` submits (default 16) and, separately, as many cancels await a reply at once. The rest wait their turn, and a stuck submit never delays a cancel. This is not a rate limit: with fast replies the adapter can still send many requests per second. A cancel and a submit sent together can arrive in either order, so with `cancel_and_submit` both orders can briefly rest |
 | **Modify** | Refused at startup (`price_change_mode: modify`) |
 | **Local checks** | `tick_size` must be an integer multiple of `price_tick`. Off-tick (`InvalidPrice`), off `quantity_step` or outside `[min_quantity, max_quantity]` (`InvalidSize`), and `< min_notional` (`BelowMinimumValue`) fail fast locally before HTTP send |
-| **Send times** | `send_start_ts` and `send_done_ts` recorded around each REST call (`sent: false` on local reject) |
 | **Reject mapping** | HTTP 429 / rate-limit → `RateLimited`; post-only cross → `PostOnlyWouldCross`; already-filled / not-live cancel → `OrderAlreadyFilled` / `OrderNotLive`; price/size/notional → local codes; insufficient margin / other → `VenueError` |
 
 ## Fills and Fees
@@ -122,6 +121,17 @@ to cancel outstanding orders and stops.
 | **Reversed trade** (any `channel_data` message on `v1_trade_reverted`) | Fatal | The message format is not known, so the adapter cannot correct the position. Per-order REST cancel + open-orders sweep and stop. Check the position on Travix before restarting |
 | **Liquidation** (`position_liquidated` on `v1_positions`) | Fatal | Per-order REST cancel + open-orders sweep and stop |
 | **Post-reconnect position drift** | Recoverable until the settlement deadline | Repeat reconciliation. If the mismatch persists, attempt cancellation and stop |
+
+## Timestamps
+
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the REST call, to its response |
+| `answer_observed_ts` | When the worker had the REST reply, `v1_orders` update, or `GET /api/v1/order/trades` result |
+| `venue_ts` | A trade's `created_at` or an order's `updated_at`. None for a local refusal or REST error reply |
 
 ## Configuration
 

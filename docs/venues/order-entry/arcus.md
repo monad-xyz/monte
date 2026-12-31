@@ -127,7 +127,14 @@ A lost connection can leave three questions open: whether an order arrived, whet
 
 ## Timestamps
 
-`send_start_ts` and `send_done_ts` surround the WebSocket write, after signing. `answer_observed_ts` is when the worker received the report, and `venue_ts` is the matching engine's time in microseconds. Refusals that never reached the engine have no `venue_ts`.
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
+
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the signed message's WebSocket write |
+| `answer_observed_ts` | When the worker had the answer: a refusal, an `orders` or `userFills` report, or a REST read in recovery |
+| `venue_ts` | The matching engine's time in microseconds: a report's `updatedAt` or a fill's `createdAt`. None for a refusal before the matching engine, or a cancel rejected in recovery |
 
 ## Configuration
 

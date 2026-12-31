@@ -309,10 +309,14 @@ strategy kill switch.
 
 ## Timestamps
 
-See [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) for stage definitions:
+What each column holds on this venue. [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) explains the
+columns themselves.
 
-- **Send (#7, #8):** `send_start_ts` and `send_done_ts` bracket `Transport::execute` on the gRPC v2 submit; locally refused or dropped requests receive default timing via `UntimedRequests` so every action record is closed.
-- **Answer (#10):** when the worker processes the transaction execution reply (acks, rejects, and immediate taker fills) or the finalized `CheckpointFeed` maker-fill event (~225 ms Mysticeti cadence).
+| Field | Source |
+| --- | --- |
+| `send_start_ts` / `send_done_ts` | Around the gRPC v2 `ExecuteTransaction` call, after encoding and signing |
+| `answer_observed_ts` | When the worker received the execution result, the reconciliation outcome, or the finalized checkpoint event with a maker fill (checkpoints come about every 225 ms) |
+| `venue_ts` | The transaction's `timestamp_ms` when reported, or the checkpoint's timestamp for a passive fill or an outside cancel. None for a refusal before the chain |
 
 ## Configuration
 
