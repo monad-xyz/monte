@@ -43,7 +43,9 @@
 .ladder-card__facts { display: flex; align-items: center; gap: var(--space-3); min-width: 0; height: 24px; color: var(--color-text-subtle); font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ladder-card__fact { flex: none; }
 .ladder-card__fact--mid { color: var(--color-text); font-size: var(--text-base); font-weight: var(--weight-medium); }
-.ladder-card__ours { flex: 1 1 0; min-width: 0; justify-content: flex-end; gap: var(--space-1); margin-left: var(--space-2); }
+.ladder-card__ours { flex: 1 1 0; min-width: 0; gap: var(--space-1); margin-left: var(--space-2); }
+/* Pushed right by a margin, not by flex-end: what overflows an end-aligned row cannot be scrolled to. */
+.ladder-card__ours > :first-child { margin-left: auto; }
 .ladder-card__none { color: var(--color-text-subtle); font-size: var(--text-sm); line-height: 22px; }
 .fv-offset { font-style: normal; opacity: 0.75; margin-left: var(--space-1); }
 

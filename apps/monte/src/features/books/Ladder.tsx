@@ -201,6 +201,11 @@ function OursLine({ instrument, book, strategyId }: { instrument: string; book?:
   if (!bidCount && !askCount && !traded && fair.length === 0) return null;
   return (
     <ScrollRow className="ladder-card__ours" data-selectable>
+      {/* What is held and what it is worth first: past the card's width the rest scrolls. */}
+      {held != null && Number.isFinite(held) ? (
+        <Tag title={`${f.strategyName(strategyId!)} position on this instrument: ${f.quantity(held)}`}>Pos {held > 0 ? "+" : ""}{f.compact(held)}</Tag>
+      ) : null}
+      {fair}
       {/* A reference book has none of ours: "0 bid · 0" there is noise. */}
       {bidCount || askCount || traded ? (
         <>
@@ -208,10 +213,6 @@ function OursLine({ instrument, book, strategyId }: { instrument: string; book?:
           <Tag dot={askCount ? "ask" : "muted"} title={`${tip} (asks)`}>{askCount} ask · {f.compact(askQty)}</Tag>
         </>
       ) : null}
-      {held != null && Number.isFinite(held) ? (
-        <Tag title={`${f.strategyName(strategyId!)} position on this instrument: ${f.quantity(held)}`}>Pos {held > 0 ? "+" : ""}{f.compact(held)}</Tag>
-      ) : null}
-      {fair}
     </ScrollRow>
   );
 }
@@ -399,7 +400,8 @@ export function LadderCard({ instrument, levels, role, actions, reorder, strateg
         <div className="ladder-card__facts" data-selectable>
           {status}
           <span className="ladder-card__fact ladder-card__fact--mid" data-tip="Mid price"><span className="sr-only">Mid </span>{book ? midText(book.mid, decimals) : "—"}</span>
-          {book?.spread_bps != null ? <span className="ladder-card__fact" data-tip="Spread"><span className="sr-only">Spread </span>{f.bps(book.spread_bps, 2)}</span> : null}
+          {/* The ladder has a row for it; the price grid does not. */}
+          {expanded && book?.spread_bps != null ? <span className="ladder-card__fact" data-tip="Spread"><span className="sr-only">Spread </span>{f.bps(book.spread_bps, 2)}</span> : null}
           {latencyMs != null ? <span className="ladder-card__fact ladder-card__fact--extra" data-tip="Venue to recorder latency"><span className="sr-only">Latency </span>{latencyMs.toFixed(0)} ms</span> : null}
           {channel ? <span className="ladder-card__fact ladder-card__fact--extra subtle" data-tip="Market data channel"><span className="sr-only">Channel </span>{channel}</span> : null}
           {/* Ours on the same line, right-aligned: the card is as tall as any other. */}
