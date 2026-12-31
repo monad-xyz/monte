@@ -106,11 +106,12 @@ internal order ID.
   A fill that arrives for a canceled order later than that no longer
   matches it.
 - The order manager ignores later non-fill events for a pruned order. If it
-  receives a fill for that order, it returns `OrderManagerError::PrunedOrderFill`
-  with the fill ID for reconciliation. The runner applies and records the
-  other valid fills in the same live poll without running Actors or sending
-  requests, then reports the error. An event for an order the manager never created still
-  returns `OrderManagerError::UnknownOrder`.
+  receives a fill for that order, it returns
+  `OrderManagerError::PrunedOrderFill` with the fill ID for reconciliation. The
+  runner applies and records the other valid fills in the same live poll without
+  running Actors or sending requests, then reports the error. An event for an
+  order the manager never created still returns
+  `OrderManagerError::UnknownOrder`.
 - `Filled` orders are kept in live trading, so a fill the venue reports again
   is recognized and not counted twice. The exchange simulator reports each fill
   once, so in simulation they are pruned after the same two minutes: a long
