@@ -309,6 +309,7 @@ function showChange() {
 const graph = typeof StrategyGraph === "undefined" ? null : new StrategyGraph($, (strategy, change) => {
   editor.value = JSON.stringify(strategy, null, 2);
   edited(change);
+  graph.updateReadings();
 });
 
 function blockStrategy() {
@@ -513,10 +514,19 @@ $("refresh-markets").onclick = async () => {
   }
 };
 
+let pollSequence = 0;
 async function poll() {
+  const sequence = ++pollSequence;
   const before = status.state;
   try {
-    status = await api("/api/status");
+    const run = graph?.telemetry?.run ?? "";
+    const next = await api("/api/status?run=" + encodeURIComponent(run));
+    if (sequence !== pollSequence) return;
+    status = next;
+    if (graph && status.signals?.strategy) {
+      applied = status.signals.strategy;
+      graph.running = JSON.parse(applied);
+    }
     if (!watch?.visible) showMarkets(status.viewer_markets);
     watch?.sync(status);
     if (graph) {
@@ -528,8 +538,13 @@ async function poll() {
     if (status.state === "failed" && before !== "failed") say(status.error || "The strategy stopped unexpectedly.", true);
     else if (!busy && !$("pane").open && status.stopped_streams.length) say(`Restarting ${status.stopped_streams.join(", ")}…`, true);
   } catch {
+    if (sequence !== pollSequence) return;
     status = {};
     say("monte paper is not running. Start it again in the terminal.", true);
+  }
+  if (graph) {
+    graph.telemetry = status.signals;
+    if ($("pane").open && editor.hidden) graph.updateReadings();
   }
   drawStatus();
 }
@@ -816,7 +831,7 @@ editor.addEventListener("input", event => {
   watch = new Watch(viewerUrl, markets);
   await watch.load();
   await poll();
-  if (active()) applied = setup.strategy;
+  if (active() && applied === null) applied = setup.strategy;
   drawButtons();
   setInterval(poll, 1000);
 })();

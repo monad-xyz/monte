@@ -325,3 +325,37 @@ test("only the matching parameter receives its dropdown choices", () => {
   assert.equal(view.parameterChoices({}, "expression", { kind: "str" }), undefined);
   assert.deepEqual(view.parameterChoices({}, "side", { choices: ["bid", "ask"] }), ["bid", "ask"]);
 });
+
+const readings = vm.runInNewContext(read("blocks.js") + "\nsignalReadings");
+test("live readings preserve zero and integer text, and explain invalid dependencies", () => {
+  const strategy = JSON.parse(read("starter_strategy.json"));
+  const { nodes } = graph(strategy);
+  const input = "Microprice:lighter_price", output = strategy.actors[0].valuation;
+  const values = Object.fromEntries([...nodes.keys()].map(id => [id, 0]));
+  const feeds = [{ instrument: strategy.actors[0].instrument, valid: false, stale: true }];
+  const snapshot = () => readings(nodes, strategy, strategy, { run: "A", values, feeds });
+  assert.equal(snapshot().get(input).text, "0");
+  values[input] = "9007199254740993";
+  assert.equal(snapshot().get(input).text, values[input]);
+  values[input] = values[output] = null;
+  assert.equal(snapshot().get(input).text, "Stale feed");
+  assert.equal(snapshot().get(output).state, "invalid");
+  assert.match(snapshot().get(output).detail, /Microprice:lighter_price/);
+  assert.equal(readings(nodes, strategy, strategy, { run: "A" }).get(output).state, "idle");
+  assert.equal(readings(nodes, strategy, strategy, {}).get(output).state, "idle");
+});
+
+test("draft edits hide live values for downstream signals until applied or undone", () => {
+  const strategy = JSON.parse(read("starter_strategy.json"));
+  const draft = structuredClone(strategy);
+  const { nodes } = graph(draft);
+  const values = Object.fromEntries([...nodes.keys()].map(id => [id, 1]));
+  const snapshot = () => readings(nodes, draft, strategy, { run: "B", values });
+  const clock = nodes.get("TimeClock:half_second").signal;
+  clock.interval_seconds = 2;
+  assert.equal(snapshot().get(clock.id).state, "draft");
+  assert.equal(snapshot().get(draft.actors[0].valuation).state, "draft");
+  assert.equal(snapshot().get("Microprice:lighter_price").state, "live");
+  clock.interval_seconds = 0.5;
+  assert.equal(snapshot().get(draft.actors[0].valuation).state, "live");
+});

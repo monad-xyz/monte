@@ -131,3 +131,12 @@
 .register-feed { width: 100%; margin-top: 6px; color: var(--mint); }
 #feed-dialog label { display: block; margin-bottom: 12px; }
 #feed-dialog input, #feed-dialog select { display: block; width: 100%; margin-top: 4px; padding: 7px; font: 13px var(--mono); }
+
+.reading { display: flex; align-items: center; gap: 10px; padding: 6px 12px; background: #0002;
+  border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.reading strong { margin-left: auto; font: 600 13px/18px var(--mono);
+  white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.reading[data-state="live"] { color: var(--mint); }
+.reading[data-state="draft"] { color: #ccbcff; }
+.block.invalid-signal { border-color: #ac634c; }
+.reading[data-state="invalid"] { background: #422920; color: #ffbc9d; }

@@ -164,6 +164,50 @@ function singleMarketStrategy(starter, instrument, quantity) {
   return strategy;
 }
 
+// Only display an engine value if the draft still defines the same computation.
+// Editing one branch should leave readings on unrelated branches visible.
+function signalReadings(nodes, draft, running, telemetry) {
+  const readings = new Map();
+  const definitions = new Map((running?.signals ?? []).map(signal => [signal.id, signal]));
+  const feeds = new Map((telemetry?.feeds ?? []).map(feed => [feed.instrument, feed]));
+  const values = telemetry?.values;
+  const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  const sameFeeds = same(draft.feed_settings, running?.feed_settings) && same(draft.feeds, running?.feeds);
+  function read(id) {
+    if (readings.has(id)) return readings.get(id);
+    const { signal, inputs } = nodes.get(id);
+    const result = (state, text, detail = text) => {
+      const reading = { state, text, detail };
+      readings.set(id, reading);
+      return reading;
+    };
+    if (!telemetry?.run) return result("idle", "Not running");
+    const dependencies = [...inputs].map(input => [input, read(input)]);
+    if (!sameFeeds || !same(signal, definitions.get(id)) ||
+        dependencies.some(([, reading]) => reading.state === "draft")) {
+      return result("draft", "Draft", "This signal or one of its inputs differs from the running strategy.");
+    }
+    if (!values) return result("idle", values === null ? "Values unavailable" : "Waiting for status");
+    if (!Object.hasOwn(values, id)) return result("idle", "No reading");
+    const value = values[id];
+    if (value !== null) {
+      const text = typeof value === "number" ? String(Number(value.toPrecision(9))) : String(value);
+      return result("live", text, String(value));
+    }
+    const feed = feeds.get(signal.instrument);
+    if (feed && !feed.valid) {
+      const reason = feed.stale ? "Stale feed" : feed.crossed ? "Crossed book" :
+        feed.gapped ? "Missing updates" : "Waiting for feed";
+      return result("invalid", reason, reason + " · " + feed.instrument);
+    }
+    const invalid = dependencies.filter(([, reading]) => reading.state === "invalid").map(([input]) => input);
+    if (invalid.length) return result("invalid", "Check " + shortId(invalid[0]), "Invalid inputs: " + invalid.join(", "));
+    return result("invalid", "No valid output", "The engine has no valid value yet. Check the parameters and input data.");
+  }
+  for (const id of nodes.keys()) read(id);
+  return readings;
+}
+
 class StrategyGraph {
   constructor(get, update) {
     this.get = get;
@@ -351,13 +395,31 @@ class StrategyGraph {
         card.firstElementChild.prepend(badge);
       }
       node.card = card;
+      node.reading = element("div", "reading");
+      node.reading.append(element("span", ""), element("strong", ""));
+      card.append(node.reading);
       card.append(this.fields(node.signal, id, ["id", "type"]));
       column(node.depth).append(card);
     }
     const count = (n, label) => n + " " + label + (n === 1 ? "" : "s");
     this.get("counts").textContent = count(strategy.actors.length, "actor") + " · " + count(this.blocks.length - strategy.actors.length - 1, "signal");
+    this.updateReadings();
     this.layout();
     if (!keepPosition) this.fit(.65);
+  }
+
+  updateReadings() {
+    if (!this.nodes) return;
+    const readings = signalReadings(this.nodes, this.strategy, this.running, this.telemetry);
+    for (const [id, { state, text, detail }] of readings) {
+      const { reading, card } = this.nodes.get(id);
+      if (!reading) continue; // Constants appear directly in the input slot.
+      card.classList.toggle("invalid-signal", state === "invalid");
+      reading.dataset.state = state;
+      reading.firstElementChild.textContent = state === "live" ? "● Live" : state === "invalid" ? "Invalid" : "Value";
+      reading.lastElementChild.textContent = text;
+      reading.title = detail;
+    }
   }
 
   addFeed(instrument) {
