@@ -3,13 +3,13 @@
 //! sent, and the server must see no order twice.
 
 use crate::order_sender::{
-    Connection, Io as SenderIo, OrderReply, OrderRequest, OrderSender, OrderSenderConfig, Pool,
-    SendFailure, Sent, write_request,
+    Connection, Dialer, Io as SenderIo, OrderReply, OrderRequest, OrderSender, OrderSenderConfig,
+    Pool, SendFailure, Sent, write_request,
 };
 use crate::worker::now_timestamp_ns;
 use reqwest::Method;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{RootCertStore, ServerConfig};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::sleep;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
 /// Long enough that only a hang reaches it.
@@ -107,6 +107,16 @@ fn tls_configs(issued: &rcgen::CertifiedKey<rcgen::KeyPair>) -> (Arc<ServerConfi
     // Refuses a client that offers other protocols only.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     (Arc::new(config), roots)
+}
+
+fn client_tls(roots: RootCertStore) -> TlsConnector {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(config))
 }
 
 struct Venue {
@@ -334,6 +344,13 @@ async fn refuses_a_request_that_could_be_read_as_two() {
         // The value may be a credential.
         assert!(!failure.message.contains("x-other"), "{}", failure.message);
     }
+    let head = OrderRequest {
+        method: Method::HEAD,
+        path: "/",
+        headers: &[],
+        body: b"",
+    };
+    assert_eq!(sender.send(&head).await.unwrap_err().sent, Sent::No);
     // The connection is still good.
     post(&sender, "/", b"").await.unwrap();
     assert_eq!(venue.received(), 1);
@@ -520,6 +537,37 @@ async fn bytes_after_a_reply_are_never_the_next_orders_reply() {
     }
 }
 
+#[tokio::test]
+async fn headers_have_a_limit_even_if_one_read_brings_them_all() {
+    // The first reply grows the buffer that the second is read into.
+    let venue = Venue::new(|mut peer| async move {
+        peer.request().await;
+        let large = "x".repeat(4 * 1024 * 1024);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{large}",
+            large.len()
+        );
+        peer.reply(reply.as_bytes()).await;
+        peer.request().await;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\na: {}\r\ncontent-length: 0\r\n\r\n",
+            "x".repeat(66_000)
+        );
+        peer.reply(reply.as_bytes()).await;
+        peer.request().await;
+    })
+    .await;
+    let sender = venue.sender(1, PATIENT).await;
+    post(&sender, "/", b"{}").await.unwrap();
+    let failure = post(&sender, "/", b"{}").await.unwrap_err();
+    assert!(
+        failure.message.contains("longer than"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(failure.sent, Sent::Maybe);
+}
+
 // Failures, in the order a send goes.
 
 #[tokio::test]
@@ -631,17 +679,10 @@ async fn send_done_ts_is_the_write_and_not_the_reply() {
 async fn the_write_is_not_done_while_tls_holds_some_of_it() {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let (server, roots) = tls_configs(&issued);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let client = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
     // A connection with less room than the request, which TLS has room for.
     let (near, far) = tokio::io::duplex(4096);
     let (near, far) = tokio::join!(
-        tokio_rustls::TlsConnector::from(Arc::new(client))
-            .connect("localhost".try_into().unwrap(), near),
+        client_tls(roots).connect("localhost".try_into().unwrap(), near),
         TlsAcceptor::from(server).accept(far),
     );
     let (mut near, mut far) = (near.unwrap(), far.unwrap());
@@ -869,6 +910,31 @@ async fn starts_only_with_a_connection_it_can_trust() {
     post(&venue.connect(config).await.unwrap(), "/", b"{}")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn an_address_that_fails_tls_does_not_hide_one_that_works() {
+    let venue = Venue::new(Peer::answer_all).await;
+    let broken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broken_address = broken.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            drop(broken.accept().await);
+        }
+    });
+    let port = venue.url.rsplit(':').next().unwrap().parse().unwrap();
+    let dialer = Dialer {
+        host: "localhost".to_owned(),
+        port,
+        tls: Some((
+            client_tls(venue.roots.clone()),
+            "localhost".try_into().unwrap(),
+        )),
+    };
+    assert!(dialer.open_any(vec![broken_address]).await.is_err());
+    let addresses = vec![broken_address, ([127, 0, 0, 1], port).into()];
+    assert!(dialer.open_any(addresses).await.is_ok());
+    server.abort();
 }
 
 #[tokio::test]

@@ -383,7 +383,8 @@ async fn contestants() -> Vec<Contestant> {
             headers: vec![("content-type", "application/json".to_owned())],
             timeout: TIMEOUT,
             connections: 2,
-            idle_limit: Duration::from_secs(30),
+            // Longer than a run, so that no handshake is taken for an order.
+            idle_limit: Duration::from_secs(3600),
         },
         sender_roots,
     );

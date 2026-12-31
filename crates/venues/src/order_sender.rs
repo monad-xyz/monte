@@ -67,7 +67,7 @@ const OWN_HEADERS: [&str; 6] = [
 ];
 
 pub(crate) struct OrderSenderConfig {
-    /// Names the venue in errors and logs.
+    /// Names the venue in logs.
     pub venue: &'static str,
     /// `https://host[:port][/prefix]`. Tests can use `http://`.
     pub base_url: String,
@@ -272,13 +272,13 @@ impl OrderSender {
                 body,
                 timing,
             }),
-            Err(error) => Err(SendFailure {
+            Err(message) => Err(SendFailure {
                 sent: if progress.write_started {
                     Sent::Maybe
                 } else {
                     Sent::No
                 },
-                message: format!("{} {}: {error}", self.inner.venue, request.method),
+                message,
                 status: progress.status,
                 timing,
             }),
@@ -362,6 +362,10 @@ impl OrderSender {
         let path = request.path;
         if !path.starts_with('/') || !path.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
             return Err(format!("path {path:?} is not an encoded path"));
+        }
+        if request.method == Method::HEAD {
+            // Its reply gives the length of a body that never comes.
+            return Err("cannot send a HEAD request".to_owned());
         }
         out.clear();
         out.extend_from_slice(request.method.as_str().as_bytes());
@@ -474,33 +478,40 @@ fn tls_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, String> {
     Ok(Arc::new(config))
 }
 
-struct Dialer {
-    host: String,
-    port: u16,
-    tls: Option<(TlsConnector, ServerName<'static>)>,
+pub(crate) struct Dialer {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) tls: Option<(TlsConnector, ServerName<'static>)>,
 }
 
 impl Dialer {
     async fn open(&self) -> Result<Connection, String> {
         let at = format!("connecting to {}:{}", self.host, self.port);
-        match timeout(CONNECT_LIMIT, self.open_unlimited()).await {
+        let opening = async { self.open_any(self.addresses().await?).await };
+        match timeout(CONNECT_LIMIT, opening).await {
             Ok(result) => result.map_err(|e| format!("{at}: {e}")),
             Err(_) => Err(format!("{at}: timed out after {CONNECT_LIMIT:?}")),
         }
     }
 
-    async fn open_unlimited(&self) -> Result<Connection, String> {
+    async fn addresses(&self) -> Result<Vec<SocketAddr>, String> {
         let mut addresses: Vec<SocketAddr> = tokio::net::lookup_host((&*self.host, self.port))
             .await
             .map_err(|e| e.to_string())?
             .collect();
         // A host with a broken IPv6 route would otherwise time out on it first.
         addresses.sort_by_key(SocketAddr::is_ipv6);
+        Ok(addresses)
+    }
+
+    /// Connect to the first address that works, through TLS and not just TCP.
+    pub(crate) async fn open_any(&self, addresses: Vec<SocketAddr>) -> Result<Connection, String> {
         let mut failure = "the host has no address".to_owned();
         for address in addresses {
-            match timeout(ADDRESS_LIMIT, TcpStream::connect(address)).await {
-                Ok(Ok(socket)) => return self.set_up(socket).await.map_err(|e| e.to_string()),
-                Ok(Err(e)) => failure = e.to_string(),
+            let connecting = async { self.set_up(TcpStream::connect(address).await?).await };
+            match timeout(ADDRESS_LIMIT, connecting).await {
+                Ok(Ok(connection)) => return Ok(connection),
+                Ok(Err(e)) => failure = format!("{address}: {e}"),
                 Err(_) => failure = format!("{address} did not answer in {ADDRESS_LIMIT:?}"),
             }
         }
@@ -750,6 +761,10 @@ async fn read_head(io: &mut Box<dyn Io>, buffer: &mut Vec<u8>) -> Result<Head, S
     loop {
         match parse_head(buffer)? {
             None => read_more(io, buffer, MAX_HEAD_BYTES).await?,
+            // One read can bring in more than the limit.
+            Some(head) if head.length > MAX_HEAD_BYTES => {
+                return Err(format!("the reply is longer than {MAX_HEAD_BYTES} bytes"));
+            }
             Some(head) if head.status == 101 => {
                 return Err("the venue switched protocols".to_owned());
             }
