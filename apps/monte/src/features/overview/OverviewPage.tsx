@@ -407,7 +407,7 @@ function StrategiesCard({ acked, onHold }: { acked: ReactNode; onHold: (held: bo
         onSort={onSort}
         selectedKey={prefs.selected}
         onRowClick={s => navigate({ page: "strategy", id: s.strategy_id })}
-        className="strategies-table"
+        className={cx("strategies-table", prefs.tableView === "overview" && prefs.sort.key !== "trend" && "strategies-table--fit")}
         empty={
           state.strategies.size === 0
             ? notConnected()

@@ -71,6 +71,15 @@
   }
   .strategies-table :is(button, select) { scroll-margin-inline-start: 256px; }
 }
+/* The Overview layout keeps every figure in view: short of room, it gives up
+   the line of the last hour, then the length of the drawdown's bar. */
+@container strategies (max-width: 1133px) {
+  .strategies-table--fit [data-col="trend"] { display: none; }
+}
+@container strategies (max-width: 1017px) {
+  .strategies-table--fit th[data-col="drawdown"] { width: 112px !important; }
+  .strategies-table--fit .meter-cell, .strategies-table--fit .meter-cell .ds-meter { min-width: 0; }
+}
 @container strategies (max-width: 1180px) {
   .strategies-table .ds-table th:first-child, .strategies-table .ds-table td:first-child { padding-left: var(--space-5); }
   .strategies-table .ds-table th:last-child, .strategies-table .ds-table td:last-child { padding-right: var(--space-5); }
