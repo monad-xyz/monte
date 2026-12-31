@@ -73,11 +73,14 @@
 
 /* Keep the metric in view when several cases need horizontal space. */
 .sims__figures-table table { width: 100%; }
+/* Inside a padded card already: its first and last columns line up with the chart. */
+.sims__figures-table .ds-table :is(th, td):first-child { padding-left: var(--space-1); }
+.sims__figures-table .ds-table :is(th, td):last-child { padding-right: var(--space-1); }
 .sims__figures-table [data-col="metric"] { position: sticky; left: 0; background: var(--color-surface); z-index: 1; }
 .sims__figures-table th[data-col="metric"] { z-index: 2; }
 .sims__figures-table th:not([data-col="metric"]) { min-width: 10rem; }
 .sims__figures-table .sims__label { max-width: 22ch; }
-.sims__figures-table .ds-table--dense td { height: 58px; }
+.sims__figures-table .ds-table--dense td { height: var(--table-row); }
 .sims__delta { display: block; color: var(--color-text-muted); font-size: var(--text-xs); line-height: 1.5; }
 .sims__explain, .sims__hypothesis { color: var(--color-text-muted); margin: 0 0 var(--space-3); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .sims__hypothesis { padding: 0 var(--space-6); white-space: pre-wrap; }
