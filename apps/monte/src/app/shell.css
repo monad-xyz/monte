@@ -1,8 +1,7 @@
 /* The app fills the window and does not scroll as a whole. The navigation
-   runs down the left, the bar across the top of the rest; the page and the
-   side panel share one sheet below the bar, each scrolling on its own. */
+   runs down the left, the bar across the top of the rest; the page
+   sits on a sheet below the bar. */
 .shell {
-  --right: 0px;
   --nav-width: 248px;
   display: grid;
   grid-template-columns: var(--nav-width) minmax(0, 1fr);
@@ -29,15 +28,8 @@
 }
 .shell__glow canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .shell--nav-folded { --nav-width: 84px; }
-.shell--rail-open { --right: var(--rail-width); }
-.shell--rail-folded { --right: var(--rail-width-folded); }
-:root { --rail-width: 360px; --rail-width-folded: 72px; }
-/* Folding, opening and a released resize settle on the drawer curve. */
-.frame { transition: grid-template-columns var(--duration-move) var(--ease-drawer); }
-.shell--rail-open .right-panel { transition: width var(--duration-move) var(--ease-drawer); }
-:root[data-resizing] .frame { transition: none; }
 @media (prefers-reduced-motion: reduce) {
-  .shell, .frame, .shell--rail-open .right-panel, .brand__word, .brand__rest { transition: none; }
+  .shell, .brand__word, .brand__rest { transition: none; }
 }
 
 
@@ -46,7 +38,7 @@
 /* The sheet: a border and rounded corners all round, inset from the window. */
 .frame {
   position: relative;
-  /* Keep sticky page headers and the side panel below the top bar's popovers. */
+  /* Keep sticky page headers below the top bar's popovers. */
   isolation: isolate;
   flex: 1;
   min-height: 0;
@@ -58,16 +50,15 @@
   border: 1px solid transparent;
   border-radius: var(--radius-lg);
   background: var(--color-bg);
-  /* Only the page and the rail scroll, even when focus moves programmatically. */
+  /* Only the page scrolls, even when focus moves programmatically. */
   overflow: clip;
 }
-.shell--rail-open .frame, .shell--rail-folded .frame { grid-template-columns: minmax(0, 1fr) var(--right); }
-/* Page content adapts to this column's width, which the side panel changes. */
+/* Page content adapts to this column's width, which the navigation changes. */
 .frame__page {
   min-width: 0;
   min-height: 0;
-  /* Never sideways: while the side panel opens the column narrows a frame
-     ahead of the charts measuring it, which would flash a scrollbar. */
+  /* Never sideways: a column that narrows is a frame ahead of the charts
+     measuring it, which would flash a scrollbar. */
   overflow: hidden auto;
   overscroll-behavior: contain;
   /* The scrollbar's space is always kept, so content never shifts sideways. */
@@ -316,18 +307,9 @@
 
 @media (max-width: 1100px) {
   :root { --page-gutter: var(--space-5); }
-  /* The open panel floats over the page instead of squeezing it. */
-  .shell--rail-open .frame { grid-template-columns: minmax(0, 1fr) var(--rail-width-folded); }
-  .shell--rail-open .right-panel { position: absolute; right: 0; top: 0; bottom: 0; width: min(var(--rail-width), 100%); z-index: var(--z-popover); box-shadow: var(--shadow-popover); }
 }
 @media (max-width: 520px) {
   :root { --page-gutter: var(--space-3); --frame-inset: var(--space-1); }
-  /* A phone has no width to spare for the folded strip. The header's Controls
-     button opens the panel, which then covers the whole sheet; folded, its
-     alerts and figures already sit inline on the page. */
-  .shell--rail-folded .frame, .shell--rail-open .frame { grid-template-columns: minmax(0, 1fr); }
-  .shell--rail-folded .right-panel { display: none; }
-  .shell--rail-open .right-panel { width: 100%; box-shadow: none; }
 }
 @media (max-width: 760px) {
   :root { --page-gutter: var(--space-4); }
@@ -344,19 +326,15 @@
 .brand__rest { transition: opacity var(--duration-base) var(--ease-out); }
 
 /* ---- Frozen data: the backend stopped sending, what is shown is old ----
- * Colour goes, contrast stays: last-known values must still read. The side
- * panel's mode section keeps its colour, since stopping is always allowed
+ * Colour goes, contrast stays: last-known values must still read. A
+ * strategy's mode control keeps its colour, since stopping is always allowed
  * and must not look disabled. A filter on a parent cannot be undone by a
- * child, so the panel is greyed section by section around it.
+ * child, so that page is greyed around it.
  */
-.shell main,
-.shell .right-panel__head,
-.shell .rail-strip,
-.shell .rail > :not(#rail-mode) { transition: filter var(--duration-move) var(--ease-out); }
-.shell--frozen main,
-.shell--frozen .right-panel__head,
-.shell--frozen .rail-strip,
-.shell--frozen .rail > :not(#rail-mode) { filter: saturate(0); }
+.shell main > * { transition: filter var(--duration-move) var(--ease-out); }
+.shell--frozen main > :not(.page--strategy),
+.shell--frozen .page--strategy > :not(.ds-page-header),
+.shell--frozen .page--strategy .ds-page-header__titles { filter: saturate(0); }
 
 .connection-banner {
   position: fixed;
@@ -383,18 +361,7 @@
 @keyframes connection-banner-in { from { opacity: 0; transform: translate(-50%, -6px); } }
 @media (prefers-reduced-motion: reduce) {
   .connection-banner { animation: none; }
-  .shell main, .shell .right-panel__head, .shell .rail-strip, .shell .rail > :not(#rail-mode) { transition: none; }
+  .shell main > * { transition: none; }
 }
 
-/*
- * With the side panel folded to its strip, the bar's last button (the theme)
- * sits on the strip's centre line, so the column of icons starts at the top.
- * Centre from the window's edge: the frame's inset and border, the panel's
- * border, half the strip.
- */
-@media (min-width: 1101px) {
-  .shell--rail-folded .topbar {
-    padding-right: calc(var(--frame-inset) + var(--space-0-5) + (var(--rail-width-folded) - var(--space-3) - var(--space-0-5)) / 2 - var(--topbar-control, var(--control-height-sm)) / 2);
-  }
-}
 .sidenav__none { padding-inline: var(--space-3); }

@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openSection } from "../src/features/strategy/openSection.ts";
-import { state } from "../src/lib/store.ts";
 
 test("Controls scrolls only the page, keeping the wrapped header and the tabs visible", () => {
   const frames: FrameRequestCallback[] = [];
@@ -35,10 +34,8 @@ test("Controls scrolls only the page, keeping the wrapped header and the tabs vi
     requestAnimationFrame: (fn: FrameRequestCallback) => frames.push(fn),
   });
   const flush = () => { while (frames.length) frames.shift()!(0); };
-  state.prefs.railCollapsed = false;
   openSection("controls");
   flush();
-  assert.equal(state.prefs.railCollapsed, true);
   assert.deepEqual(scrolls, [{ top: 529, behavior: "instant" }]);
   assert.deepEqual(focus, ["panel"]);
 

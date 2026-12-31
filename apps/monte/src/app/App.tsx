@@ -15,14 +15,13 @@ import { sortedStrategies, strategiesIn } from "../features/strategies/model.tsx
 import { PRESETS, PRESET_KEYS, visibleColumns } from "../lib/strategyColumns.ts";
 import { ConnectionBanner, SideNav, TopBar } from "./Shell.tsx";
 import { toggleNotifications } from "./notifications.ts";
-import { RightPanel } from "../features/strategy/StrategyRail.tsx";
 import { navigate, useRoute, type Route } from "./router.ts";
 import { PendingWatcher, recheckControls } from "./controls.tsx";
 import { connectionActions, openConnectionSettings } from "./connection.ts";
 import { setPageName, updateTabSignal } from "./tabSignal.ts";
 import { useUrlState } from "./urlState.ts";
 import { buildShortcuts } from "./shortcuts.ts";
-import { NARROW_RAIL, openSection } from "../features/strategy/openSection.ts";
+import { openSection } from "../features/strategy/openSection.ts";
 import { available, cancelPending, dispatch, type Scope, type Shortcut } from "./keys.ts";
 import { SequenceHint, ShortcutSheet } from "./ShortcutSheet.tsx";
 import { initSounds } from "../lib/sounds.ts";
@@ -63,7 +62,7 @@ function useBackend(route: Route) {
   const fleetRef = useRef(false);
   fleetRef.current = route.page === "overview";
   // Only the books this page shows. The drawer and the watch window show none.
-  const needs: store.BookNeeds = route.page === "strategy" ? { strategy: route.id, traded: true }
+  const needs: store.BookNeeds = route.page === "strategy" ? { strategy: route.id }
     : route.page === "overview" ? { strategy: null, everyTraded: visibleColumns(state.prefs).includes("midOffset") }
       : route.page === "markets" ? { strategy: null, workspace: true }
         : { strategy: null };
@@ -129,7 +128,7 @@ function useBackend(route: Route) {
       : route.page === "simulations" ? simulationPageName(route.id) : null);
   }, [route]);
 
-  // A new page, focus or choice of books changes which books the stream must
+  // A new page or focus changes which books the stream must
   // carry; the stream compares and reopens only when they differ.
   useTopics("prefs");
   useEffect(() => {
@@ -344,15 +343,6 @@ function Console() {
 
   const openMenu = useCallback(() => setMenuOpen(true), []);
 
-  // Narrowing the window under the breakpoint folds the panel, as a narrow start does.
-  useEffect(() => {
-    const query = window.matchMedia?.(NARROW_RAIL);
-    if (!query) return;
-    const onChange = (event: MediaQueryListEvent) => { if (event.matches) setPref("railCollapsed", true); };
-    query.addEventListener?.("change", onChange);
-    return () => query.removeEventListener?.("change", onChange);
-  }, []);
-
   // One table of shortcuts feeds the key handler, the sheet, the menu and the hints.
   const routeRef = useRef(route);
   routeRef.current = route;
@@ -415,9 +405,8 @@ function Console() {
     return () => { stop?.(); unsubscribe(); };
   }, [goToConnection]);
 
-  // Only what the frame itself shows: each page and panel follows its own data.
+  // Only what the frame itself shows: each page follows its own data.
   const frozen = useStore(dataFrozen);
-  const railId = useStore(() => (route.page === "strategy" && state.strategies.has(route.id) ? route.id : null));
   if (intro === "checking") return <IntroCover onSettings={goToConnection} />;
   if (route.page === "drawer") {
     return (
@@ -443,9 +432,7 @@ function Console() {
         frozen && "shell--frozen",
         state.prefs.navCollapsed && "shell--nav-folded",
         isDesktop && "shell--titlebar",
-        railId && (state.prefs.railCollapsed ? "shell--rail-folded" : "shell--rail-open"),
       )}
-      style={{ ["--rail-width" as string]: `${state.prefs.railWidth}px` }}
     >
       {intro == null ? <Suspense fallback={null}><ShellGlow light={state.prefs.theme === "light"} /></Suspense> : null}
       <SideNav route={route} />
@@ -461,7 +448,6 @@ function Console() {
               {route.page === "settings" ? <SettingsPage tab={route.tab} onShortcuts={() => setSheetOpen(true)} /> : null}
             </Suspense>
           </main>
-          {railId ? <RightPanel id={railId} /> : null}
         </div>
       </div>
       <ConnectionBanner />

@@ -213,7 +213,7 @@ function Total({ currency, amount }: { currency: string; amount: number }) {
 }
 
 /**
- * Drawdown against the shutdown limit, as in the side panel: the fill updates
+ * Drawdown against the shutdown limit: the fill updates
  * immediately and its colour warms continuously towards each limit.
  */
 function Gauge({ strategy }: { strategy: Strategy }) {

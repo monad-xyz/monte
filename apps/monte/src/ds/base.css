@@ -65,11 +65,11 @@ svg { display: block; }
 .motion-enter, .frame__page > .page { animation: motion-enter var(--duration-move) var(--ease-drawer) backwards; }
 
 /* Reduced motion: nothing moves. Overlays keep the short fade they define
-   for this case (tooltips, menus, the side panel's peek), which shows what
+   for this case (tooltips, menus), which shows what
    appeared without any travel. */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
-  :not(.ds-tooltip, .ds-popover, .rail-peek, .rail-peek__body),
-  :not(.ds-tooltip, .ds-popover, .rail-peek, .rail-peek__body)::before,
-  :not(.ds-tooltip, .ds-popover, .rail-peek, .rail-peek__body)::after { animation: none !important; }
+  :not(.ds-tooltip, .ds-popover),
+  :not(.ds-tooltip, .ds-popover)::before,
+  :not(.ds-tooltip, .ds-popover)::after { animation: none !important; }
 }

@@ -315,7 +315,7 @@ function Welcome({ headingRef, heroRef }: HeadingRef & { heroRef: React.Ref<HTML
 }
 
 const RULES: { icon: IconName; title: string; text: string }[] = [
-  { icon: "stop", title: "Confirm Stop", text: "Hold Stop in the side panel or confirm it in a dialog." },
+  { icon: "stop", title: "Confirm Stop", text: "Hold Stop by the strategy's name or confirm it in a dialog." },
   { icon: "sliders", title: "Changes ask first", text: "Reduce can resume trading from Stopped. Review modes and limits before confirming." },
   { icon: "shield", title: "Check the reported mode", text: "With old data you can request Stop. Verify that it took effect." },
 ];

@@ -8,7 +8,7 @@ import { activePanels, editPanels, selectView, type Panel } from "./instrumentVi
 import { validSort } from "./strategyColumns.ts";
 import type { Access } from "./controlPolicy.ts";
 import { resolveMode, type ThemeMode } from "./appearance.ts";
-import { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, PREFS_KEY, RAIL_WIDTH, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS, loadPrefs, validPrefs, type MarketView, type Prefs, type StrategyTab, type StrategyView, type TableView } from "./prefs.ts";
+import { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, PREFS_KEY, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS, loadPrefs, validPrefs, type MarketView, type Prefs, type StrategyTab, type StrategyView, type TableView } from "./prefs.ts";
 import { BACKEND_KEY, recordHealth } from "./healthHistory.ts";
 import { useSyncExternalStore } from "react";
 import { AlertClock, ackId, countsAsError, emaStep, gasBalance, gasRunwayMs, parseModeChange, strategyAlerts, telemetry, worstSeverity, type ModeChange, SEVERITY_RANK, ERROR_WINDOW_MS, MID_OFFSET_HALF_LIFE_MS, netMarkouts, sameMode } from "./health.ts";
@@ -18,7 +18,7 @@ import { MarketHistory } from "./marketHistory.ts";
 import { isSecondaryWindow, sourceKey } from "./desktop.ts";
 
 // The preferences' vocabulary, for the modules that read them through the store.
-export { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, RAIL_WIDTH, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS };
+export { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS };
 export type { MarketView, Prefs, StrategyTab, StrategyView, TableView };
 
 export type Topic =
@@ -40,17 +40,6 @@ try {
 }
 const LOG_LIMIT = 2000; // as many as the backend keeps per strategy
 const SAMPLE_LIMIT = 300; // one per second: five minutes of trend
-
-/**
- * On a narrow window the side panel floats over the books, so it starts
- * folded there. Not saved: the same browser on a wide screen keeps its choice.
- */
-let savedRailCollapsed: boolean | null = null;
-function foldRailWhenNarrow(prefs: Prefs): Prefs {
-  if (typeof window === "undefined" || window.innerWidth >= 1100) return prefs;
-  savedRailCollapsed = prefs.railCollapsed;
-  return { ...prefs, railCollapsed: true };
-}
 
 export interface Sample {
   t: number;
@@ -152,7 +141,7 @@ export const state = {
   },
   /** What this console sent to each strategy and how it went, newest first. */
   actions: new Map<string, ControlAction[]>(),
-  prefs: foldRailWhenNarrow(validPrefs(loadPrefs())),
+  prefs: validPrefs(loadPrefs()),
 };
 
 // ---------- change notification ----------
@@ -303,7 +292,7 @@ export function onLayoutChange(hook: ((change: LayoutChange) => void) | null) {
 }
 
 /** Preferences that rearrange cards: the cards travel to their new places. */
-const LAYOUT_PREFS = new Set<keyof Prefs>(["instrumentViews", "levels", "bookLevels", "layouts", "marketView", "expanded", "strategyBooks"]);
+const LAYOUT_PREFS = new Set<keyof Prefs>(["instrumentViews", "levels", "bookLevels", "layouts", "marketView", "expanded"]);
 
 export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]) {
   if (LAYOUT_PREFS.has(key) && value !== state.prefs[key]) beforeLayout?.({ kind: "cards", exits: key === "instrumentViews" });
@@ -316,13 +305,10 @@ export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]) {
   // Choosing light or dark (the toggle, Shift+T) stops following the system.
   if (key === "theme") state.prefs.themeMode = value as Prefs["theme"];
   if (key === "themeMode") state.prefs.theme = resolveMode(value as ThemeMode);
-  // Folding the panel yourself is a choice to keep; the narrow-window fold is not.
-  if (key === "railCollapsed") savedRailCollapsed = null;
-  const saved = savedRailCollapsed == null ? state.prefs : { ...state.prefs, railCollapsed: savedRailCollapsed };
   // A window opened from the main one keeps its choices to itself.
   if (!isSecondaryWindow) {
     try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify(saved));
+      localStorage.setItem(PREFS_KEY, JSON.stringify(state.prefs));
     } catch {
       // Storage can be unavailable; preferences then last for the session.
     }
@@ -1014,40 +1000,10 @@ export function strategyInstruments(strategy: Strategy | null | undefined): stri
   return Array.from(set);
 }
 
-/**
- * The strategy's books on screen: its traded ones unless taken off, then the
- * references added to them, in the order the strategy lists them.
- */
-export function shownBooks(strategy: Strategy | null | undefined): string[] {
-  if (!strategy) return [];
-  const choice = state.prefs.strategyBooks[strategy.strategy_id];
-  const traded = new Set(tradedInstruments(strategy));
-  return strategyInstruments(strategy).filter(instrument => (traded.has(instrument)
-    ? !choice?.hidden.includes(instrument)
-    : !!choice?.shown.includes(instrument)));
-}
-
-/** Shows or takes off one of a strategy's books. */
-export function setBookShown(strategy: Strategy, instrument: string, on: boolean) {
-  const id = strategy.strategy_id;
-  const choice = state.prefs.strategyBooks[id] ?? { hidden: [], shown: [] };
-  const traded = tradedInstruments(strategy).includes(instrument);
-  const without = (list: string[]) => list.filter(item => item !== instrument);
-  const next = traded
-    ? { ...choice, hidden: on ? without(choice.hidden) : [...without(choice.hidden), instrument] }
-    : { ...choice, shown: on ? [...without(choice.shown), instrument] : without(choice.shown) };
-  const all = { ...state.prefs.strategyBooks };
-  if (next.hidden.length || next.shown.length) all[id] = next;
-  else delete all[id];
-  setPref("strategyBooks", all);
-}
-
 /** What is on screen that needs live books. */
 export interface BookNeeds {
-  /** The strategy whose page is open. */
+  /** The strategy whose page is open: the markets it trades. */
   strategy: string | null;
-  /** Its traded markets too, shown or not: its price chart is drawn from them. */
-  traded?: boolean;
   /** The Instruments page: the workspace's markets. */
   workspace?: boolean;
   /** Every market a strategy trades, for the fair value against midpoint column. */
@@ -1062,8 +1018,7 @@ export interface BookNeeds {
 export function wantedInstruments(needs: BookNeeds): Set<string> {
   const wanted = new Set(needs.workspace ? workspace().map(panel => panel.instrument) : []);
   const strategy = needs.strategy ? state.strategies.get(needs.strategy) : null;
-  for (const instrument of shownBooks(strategy)) wanted.add(instrument);
-  if (needs.traded) for (const instrument of tradedInstruments(strategy)) wanted.add(instrument);
+  for (const instrument of tradedInstruments(strategy)) wanted.add(instrument);
   if (needs.everyTraded) {
     for (const other of state.strategies.values()) for (const instrument of tradedInstruments(other)) wanted.add(instrument);
   }

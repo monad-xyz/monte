@@ -37,17 +37,13 @@ export interface Prefs {
   levels: number;
   bookLevels: number;
   /**
-   * The order cards were dragged into, by section (strategy sections, a
-   * strategy's books, performance, orders, controls). Cards a section has
+   * The order cards were dragged into, by section (performance,
+   * orders, controls). Cards a section has
    * that are not listed go after those that are, in their own order.
    */
   layouts: Record<string, string[]>;
-  /** The strategy side panel folded to a strip of icons. */
-  railCollapsed: boolean;
   /** The navigation down the left folded to its icons and dots. */
   navCollapsed: boolean;
-  /** Width of the open side panel, in CSS pixels. */
-  railWidth: number;
   strategyView: StrategyView;
   /** Markets page: ladders, price charts, or ladders with their charts. */
   marketView: MarketView;
@@ -57,11 +53,6 @@ export interface Prefs {
   marketOrders: boolean;
   /** Ladders shown with their chart, by instrument, outside the "both" view. */
   expanded: string[];
-  /**
-   * Each strategy's books, by strategy id, as changed from the default (its
-   * traded books, no references): traded books taken off, references added.
-   */
-  strategyBooks: Record<string, BookChoice>;
   /** Desktop notifications for new critical alerts while the tab is in the background. */
   notify: boolean;
   /** Shortcuts of a single character ("j", "g o"); off for speech input and the like. */
@@ -71,11 +62,6 @@ export interface Prefs {
   /** Keep the existing completion flag for direct connections, including the mock. */
   introDone: boolean;
   tunnelIntroDone: boolean;
-}
-
-export interface BookChoice {
-  hidden: string[];
-  shown: string[];
 }
 
 export type MarketView = "ladders" | "price" | "both";
@@ -88,7 +74,6 @@ export const MARKET_WINDOWS = [
 ] as const;
 export const LEVELS = { min: 1, max: 200 } as const;
 
-export const RAIL_WIDTH = { min: 280, max: 520, initial: 340 } as const;
 
 export const DEFAULT_PREFS: Prefs = {
   theme: "dark",
@@ -108,17 +93,14 @@ export const DEFAULT_PREFS: Prefs = {
   instrumentViews: readViews(null),
   instrumentViewTipSeen: false,
   levels: 12,
-  bookLevels: 8,
+  bookLevels: 7,
   layouts: {},
-  railCollapsed: true,
   navCollapsed: false,
-  railWidth: RAIL_WIDTH.initial,
   strategyView: "online",
   marketView: "ladders",
   marketWindow: 5 * 60_000,
   marketOrders: true,
   expanded: [],
-  strategyBooks: {},
   // The desktop app notifies from the start; macOS asks for permission once.
   notify: isDesktop,
   characterKeys: true,
@@ -160,11 +142,6 @@ export function validPrefs(prefs: Prefs): Prefs {
   if (!MARKET_WINDOWS.some(w => w.value === out.marketWindow)) out.marketWindow = DEFAULT_PREFS.marketWindow;
   out.marketOrders = out.marketOrders !== false;
   if (!Array.isArray(out.expanded)) out.expanded = [];
-  const strings = (list: unknown) => (Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : []);
-  const books = out.strategyBooks && typeof out.strategyBooks === "object" && !Array.isArray(out.strategyBooks) ? out.strategyBooks : {};
-  out.strategyBooks = Object.fromEntries(Object.entries(books)
-    .map(([id, choice]) => [id, { hidden: strings(choice?.hidden), shown: strings(choice?.shown) }] as const)
-    .filter(([, choice]) => choice.hidden.length || choice.shown.length));
   for (const key of ["levels", "bookLevels"] as const) {
     const value = Math.round(Number(out[key]));
     out[key] = Number.isFinite(value) ? Math.min(LEVELS.max, Math.max(LEVELS.min, value)) : DEFAULT_PREFS[key];
@@ -174,7 +151,5 @@ export function validPrefs(prefs: Prefs): Prefs {
   out.sounds = out.sounds !== false;
   out.introDone = out.introDone === true;
   out.tunnelIntroDone = out.tunnelIntroDone === true;
-  const width = Number(out.railWidth);
-  out.railWidth = Number.isFinite(width) ? Math.min(RAIL_WIDTH.max, Math.max(RAIL_WIDTH.min, width)) : RAIL_WIDTH.initial;
   return out;
 }

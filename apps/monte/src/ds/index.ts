@@ -19,7 +19,6 @@ export {
   Modal, ModalNote, CompareTable, ConfirmProvider, useConfirm, ToastProvider, useToast, CommandMenu,
   type Command, type ConfirmOptions, type ToastFn, type ToastKind,
 } from "./Overlay.tsx";
-export { ResizeHandle } from "./ResizeHandle.tsx";
 export { HoldButton } from "./HoldButton.tsx";
 export { ScrollRow } from "./ScrollRow.tsx";
 export { Grip } from "./Grip.tsx";
