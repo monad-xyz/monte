@@ -4,12 +4,12 @@
 import {
   Badge, Button, EmptyState, IconButton, PageHeader, Popover, SectionLabel, Stepper, Tabs, animateLayout, type TabItem,
 } from "../../ds/index.ts";
-import { lazy, Suspense, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { arrange, moved } from "../../lib/layout.ts";
 import * as f from "../../lib/format.ts";
 import { telemetry } from "../../lib/health.ts";
 import {
-  LEVELS, dataFrozen, dataNow, now, setBookShown, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, useTopics, type StrategyTab,
+  LEVELS, dataFrozen, dataNow, now, setBookShown, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, ui, useTopics, type StrategyTab,
 } from "../../lib/store.ts";
 import { parseMarket, venueName } from "../../lib/market.ts";
 import { MarketName } from "../assets/MarketIdentity.tsx";
@@ -227,6 +227,14 @@ function runStart(strategyId: string): { at: number; exact: boolean } | null {
 export function StrategyPage({ id }: { id: string }) {
   useTopics("strategies", "alerts", "tick", "prefs", "history");
   const strategy = state.strategies.get(id);
+  const ready = strategy != null;
+  // Opened by an alert: go on to what it is about.
+  useEffect(() => {
+    const at = ui.arriveAt;
+    if (!ready || at?.id !== id) return;
+    ui.arriveAt = null;
+    openSection(at.section);
+  }, [ready, id]);
   if (!strategy) {
     return (
       <div className="page">

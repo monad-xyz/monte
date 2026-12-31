@@ -59,7 +59,7 @@
 .metric-pair > .muted { font-size: var(--text-sm); }
 /* Keep the strategy in view when scrolling through a wide set of metrics. */
 @container strategies (min-width: 700px) {
-  .strategies-table [data-col="name"] { position: sticky; left: 0; z-index: 1; background: var(--color-surface); }
+  .strategies-table [data-col="name"] { position: sticky; left: 0; z-index: 1; background: var(--color-surface) padding-box; }
   .strategies-table th[data-col="name"] { z-index: 2; }
   .strategies-table tr[aria-selected="true"] td[data-col="name"] { background-image: linear-gradient(var(--color-surface-active), var(--color-surface-active)); }
   @media (hover: hover) {

@@ -1108,7 +1108,29 @@ export const ui = {
   cardStrategy: new Map<string, string>(),
   /** A zoom step chosen by hand for a market's grid, overriding the automatic one. */
   zoom: new Map<string, number>(),
+  /** What the open log shows. */
+  logFilter: "all" as LogFilter,
+  /** The burst of errors a strategy's log points out, after its alert was followed: from `sinceMs` to `untilMs`. */
+  logBurst: null as { id: string; sinceMs: number; untilMs: number } | null,
+  /** The section a strategy's page opens at, when an alert led to it. */
+  arriveAt: null as { id: string; section: StrategyTab } | null,
 };
+
+export const LOG_FILTERS = ["all", "errors", "fills", "orders"] as const;
+export type LogFilter = (typeof LOG_FILTERS)[number];
+
+export function setLogFilter(filter: LogFilter) {
+  ui.logFilter = filter;
+  ui.logBurst = null;
+  invalidate("log", "prefs");
+}
+
+/** Points a strategy's log at the errors its burst alert is counting now; null lets go of them. */
+export function showLogBurst(strategyId: string | null) {
+  if (strategyId) ui.logFilter = "errors";
+  ui.logBurst = strategyId ? { id: strategyId, sinceMs: dataNow() - ERROR_WINDOW_MS, untilMs: dataNow() } : null;
+  invalidate("log", "prefs");
+}
 
 export function setInstrumentFilter(filter: Set<string> | null) {
   ui.instrumentFilter = filter;

@@ -18,6 +18,7 @@ import { backendLabel, checkStrategyCount, controlsEnabled } from "../../lib/api
 import { connectionActions } from "../../app/connection.ts";
 import { navigate } from "../../app/router.ts";
 import { COLUMNS, VIEW_LABEL, firstDirection, strategiesIn, onChosenMarkets, sortedStrategies } from "../strategies/model.tsx";
+import { openAlert } from "../strategy/openAlert.ts";
 import { MarketName } from "../assets/MarketIdentity.tsx";
 import { ModeState, SEVERITY_ICON, SEVERITY_LABEL, SeverityDot, StrategyTitle } from "../strategies/bits.tsx";
 import { MODE_CHOICES, controlState, settableMode, useStrategyControl } from "../../app/controls.tsx";
@@ -127,7 +128,7 @@ function LadderButton({ strategy }: { strategy: Strategy }) {
 function AlertRow({ alert, fresh }: { alert: Alert; fresh: boolean }) {
   return (
     <li className={cx("alert-item", fresh && "is-new", alert.acked && "alert-item--acked")}>
-      <button type="button" className={`alert-row alert-row--${alert.severity}`} onClick={() => navigate({ page: "strategy", id: alert.strategyId })}>
+      <button type="button" className={`alert-row alert-row--${alert.severity}`} onClick={() => openAlert(alert)}>
         {/* Acknowledged keeps its severity's shape, in grey: a check would read as healthy. */}
         <span className="alert-row__icon"><Icon name={SEVERITY_ICON[alert.severity]} size={16} /></span>
         <span className="alert-row__source">{f.strategyName(alert.strategyId)}</span>

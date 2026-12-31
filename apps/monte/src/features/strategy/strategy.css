@@ -56,6 +56,15 @@ a.log__hash { text-decoration: none; }
 .log__line--ask .log__text { color: var(--color-ask); }
 .log__line--fill .log__text { color: var(--color-ok); }
 
+/* The burst an alert led here for: its causes over the log, its lines edged in it. */
+.log-burst { display: flex; align-items: center; gap: var(--space-3); min-height: 44px; padding: var(--space-1) var(--space-3) var(--space-1) var(--space-6); border-top: 1px solid var(--color-divider); background: var(--color-critical-soft); font-size: var(--text-sm); }
+.log-burst > .ds-icon { color: var(--color-critical); }
+.log-burst b { flex: none; font-weight: var(--weight-medium); }
+.log-burst ul { display: flex; flex: 1; gap: var(--space-4); min-width: 0; margin: 0; padding: 0; list-style: none; color: var(--color-text-muted); }
+.log-burst li { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-burst__count { color: var(--color-text); font-variant-numeric: tabular-nums; }
+.log__line--burst { box-shadow: inset 2px 0 0 var(--color-critical); }
+
 /* The mode cards (ds RadioCards), inset like the card's header. */
 .mode-options { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); padding: 0 var(--space-5) var(--space-5); }
 
