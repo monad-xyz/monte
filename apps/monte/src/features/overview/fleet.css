@@ -22,6 +22,10 @@
 .fleet__reporting { color: var(--color-text-muted); font-size: var(--text-sm); }
 .fleet__other { font-variant-numeric: tabular-nums; }
 
+/* Stacked, the four facts share one line while it holds them. */
+@container main (min-width: 621px) and (max-width: 860px) {
+  .fleet__facts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 @container main (max-width: 860px) {
   .fleet { grid-template-columns: minmax(0, 1fr); }
   .fleet__chart { border-left: 0; border-top: 1px solid var(--color-divider); }

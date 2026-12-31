@@ -73,7 +73,7 @@
 }
 @container main (max-width: 900px) {
   /* Narrow: who and what stay; the detail is on the strategy's page. */
-  .alert-list { grid-template-columns: auto minmax(0, auto) minmax(0, 1fr) auto auto; }
+  .alert-list { grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr) auto auto; }
   .alert-row__detail { display: none; }
   .alert-row__source, .alert-row__title { overflow: hidden; text-overflow: ellipsis; }
 }

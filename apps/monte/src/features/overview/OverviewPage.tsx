@@ -125,27 +125,42 @@ function LadderButton({ strategy }: { strategy: Strategy }) {
   );
 }
 
-function AlertRow({ alert, fresh }: { alert: Alert; fresh: boolean }) {
+/** One strategy's alerts, worst first: one line, since one thing going wrong often raises several. */
+function AlertRow({ alerts, fresh }: { alerts: Alert[]; fresh: boolean }) {
+  const [worst] = alerts;
+  const titles = alerts.map(alert => alert.title).join(" · ");
   return (
-    <li className={cx("alert-item", fresh && "is-new", alert.acked && "alert-item--acked")}>
-      <button type="button" className={`alert-row alert-row--${alert.severity}`} onClick={() => openAlert(alert)}>
+    <li className={cx("alert-item", fresh && "is-new", worst.acked && "alert-item--acked")}>
+      <button type="button" className={`alert-row alert-row--${worst.severity}`} onClick={() => openAlert(worst)}>
         {/* Acknowledged keeps its severity's shape, in grey: a check would read as healthy. */}
-        <span className="alert-row__icon"><Icon name={SEVERITY_ICON[alert.severity]} size={16} /></span>
-        <span className="alert-row__source">{f.strategyName(alert.strategyId)}</span>
-        <span className="alert-row__title">{alert.title}</span>
-        <span className="alert-row__detail" data-tip={alert.detail}>{alert.detail}</span>
-        <span className="alert-row__age">{alert.acked ? "Acknowledged" : alert.since ? f.duration(now() - alert.since) : ""}</span>
+        <span className="alert-row__icon"><Icon name={SEVERITY_ICON[worst.severity]} size={16} /></span>
+        <span className="alert-row__source">{f.strategyName(worst.strategyId)}</span>
+        <span className="alert-row__title">{titles}</span>
+        <span className="alert-row__detail" data-tip={alerts.map(alert => (alerts.length > 1 ? `${alert.title}: ${alert.detail}` : alert.detail)).join("\n")}>{worst.detail}</span>
+        <span className="alert-row__age">{worst.acked ? "Acknowledged" : worst.since ? f.duration(now() - worst.since) : ""}</span>
       </button>
       <IconButton
-        icon={alert.acked ? "undo" : "check"}
+        icon={worst.acked ? "undo" : "check"}
         size="sm"
         variant="ghost"
         className="alert-item__ack"
-        label={alert.acked ? "Count this alert again" : "Acknowledge: stop counting it until it changes"}
-        onClick={() => setAcked(alert, !alert.acked)}
+        label={worst.acked ? "Count again" : "Acknowledge: stop counting until something changes"}
+        onClick={() => { for (const alert of alerts) setAcked(alert, !worst.acked); }}
       />
     </li>
   );
+}
+
+/** Alerts by strategy, those acknowledged apart from those still open; both already come worst first. */
+function byStrategy(alerts: Alert[]): { key: string; alerts: Alert[] }[] {
+  const groups = new Map<string, Alert[]>();
+  for (const alert of alerts) {
+    const key = `${alert.acked ? "acked" : "open"}|${alert.strategyId}`;
+    const group = groups.get(key);
+    if (group) group.push(alert);
+    else groups.set(key, [alert]);
+  }
+  return Array.from(groups, ([key, list]) => ({ key, alerts: list }));
 }
 
 /**
@@ -154,17 +169,17 @@ function AlertRow({ alert, fresh }: { alert: Alert; fresh: boolean }) {
  */
 function Alerts({ showAcked }: { showAcked: boolean }) {
   useTopics("alerts");
-  const fresh = useArrivals(state.alerts.map(a => a.key));
   // Alerts come and go; the table below glides to its place instead of jumping.
   const box = useAutoHeight();
-  const listed = showAcked ? state.alerts : state.alerts.filter(a => !a.acked);
+  const listed = byStrategy(showAcked ? state.alerts : state.alerts.filter(a => !a.acked));
+  const fresh = useArrivals(listed.map(group => group.key));
   return (
     <div ref={box} className="alerts">
       {listed.length ? (
         <div className="alerts__in">
           <Card flush aria-label="Alerts">
             <ul className="alert-list">
-              {listed.map(alert => <AlertRow key={alert.key} alert={alert} fresh={fresh.has(alert.key)} />)}
+              {listed.map(group => <AlertRow key={group.key} alerts={group.alerts} fresh={fresh.has(group.key)} />)}
             </ul>
           </Card>
         </div>
