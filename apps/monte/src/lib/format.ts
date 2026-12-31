@@ -85,7 +85,8 @@ export function quantity(value: unknown): string {
   if (number == null) return "—";
   const abs = Math.abs(number);
   if (abs >= 1000 || Number.isInteger(number)) return fixed(number, 0);
-  return trim(fixed(number, abs >= 1 ? 2 : 4));
+  // Below one, three significant digits at least: a fill of 0.00003 BTC is not "0".
+  return trim(fixed(number, abs >= 1 ? 2 : Math.min(10, Math.max(4, 2 - Math.floor(Math.log10(abs))))));
 }
 
 export function bps(value: unknown, decimals = 1): string {
