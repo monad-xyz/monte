@@ -1,7 +1,7 @@
 // The fleet at a glance: totals, what needs attention, and every strategy.
 // Triage happens here; operating one strategy happens on its own page.
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   useArrivals, Button, Card, CardHeader, Checkbox, DataTable, NativeSelect, EmptyState, FilterPill, Icon, IconButton, Popover, SearchField, Segmented, StatusDot, cx, useAutoHeight, SectionLabel, moveRadioFocus,
   type Column,
@@ -16,6 +16,7 @@ import { parseMarket, quoteOf, venueName } from "../../lib/market.ts";
 import type { Alert, Severity, Strategy } from "../../lib/types.ts";
 import { backendLabel, checkStrategyCount, controlsEnabled } from "../../lib/api.ts";
 import { connectionActions } from "../../app/connection.ts";
+import { useHeldOrder } from "../../app/heldOrder.ts";
 import { navigate } from "../../app/router.ts";
 import { COLUMNS, VIEW_LABEL, firstDirection, strategiesIn, onChosenMarkets, sortedStrategies } from "../strategies/model.tsx";
 import { openAlert } from "../strategy/openAlert.ts";
@@ -167,10 +168,11 @@ function byStrategy(alerts: Alert[]): { key: string; alerts: Alert[] }[] {
  * What needs the operator, and nothing else: with no alerts there is no card
  * and no space kept for one. The top bar's counts say that all is clear.
  */
-function Alerts({ showAcked }: { showAcked: boolean }) {
+function Alerts({ showAcked, still }: { showAcked: boolean; still: boolean }) {
   useTopics("alerts");
-  // Alerts come and go; the table below glides to its place instead of jumping.
-  const box = useAutoHeight();
+  // Alerts come and go; the table below glides to its place instead of jumping,
+  // and stays where it is while someone is working in it.
+  const box = useAutoHeight(still);
   const listed = byStrategy(showAcked ? state.alerts : state.alerts.filter(a => !a.acked));
   const fresh = useArrivals(listed.map(group => group.key));
   return (
@@ -309,7 +311,7 @@ function EmptyStream() {
   );
 }
 
-function StrategiesCard({ acked }: { acked: ReactNode }) {
+function StrategiesCard({ acked, onHold }: { acked: ReactNode; onHold: (held: boolean) => void }) {
   const metrics = visibleColumns(state.prefs);
   useTopics("status", "history", metrics.includes("midOffset") ? "books" : "strategies");
   const { prefs } = state;
@@ -318,7 +320,10 @@ function StrategiesCard({ acked }: { acked: ReactNode }) {
   const tableBox = useAutoHeight();
   const filter = ui.healthFilter;
   const shown = prefs.strategyView;
-  const rows = sortedStrategies(filter, shown, ui.instrumentFilter);
+  const order = useHeldOrder(sortedStrategies(filter, shown, ui.instrumentFilter), s => s.strategy_id,
+    [prefs.sort.key, prefs.sort.dir, shown, filter, ...(ui.instrumentFilter ?? ["any"])].join("|"));
+  const { rows, held } = order;
+  useEffect(() => onHold(held), [held, onHold]);
   const mixedQuotes = new Set(Array.from(state.strategies.values()).map(s => quoteOf(tradedInstruments(s)))).size > 1;
   const listed = strategiesIn(shown).filter(s => onChosenMarkets(s));
   const counts = countBySeverity(listed);
@@ -353,7 +358,10 @@ function StrategiesCard({ acked }: { acked: ReactNode }) {
       <CardHeader
         id="strategies-title"
         title="Strategies"
-        subtitle={acked}
+        subtitle={<>
+          {acked}
+          {order.waiting ? <span className="subtle" data-tip="Rows stay where they are while you are in the table. They sort again when you leave it.">Order held</span> : null}
+        </>}
         actions={
           <>
             {lock.button}
@@ -368,7 +376,7 @@ function StrategiesCard({ acked }: { acked: ReactNode }) {
           </>
         }
       />
-      <div ref={tableBox}>
+      <div ref={tableBox} {...order.handlers("tbody")}>
       <DataTable
         label="Strategies"
         columns={columns}
@@ -405,14 +413,15 @@ function StrategiesCard({ acked }: { acked: ReactNode }) {
 export function OverviewPage() {
   useTopics("alerts");
   const [showAcked, setShowAcked] = useState(false);
+  const [still, setStill] = useState(false);
   const acked = state.alerts.filter(alert => alert.acked).length;
   return (
     <div className="page">
       <h1 className="sr-only">Overview</h1>
       <div className="overview">
         <FleetCard />
-        <Alerts showAcked={showAcked} />
-        <StrategiesCard acked={acked ? (
+        <Alerts showAcked={showAcked} still={still} />
+        <StrategiesCard onHold={setStill} acked={acked ? (
           <button type="button" className="acked-toggle" aria-expanded={showAcked} onClick={() => setShowAcked(!showAcked)}>
             {showAcked ? "Hide" : "Show"} {acked} acknowledged {f.plural(acked, "alert")}
           </button>

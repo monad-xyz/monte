@@ -53,6 +53,12 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
   click goes to what caused it: an error burst opens the log on its
   problems, with the burst's causes counted and its lines marked; a
   drawdown opens the limits; low gas opens the funds.
+  Past four strategies the rest fold into one line that says how many, and
+  how many of them are critical.
+- **Nothing moves under the pointer.** While the pointer or the keyboard is
+  in the strategies table its rows keep their order ("Order held" says when
+  the sort has moved on) and alerts that come or go leave the table where it
+  is. Out of the table, the rows glide to their new places.
 - **Strategy page**, one per strategy, opened from the table, the navigation
   or the command menu. One screen says how it is: its figures (PnL, volume,
   fees, submits and cancels, markout, position, drawdown), the market it

@@ -219,25 +219,41 @@ export function animateCards(options?: { exits?: boolean }) {
  * below glides instead of jumping. Put the ref on the box; its content is its
  * only child, which may be swapped for another (a keyed tab, say).
  */
-export function useAutoHeight<T extends HTMLElement = HTMLDivElement>() {
+/**
+ * While `still` (someone is aiming at what sits below), what is below does not
+ * move: a box that grows scrolls the page by as much, and one that shrinks
+ * keeps its room until it is let go.
+ */
+export function useAutoHeight<T extends HTMLElement = HTMLDivElement>(still = false) {
   const ref = useRef<T>(null);
+  const held = useRef(still);
+  const settle = useRef<() => void>(undefined);
   useLayoutEffect(() => {
     const box = ref.current;
     if (!box || typeof ResizeObserver === "undefined") return;
     let content: Element | null = null;
     let last = box.offsetHeight;
-    const resize = new ResizeObserver(() => {
+    const fit = () => {
       const next = (content as HTMLElement | null)?.offsetHeight ?? 0;
       if (next === last) return;
+      // Its room is already kept: see where `still` begins, below.
+      if (held.current && next < last) return;
       const running = box.getAnimations().filter(animation => animation.id === FLIP_ID);
       // From where it is now: mid-way through an earlier change, or the old height.
       const from = running.length ? box.getBoundingClientRect().height : last;
       for (const animation of running) animation.cancel();
       last = next;
+      if (held.current) {
+        box.style.minHeight = `${next}px`;
+        shiftPage(box, next - from);
+        return;
+      }
       if (reducedMotion() || Math.abs(from - next) < 1) return;
       const animation = box.animate([{ height: `${from}px`, overflow: "clip" }, { height: `${next}px`, overflow: "clip" }], { duration: MOVE_MS, easing: EASE });
       animation.id = FLIP_ID;
-    });
+    };
+    settle.current = fit;
+    const resize = new ResizeObserver(fit);
     const attach = () => {
       const child = box.firstElementChild;
       if (child === content) return;
@@ -250,7 +266,59 @@ export function useAutoHeight<T extends HTMLElement = HTMLDivElement>() {
     swaps.observe(box, { childList: true });
     return () => { resize.disconnect(); swaps.disconnect(); };
   }, []);
+  useLayoutEffect(() => {
+    held.current = still;
+    const box = ref.current;
+    if (!box) return;
+    if (!still) {
+      box.style.minHeight = "";
+      giveBackRoom(box);
+      settle.current?.();
+      return;
+    }
+    // Kept from the start: once the content has shrunk, the browser has
+    // already pulled the page up to fit.
+    box.style.minHeight = `${box.offsetHeight}px`;
+    // The browser's own correction would come on top of this one.
+    const scroller = scrollerOf(box);
+    if (!scroller) return;
+    scroller.style.overflowAnchor = "none";
+    return () => { scroller.style.overflowAnchor = ""; };
+  }, [still]);
   return ref;
+}
+
+/**
+ * Scrolls by exactly `by` to cancel what a box above has just gained. A page
+ * too short to scroll that far gets the room it lacks at its foot.
+ */
+function shiftPage(box: HTMLElement, by: number) {
+  const scroller = scrollerOf(box);
+  const page = box.parentElement;
+  if (!scroller || !page) return;
+  const target = scroller.scrollTop + by;
+  scroller.scrollTop = target;
+  if (scroller.scrollTop >= target - 1) return;
+  // More than enough, then only what this position needs.
+  const enough = scroller.clientHeight + by;
+  page.style.paddingBottom = `${enough}px`;
+  scroller.scrollTop = target;
+  const spare = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+  page.style.paddingBottom = `${Math.max(0, enough - spare)}px`;
+}
+
+/** Takes that room away, the page settling as it goes. */
+function giveBackRoom(box: HTMLElement | null) {
+  const page = box?.parentElement;
+  const room = page?.style.paddingBottom;
+  if (!page || !room) return;
+  page.style.paddingBottom = "";
+  if (!reducedMotion()) page.animate([{ paddingBottom: room }, { paddingBottom: "0px" }], { duration: MOVE_MS, easing: EASE });
+}
+
+/** What scrolls the page an element is on. */
+function scrollerOf(el: HTMLElement | null): HTMLElement | null {
+  return (el?.closest(".frame__page") as HTMLElement | null) ?? (document.scrollingElement as HTMLElement | null);
 }
 
 const holds = new WeakMap<HTMLElement, () => void>();
@@ -264,7 +332,7 @@ const holds = new WeakMap<HTMLElement, () => void>();
 export function holdHeight(box: HTMLElement | null) {
   if (!box) return;
   holds.get(box)?.();
-  const scroller = (box.closest(".frame__page") as HTMLElement | null) ?? (document.scrollingElement as HTMLElement | null);
+  const scroller = scrollerOf(box);
   if (!scroller) return;
   box.style.minHeight = `${box.offsetHeight}px`;
   const release = () => {
