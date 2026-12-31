@@ -6,8 +6,8 @@
 
 const { canonicalInstrumentId, storedInstrumentIds } = require("./venue-names");
 const {
-  DAY_NS, LOADED_STATUSES, badRequest, buildSegmentDbConfigFromEnv, createNeonQuery,
-  dailyCoverage, mergePeriods, nsToIso, sendError, sendJson,
+  DAY_NS, LOADED_STATUSES, SHOWN_STREAM, badRequest, buildSegmentDbConfigFromEnv, createNeonQuery,
+  dailyCoverage, mergePeriods, nsToIso, sendError, sendJson, streamsSql,
 } = require("./coverage-core");
 
 const HOUR_NS = DAY_NS / 24;
@@ -22,10 +22,10 @@ const MIN_GAP_NS = 60_000_000_000;
 // ingested, so a gap up to now counts only once it is longer than this.
 const INGEST_LAG_NS = HOUR_NS;
 
-// Streams that accompany the book and trades. A market whose funding still
-// records while its book does not has no usable data, so these do not count,
-// unless the market has nothing else.
-const SIDE_STREAMS = ["funding", "snapshot", "snapshots", "orderbook_snapshots"];
+// Streams that accompany the book and trades. A market whose snapshots
+// still record while its book does not has no usable data, so these do not
+// count, unless the market has nothing else.
+const SIDE_STREAMS = ["snapshot", "snapshots", "orderbook_snapshots"];
 
 function mainStreams(names) {
   const main = names.filter(name => !SIDE_STREAMS.includes(name));
@@ -61,27 +61,12 @@ async function handleInstrumentsRequest(req, res) {
   });
 }
 
-// Every (colo, exchange, instrument, stream) ever recorded. Each step seeks
-// past the previous one in the index, so the cost grows with the number of
-// streams and not with the number of segments.
-function streamsSql(tableName) {
-  const key = "colo, exchange, instrument_id, stream";
-  return `RECURSIVE streams AS (
-      (SELECT ${key} FROM ${tableName} ORDER BY ${key} LIMIT 1)
-      UNION ALL
-      SELECT following.* FROM streams s
-      CROSS JOIN LATERAL (
-        SELECT ${key} FROM ${tableName} t
-        WHERE (t.colo, t.exchange, t.instrument_id, t.stream)
-            > (s.colo, s.exchange, s.instrument_id, s.stream)
-        ORDER BY ${key} LIMIT 1
-      ) following
-    )`;
-}
-
+// A segment of no length holds no recorded time. An instrument with nothing
+// else is left out of the table and has no page.
+const NOT_EMPTY = "t.segment_end_ns > t.segment_start_ns";
 const SAME_STREAM = `t.colo = s.colo AND t.exchange = s.exchange
           AND t.instrument_id = s.instrument_id AND t.stream = s.stream
-          AND t.status IN ${LOADED_STATUSES}`;
+          AND t.status IN ${LOADED_STATUSES} AND ${NOT_EMPTY}`;
 
 // Every instrument ever recorded, with the end of its newest segment in each colo.
 async function loadInstruments({ query, tableName, nowNs }) {
@@ -93,7 +78,8 @@ async function loadInstruments({ query, tableName, nowNs }) {
       SELECT segment_end_ns FROM ${tableName} t
       WHERE ${SAME_STREAM}
       ORDER BY segment_start_ns DESC LIMIT 1
-    ) newest`);
+    ) newest
+    WHERE s.${SHOWN_STREAM}`);
   const instruments = [...byInstrumentAndColo(rows)].map(([id, colos]) => ({
     id,
     colos: Object.fromEntries([...colos].map(([colo, streams]) =>
@@ -130,7 +116,8 @@ async function loadDayCoverage({ query, tableName, nowNs }) {
           AND t.segment_end_ns > $1::bigint
       )) period
     ) AS covered_ns
-    FROM streams s`, [String(nowNs - DAY_NS), String(nowNs)]);
+    FROM streams s
+    WHERE s.${SHOWN_STREAM}`, [String(nowNs - DAY_NS), String(nowNs)]);
   const coverage = {};
   for (const [id, colos] of byInstrumentAndColo(rows)) {
     coverage[id] = Object.fromEntries([...colos].map(([colo, streams]) => {
@@ -182,6 +169,7 @@ async function loadInstrument({ query, tableName, id, nowNs, maxRows = MAX_PERIO
         SELECT stream, segment_start_ns, segment_end_ns, byte_size FROM ${tableName} t
         WHERE t.colo = locations.colo AND t.exchange = ANY($1::text[])
           AND t.instrument_id = ANY($2::text[]) AND t.status IN ${LOADED_STATUSES}
+          AND t.${SHOWN_STREAM} AND ${NOT_EMPTY}
         OFFSET 0
       ) found
     ), periods AS (
@@ -229,8 +217,13 @@ function coloHistory(colo, streams, nowNs) {
   const main = mainStreams([...streams.keys()]);
   const periods = periodsOf(main.flatMap(name => streams.get(name)));
   const firstDay = Math.floor(Math.min(...[...streams.values()].map(rows => Number(rows[0].start_ns))) / DAY_NS) * DAY_NS;
-  const daily = merged =>
-    dailyCoverage(merged.map(([start_ns, end_ns]) => ({ start_ns, end_ns })), firstDay, nowNs);
+  // Time too recent to be indexed is not missing, so the last day ends at the
+  // newest data. Just after midnight, that leaves the new day out.
+  const daily = merged => {
+    const last = merged.at(-1)[1];
+    return dailyCoverage(merged.map(([start_ns, end_ns]) => ({ start_ns, end_ns })), firstDay,
+      nowNs - last > INGEST_LAG_NS ? nowNs : Math.min(last, nowNs));
+  };
   const { gaps, gap_count } = findGaps(periods, nowNs);
   return {
     colo,

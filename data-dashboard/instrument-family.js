@@ -26,4 +26,9 @@ function instrumentFamily(rawId, exchange) {
   return ({ WETH: "ETH", CBBTC: "BTC", WBTC: "BTC", XAUT0: "XAUT" })[base] || base;
 }
 
-if (typeof module !== "undefined") module.exports = { instrumentFamily };
+// A link saved before a venue rename names it by its old name.
+function currentExchange(name) {
+  return ({ KURU: "KURU1", DATABENTO: "DB" })[name] || name;
+}
+
+if (typeof module !== "undefined") module.exports = { currentExchange, instrumentFamily };

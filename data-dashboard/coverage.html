@@ -603,10 +603,8 @@
       for (const key of Object.keys(filterState)) {
         filterState[key] = params.has(key) ? new Set(params.getAll(key).filter(Boolean)) : null;
       }
-      // A link saved before a venue rename names it by its old name.
       if (filterState.exchange !== null) {
-        const renamed = { KURU: "KURU1", DATABENTO: "DB" };
-        filterState.exchange = new Set([...filterState.exchange].map(name => renamed[name] || name));
+        filterState.exchange = new Set([...filterState.exchange].map(currentExchange));
       }
       // Keep existing shared product links useful after the filter rename.
       if (!params.has("family") && params.has("product")) {

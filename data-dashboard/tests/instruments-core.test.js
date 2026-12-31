@@ -12,17 +12,45 @@ const tableName = '"segments"';
 const returning = rows => async () => rows;
 
 test("ignores side streams unless a market has nothing else", () => {
-  assert.deepEqual(mainStreams(["events", "funding"]), ["events"]);
-  assert.deepEqual(mainStreams(["funding", "incremental", "snapshot"]), ["incremental"]);
-  assert.deepEqual(mainStreams(["funding"]), ["funding"]);
+  assert.deepEqual(mainStreams(["events", "snapshots"]), ["events"]);
+  assert.deepEqual(mainStreams(["incremental", "snapshot"]), ["incremental"]);
+  assert.deepEqual(mainStreams(["snapshot"]), ["snapshot"]);
+});
+
+test("leaves funding and empty segments out of every query", async () => {
+  const queries = [];
+  const query = async sql => { queries.push(sql); return []; };
+  await loadInstruments({ query, tableName, nowNs: DAY0 });
+  await loadDayCoverage({ query, tableName, nowNs: DAY0 });
+  // An instrument with nothing but funding has no page.
+  await assert.rejects(loadInstrument({ query, tableName, id: "A.B", nowNs: DAY0 }), { statusCode: 404 });
+  assert.equal(queries.length, 3);
+  for (const sql of queries) {
+    assert.match(sql, /\.stream <> 'funding'/);
+    assert.match(sql, /t\.segment_end_ns > t\.segment_start_ns/);
+  }
+});
+
+test("does not count time too recent to be indexed as missing", async () => {
+  const daily = async (now, end) => {
+    const result = await loadInstrument({ tableName, id: "A.B", nowNs: now, query: returning([{ colo: "fal",
+      stream: "events", file_count: "1", byte_size: "1", start_ns: String(DAY0), end_ns: String(end) }]) });
+    assert.deepEqual(result.colos[0].streams[0].daily, result.colos[0].daily);
+    return result.colos[0].daily;
+  };
+  // Ten minutes into a day with nothing indexed yet, the day is left out.
+  assert.deepEqual(await daily(DAY0 + 2 * DAY + HOUR / 6, DAY0 + 2 * DAY), [100, 100]);
+  assert.deepEqual(await daily(DAY0 + DAY + 2 * HOUR, DAY0 + DAY + 1.5 * HOUR), [100, 100]);
+  // Past the usual delay, the missing time counts.
+  assert.deepEqual(await daily(DAY0 + DAY + 2 * HOUR, DAY0 + DAY), [100, 0]);
 });
 
 test("lists each instrument once, with its newest data in each colo", async () => {
   const result = await loadInstruments({ tableName, nowNs: DAY0 + DAY, query: returning([
     { colo: "fal", instrument_id: "KURU.MONUSDC", stream: "incremental", last_ns: String(DAY0) },
     { colo: "fal", instrument_id: "KURU1.MONUSDC", stream: "incremental", last_ns: String(DAY0 + 2 * HOUR) },
-    // Funding that still records must not hide a book that stopped.
-    { colo: "fal", instrument_id: "KURU1.MONUSDC", stream: "funding", last_ns: String(DAY0 + 9 * HOUR) },
+    // Snapshots that still record must not hide a book that stopped.
+    { colo: "fal", instrument_id: "KURU1.MONUSDC", stream: "snapshot", last_ns: String(DAY0 + 9 * HOUR) },
     { colo: "tok", instrument_id: "BYBIT.BTCUSDT", stream: "events", last_ns: String(DAY0 + HOUR) },
   ]) });
   assert.deepEqual(result.colos, ["fal", "tok"]);
@@ -38,7 +66,7 @@ test("reports the last day's coverage of the main stream", async () => {
     params = values;
     return [
       { colo: "fal", instrument_id: "OKX.BTCUSDT", stream: "events", covered_ns: String(6 * HOUR) },
-      { colo: "fal", instrument_id: "OKX.BTCUSDT", stream: "funding", covered_ns: String(DAY) },
+      { colo: "fal", instrument_id: "OKX.BTCUSDT", stream: "snapshot", covered_ns: String(DAY) },
       { colo: "tok", instrument_id: "OKX.BTCUSDT", stream: "events", covered_ns: null },
     ];
   } });
@@ -53,7 +81,7 @@ test("shows one instrument's days and gaps, separately per colo", async () => {
   const result = await loadInstrument({ tableName, id: "KURU1.MONUSDC", nowNs: DAY0 + 3 * DAY, query: async (_, values) => {
     params = values;
     return [
-      period("fal", "funding", DAY0, DAY0 + 3 * DAY),
+      period("fal", "snapshot", DAY0, DAY0 + 3 * DAY),
       period("fal", "incremental", DAY0 + 12 * HOUR, DAY0 + DAY),
       period("fal", "incremental", DAY0 + 2 * DAY, DAY0 + 2 * DAY + 12 * HOUR),
       period("tok", "incremental", DAY0 + 2 * DAY, DAY0 + 3 * DAY - HOUR / 2),
@@ -64,7 +92,7 @@ test("shows one instrument's days and gaps, separately per colo", async () => {
   assert.equal(fal.first_date, "2026-06-01");
   assert.deepEqual(fal.daily, [50, 0, 50]);
   assert.deepEqual(fal.streams.map(stream => [stream.name, stream.daily, stream.file_count]), [
-    ["funding", [100, 100, 100], 4], ["incremental", [50, 0, 50], 8]]);
+    ["snapshot", [100, 100, 100], 4], ["incremental", [50, 0, 50], 8]]);
   assert.deepEqual(fal.gaps, [
     { start_ns: DAY0 + 2 * DAY + 12 * HOUR, end_ns: null, kind: "windows" },
     { start_ns: DAY0 + DAY, end_ns: DAY0 + 2 * DAY, kind: "windows" },

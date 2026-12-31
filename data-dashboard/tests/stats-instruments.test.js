@@ -74,3 +74,8 @@ test('Pendle families group expiries and addresses by token kind and asset', () 
     }
   }
 });
+
+test("old links name renamed venues by their current names", () => {
+  const { currentExchange } = require("../instrument-family");
+  assert.deepEqual(["KURU", "DATABENTO", "OKX"].map(currentExchange), ["KURU1", "DB", "OKX"]);
+});

@@ -36,8 +36,16 @@ and down arrows choose a row, and Enter opens it.
 With several colos, each also gets a column. Here and on the instrument page,
 colos are in alphabetical order, except that one without data from the last week
 counts as stopped and goes at the end. Only the book and trade streams
-count: a market whose `funding` or `snapshot` stream still records while its
-book does not shows **No**. The instrument page lists every stream.
+count: a market whose `snapshot` stream still records while its book does not
+shows **No**. The instrument page lists every stream except `funding`.
+
+Instruments and Availability leave out `funding` streams, and any colo that has
+nothing else. Funding history is collected separately, as one file per day, so
+it says nothing about whether a market is being recorded.
+
+On the instrument page, today ends at the newest indexed data unless that is over
+an hour old, so the indexing delay does not look like missing data. Just after
+00:00 UTC, the new day is therefore not shown yet.
 
 The instrument page also lists **times with no recorded file**. A recorder
 writes one file per 15-minute window, and none for a window in which nothing
@@ -57,7 +65,7 @@ as [below](#availability-request-cache).
 
 The Availability page shows one recording location (colo) at a time. Use
 the **Colo** selector to switch locations while keeping the date range and
-market filters. It lists all locations in the segment index, including those
+market filters. It lists all locations with a stream other than `funding`, including those
 without data for the selected dates. A link such as `/coverage?colo=tok` overrides
 the deployment default. Both valid links and the default work even when
 the list is unavailable or a new location has yet to appear in it. Links from

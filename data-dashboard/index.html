@@ -10,7 +10,7 @@
   </script>
   <script>
     // This address was the availability page's; keep its saved links working.
-    if (/[?&](start|end|colo)=/.test(location.search)) location.replace("/coverage" + location.search);
+    if (/[?&](start|end|colo|product)=/.test(location.search)) location.replace("/coverage" + location.search);
     // Start loading before the rest of the page is parsed.
     const load = path => fetch(path).then(async response => {
       const payload = await response.json();
@@ -86,6 +86,7 @@
       for (const key of FILTERS) {
         menus[key].selected = params.has(key) ? new Set(params.getAll(key).filter(Boolean)) : null;
       }
+      if (menus.exchange.selected) menus.exchange.selected = new Set([...menus.exchange.selected].map(currentExchange));
       // A leading "-" sorts descending; later sorts break ties in earlier ones.
       sorts = (params.has("sort") ? params.getAll("sort") : ["exchange"])
         .map(sort => ({ key: sort.replace(/^-/, ""), descending: sort.startsWith("-") }));
