@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type HTMLAttributes, type ReactNode, type Ref } from "react";
+import { useEffect, useLayoutEffect, useRef, type HTMLAttributes, type ReactNode, type RefObject } from "react";
 import { cx } from "./cx.ts";
 import { markFade } from "./scrollFade.ts";
 import "./ScrollArea.css";
@@ -10,9 +10,11 @@ import "./ScrollArea.css";
 export function ScrollArea({ as: Tag = "div", className, children, outerRef, ...rest }: HTMLAttributes<HTMLElement> & {
   as?: "div" | "ul";
   children: ReactNode;
-  outerRef?: Ref<HTMLDivElement>;
+  /** The box itself, for a caller that needs it too. */
+  outerRef?: RefObject<HTMLElement | null>;
 }) {
-  const ref = useRef<HTMLElement | null>(null);
+  const own = useRef<HTMLElement | null>(null);
+  const ref = outerRef ?? own;
   // Content changes with every render, so the fade is measured after each.
   useLayoutEffect(() => markFade(ref.current, "y"));
   useEffect(() => {
@@ -23,14 +25,10 @@ export function ScrollArea({ as: Tag = "div", className, children, outerRef, ...
     observer.observe(el);
     for (const child of el.children) observer.observe(child);
     return () => observer.disconnect();
-  }, []);
+  }, [ref]);
   return (
     <Tag
-      ref={(el: HTMLElement | null) => {
-        ref.current = el;
-        if (typeof outerRef === "function") outerRef(el as HTMLDivElement | null);
-        else if (outerRef) (outerRef as { current: HTMLElement | null }).current = el;
-      }}
+      ref={ref as RefObject<HTMLDivElement & HTMLUListElement>}
       className={cx("ds-scroll-area", className)}
       onScroll={event => markFade(event.currentTarget, "y")}
       {...rest}

@@ -157,10 +157,10 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
 
   // Prices are known from the first sample on; what our orders did, before it.
   const firstT = samples.length ? samples[0].t : t1;
+  const earlier = firstT > t0 && (spans.some(span => span.start < firstT) || fills.some(fill => fill.t < firstT));
   if (firstT > t0) {
     const boundary = Math.min(pad.left + plotW, xOf(firstT));
     const w = boundary - pad.left;
-    const earlier = spans.some(span => span.start < firstT) || fills.some(fill => fill.t < firstT);
     if (!earlier) {
       const note = "Prices start when the page opens";
       const nw = ctx.measureText(note).width;
@@ -342,7 +342,7 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
   }
 
   // Said over the orders it is about, cut out of them so none runs through it.
-  if (firstT > t0 && (spans.some(span => span.start < firstT) || fills.some(fill => fill.t < firstT))) {
+  if (earlier) {
     const boundary = Math.min(pad.left + plotW, xOf(firstT));
     const note = "Before this, orders and fills only";
     const nw = ctx.measureText(note).width;

@@ -9,6 +9,8 @@ export function markFade(el: HTMLElement | null, axis: "x" | "y") {
   const start = max > 1 && at > 1;
   const end = max > 1 && at < max - 1;
   const fade = start && end ? "both" : start ? "start" : end ? "end" : null;
+  // Measured on every render, so it is only written when it changes.
+  if ((el.dataset.fade ?? null) === fade) return;
   if (fade) el.dataset.fade = fade;
   else delete el.dataset.fade;
 }

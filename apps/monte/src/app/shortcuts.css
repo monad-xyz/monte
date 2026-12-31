@@ -37,4 +37,4 @@
 @media (prefers-reduced-motion: reduce) { .sequence-hint { animation: none; } }
 
 /* ---- Regions reached with F6 ---- */
-.topbar:focus-visible, .frame__page:focus-visible, .right-panel:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset-inset); }
+.topbar:focus-visible, .frame__page:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset-inset); }

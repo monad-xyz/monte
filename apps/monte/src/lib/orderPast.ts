@@ -5,9 +5,11 @@
 import type { LogLine } from "./types.ts";
 import type { FillEvent, OrderSpan } from "./marketHistory.ts";
 
+type PastSpan = OrderSpan & { instrument: string };
+
 export interface OrderPast {
   /** Oldest first. The ones still open at the end of the log have no `end`. */
-  spans: (OrderSpan & { instrument: string })[];
+  spans: PastSpan[];
   fills: (FillEvent & { instrument: string })[];
 }
 
@@ -27,7 +29,7 @@ export function orderPast(
 ): OrderPast {
   const past: OrderPast = { spans: [], fills: [] };
   /** What is left to fill of each order, and the stretch it is resting in. */
-  const orders = new Map<string, { left: number | null; span: OrderSpan | null }>();
+  const orders = new Map<string, { left: number | null; span: PastSpan | null }>();
   const run = lines.findLastIndex(line => /new session/.test(line.text ?? ""));
   for (let i = run + 1; i < lines.length; i++) {
     const line = lines[i];
@@ -52,19 +54,19 @@ export function orderPast(
       case "modify_ack": {
         if (!parts) break;
         if (line.kind === "modify_ack") end("moved");
-        const span = { id, strategy, instrument, side, price, remaining: quantity, filled: 0, start: t, end: null, outcome: "active" } as const;
-        past.spans.push({ ...span });
+        const span: PastSpan = { id, strategy, instrument, side, price, remaining: quantity, filled: 0, start: t, end: null, outcome: "active" };
+        past.spans.push(span);
         // An immediate order can fill before it is confirmed: keep what that left.
         const left = line.kind === "ack" ? order?.left ?? quantity : quantity;
-        orders.set(id, { left, span: past.spans[past.spans.length - 1] });
+        orders.set(id, { left, span });
         break;
       }
       case "fill": {
         if (!parts) break;
-        const left = order?.left == null ? null : order.left - quantity;
-        const partial = left != null && left > quantity * 1e-6;
+        const left = order?.left == null ? 0 : order.left - quantity;
+        const partial = left > quantity * 1e-6;
         past.fills.push({ t, strategy, instrument, side, price, quantity, orderId: id, partial });
-        if (partial) order!.left = left;
+        if (order && partial) order.left = left;
         else {
           end("filled");
           orders.delete(id);

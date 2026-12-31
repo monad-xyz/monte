@@ -9,4 +9,3 @@
 .funds__facts a { color: var(--color-text); text-decoration: underline; text-decoration-color: var(--color-border-strong, var(--color-border)); text-underline-offset: 3px; }
 .funds__na { color: var(--color-text-subtle); font-style: italic; }
 .funds__note { font-size: var(--text-sm); margin: 0; }
-.funds__gas { display: flex; flex-direction: column; gap: var(--space-0-5); font-variant-numeric: tabular-nums; }

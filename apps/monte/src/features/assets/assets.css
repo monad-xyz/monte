@@ -16,5 +16,4 @@
 /* The venue badge ring takes the colour of what it sits on. */
 .ladder-card { --avatar-ring: var(--color-surface-sunken); }
 .markets__slot .ladder-card { --avatar-ring: var(--color-surface); }
-.right-panel { --avatar-ring: var(--color-sidebar); }
 .ds-popover, .ds-command { --avatar-ring: var(--color-surface-raised); }
