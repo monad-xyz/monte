@@ -25,7 +25,7 @@ const openColumns = (strategy: Strategy): Column<Order>[] => [
   { key: "remaining", header: "Remaining", align: "right", render: o => <>{f.quantity(o.remaining_quantity)}<span className="subtle"> / {f.quantity(o.quantity)}</span></> },
   { key: "status", header: "Status", render: o => <Tag tone={STATUS_TONE[o.status ?? ""] ?? "neutral"}>{String(o.status ?? "").replace(/_/g, " ")}</Tag> },
   { key: "actor", header: "Actor", render: o => <span className="muted">{o.actor_id}</span> },
-  { key: "tif", header: "TIF", render: o => <span className="muted mono">{o.time_in_force}</span> },
+  { key: "tif", header: "TIF", render: o => <span className="muted">{String(o.time_in_force ?? "").replace(/_/g, " ")}</span> },
   { key: "age", header: "Age", align: "right", render: o => <span className="muted">{f.age(botAgeMs(strategy, o.created_timestamp))}</span> },
 ];
 
@@ -40,10 +40,13 @@ const fillColumns: Column<Order>[] = [
 ];
 
 const actorColumns: Column<Actor>[] = [
-  { key: "actor", header: "Actor", render: a => a.actor_id },
-  { key: "type", header: "Type", render: a => <span className="muted">{a.actor_type}</span> },
+  // Its id begins with its type; under it, how it values the instrument.
+  {
+    key: "valued",
+    header: "Actor",
+    render: a => <span className="actor-cell"><span>{a.actor_id}</span>{a.valuation ? <span className="actor-cell__valuation" data-tip={a.valuation}>{a.valuation}</span> : null}</span>,
+  },
   { key: "instrument", header: "Instrument", render: a => (a.instrument ? <MarketName instrument={a.instrument} size="sm" /> : null) },
-  { key: "valuation", header: "Valuation", render: a => <span className="muted mono">{a.valuation}</span> },
   { key: "fv", header: "Fair value", align: "right", render: a => (a.fair_value_is_valid ? f.price(a.fair_value_number ?? a.fair_value) : <span className="warning-text">invalid</span>) },
 ];
 
@@ -70,7 +73,7 @@ export function OrdersTab({ strategy }: { strategy: Strategy }) {
     actors: (
       <Card flush>
         <CardHeader title="Actors" subtitle="Where each actor values its instrument" reorder={sortable.reorder("actors")} />
-        <DataTable label="Actors" dense columns={actorColumns} rows={strategy.actors ?? []} rowKey={a => a.actor_id} empty={<EmptyState title="No actors reported" />} />
+        <DataTable label="Actors" columns={actorColumns} rows={strategy.actors ?? []} rowKey={a => a.actor_id} empty={<EmptyState title="No actors reported" />} />
       </Card>
     ),
     funds: (

@@ -5,12 +5,17 @@
 /* Order updates and elapsed times must not resize adjacent columns. */
 .orders .ds-table { table-layout: fixed; }
 .orders .ds-table-scroll { scrollbar-gutter: stable; }
-.orders .ds-table th { width: 128px; }
-.orders .ds-table th[data-col="side"] { width: 84px; }
-.orders .ds-table th[data-col="instrument"] { width: 190px; }
-.orders .ds-table th[data-col="remaining"] { width: 196px; }
-.orders .ds-table th[data-col="status"] { width: 202px; }
-.orders .ds-table th[data-col="actor"], .orders .ds-table th[data-col="amount"] { width: 160px; }
+.orders .ds-table th { width: 92px; }
+.orders .ds-table th[data-col="side"] { width: 76px; }
+.orders .ds-table th[data-col="instrument"] { width: 168px; }
+.orders .ds-table th[data-col="remaining"] { width: 142px; }
+.orders .ds-table th[data-col="status"] { width: 124px; }
+.orders .ds-table th[data-col="actor"], .orders .ds-table th[data-col="amount"] { width: 100px; }
+/* What is left goes to the longest text, on one line. */
+.orders .ds-table th[data-col="valued"] { width: auto; }
+.orders .ds-table th[data-col="fv"] { width: 112px; }
+.actor-cell { display: flex; flex-direction: column; min-width: 0; line-height: 1.4; }
+.actor-cell__valuation { overflow: hidden; color: var(--color-text-muted); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .orders .ds-table th[data-col="tif"] { width: 80px; }
 .orders .ds-table td, .orders .market-name__pair { white-space: normal; overflow-wrap: anywhere; }
 .orders .market-name { max-width: 100%; }
