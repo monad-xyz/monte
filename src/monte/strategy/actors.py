@@ -84,6 +84,28 @@ class Actor:
     `baseline_edge_bps` is a number, or a Signal (or its id) for an edge that
     changes over time. Nothing bounds a Signal's edge, so clamp it with an
     `Expression`.
+
+    Parameters:
+    - `instrument`: Market where this Actor places orders.
+    - `valuation`: Signal that supplies the Actor's fair value.
+    - `bid_valuation`: Signal that replaces valuation for pricing buy orders.
+    - `ask_valuation`: Signal that replaces valuation for pricing sell orders.
+    - `quantity`: Base units per order. One order of this size is one position iteration.
+    - `baseline_edge_bps`: Distance from fair value per side before position adjustments. One basis point is 0.01%. A Signal can supply this value.
+    - `iterations_max`: Position limit in multiples of quantity. The Actor stops increasing its position at this limit.
+    - `iterations_max_with_inflights`: Limit in iterations that also counts orders awaiting a response.
+    - `iterations_widen`: Position in iterations where skew reaches full strength and entry orders start to widen.
+    - `prop_skew_entry`: Fraction of baseline edge added at full skew to orders that increase the position.
+    - `prop_skew_exit`: Fraction of baseline edge removed at full skew from orders that reduce the position.
+    - `prop_skew_entry_widen`: Additional widening applied when the position reaches iterations_widen.
+    - `prop_maintain`: Fraction of the submit edge an order can lose before the Quoter moves it farther from fair value.
+    - `prop_improve`: Fraction of extra edge an order can gain before the Quoter moves it closer to fair value.
+    - `price_change_mode`: How the Quoter replaces a resting order when its price changes.
+    - `post_only`: Reject an order if it would trade immediately instead of resting on the book.
+    - `num_levels`: Number of orders to maintain on each side of the book.
+    - `level_spacing`: Price difference between adjacent levels. Must be a multiple of the market tick size.
+    - `global_position_projector`: Projector that combines positions across instruments for global limits.
+    - `global_position_projector_output_index`: Which projector output to use for the global position, starting at zero.
     """
 
     type: str

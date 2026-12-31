@@ -75,6 +75,24 @@ def _with_seconds(local_time: str) -> str:
 
 @dataclass(frozen=True)
 class Strategy:
+    """Actors and market data used together in one run.
+
+    Parameters:
+    - `feeds`: Markets that supply data to this strategy.
+    - `instrument`: Market identifier, including its venue.
+    - `feed_settings`: Per-market overrides for how the strategy reads data.
+    - `pnl_mark_signal`: Signal used to value the position for profit and loss.
+    - `pnl_monitor_params`: Limits on losses from the highest profit and loss reached.
+    - `drawdown_reduce`: Loss from the peak, in quote currency, at which orders may only reduce the position.
+    - `drawdown_shutdown`: Loss from the peak, in quote currency, at which the strategy stops.
+    - `pnl_mark_resume_delay_seconds`: Time in seconds to wait after the profit and loss mark becomes valid again.
+    - `max_short_position`: Largest allowed short position in base units.
+    - `trading_hours`: Times when the strategy may place new orders.
+    - `order_reference_price`: Price used to check order value and distance from the market.
+    - `max_order_price_deviation_bps`: Maximum distance from the reference price, in basis points.
+    - `global_position_projectors`: Rules for combining positions across instruments.
+    """
+
     actors: Sequence[Actor]
     pnl_monitor_params: Mapping[str, int | float]
     max_short_position: int | float | None = None

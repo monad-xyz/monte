@@ -17,6 +17,11 @@
 //! `EOPSignalSampler` never see stale trade impulses on book-only packets)
 //! while preserving the internal open-aggressor accumulator across packets so
 //! multi-packet sweeps continue to combine cleanly.
+//!
+//! Parameters:
+//! - `instrument`: feed instrument to observe.
+//! - `attr`: attribute to emit for trades from the same aggressor, such as count, quantity or average_price.
+
 
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 

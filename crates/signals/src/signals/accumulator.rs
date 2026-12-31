@@ -1,6 +1,7 @@
 //! `Accumulator` signal.
 //!
 //! Parameters:
+//! - `invalid_as_zero`: count invalid inputs as zero. When false, an invalid required input invalidates the sum.
 //! - `input_signal`: numeric signal to add into the rolling accumulator.
 //! - `snap_signal`: numeric signal that controls whether to add `input_signal`.
 //! - `reset_signal`: optional numeric signal that controls whether to reset the

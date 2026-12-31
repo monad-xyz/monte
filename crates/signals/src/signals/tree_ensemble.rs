@@ -4,6 +4,7 @@
 //! XGBoost `gbtree`/`dart` model) over ordered child Signals.
 //!
 //! Parameters:
+//! - `clock`: optional Signal that controls when the model is evaluated.
 //! - `signals`: ordered signal ids matching the model's feature indices `0..N-1`.
 //! - `trees`: array of tree objects, each with parallel arrays of length `>= 1`:
 //!   - `split_indices`: integer feature index for each node (ignored for leaves).

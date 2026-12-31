@@ -1,5 +1,13 @@
 //! Uniform top-N book additions and cancellations. All views of the same
 //! window share one book, one packet matcher and the three unit totals.
+//!
+//! Parameters:
+//! - `instrument`: feed instrument to observe.
+//! - `metric`: which additions or cancellations to count across the tracked levels.
+//! - `levels`: number of price levels to track on each side of the book.
+//! - `unit`: measure changes in base units, quote notional or normalized units.
+//! - `passive_only`: exclude removals caused by trades.
+
 use super::passive_flow::{
     Execution, Level, PendingLevels, Unit, consume_quantity, valid_book_bbo, visit_levels,
 };

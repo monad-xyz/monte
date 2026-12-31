@@ -1,4 +1,12 @@
 //! Exact order statistics over the last N clocked observations.
+//!
+//! Parameters:
+//! - `input`: Signal whose latest sample is compared with its recent values.
+//! - `clock`: Signal that triggers a new sample when valid and nonzero.
+//! - `window`: number of recent samples to retain, at least two.
+//! - `output`: statistic to emit (rank, q25, median, q75, iqr or scaled).
+//! - `min_periods`: samples required before the first output. Defaults to the window size.
+
 mod tree;
 
 use std::{

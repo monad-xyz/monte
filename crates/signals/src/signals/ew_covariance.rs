@@ -7,6 +7,18 @@
 //! Uses Finch's (2009) incremental recurrence with `alpha = 1 / w_sum` for
 //! warm-up bias correction and guaranteed non-negative variances, plus `libm`
 //! transcendentals for cross-platform determinism.
+//!
+//! Parameters:
+//! - `x`: first input Signal, the explanatory variable for the regression.
+//! - `y`: second input Signal, the dependent variable for the regression.
+//! - `clock`: Signal that triggers sampling of both inputs.
+//! - `output`: statistic to emit (beta, corr, cov, residual or r2).
+//! - `half_life_s`: seconds until a sample retains half of its original weight.
+//! - `min_samples`: minimum sample count before the output is valid.
+//! - `min_var`: variance threshold for correlation and adjustment to the regression denominator.
+//! - `demean`: subtract running means when computing the moments.
+//! - `min_w_sum`: minimum total weight of decayed samples before the output is valid.
+
 
 use super::{PropagationGate, clock_active};
 use crate::{
