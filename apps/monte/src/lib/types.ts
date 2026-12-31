@@ -186,7 +186,10 @@ export interface Alert {
   severity: Severity;
   title: string;
   detail: string;
+  /** When it began, in Unix ms. */
   since?: number;
+  /** It may have begun before `since`: until then this console could not tell. */
+  atLeast?: boolean;
   /** The operator has seen it; it no longer counts until it changes. */
   acked?: boolean;
   /** Worth a desktop notification although not critical: something the strategy did by itself. */

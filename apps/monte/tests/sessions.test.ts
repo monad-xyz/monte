@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applySnapshot, backendAlive, dataLive, waitingForStrategies, setAcked, state, replaceLog, applyLog } from "../src/lib/store.ts";
+import { applySnapshot, backendAlive, dataLive, waitingForStrategies, setAcked, state, replaceLog, applyLog, sample } from "../src/lib/store.ts";
 import { invalidateLogReads, loadLog } from "../src/lib/log.ts";
 
 Object.assign(globalThis, { requestAnimationFrame: () => 1 });
@@ -36,6 +36,53 @@ test("log backfill fills gaps and retains overlapping streamed lines exactly onc
   replaceLog("example", [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }]);
   assert.deepEqual(state.logs.get("example")?.map(line => line.id), [1, 2, 3, 4, 5]);
   assert.equal(state.logs.get("example")?.[3].text, "live");
+});
+
+test("a pause is not a change of mode: who set it stands", () => {
+  const id = "paused";
+  const change = (n: number, from: string, to: string, reason: string) =>
+    ({ id: n, kind: "mode_change", level: "info", text: "", message: reason, mode_change: { from, to, reason } });
+  applyLog({ strategy_id: id, lines: [change(1, "Normal", "ReducePosition", "control_command")] });
+  applyLog({ strategy_id: id, lines: [change(2, "ReducePosition", "ReducePositionPaused", "pnl_marks_invalid"), change(3, "ReducePositionPaused", "ReducePosition", "pnl_marks_valid")] });
+  assert.equal(state.modeChanges.get(id)?.manual, true);
+  applyLog({ strategy_id: id, lines: [change(4, "ReducePosition", "Stopped", "drawdown_shutdown")] });
+  assert.equal(state.modeChanges.get(id)?.manual, false);
+});
+
+test("the age of a mode does not depend on the bot's clock", () => {
+  for (const skewMs of [-3_600_000, 3_600_000]) {
+    const id = `skewed${skewMs}`;
+    const received = Date.now();
+    applyLog({ strategy_id: id, lines: [{ id: 1, kind: "mode_change", level: "error", text: "", timestamp_ns: (received + skewMs - 60_000) * 1e6,
+      message: "drawdown", mode_change: { from: "Normal", to: "Stopped", reason: "drawdown_shutdown" } }] });
+    applySnapshot({ status, strategies: [{ strategy_id: id, mode: "Stopped", received_unix_ms: received, timestamp_ns: (received + skewMs) * 1e6 }] });
+    const { since } = state.alerts.find(a => a.key === `${id}|mode`)!;
+    assert.ok(Math.abs(received - 60_000 - since!) < 1000, `${skewMs}: ${received - since!}`);
+  }
+});
+
+test("an alert began when it did, however long the console is disconnected", () => {
+  const id = "frozen";
+  const received = Date.now();
+  applyLog({ strategy_id: id, lines: [{ id: 1, kind: "mode_change", level: "error", text: "", timestamp_ns: (received - 60_000) * 1e6,
+    message: "drawdown", mode_change: { from: "Normal", to: "Stopped", reason: "drawdown_shutdown" } }] });
+  applySnapshot({ status, strategies: [{ strategy_id: id, mode: "Stopped", pnl_mark_valid: false, received_unix_ms: received, timestamp_ns: received * 1e6 }] });
+  const began = () => state.alerts.filter(a => a.strategyId === id).map(a => [a.key, a.since]);
+  const before = began();
+  assert.equal(before.length, 2);
+  const { now: clock } = Date;
+  const { connection } = state;
+  try {
+    state.connection = { ...connection, state: "down" };
+    for (const minutes of [1, 10]) {
+      Date.now = () => received + minutes * 60_000;
+      sample();
+      assert.deepEqual(began(), before);
+    }
+  } finally {
+    Date.now = clock;
+    state.connection = connection;
+  }
 });
 
 test("a backend that restarted starts the log again", () => {

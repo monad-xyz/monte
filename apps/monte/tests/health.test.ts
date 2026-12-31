@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  telemetry, strategyLists, strategyAlerts, worstSeverity, netMarkouts, countsAsError, AlertClock, drawdownLevel,
+  unjudgedAlerts, telemetry, strategyLists, strategyAlerts, worstSeverity, netMarkouts, countsAsError, AlertClock, drawdownLevel,
   walletState, gasBalance, gasRunwayMs, emaStep, ackId, modeChangeOf, BALANCE_STALE_MS, GAS_WARN_MS, GAS_CRITICAL_MS,
   RESTART_ALERT_MS,
 } from "../src/lib/health.ts";
@@ -106,10 +106,24 @@ test("a cancel that lost the race with its fill is not an error", () => {
 test("alert clock keeps the first time an alert fired until it clears", () => {
   const clock = new AlertClock();
   const alert = (): Alert[] => [{ key: "a|x", strategyId: "a", severity: "warning", title: "t", detail: "d" }];
-  assert.equal(clock.stamp(alert(), 100)[0].since, 100);
-  assert.equal(clock.stamp(alert(), 200)[0].since, 100);
-  clock.stamp([], 300);
-  assert.equal(clock.stamp(alert(), 400)[0].since, 400);
+  const stamp = (alerts: Alert[], at: number) => clock.stamp(alerts, at, ["a"]).map(a => [a.since, a.atLeast ?? false]);
+  assert.deepEqual(stamp(alert(), 100), [[100, true]], "there when the console opened: older than that");
+  assert.deepEqual(stamp(alert(), 200), [[100, true]]);
+  stamp([], 300);
+  assert.deepEqual(stamp(alert(), 400), [[400, false]]);
+  assert.deepEqual(stamp([{ ...alert()[0], since: 50 }], 500), [[50, false]], "one that knows when it began");
+  clock.stamp([], 600, ["a"], ["a|x"]);
+  assert.deepEqual(stamp(alert(), 700), [[700, true]], "its rule had nothing to go on just before");
+  clock.stamp([], 800, []);
+  assert.deepEqual(stamp(alert(), 900), [[900, true]], "nothing was heard just before");
+});
+
+test("an alert says since when it holds, where the strategy tells", () => {
+  const offline = strategyAlerts(strategy({ received_unix_ms: NOW - 13 * 3_600_000 }), NOW);
+  assert.deepEqual([offline[0].title, offline[0].since], ["Telemetry lost", NOW - 13 * 3_600_000]);
+  const change = modeChangeOf({ timestamp_ns: (NOW - 60_000) * 1e6, text: "ERROR strategy mode Normal -> Stopped: drawdown" });
+  assert.equal(strategyAlerts(strategy({ mode: "Stopped" }), NOW, { modeChange: change })[0].since, NOW - 60_000);
+  assert.equal(strategyAlerts(strategy({ mode: "Stopped" }), NOW)[0].since, undefined);
 });
 
 test("drawdown level warns near reduce and is critical near shutdown", () => {
@@ -173,13 +187,13 @@ test("a late status labels Stale at 3 s but only alerts after 5 s", () => {
 
 test("mode changes are read from the strategy log, with their cause", () => {
   assert.deepEqual(modeChangeOf({ text: "ERROR strategy mode ReducePosition -> Stopped: drawdown 1600.0000 reached drawdown_shutdown 1500" }), {
-    from: "ReducePosition", to: "Stopped", reason: "drawdown 1600.0000 reached drawdown_shutdown 1500", manual: false, atStart: false,
+    from: "ReducePosition", to: "Stopped", reason: "drawdown 1600.0000 reached drawdown_shutdown 1500", manual: false, atStart: false, at: null,
   });
   assert.equal(modeChangeOf({ text: "INFO strategy mode Stopped -> Normal: set by control command" })?.manual, true);
   assert.equal(modeChangeOf({ text: "ACK SUB Bid 10 MON @ 1 USDC" }), null);
   // Told by its code, whatever the words.
   const sent = (reason: string, message: string) => modeChangeOf({ kind: "mode_change", message, mode_change: { from: "Normal", to: "Stopped", reason } });
-  assert.deepEqual(sent("control_command", "stopped by hand"), { from: "Normal", to: "Stopped", reason: "stopped by hand", manual: true, atStart: false });
+  assert.deepEqual(sent("control_command", "stopped by hand"), { from: "Normal", to: "Stopped", reason: "stopped by hand", manual: true, atStart: false, at: null });
   assert.equal(sent("rate_limited", "")?.reason, "rate_limited");
 });
 
@@ -230,4 +244,13 @@ test("a feed waiting for its first snapshot is a warning, not a critical", () =>
 test("a limit of 0 is off and never counts as near", () => {
   assert.equal(drawdownLevel(strategy({ drawdown: 1000, drawdown_reduce: 0, drawdown_shutdown: 0 })), "ok");
   assert.equal(drawdownLevel(strategy({ drawdown: 95, drawdown_reduce: 100, drawdown_shutdown: 0 })), "warning");
+});
+
+test("a rule without its figures says nothing, not that all is well", () => {
+  const unjudged = (overrides = {}, evidence = {}) =>
+    unjudgedAlerts(strategy(overrides), { gasBalance: 5, gasRate: 0, errorsHeard: true, ...evidence });
+  assert.deepEqual(unjudged(), []);
+  assert.deepEqual(unjudged({}, { gasRate: null }), ["Strategy:a|gas"]);
+  assert.deepEqual(unjudged({}, { gasBalance: 0, gasRate: null }), [], "out of gas needs no rate");
+  assert.deepEqual(unjudged({ drawdown: null }, { gasBalance: null, errorsHeard: false }), ["Strategy:a|gas", "Strategy:a|drawdown", "Strategy:a|errors"]);
 });
