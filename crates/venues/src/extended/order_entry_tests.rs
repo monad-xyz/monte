@@ -2515,6 +2515,38 @@ fn a_foreign_fill_is_fatal_once_no_submit_can_own_it() {
 }
 
 #[test]
+fn later_submits_do_not_keep_a_foreign_fill_waiting() {
+    let server = FakeServer::start(FakeState::default());
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    let first = hold_reply(&server);
+    venue.submit(submit_req("first", Side::Buy, 46700.0, 0.001, true)).unwrap();
+    placed(&server, 0);
+    push_trade(&server, trade(9001, 888, None));
+    std::thread::sleep(Duration::from_millis(100));
+    // Sent after the fill arrived, so it cannot own it.
+    let _second = hold_reply(&server);
+    venue.submit(submit_req("second", Side::Buy, 46600.0, 0.001, true)).unwrap();
+    placed(&server, 1);
+    venue.check_health().unwrap();
+    first.send(()).unwrap();
+    wait_for_fatal(&mut venue, "unknown order_id 888");
+}
+
+#[test]
+fn a_slow_cancel_does_not_delay_reporting_a_fatal_error() {
+    let server = FakeServer::start(FakeState {
+        mass_cancel_delay: Duration::from_secs(4),
+        ..Default::default()
+    });
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    push_liquidation(&server);
+    wait_for_fatal(&mut venue, "LIQUIDATION");
+    assert_eq!(server.state.lock().unwrap().mass_cancel_count, 0);
+    // The cancel still finishes.
+    wait_for(&server, "the cancel", |st| st.mass_cancel_count == 1);
+}
+
+#[test]
 fn a_lost_connection_recovers_every_submit_in_flight_once() {
     let server = FakeServer::start(FakeState { fail_after_placement: true, ..Default::default() });
     let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();

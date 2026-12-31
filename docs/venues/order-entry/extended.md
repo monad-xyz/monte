@@ -78,7 +78,7 @@ Requests sent at the same time use separate connections, so they can arrive in a
 
 At most 8 new orders and modifies are in flight at once, and 12 requests in total, so cancels always have room. A cancel also goes ahead of orders still waiting to be sent, unless one of the rules above holds it back.
 
-An account update can arrive before the reply to the request that caused it. Whichever comes first reports the outcome, and the other adds nothing. A fill can name only Extended's order ID, which the worker may first learn from the reply. It keeps such a fill until no unanswered order could own it, and stops if none does.
+An account update can arrive before the reply to the request that caused it. Whichever comes first reports the outcome, and the other adds nothing. A fill can name only Extended's order ID, which the worker may first learn from the reply. It keeps such a fill until every order sent before it arrived has been answered, and stops the strategy if none owns it.
 
 **Timing seen live (2026-12-30, BTC perp, from Tokyo).** Medians, from the start of the send:
 

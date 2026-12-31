@@ -56,6 +56,8 @@ const DMS_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 /// Extended holds an order without post-only for about 100 ms after answering
 /// it, so a mass cancel sent sooner can miss it.
 const ORDER_HOLD: Duration = Duration::from_millis(250);
+/// How long a fatal error's cancel may take before the error is reported.
+const FATAL_CANCEL_WAIT: Duration = Duration::from_secs(1);
 const DEFAULT_ORDER_TTL_MS: u64 = 60 * 60 * 1_000; // 1 hour (mainnet max 90d, testnet 28d)
 
 pub use super::rest::ExtendedNetwork;
@@ -355,6 +357,14 @@ struct InFlight {
     cancelling: Vec<InternalOrderId>,
 }
 
+/// A fill whose order is unknown.
+struct HeldTrade {
+    trade: WsTrade,
+    /// Only a request numbered below this went out before the fill arrived,
+    /// so only such a request can own it.
+    sent_before: u64,
+}
+
 struct RestReply {
     request: u64,
     started: Timestamp,
@@ -388,8 +398,8 @@ struct SessionState {
     /// Whether any submit ended without saying if it placed its order. The
     /// tracker knows which orders are unsettled.
     outcome_unknown: bool,
-    /// Fills whose order is unknown, kept while a submit is unanswered.
-    held_trades: Vec<WsTrade>,
+    /// Kept while a submit that could own them is unanswered.
+    held_trades: Vec<HeldTrade>,
     next_nonce: u64,
     /// Covers `in_flight` only: a queued request keeps its own receive time,
     /// so one order never has two entries.
@@ -773,17 +783,23 @@ impl SessionState {
 
     fn handle_ws_text(&mut self, text: &str, output: &WorkerOutput) -> Result<(), ExecutionError> {
         let trades = AccountUpdate::parse(text)?.apply_orders(&mut self.tracker, output)?;
-        self.held_trades.extend(trades);
+        let sent_before = self.next_request;
+        self.held_trades
+            .extend(trades.into_iter().map(|trade| HeldTrade { trade, sent_before }));
         self.apply_held_trades(output)
     }
 
     /// Apply the trades received, except a fill that may belong to a submit
     /// still unanswered. Any other fill of an unknown order is fatal.
     fn apply_held_trades(&mut self, output: &WorkerOutput) -> Result<(), ExecutionError> {
-        let may_be_ours = self.outcome_unknown || self.orders_in_flight();
-        for trade in std::mem::take(&mut self.held_trades) {
+        for HeldTrade { trade, sent_before } in std::mem::take(&mut self.held_trades) {
+            let may_be_ours = self.outcome_unknown
+                || self
+                    .in_flight
+                    .iter()
+                    .any(|sent| sent.request < sent_before && places_order(&sent.command));
             if may_be_ours && self.tracker.cannot_place(&trade) {
-                self.held_trades.push(trade);
+                self.held_trades.push(HeldTrade { trade, sent_before });
                 continue;
             }
             let events = self.tracker.on_trade_update(&trade, now_timestamp_ns())?;
@@ -818,7 +834,10 @@ impl SessionState {
         deadline: Instant,
     ) -> Result<crate::live_session::Socket, Interrupt> {
         let mut updates = RecoveryUpdates {
-            trades: std::mem::take(&mut self.held_trades),
+            trades: std::mem::take(&mut self.held_trades)
+                .into_iter()
+                .map(|held| held.trade)
+                .collect(),
             ..Default::default()
         };
         updates
@@ -1092,7 +1111,7 @@ async fn run_worker(
     }
 }
 
-/// Cancel at once, report `error`, then cancel again if an order could have
+/// Cancel at once, report `error` even if that hangs, then cancel again if an order could have
 /// landed after the first cancel. The switch stays armed as a backstop.
 async fn stop_after_fatal(
     mut state: SessionState,
@@ -1102,10 +1121,17 @@ async fn stop_after_fatal(
 ) {
     let may_land = state.orders_in_flight()
         || state.last_order_at.is_some_and(|at| at.elapsed() < ORDER_HOLD);
-    if let Err(err) = state.mass_cancel().await {
-        eprintln!("Extended cancel after a fatal error failed: {err}");
+    {
+        let mut cancel = std::pin::pin!(state.mass_cancel());
+        let mut result = timeout(FATAL_CANCEL_WAIT, cancel.as_mut()).await.ok();
+        output.stop(error);
+        if result.is_none() {
+            result = Some(cancel.await);
+        }
+        if let Some(Err(err)) = result {
+            eprintln!("Extended cancel after a fatal error failed: {err}");
+        }
     }
-    output.stop(error);
     for queued in std::mem::take(&mut state.queue) {
         reject_after_fatal(&queued.command, &output);
     }
