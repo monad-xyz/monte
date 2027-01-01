@@ -11,6 +11,7 @@ use parquet::record::reader::RowIter;
 use parquet::record::{Field, Row};
 use std::fs::File;
 use std::path::Path;
+use std::vec::IntoIter;
 
 /// Maximum price levels allowed in a single grouped orderbook message.
 /// Real CryptoHFTData Aster snapshots carry 1,000 total levels across both
@@ -25,6 +26,7 @@ pub(crate) struct SnapshotMessage {
     pub transaction_time_ms: Option<i64>,
     pub symbol: String,
     pub last_update_id: i64,
+    pub final_update_id: Option<i64>,
     pub bids: Vec<[String; 2]>,
     pub asks: Vec<[String; 2]>,
 }
@@ -35,9 +37,9 @@ pub(crate) struct UpdateMessage {
     pub event_time_ms: i64,
     pub transaction_time_ms: i64,
     pub symbol: String,
-    pub first_update_id: i64,
+    pub first_update_id: Option<i64>,
     pub final_update_id: i64,
-    pub prev_final_update_id: i64,
+    pub prev_final_update_id: Option<i64>,
     pub bids: Vec<[String; 2]>,
     pub asks: Vec<[String; 2]>,
 }
@@ -170,17 +172,22 @@ enum MessageKey {
     },
 }
 
-fn is_bid_side(side: &str) -> Result<bool> {
+/// `Some(true)` for bids, `Some(false)` for asks, `None` for a message with no
+/// levels (`side = noop`): a snapshot that clears the book, or an update that
+/// only advances the update chain.
+fn parse_ob_side(side: &str) -> Result<Option<bool>> {
     if side.eq_ignore_ascii_case("bid")
         || side.eq_ignore_ascii_case("bids")
         || side.eq_ignore_ascii_case("buy")
     {
-        Ok(true)
+        Ok(Some(true))
     } else if side.eq_ignore_ascii_case("ask")
         || side.eq_ignore_ascii_case("asks")
         || side.eq_ignore_ascii_case("sell")
     {
-        Ok(false)
+        Ok(Some(false))
+    } else if side.eq_ignore_ascii_case("noop") {
+        Ok(None)
     } else {
         bail!("unexpected orderbook side {side:?}");
     }
@@ -285,12 +292,13 @@ impl OrderbookMessageReader {
             let side = cols.string(c_side)?;
             let price = cols.string(c_price)?;
             let quantity = cols.string(c_qty)?;
-            let is_bid = is_bid_side(&side)?;
+            let is_bid = parse_ob_side(&side)?;
 
             let key = match event_type.as_str() {
                 "snapshot" => {
-                    let snap_id = last_update_id
-                        .ok_or_else(|| anyhow!("snapshot row missing last_update_id"))?;
+                    let snap_id = last_update_id.or(final_update_id).ok_or_else(|| {
+                        anyhow!("snapshot row missing last_update_id/final_update_id")
+                    })?;
                     MessageKey::Snapshot {
                         received_time_ns,
                         last_update_id: snap_id,
@@ -320,20 +328,16 @@ impl OrderbookMessageReader {
                         self.max_levels_per_message
                     );
                     match msg {
-                        OrderbookMessage::Snapshot(s) => {
-                            if is_bid {
-                                s.bids.push([price, quantity]);
-                            } else {
-                                s.asks.push([price, quantity]);
-                            }
-                        }
-                        OrderbookMessage::Update(u) => {
-                            if is_bid {
-                                u.bids.push([price, quantity]);
-                            } else {
-                                u.asks.push([price, quantity]);
-                            }
-                        }
+                        OrderbookMessage::Snapshot(s) => match is_bid {
+                            Some(true) => s.bids.push([price, quantity]),
+                            Some(false) => s.asks.push([price, quantity]),
+                            None => {}
+                        },
+                        OrderbookMessage::Update(u) => match is_bid {
+                            Some(true) => u.bids.push([price, quantity]),
+                            Some(false) => u.asks.push([price, quantity]),
+                            None => {}
+                        },
                     }
                 }
                 continue;
@@ -343,10 +347,10 @@ impl OrderbookMessageReader {
                 MessageKey::Snapshot { last_update_id, .. } => {
                     let mut bids = Vec::new();
                     let mut asks = Vec::new();
-                    if is_bid {
-                        bids.push([price, quantity]);
-                    } else {
-                        asks.push([price, quantity]);
+                    match is_bid {
+                        Some(true) => bids.push([price, quantity]),
+                        Some(false) => asks.push([price, quantity]),
+                        None => {}
                     }
                     OrderbookMessage::Snapshot(SnapshotMessage {
                         received_time_ns,
@@ -354,6 +358,7 @@ impl OrderbookMessageReader {
                         transaction_time_ms,
                         symbol,
                         last_update_id,
+                        final_update_id,
                         bids,
                         asks,
                     })
@@ -361,25 +366,21 @@ impl OrderbookMessageReader {
                 MessageKey::Update {
                     final_update_id, ..
                 } => {
-                    let first_id = first_update_id
-                        .ok_or_else(|| anyhow!("update row missing first_update_id"))?;
-                    let prev_id = prev_final_update_id
-                        .ok_or_else(|| anyhow!("update row missing prev_final_update_id"))?;
                     let mut bids = Vec::new();
                     let mut asks = Vec::new();
-                    if is_bid {
-                        bids.push([price, quantity]);
-                    } else {
-                        asks.push([price, quantity]);
+                    match is_bid {
+                        Some(true) => bids.push([price, quantity]),
+                        Some(false) => asks.push([price, quantity]),
+                        None => {}
                     }
                     OrderbookMessage::Update(UpdateMessage {
                         received_time_ns,
                         event_time_ms,
                         transaction_time_ms: transaction_time_ms.unwrap_or(event_time_ms),
                         symbol,
-                        first_update_id: first_id,
+                        first_update_id,
                         final_update_id,
-                        prev_final_update_id: prev_id,
+                        prev_final_update_id,
                         bids,
                         asks,
                     })
@@ -474,4 +475,30 @@ impl TradeRowReader {
             order_type,
         }))
     }
+}
+
+/// The trades received during one hour, in the order they were received.
+///
+/// CryptoHFTData sorts a file by trade time. A trade recovered after a
+/// reconnect arrives seconds after newer ones but is listed before them, so
+/// reading in file order would hold the newer ones back. `path` is the hour's
+/// file. `late` holds trades that earlier files listed but that arrived later;
+/// those arriving at or after `hour_end_ns` are left in it for the next hour.
+pub(crate) fn trades_in_receive_order(
+    path: Option<&Path>,
+    symbol: &str,
+    hour_end_ns: i64,
+    late: &mut Vec<TradeRow>,
+) -> Result<IntoIter<TradeRow>> {
+    let mut trades = std::mem::take(late);
+    if let Some(path) = path {
+        let mut reader = TradeRowReader::open(path, symbol)?;
+        while let Some(trade) = reader.next_trade()? {
+            trades.push(trade);
+        }
+    }
+    trades.sort_by_key(|trade| trade.received_time_ns);
+    let in_hour = trades.partition_point(|trade| trade.received_time_ns < hour_end_ns);
+    *late = trades.split_off(in_hour);
+    Ok(trades.into_iter())
 }

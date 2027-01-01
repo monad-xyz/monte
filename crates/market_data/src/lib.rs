@@ -48,14 +48,14 @@ pub mod kuru;
 pub mod kuru2;
 #[cfg(test)]
 mod latency_bench;
-mod level_events;
+pub mod level_events;
 pub mod lighter;
 mod lighter_merger;
 pub mod live_consume;
 pub mod live_publish;
 mod live_ring;
 pub mod live_waker;
-mod local_book;
+pub mod local_book;
 mod merged_book;
 pub mod monad_blocks;
 pub use monte_core::nats_auth;

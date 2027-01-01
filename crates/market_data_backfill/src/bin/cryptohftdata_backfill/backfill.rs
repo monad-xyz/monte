@@ -1,12 +1,17 @@
 //! Core CryptoHFTData -> Monte Avro backfill engine.
 //!
-//! Currently supports `aster_futures` (writing Monte's existing Aster archive
-//! format `aster_market_event.avsc` with `data_source = "cryptohftdata"` so
-//! Monte's existing Aster replay reads it with no new reader). Structured via
-//! [`SupportedExchange`] so a second exchange can be added cleanly later.
+//! Supports `aster_futures` (writing Monte's existing Aster archive format
+//! `aster_market_event.avsc`) and the shared-format venues (Binance, Bybit,
+//! OKX, Bitget, Lighter), which write `tardis_market_event.avsc` in
+//! [`crate::shared_venues`]. Every segment carries `data_source =
+//! "cryptohftdata"` so Monte's existing replay readers read it with no new
+//! reader.
 
 use crate::client::CryptoHftDataClient;
-use crate::parquet_reader::{OrderbookMessage, OrderbookMessageReader, TradeRow, TradeRowReader};
+use crate::parquet_reader::{
+    OrderbookMessage, OrderbookMessageReader, TradeRow, trades_in_receive_order,
+};
+use crate::shared_venues::{is_valid_book, parse_snapshot_side};
 use anyhow::{Context, Result, bail, ensure};
 use apache_avro::Codec;
 use chrono::{DateTime, TimeZone, Utc};
@@ -22,22 +27,34 @@ use std::time::Duration;
 
 const NS_PER_MS: i64 = 1_000_000;
 const NS_PER_SECOND: i64 = 1_000_000_000;
-const NS_PER_MINUTE: i64 = 60 * NS_PER_SECOND;
-const NS_PER_HOUR: i64 = 3_600 * NS_PER_SECOND;
-const DATA_GAPS_DOC_URL: &str = "https://www.cryptohftdata.com/docs/data-gaps-and-corrections";
+pub(crate) const NS_PER_MINUTE: i64 = 60 * NS_PER_SECOND;
+pub(crate) const NS_PER_HOUR: i64 = 3_600 * NS_PER_SECOND;
+pub(crate) const DATA_GAPS_DOC_URL: &str =
+    "https://www.cryptohftdata.com/docs/data-gaps-and-corrections";
 
 /// CryptoHFTData exchanges supported by this backfill binary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SupportedExchange {
     AsterFutures,
+    BinanceFutures,
+    Bybit,
+    OkxFutures,
+    BitgetFutures,
+    Lighter,
 }
 
 impl SupportedExchange {
     pub(crate) fn parse(raw: &str) -> Result<Self> {
         match raw {
             "aster_futures" => Ok(Self::AsterFutures),
+            "binance_futures" => Ok(Self::BinanceFutures),
+            "bybit" => Ok(Self::Bybit),
+            "okx_futures" => Ok(Self::OkxFutures),
+            "bitget_futures" => Ok(Self::BitgetFutures),
+            "lighter" => Ok(Self::Lighter),
             other => bail!(
-                "unsupported CryptoHFTData exchange {other:?}; only \"aster_futures\" is supported"
+                "unsupported CryptoHFTData exchange {other:?}; expected one of \
+                 \"aster_futures\", \"binance_futures\", \"bybit\", \"okx_futures\", \"bitget_futures\", \"lighter\""
             ),
         }
     }
@@ -45,12 +62,30 @@ impl SupportedExchange {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::AsterFutures => "aster_futures",
+            Self::BinanceFutures => "binance_futures",
+            Self::Bybit => "bybit",
+            Self::OkxFutures => "okx_futures",
+            Self::BitgetFutures => "bitget_futures",
+            Self::Lighter => "lighter",
+        }
+    }
+
+    pub(crate) fn shared_spec(self) -> Option<crate::shared_venues::SharedVenueSpec> {
+        use crate::shared_venues::*;
+        match self {
+            Self::AsterFutures => None,
+            Self::BinanceFutures => Some(BINANCE_FUTURES_SPEC),
+            Self::Bybit => Some(BYBIT_SPEC),
+            Self::OkxFutures => Some(OKX_FUTURES_SPEC),
+            Self::BitgetFutures => Some(BITGET_FUTURES_SPEC),
+            Self::Lighter => Some(LIGHTER_SPEC),
         }
     }
 }
 
 /// Entry shape in `MARKET_DATA_RECORDED_INSTRUMENTS`:
-/// `{"instruments": [{"exchange": "aster_futures", "symbol": "BTCUSDT"}]}`.
+/// `{"instruments": [{"exchange": "aster_futures", "symbol": "BTCUSDT"}]}` or
+/// `{"instruments": [{"exchange": "lighter", "symbol": "SOL"}]}`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecordedInstrument {
@@ -67,6 +102,10 @@ pub(crate) struct BackfillConfig {
     pub codec: Codec,
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct MarketBackfillSummary {
     pub exchange: String,
@@ -78,6 +117,8 @@ pub(crate) struct MarketBackfillSummary {
     pub missing_orderbook_files: Vec<String>,
     pub missing_trade_files: Vec<String>,
     pub chain_breaks: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub extra_snapshots_ignored: usize,
     pub outages: usize,
     pub total_outage_ns: i64,
     pub crossed_books: usize,
@@ -107,11 +148,11 @@ pub(crate) fn utc_hours_covering(start_ns: i64, end_ns: i64) -> Result<Vec<DateT
     Ok(hours)
 }
 
-fn next_utc_minute_after(ts_ns: i64) -> i64 {
+pub(crate) fn next_utc_minute_after(ts_ns: i64) -> i64 {
     (ts_ns.div_euclid(NS_PER_MINUTE) + 1) * NS_PER_MINUTE
 }
 
-fn ms_to_ns(ms: i64, label: &str) -> Result<i64> {
+pub(crate) fn ms_to_ns(ms: i64, label: &str) -> Result<i64> {
     ensure!(ms > 0, "non-positive {label} timestamp {ms}ms");
     ms.checked_mul(NS_PER_MS)
         .ok_or_else(|| anyhow::anyhow!("{label} timestamp overflow: {ms}ms"))
@@ -126,9 +167,10 @@ struct AsterMarketState {
     sequence_number: i64,
     emitted_opening_seed: bool,
     next_image_ns: i64,
-    /// Minimum `received_ns` allowed for book updates following the latest
-    /// snapshot, so updates never go backward behind the snapshot they follow.
-    min_book_received_ns: Option<i64>,
+    /// Receive time of the last message that changed the book. Files can list a
+    /// message after one received later, so a later message never gets an
+    /// earlier time: replay needs rows in receive order.
+    last_book_received_ns: i64,
     /// Start timestamp of an active outage (cleared when a recovery snapshot
     /// arrives or at `write_end_ns`).
     active_outage_start_ns: Option<i64>,
@@ -175,7 +217,7 @@ impl AsterMarketState {
             sequence_number: 0,
             emitted_opening_seed: false,
             next_image_ns: next_utc_minute_after(config.write_start_ns),
-            min_book_received_ns: None,
+            last_book_received_ns: i64::MIN,
             active_outage_start_ns: None,
             summary: MarketBackfillSummary {
                 exchange: SupportedExchange::AsterFutures.as_str().into(),
@@ -188,13 +230,7 @@ impl AsterMarketState {
     }
 
     fn effective_ob_received_ns(&self, msg: &OrderbookMessage) -> i64 {
-        match msg {
-            OrderbookMessage::Snapshot(s) => s.received_time_ns,
-            OrderbookMessage::Update(u) => match self.min_book_received_ns {
-                Some(min_ns) if u.received_time_ns < min_ns => min_ns,
-                _ => u.received_time_ns,
-            },
-        }
+        msg.received_time_ns().max(self.last_book_received_ns)
     }
 
     fn write_row(&mut self, row: AsterRow, received_ns: i64, is_minute_image: bool) -> Result<()> {
@@ -282,7 +318,6 @@ impl AsterMarketState {
         {
             self.write_row(invalidation, last_good_ns, false)?;
         }
-        self.min_book_received_ns = None;
         Ok(())
     }
 
@@ -302,10 +337,11 @@ impl AsterMarketState {
                 }
             }
             Some(OrderbookMessage::Update(u)) => {
-                if self
-                    .book
-                    .would_gap(u.first_update_id, u.final_update_id, u.prev_final_update_id)
-                {
+                let (Some(first_id), Some(prev_id)) = (u.first_update_id, u.prev_final_update_id)
+                else {
+                    return Some(true);
+                };
+                if self.book.would_gap(first_id, u.final_update_id, prev_id) {
                     Some(true)
                 } else {
                     None
@@ -336,18 +372,34 @@ impl AsterMarketState {
     fn handle_orderbook_message(&mut self, msg: OrderbookMessage) -> Result<Option<i64>> {
         let raw_received_ns = msg.received_time_ns();
         let received_ns = self.effective_ob_received_ns(&msg);
-        if matches!(msg, OrderbookMessage::Update(_)) && received_ns > raw_received_ns {
-            self.summary.clamped_book_updates += 1;
-        }
         let in_window = received_ns >= self.write_start_ns && received_ns < self.write_end_ns;
+        let seeds_book = match &msg {
+            OrderbookMessage::Snapshot(snap) => is_valid_book(
+                &parse_snapshot_side(&snap.bids, true)?,
+                &parse_snapshot_side(&snap.asks, false)?,
+            ),
+            OrderbookMessage::Update(_) => false,
+        };
+        // Updates skipped while there is no book leave no row to stay behind.
+        if seeds_book || self.book.is_seeded() {
+            self.summary.clamped_book_updates += usize::from(received_ns > raw_received_ns);
+            self.last_book_received_ns = received_ns;
+        }
         if in_window {
-            self.ensure_opening_seed(received_ns, msg.is_snapshot())?;
+            self.ensure_opening_seed(received_ns, seeds_book)?;
             let skip = msg.is_snapshot().then_some(received_ns);
             self.emit_due_minute_images(received_ns, skip)?;
         }
 
         match msg {
             OrderbookMessage::Snapshot(snap) => {
+                if !seeds_book {
+                    if !(snap.bids.is_empty() && snap.asks.is_empty()) {
+                        self.summary.crossed_books += 1;
+                    }
+                    self.begin_outage_at(received_ns, false)?;
+                    return Ok(None);
+                }
                 if self.book.is_seeded() && self.book.last_update_id() != Some(snap.last_update_id)
                 {
                     self.summary.chain_breaks += 1;
@@ -370,7 +422,6 @@ impl AsterMarketState {
                     time_ns,
                     event_ns,
                 )?;
-                self.min_book_received_ns = Some(received_ns);
                 if in_window {
                     self.write_row(row, received_ns, false)?;
                 }
@@ -387,13 +438,19 @@ impl AsterMarketState {
                     .iter()
                     .map(|[p, q]| [p.as_str(), q.as_str()])
                     .collect();
+                let first_id = upd
+                    .first_update_id
+                    .ok_or_else(|| anyhow::anyhow!("Aster update row missing first_update_id"))?;
+                let prev_id = upd.prev_final_update_id.ok_or_else(|| {
+                    anyhow::anyhow!("Aster update row missing prev_final_update_id")
+                })?;
                 let event = AsterEvent::depth(
                     &upd.symbol,
                     upd.event_time_ms,
                     upd.transaction_time_ms,
-                    upd.first_update_id,
+                    first_id,
                     upd.final_update_id,
-                    upd.prev_final_update_id,
+                    prev_id,
                     bids,
                     asks,
                 );
@@ -413,7 +470,6 @@ impl AsterMarketState {
                             }
                         }
                     }
-                    self.min_book_received_ns = None;
                 }
                 if let Some(row) = maybe_row
                     && in_window
@@ -466,12 +522,12 @@ impl AsterMarketState {
     }
 }
 
-struct PrefetchedOrderbook {
-    reader: Option<OrderbookMessageReader>,
-    first_msg: Option<OrderbookMessage>,
+pub(crate) struct PrefetchedOrderbook {
+    pub(crate) reader: Option<OrderbookMessageReader>,
+    pub(crate) first_msg: Option<OrderbookMessage>,
 }
 
-async fn open_hour_orderbook(
+pub(crate) async fn open_hour_orderbook(
     client: &mut CryptoHftDataClient,
     exchange: &str,
     hour: DateTime<Utc>,
@@ -506,22 +562,56 @@ async fn open_hour_orderbook(
 /// Peek at only the first orderbook message of `hour` (used past the end of the
 /// requested range to detect an outage crossing the final hour boundary) without
 /// writing anything or counting the file in `MarketBackfillSummary`.
-async fn peek_hour_first_orderbook(
+pub(crate) async fn peek_hour_first_orderbook(
     client: &mut CryptoHftDataClient,
     exchange: &str,
     hour: DateTime<Utc>,
     symbol: &str,
 ) -> Result<Option<OrderbookMessage>> {
-    match client
+    let peeked = peek_hour_orderbook(client, exchange, hour, symbol).await?;
+    Ok(peeked.first_msg)
+}
+
+/// [`peek_hour_first_orderbook`] with the reader, for a caller that needs the
+/// message after it too.
+pub(crate) async fn peek_hour_orderbook(
+    client: &mut CryptoHftDataClient,
+    exchange: &str,
+    hour: DateTime<Utc>,
+    symbol: &str,
+) -> Result<PrefetchedOrderbook> {
+    let path = client
         .fetch_parquet(exchange, hour, symbol, "orderbook")
-        .await?
-    {
-        Some(path) => {
-            let mut reader = OrderbookMessageReader::open(&path, symbol)?;
-            reader.next_message()
-        }
-        None => Ok(None),
-    }
+        .await?;
+    let mut reader = path
+        .map(|path| OrderbookMessageReader::open(&path, symbol))
+        .transpose()?;
+    let first_msg = match reader.as_mut() {
+        Some(reader) => reader.next_message()?,
+        None => None,
+    };
+    Ok(PrefetchedOrderbook { reader, first_msg })
+}
+
+/// Trades listed in the file before `first_hour` but received in `first_hour` or
+/// later, so an import split at that hour keeps the same trades as one that
+/// isn't.
+pub(crate) async fn late_trades_from_hour_before(
+    client: &mut CryptoHftDataClient,
+    exchange: &str,
+    first_hour: DateTime<Utc>,
+    symbol: &str,
+) -> Result<Vec<TradeRow>> {
+    let first_hour_ns = first_hour
+        .timestamp_nanos_opt()
+        .context("hour timestamp out of range")?;
+    let hour_before = Utc.timestamp_nanos(first_hour_ns - NS_PER_HOUR);
+    let path = client
+        .fetch_parquet(exchange, hour_before, symbol, "trades")
+        .await?;
+    let mut late = Vec::new();
+    trades_in_receive_order(path.as_deref(), symbol, first_hour_ns, &mut late)?;
+    Ok(late)
 }
 
 /// Run CryptoHFTData backfill for one resolved Aster USD-M perpetual market.
@@ -534,6 +624,8 @@ pub(crate) async fn backfill_aster_market(
     let mut state = AsterMarketState::new(definition, config, hours.len())?;
     let exchange = SupportedExchange::AsterFutures.as_str();
     let mut prefetched_ob: Option<PrefetchedOrderbook> = None;
+    let mut late_trades =
+        late_trades_from_hour_before(client, exchange, hours[0], &definition.symbol).await?;
 
     for hour_idx in 0..hours.len() {
         let hour = hours[hour_idx];
@@ -563,23 +655,22 @@ pub(crate) async fn backfill_aster_market(
         let tr_path = client
             .fetch_parquet(exchange, hour, &definition.symbol, "trades")
             .await?;
-        let mut tr_reader = match tr_path {
-            Some(path) => {
-                state.summary.trade_files_loaded += 1;
-                Some(TradeRowReader::open(&path, &definition.symbol)?)
-            }
+        match &tr_path {
+            Some(_) => state.summary.trade_files_loaded += 1,
             None => {
                 let key =
                     CryptoHftDataClient::file_key(exchange, hour, &definition.symbol, "trades");
                 eprintln!("CryptoHFTData missing trade file {key} (check {DATA_GAPS_DOC_URL})");
                 state.summary.missing_trade_files.push(key);
-                None
             }
-        };
-        let mut next_tr = match tr_reader.as_mut() {
-            Some(r) => r.next_trade()?,
-            None => None,
-        };
+        }
+        let mut trades = trades_in_receive_order(
+            tr_path.as_deref(),
+            &definition.symbol,
+            hour_start_ns + NS_PER_HOUR,
+            &mut late_trades,
+        )?;
+        let mut next_tr = trades.next();
 
         loop {
             let take_ob = match (&next_ob, &next_tr) {
@@ -658,10 +749,7 @@ pub(crate) async fn backfill_aster_market(
                     continue;
                 }
                 state.handle_trade(tr)?;
-                next_tr = match tr_reader.as_mut() {
-                    Some(r) => r.next_trade()?,
-                    None => None,
-                };
+                next_tr = trades.next();
             }
         }
     }
