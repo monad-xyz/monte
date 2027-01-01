@@ -668,7 +668,9 @@ mod tests {
         assert!(okx.decode(&json!({"code":"0","data":[{"instId":"ETH-USDT-SWAP","instType":"SWAP","fundingTime":"1","realizedRate":"0.01"}]})).is_err());
         assert!(
             market("GUM", "BTC")
-                .decode(&json!({"entries":[{"symbol":"ETH","rateBps1h":0.1,"timestamp":1735689600}]}))
+                .decode(
+                    &json!({"entries":[{"symbol":"ETH","rateBps1h":0.1,"timestamp":1735689600}]})
+                )
                 .is_err()
         );
         assert!(
