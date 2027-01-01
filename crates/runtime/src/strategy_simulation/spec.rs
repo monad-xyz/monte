@@ -1967,6 +1967,7 @@ mod tests {
             "EXTENDED.BTCUSDC",
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
+            "GUM.BTCUSDCP",
             "HYPERLIQUID.BTCUSDCP",
             "HYPERLIQUID.OUTCOME.53892_YES",
             "KRAKEN.BTCUSD",
@@ -2224,6 +2225,7 @@ mod tests {
         }
         for instrument in [
             "CRYSTAL.MONUSDC",
+            "GUM.BTCUSDCP",
             "HELLOTRADE.BTCUSDCP",
             "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
         ] {

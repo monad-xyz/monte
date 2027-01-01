@@ -137,6 +137,10 @@ impl QueueModel {
                 is_kraken_futures: true,
                 crossing_spares_canceling: false,
             })),
+            // Gum's images led the trades they show by 2 ms at the median and
+            // 20 ms at p97 or less, 2026-12-23 and 24. See
+            // level-venue-measurements.
+            SourceExchange::Gum => levels(true, 25 * NS_PER_MS),
             // EdgeX BTCUSDC incremental depth, 2026-12-21. See level-venue-measurements.
             SourceExchange::EdgeX => levels(false, 0),
             SourceExchange::Gate => levels(false, GATE_BOOK_LEAD_NS),
@@ -189,9 +193,6 @@ impl QueueModel {
             SourceExchange::Bullet => levels(false, 0),
             // BULK is market data only: its ~25 ms taker delay and rebates are not modelled.
             SourceExchange::Bulk => None,
-            // Gum's image leads the print it shows by a few milliseconds. The
-            // lead needs a longer recording before a queue model relies on it.
-            SourceExchange::Gum => None,
             // Slipstream has dynamic fees, while Clmm assumes a static rate.
             SourceExchange::Slipstream
             | SourceExchange::DatabentoMbo(_)

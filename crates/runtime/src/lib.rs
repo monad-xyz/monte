@@ -29,6 +29,7 @@ pub mod coinbase;
 pub mod crystal;
 pub mod edgex;
 pub mod extended;
+pub mod gum;
 pub mod hellotrade;
 pub mod hyperliquid;
 pub mod kalshi;
@@ -422,6 +423,7 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::Arcus(_) => SourceExchange::Arcus,
         VenueConfig::EdgeX(_) => SourceExchange::EdgeX,
         VenueConfig::Extended(_) => SourceExchange::Extended,
+        VenueConfig::Gum(_) => SourceExchange::Gum,
         VenueConfig::HelloTrade(_) => SourceExchange::HelloTrade,
         VenueConfig::Hyperliquid(_) => SourceExchange::Hyperliquid,
         VenueConfig::Kraken(v) if v.is_perp() => SourceExchange::KrakenFutures,

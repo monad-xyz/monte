@@ -289,6 +289,8 @@ venue_configs! {
     Arcus(ArcusVenueConfig),
     EdgeX(EdgeXVenueConfig),
     Extended(ExtendedVenueConfig),
+    /// A Gum perp on Jupnet, traded with a Jupnet wallet.
+    Gum(GumVenueConfig),
     HelloTrade(HelloTradeVenueConfig),
     Hyperliquid(HyperliquidVenueConfig),
     Kraken(KrakenVenueConfig),
@@ -379,6 +381,7 @@ impl VenueConfig {
             Self::Arcus(config) => config.instrument.as_ref(),
             Self::EdgeX(config) => config.instrument.as_ref(),
             Self::Extended(config) => config.instrument.as_ref(),
+            Self::Gum(config) => config.instrument.as_ref(),
             Self::HelloTrade(config) => config.instrument.as_ref(),
             Self::Hyperliquid(config) => config.instrument.as_ref(),
             Self::Kraken(config) => config.instrument.as_ref(),
@@ -428,6 +431,7 @@ impl VenueConfig {
             | Self::Atlas(_)
             | Self::Bitget(_)
             | Self::Bybit(_)
+            | Self::Gum(_)
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
             | Self::Lighter(_)
@@ -478,6 +482,7 @@ impl VenueConfig {
             | Self::Arcus(_)
             | Self::EdgeX(_)
             | Self::Extended(_)
+            | Self::Gum(_)
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
             | Self::Kalshi(_)
@@ -506,6 +511,7 @@ impl VenueConfig {
             Self::Arcus(config) => config.private_key_env.as_deref(),
             Self::EdgeX(config) => config.private_key_env.as_deref(),
             Self::Extended(config) => config.private_key_env.as_deref(),
+            Self::Gum(config) => config.private_key_env.as_deref(),
             Self::HelloTrade(config) => config.private_key_env.as_deref(),
             Self::Hyperliquid(config) => config.private_key_env.as_deref(),
             Self::Kraken(config) => config.private_key_env.as_deref(),
@@ -539,6 +545,7 @@ impl VenueConfig {
             Self::Arcus(config) => config.tick_size,
             Self::EdgeX(config) => config.tick_size,
             Self::Extended(config) => config.tick_size,
+            Self::Gum(config) => config.tick_size,
             Self::HelloTrade(config) => config.tick_size,
             Self::Hyperliquid(config) => config.tick_size,
             Self::Kraken(config) => config.tick_size,
@@ -594,6 +601,13 @@ impl VenueConfig {
             _ => None,
         }
     }
+    pub fn as_gum(&self) -> Option<&GumVenueConfig> {
+        match self {
+            Self::Gum(config) => Some(config),
+            _ => None,
+        }
+    }
+
     pub fn as_hellotrade(&self) -> Option<&HelloTradeVenueConfig> {
         match self {
             Self::HelloTrade(config) => Some(config),

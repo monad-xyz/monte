@@ -664,6 +664,7 @@ pub(super) fn live_runtime(
             VenueConfig::AftermathPerps(_)
             | VenueConfig::Atlas(_)
             | VenueConfig::Crystal(_)
+            | VenueConfig::Gum(_)
             | VenueConfig::HelloTrade(_)
             | VenueConfig::Hyperliquid(_)
             | VenueConfig::Arcus(_)
@@ -888,6 +889,11 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     .or_default()
                     .push(venue);
                 format!("ondo:api:{}", account.fingerprint())
+            }
+            VenueConfig::Gum(_) => {
+                let wallet = crate::gum::gum_wallet(venue)
+                    .map_err(|error| CliError::Live(format!("Gum: {error}")))?;
+                format!("solana:{wallet}")
             }
             VenueConfig::Phoenix(_) => {
                 let authority = crate::phoenix::phoenix_authority(venue)
