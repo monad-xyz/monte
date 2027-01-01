@@ -11,8 +11,11 @@
 //! `(0, 1)`, and `1 - pt_price` yields the paired YT price:
 //! - On `PT`: `shortYieldEntries` are Bids (descending price), `longYieldEntries` are Asks (ascending price).
 //! - On `YT`: `longYieldEntries` are Bids (descending price), `shortYieldEntries` are Asks (ascending price).
+//!
+//! `impliedApy` is the rate the orders rest at, rounded to the room's
+//! precision. Pendle reprices every level as time passes, but the rate stays,
+//! so the archive keeps it beside the price.
 
-use crate::level_events::Level;
 use crate::recorder_common::WsStr;
 use anyhow::{Context, Result, bail};
 use monte_venues::pendle::definition::PendleTokenKind;
@@ -100,19 +103,40 @@ pub(super) struct OrderBookEntry<'a> {
     pub(super) py_size: WsStr<'a>,
     #[serde(borrow)]
     pub(super) notional_size: WsStr<'a>,
+    pub(super) implied_apy: Option<f64>,
+}
+
+/// One aggregated price level, with the rate Pendle listed it at.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct BookLevel {
+    pub(super) price: f64,
+    pub(super) size: f64,
+    /// As a fraction (`0.05` is 5%), the same for `PT` and `YT`. `None` if
+    /// Pendle sent none, or if entries at different rates share this price.
+    pub(super) implied_apy: Option<f64>,
+}
+
+impl BookLevel {
+    /// Add an entry at the same price.
+    fn merge(&mut self, size: f64, implied_apy: Option<f64>) {
+        self.size += size;
+        if self.implied_apy != implied_apy {
+            self.implied_apy = None;
+        }
+    }
 }
 
 /// Normalized snapshot ready for archiving and live publishing.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum NormalizedBook {
     Valid {
-        bids: Vec<Level>,
-        asks: Vec<Level>,
+        bids: Vec<BookLevel>,
+        asks: Vec<BookLevel>,
     },
     /// The best PT bid is above the best PT ask.
     Crossed {
-        bids: Vec<Level>,
-        asks: Vec<Level>,
+        bids: Vec<BookLevel>,
+        asks: Vec<BookLevel>,
     },
 }
 
@@ -241,7 +265,7 @@ pub(super) fn normalize_book(
                 if next.price != previous.price {
                     return false;
                 }
-                previous.size += next.size;
+                previous.merge(next.size, next.implied_apy);
                 true
             });
         }
@@ -257,11 +281,11 @@ fn normalize_side(
     entries: &[Object<OrderBookEntry<'_>>],
     scale: f64,
     descending: bool,
-) -> Result<Vec<Level>> {
+) -> Result<Vec<BookLevel>> {
     // Key by ordered f64 bit representation so identical prices aggregate
     // cleanly without duplicate levels. Every valid price is finite and in (0, 1),
     // so IEEE-754 u64 bit order equals numeric order.
-    let mut by_price: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut by_price: BTreeMap<u64, BookLevel> = BTreeMap::new();
     for Object(entry) in entries {
         let py_str = entry.py_size.0.as_ref().trim();
         let notional_str = entry.notional_size.0.as_ref().trim();
@@ -289,26 +313,21 @@ fn normalize_side(
         if 1.0 - price == 1.0 {
             continue;
         }
-        *by_price.entry(price.to_bits()).or_insert(0.0) += size;
+        by_price
+            .entry(price.to_bits())
+            .and_modify(|level| level.merge(size, entry.implied_apy))
+            .or_insert(BookLevel {
+                price,
+                size,
+                implied_apy: entry.implied_apy,
+            });
     }
 
-    let mut out = Vec::with_capacity(by_price.len());
-    if descending {
-        for (bits, size) in by_price.into_iter().rev() {
-            out.push(Level {
-                price: f64::from_bits(bits),
-                size,
-            });
-        }
+    Ok(if descending {
+        by_price.into_values().rev().collect()
     } else {
-        for (bits, size) in by_price {
-            out.push(Level {
-                price: f64::from_bits(bits),
-                size,
-            });
-        }
-    }
-    Ok(out)
+        by_price.into_values().collect()
+    })
 }
 
 /// Build the Engine.IO / Socket.IO namespace connect packet (`/pendle-v2`).
@@ -525,6 +544,59 @@ mod tests {
         assert!(bids.is_empty());
         assert_eq!(asks.len(), 1);
         assert!((asks[0].size - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn keeps_each_levels_implied_apy_unless_merged_entries_disagree() {
+        let apys = |frame: &str, kind| {
+            let WireFrame::OrderBook(payload) = parse_wire_frame(frame).unwrap() else {
+                panic!("expected OrderBook");
+            };
+            let (NormalizedBook::Valid { bids, asks } | NormalizedBook::Crossed { bids, asks }) =
+                normalize_book(&payload, 18, kind).unwrap();
+            [bids, asks].map(|side| side.iter().map(|l| l.implied_apy).collect::<Vec<_>>())
+        };
+        let [pt, yt] = [PendleTokenKind::Pt, PendleTokenKind::Yt];
+        let short = vec![Some(0.05149), Some(0.052)];
+        let long = vec![Some(0.0477), Some(0.04765)];
+        assert_eq!(
+            apys(SAMPLE_MONAD_SUSDE_FRAME, pt),
+            [short.clone(), long.clone()]
+        );
+        assert_eq!(apys(SAMPLE_MONAD_SUSDE_FRAME, yt), [long, short]);
+
+        let asks = |entries: &[(&str, &str)]| {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(apy, notional)| {
+                    format!(
+                        r#"{{{apy}"pySize":"1000000000000000000","notionalSize":"{notional}"}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"42/pendle-v2,["order-book",{{"longYieldEntries":[{}]}}]"#,
+                entries.join(",")
+            )
+        };
+        let (five, six) = (r#""impliedApy":0.05,"#, r#""impliedApy":0.06,"#);
+        let price = "990000000000000000";
+        for (entries, expected) in [
+            (vec![(five, price), (five, price)], Some(0.05)),
+            (vec![(five, price), (six, price)], None),
+            (vec![(five, price), (six, price), (five, price)], None),
+            (vec![(five, price), ("", price)], None),
+            (vec![("", price)], None),
+        ] {
+            let frame = asks(&entries);
+            assert_eq!(apys(&frame, pt), [vec![], vec![expected]], "{frame}");
+            assert_eq!(apys(&frame, yt), [vec![expected], vec![]], "{frame}");
+        }
+
+        // Distinct PT prices that share one YT price merge only on YT.
+        let frame = asks(&[(six, "300000000000000000"), (five, "300000000000000064")]);
+        assert_eq!(apys(&frame, pt), [vec![], vec![Some(0.06), Some(0.05)]]);
+        assert_eq!(apys(&frame, yt), [vec![None], vec![]]);
     }
 
     #[test]

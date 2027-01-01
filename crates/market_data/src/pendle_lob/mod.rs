@@ -10,7 +10,8 @@
 //! SY's `accountingAsset`, archived under
 //! `pendlelob/events/<chain_id>_<market_address>_{pt,yt}/` as standard
 //! `LevelPayload::Snapshot` rows and published on NATS via `LiveBatcher` so
-//! live updates match `LevelArchive` replay byte for byte.
+//! live updates match `LevelArchive` replay byte for byte. The archive also
+//! keeps each level's implied APY, which neither of those reads.
 
 pub(crate) mod config;
 pub(crate) mod fills;
@@ -21,7 +22,7 @@ mod ws;
 mod tests;
 
 use crate::background_avro_writer::BackgroundAvroWriter;
-use crate::level_events::{ArchivedTradeSide, LevelPayload};
+use crate::level_events::{ArchivedTradeSide, Level, LevelPayload};
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
@@ -35,8 +36,8 @@ use dotenvy::dotenv;
 use futures_util::{Stream, StreamExt, stream};
 use monte_venues::pendle_lob::VENUE;
 use parse::{
-    NormalizedBook, WireFrame, namespace_connect_packet, normalize_book, parse_wire_frame,
-    subscribe_packet,
+    BookLevel, NormalizedBook, WireFrame, namespace_connect_packet, normalize_book,
+    parse_wire_frame, subscribe_packet,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -469,14 +470,18 @@ fn record_snapshot(
     inst: &mut InstrumentRuntime,
     raw_received_ns: i64,
     min_received_ns: i64,
-    bids: Vec<crate::level_events::Level>,
-    asks: Vec<crate::level_events::Level>,
+    bids: Vec<BookLevel>,
+    asks: Vec<BookLevel>,
 ) {
     let received_ns = raw_received_ns
         .max(min_received_ns)
         .max(inst.receive_floor_ns);
     inst.receive_floor_ns = received_ns;
-    let payload: PendleLobPayload = LevelPayload::Snapshot { bids, asks };
+    let payload: PendleLobPayload = LevelPayload::Snapshot {
+        bids: shared_levels(&bids),
+        asks: shared_levels(&asks),
+    };
+    let event_type = payload.event_type();
     let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
     let sequence_number = inst.live.add(received_ns, received_ns, None, updates);
     let symbol = inst.config.instrument_symbol.clone();
@@ -488,7 +493,8 @@ fn record_snapshot(
             received_ns,
             &symbol,
             precision,
-            payload,
+            event_type,
+            snapshot_avro(bids, asks),
         )
     });
 }
@@ -529,7 +535,8 @@ fn record_trade(
             received_ns,
             &symbol,
             precision,
-            payload,
+            payload.event_type(),
+            payload.to_avro(),
         )
     });
 }
@@ -542,21 +549,63 @@ fn flush_targets(targets: &[usize], instruments: &mut [InstrumentRuntime]) -> Re
     Ok(())
 }
 
+fn shared_levels(levels: &[BookLevel]) -> Vec<Level> {
+    levels
+        .iter()
+        .map(|level| Level {
+            price: level.price,
+            size: level.size,
+        })
+        .collect()
+}
+
+/// [`LevelPayload::to_avro`] for a snapshot, plus each level's implied APY,
+/// which only Pendle's schema has.
+fn snapshot_avro(bids: Vec<BookLevel>, asks: Vec<BookLevel>) -> Value {
+    let levels = |levels: Vec<BookLevel>| {
+        Value::Array(
+            levels
+                .into_iter()
+                .map(|level| {
+                    let implied_apy = match level.implied_apy {
+                        Some(apy) => Value::Union(1, Box::new(Value::Double(apy))),
+                        None => Value::Union(0, Box::new(Value::Null)),
+                    };
+                    Value::Record(vec![
+                        ("price".to_owned(), Value::Double(level.price)),
+                        ("size".to_owned(), Value::Double(level.size)),
+                        ("impliedApy".to_owned(), implied_apy),
+                    ])
+                })
+                .collect(),
+        )
+    };
+    Value::Union(
+        0,
+        Box::new(Value::Record(vec![
+            ("bids".to_owned(), levels(bids)),
+            ("asks".to_owned(), levels(asks)),
+        ])),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_avro_event(
     sequence_number: i64,
     event_ns: i64,
     received_ns: i64,
     symbol: &str,
     precision_decimal: i32,
-    payload: PendleLobPayload,
+    event_type: Value,
+    payload: Value,
 ) -> Value {
     Value::Record(vec![
-        ("eventType".to_owned(), payload.event_type()),
+        ("eventType".to_owned(), event_type),
         ("sequenceNumber".to_owned(), Value::Long(sequence_number)),
         ("timestampNs".to_owned(), Value::Long(event_ns)),
         ("receivedTimestampNs".to_owned(), Value::Long(received_ns)),
         ("symbol".to_owned(), Value::String(symbol.to_owned())),
         ("precisionDecimal".to_owned(), Value::Int(precision_decimal)),
-        ("payload".to_owned(), payload.to_avro()),
+        ("payload".to_owned(), payload),
     ])
 }

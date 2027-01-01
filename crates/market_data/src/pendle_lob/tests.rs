@@ -252,6 +252,34 @@ fn expand_entries_validates_kind_precision_duplicates_and_expected_fields() {
     );
 }
 
+type Apys = Vec<Option<f64>>;
+
+/// The bid and ask `impliedApy` of each snapshot in a segment.
+fn archived_apys(path: &std::path::Path) -> Vec<(Apys, Apys)> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        payload: Payload,
+    }
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        bids: Vec<Level>,
+        asks: Vec<Level>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Level {
+        implied_apy: Option<f64>,
+    }
+    let apys = |levels: Vec<Level>| levels.into_iter().map(|level| level.implied_apy).collect();
+    apache_avro::Reader::new(std::fs::File::open(path).unwrap())
+        .unwrap()
+        .map(|row| {
+            let Row { payload } = apache_avro::from_value(&row.unwrap()).unwrap();
+            (apys(payload.bids), apys(payload.asks))
+        })
+        .collect()
+}
+
 #[test]
 fn live_packets_are_the_packets_replay_builds_and_chunk_splits_match() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -313,6 +341,24 @@ fn live_packets_are_the_packets_replay_builds_and_chunk_splits_match() {
             for file in files {
                 let def: MarketDefinition = segment_definition(&file);
                 assert!(def.instrument == SUSDE_PT || def.instrument == SUSDE_YT);
+            }
+            // The archive keeps the rate of every level. PT bids are YT asks.
+            for file in segment_files(&market_data.join("pendlelob")) {
+                let def: MarketDefinition = segment_definition(&file);
+                let (bid, ask) = if def.instrument == SUSDE_PT {
+                    (0.0515, 0.0477)
+                } else {
+                    (0.0477, 0.0515)
+                };
+                let two_sided = (vec![Some(bid)], vec![Some(ask)]);
+                let one_sided = if def.instrument == SUSDE_PT {
+                    (vec![], vec![Some(ask)])
+                } else {
+                    (vec![Some(bid)], vec![])
+                };
+                let mut expected = vec![two_sided; 4];
+                expected.push(one_sided);
+                assert_eq!(archived_apys(&file), expected, "{}", def.instrument);
             }
             let reader = HistoricalMarketDataReader::new(Some(market_data)).unwrap();
 
@@ -1139,13 +1185,15 @@ fn recorder_with_flushed_snapshot() -> (std::path::PathBuf, super::App, i64, i64
         &mut app.instruments[0],
         snap_ts,
         app.last_rotation_ns,
-        vec![crate::level_events::Level {
+        vec![super::parse::BookLevel {
             price: 0.99,
             size: 100.0,
+            implied_apy: None,
         }],
-        vec![crate::level_events::Level {
+        vec![super::parse::BookLevel {
             price: 0.995,
             size: 100.0,
+            implied_apy: None,
         }],
     );
     app.flush_all().unwrap();
