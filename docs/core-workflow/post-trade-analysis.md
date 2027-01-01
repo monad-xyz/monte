@@ -137,8 +137,9 @@ Each response row includes:
   response and the new order's accept or reject.
 - `response_detail` reason for rejects, when available.
 - Strategy, Actor, internal order, venue order, and transaction identifiers.
-- Instrument, side, price, quantity, and remaining quantity, when known from
-  the originating action or fill.
+- Instrument, side, price, quantity, remaining quantity, `time_in_force`, and
+  `post_only`, when known from the originating action or fill.
+- `liquidity` and `while_canceling`, which only [fills](#fill-data) have.
 - Fair value and best bid/offer at response time, when available.
 - Live only: when the venue's answer was observed and applied; see
   [Latency Timestamps](#latency-timestamps).
@@ -162,7 +163,13 @@ and post-trade edge. Each fill record includes:
 
 - Timestamp, Strategy ID, Actor ID and type of the Actor that owned the order.
 - Order identifier, and the fill's transaction hash on on-chain venues.
+- `venue_order_id`: the venue's ID for the order, if it had given one by then.
 - Fill side, price, and quantity; remaining order quantity, if applicable.
+- `liquidity`: `passive` if our order was resting (maker), `aggressive` if it
+  took on arrival (taker), or `unknown` if the venue did not say.
+- `while_canceling`: `true` if the fill reached the Strategy after it had sent
+  a cancel, or a modify, for the order.
+- `time_in_force` (`gtc` or `ioc`) and `post_only` of the order.
 - Fee amount.
 - Instrument position after the fill (`position_instr_after_fill`).
 - That Actor's fair value and its `is_valid` at fill time.
@@ -176,6 +183,27 @@ Fill edge uses the same sign convention as
 buy_fill_edge_bps  = (fair_value_at_fill / fill_price - 1) * 10,000
 sell_fill_edge_bps = (fill_price / fair_value_at_fill - 1) * 10,000
 ```
+
+### Why did this fill happen?
+
+A Quoter means to rest and be filled there, so its fills can go wrong in two
+ways: the cancel arrives too late, or the order itself does. For example, a GTC
+bid at 100 sent when the best ask was 101 takes if the ask has dropped to 99 by
+the time it arrives. These columns of `fills.csv` tell the cases apart:
+
+| Fill | `liquidity` | `time_in_force` | `while_canceling` | Category |
+| --- | --- | --- | --- | --- |
+| Rested, and still wanted | `passive` | `gtc` | `false` | `passive_not_canceling` |
+| Rested, but the cancel was too late | `passive` | `gtc` | `true` | `passive_canceling` |
+| Crossed on arrival, because it was late or priced through the book | `aggressive` | `gtc` | either | `aggressive_gtc` |
+| Took on purpose, as an Aggressor does | any | `ioc` | either | `aggressive_ioc` |
+
+The last column is the fill's [category](build-a-strategy.md#fill-categories) in
+a simulation's summary. A GTC fill whose `liquidity` is `unknown` is in the
+`unknown` category, since it may have taken.
+
+An order with `post_only` set is never meant to take, so it should have no
+`aggressive` fills. Files from older builds do not have these columns.
 
 ### Fill Edge vs. Markouts
 
@@ -256,7 +284,7 @@ The rest mean the same everywhere:
 | --- | --- | --- | --- |
 | `send_start_ts` | Just before writing the message | Just before the request | Just before sending the transaction |
 | `send_done_ts` | The write returned. This is not the venue's answer | Empty: the HTTP client returns only with the response. Extended [differs](#send-and-answer-differences) | Empty: the call returns only with the transaction's result |
-| `answer_observed_ts` | The worker has the reply or order update | The worker has the response, or a later order update | The worker has read the transaction's block and logs, after the call returned |
+| `answer_observed_ts` | The worker has the reply or order update | The worker has the response, or a later order update | The receipt arrived, or the worker found another user's trade against our order on the chain |
 | `venue_ts` | The time in that message | The time in that update. The response itself often has none | The block's time |
 
 For example, suppose a venue takes 5 ms to reply:
@@ -301,12 +329,8 @@ websocket or from polling. The response time is then not recorded:
 
 - **Every request:** KURU2 through Relay, and Phoenix unless the node refuses
   the transaction.
-- **Every transaction:** Crystal, UNIV3, and UNIV4. The call returns with the
-  receipt, but the answer is recorded only once the worker has read the
-  transaction's block and logs. So `answer_observed_ts - send_start_ts` also
-  includes our own chain reads.
 - **On an RPC without `eth_sendRawTransactionSync`, or when that call returns
-  no receipt:** KURU2 direct.
+  no receipt:** KURU2 direct, Crystal, UNIV3, and UNIV4.
 - **Accepted requests:** every request on Extended, and cancels on Coinbase,
   EdgeX, and Travix. A refusal in the response is the answer.
 - **Successful cancel-alls:** Based, Binance USD-M, and Bybit.
@@ -318,7 +342,9 @@ the response is not recorded.
 to take the answer. Venue threads wake the live loop as they queue an answer (see
 [Live Data Path](../architecture/prod-strategy-architecture.md#live-data-path)), so it is the time
 to hand it over plus any strategy work already running, not a wait for the
-next market data message.
+next market data message. On Crystal, UNIV3, and UNIV4 it also includes reading
+the transaction's block and logs from the chain, which the worker does before it
+passes on the result.
 
 **Differences across hosts:** each time is the wall clock of the host that
 took it. A difference between a recorder's time (#2, #3) and the strategy's
@@ -345,7 +371,12 @@ earlier are older ones. Extended leaves it empty in files from a build of `main`
 between [#1443](https://github.com/monad-xyz/monte/pull/1443) and the change that
 started measuring the write.
 
-`answer_observed_ts - send_start_ts` means the same in old and new files.
-`send_done_ts` never changed for orders sent over a websocket on other venues.
+On Crystal, UNIV3, and UNIV4, `answer_observed_ts` for our own transactions
+changed too. In older files it is when the worker had read the transaction's
+block and logs, after the receipt arrived. There, `send_done_ts` is normally
+the receipt's arrival, since the send usually returns with it.
+
+Everywhere else, `answer_observed_ts - send_start_ts` means the same in old and
+new files. `send_done_ts` never changed for orders sent over a websocket on other venues.
 
 Reading or syncing an old file does not convert it.
