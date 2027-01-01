@@ -61,15 +61,9 @@ pub(crate) enum RestError {
         sent: Option<SendTimes>,
     },
     /// HTTP 429: rate-limited (rejects order(s) as `RateLimited`).
-    RateLimited {
-        message: String,
-        sent: SendTimes,
-    },
+    RateLimited { message: String, sent: SendTimes },
     /// Network error, timeout, or 5xx: outcome unknown (triggers recovery).
-    Transport {
-        message: String,
-        sent: SendTimes,
-    },
+    Transport { message: String, sent: SendTimes },
 }
 
 impl Rest {
@@ -271,10 +265,11 @@ impl Rest {
             });
         }
 
-        let parsed: CreateOrderWire = serde_json::from_str(&text).map_err(|e| RestError::Transport {
-            message: format!("Coinbase create_order invalid JSON ({e}): {text}"),
-            sent,
-        })?;
+        let parsed: CreateOrderWire =
+            serde_json::from_str(&text).map_err(|e| RestError::Transport {
+                message: format!("Coinbase create_order invalid JSON ({e}): {text}"),
+                sent,
+            })?;
         let reply = if parsed.success {
             let order_id = parsed
                 .success_response
@@ -297,10 +292,7 @@ impl Rest {
                 reason: classify_create_failure(code, msg),
             }
         };
-        Ok(RestCreateOutcome {
-            reply,
-            sent,
-        })
+        Ok(RestCreateOutcome { reply, sent })
     }
 
     /// Cancel one or more orders via `POST /api/v3/brokerage/orders/batch_cancel`.
@@ -310,8 +302,7 @@ impl Rest {
     ) -> Result<RestCancelOutcome, RestError> {
         let path = "/api/v3/brokerage/orders/batch_cancel";
         let body = json!({ "order_ids": order_ids }).to_string();
-        let (status, text, sent) =
-            self.post_timed(path, "batch_cancel", body).await?;
+        let (status, text, sent) = self.post_timed(path, "batch_cancel", body).await?;
 
         // Non-5xx 4xx (other than 401/403/429 handled by post_timed) is a
         // client/order refusal, not a transport outage: reject each cancel in
@@ -326,16 +317,14 @@ impl Rest {
                     order_id: id.clone(),
                 })
                 .collect();
-            return Ok(RestCancelOutcome {
-                results,
-                sent,
-            });
+            return Ok(RestCancelOutcome { results, sent });
         }
 
-        let parsed: BatchCancelWire = serde_json::from_str(&text).map_err(|e| RestError::Transport {
-            message: format!("Coinbase batch_cancel invalid JSON ({e}): {text}"),
-            sent,
-        })?;
+        let parsed: BatchCancelWire =
+            serde_json::from_str(&text).map_err(|e| RestError::Transport {
+                message: format!("Coinbase batch_cancel invalid JSON ({e}): {text}"),
+                sent,
+            })?;
         Ok(RestCancelOutcome {
             results: parsed.results,
             sent,
@@ -433,10 +422,7 @@ impl Rest {
 }
 
 pub(crate) fn extract_host(url: &str) -> Result<String, String> {
-    let without_scheme = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url);
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let host = without_scheme.split('/').next().unwrap_or("").trim();
     if host.is_empty() {
         return Err(format!("Coinbase URL {url:?} has no host"));
@@ -565,7 +551,11 @@ struct ListAccountsPage {
     cursor: Option<String>,
 }
 
-fn parse_balance_amount(opt: Option<&BalanceAmount>, field: &str, currency: &str) -> Result<f64, String> {
+fn parse_balance_amount(
+    opt: Option<&BalanceAmount>,
+    field: &str,
+    currency: &str,
+) -> Result<f64, String> {
     let Some(amount) = opt else {
         return Ok(0.0);
     };
@@ -573,22 +563,29 @@ fn parse_balance_amount(opt: Option<&BalanceAmount>, field: &str, currency: &str
     if text.is_empty() {
         return Ok(0.0);
     }
-    let value = text.parse::<f64>().map_err(|_| {
-        format!("Coinbase {currency} {field} {text:?} is not a number")
-    })?;
+    let value = text
+        .parse::<f64>()
+        .map_err(|_| format!("Coinbase {currency} {field} {text:?} is not a number"))?;
     if !value.is_finite() || value < 0.0 {
         return Err(format!("Coinbase {currency} {field} {text:?} is invalid"));
     }
     Ok(value)
 }
 
-pub(crate) fn sum_currency_balance(accounts: &[AccountEntry], currency: &str) -> Result<f64, String> {
+pub(crate) fn sum_currency_balance(
+    accounts: &[AccountEntry],
+    currency: &str,
+) -> Result<f64, String> {
     let mut total = 0.0;
     for account in accounts {
         if !account.is_spot_trading() || !account.currency.eq_ignore_ascii_case(currency) {
             continue;
         }
-        total += parse_balance_amount(account.available_balance.as_ref(), "available_balance", currency)?;
+        total += parse_balance_amount(
+            account.available_balance.as_ref(),
+            "available_balance",
+            currency,
+        )?;
         total += parse_balance_amount(account.hold.as_ref(), "hold", currency)?;
     }
     Ok(total)
@@ -664,9 +661,7 @@ fn fetch_accounts_blocking(
             return Ok(accounts);
         }
         let Some(next) = page.cursor.filter(|c| !c.is_empty()) else {
-            return Err(
-                "Coinbase accounts returned has_next=true without a cursor".to_owned(),
-            );
+            return Err("Coinbase accounts returned has_next=true without a cursor".to_owned());
         };
         cursor = Some(next);
     }

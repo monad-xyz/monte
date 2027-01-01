@@ -1,13 +1,13 @@
 use super::live::{CoinbaseLiveConfig, RecoveryLimits, spawn_live_venue_with};
 use super::signing::CoinbaseSigner;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use futures_util::{SinkExt, StreamExt};
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, VenueOrderId};
 use monte_execution::{
     CancelOrderRequest, ExecutionVenue, OrderEvent, RejectReason, ReplaceOrderRequest,
     SubmitOrderRequest,
 };
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -210,10 +210,7 @@ async fn handle_http(mut stream: tokio::net::TcpStream, state: Arc<Mutex<FakeSta
     while handle_request(&mut stream, &state).await {}
 }
 
-async fn handle_request(
-    stream: &mut tokio::net::TcpStream,
-    state: &Arc<Mutex<FakeState>>,
-) -> bool {
+async fn handle_request(stream: &mut tokio::net::TcpStream, state: &Arc<Mutex<FakeState>>) -> bool {
     let mut buf = vec![0u8; 65536];
     let n = match stream.read(&mut buf).await {
         Ok(n) if n > 0 => n,
@@ -367,7 +364,9 @@ async fn handle_request(
                     if let Some(o) = s.orders.get_mut(&id) {
                         if o.status == "OPEN" || o.status == "PENDING" {
                             o.status = "CANCELLED".to_owned();
-                            results.push(json!({"success": true, "failure_reason": "", "order_id": id}));
+                            results.push(
+                                json!({"success": true, "failure_reason": "", "order_id": id}),
+                            );
                         } else if o.status == "FILLED" {
                             results.push(json!({
                                 "success": false,
@@ -560,7 +559,10 @@ fn startup_cancels_resting_orders_and_refuses_other_products() {
         );
     }
     let venue = fake.connect().unwrap();
-    assert_eq!(fake.state.lock().unwrap().cancel_calls, vec![vec!["stale-1"]]);
+    assert_eq!(
+        fake.state.lock().unwrap().cancel_calls,
+        vec![vec!["stale-1"]]
+    );
     drop(venue);
 
     // An open order on another product must refuse startup.
@@ -646,7 +648,10 @@ fn submit_partial_and_full_fills_with_cumulative_fees_and_cancel() {
 
     // 3. Cancel remaining 60 MON.
     venue
-        .cancel(cancel_req("ord-1", Some(VenueOrderId::from(venue_id.as_str()))))
+        .cancel(cancel_req(
+            "ord-1",
+            Some(VenueOrderId::from(venue_id.as_str())),
+        ))
         .unwrap();
 
     // Wait for cancel HTTP call, then push WS CANCELLED update.
@@ -674,7 +679,10 @@ fn submit_partial_and_full_fills_with_cumulative_fees_and_cancel() {
         }]
     }));
     let events = wait_events(&mut venue, 1);
-    assert!(matches!(&events[0], OrderEvent::CancelAccepted { .. }), "{events:?}");
+    assert!(
+        matches!(&events[0], OrderEvent::CancelAccepted { .. }),
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -776,7 +784,10 @@ fn an_ioc_refused_for_no_liquidity_expires() {
             } else {
                 matches!(
                     events.as_slice(),
-                    [OrderEvent::Rejected { reason: RejectReason::VenueError(_), .. }]
+                    [OrderEvent::Rejected {
+                        reason: RejectReason::VenueError(_),
+                        ..
+                    }]
                 )
             };
             assert!(expected, "{id}: {events:?}");
@@ -897,8 +908,11 @@ fn a_slow_reply_delays_the_answer_and_not_send_done_ts() {
     venue
         .submit(submit_req("slow", Side::Buy, 0.025, 100.0, true))
         .unwrap();
-    let (sent, answered) =
-        crate::worker::assert_sent_and_answered(&mut venue, "slow", crate::worker::WriteTime::Measured);
+    let (sent, answered) = crate::worker::assert_sent_and_answered(
+        &mut venue,
+        "slow",
+        crate::worker::WriteTime::Measured,
+    );
     let start = sent.send_start_ts.unwrap();
     let done = sent.send_done_ts.unwrap();
     assert!(Duration::from_nanos(done - start) < delay / 2);
@@ -917,11 +931,16 @@ fn a_lost_submit_reply_recovers_without_sending_the_order_twice() {
         .unwrap();
     let events = crate::worker::wait_for_events(&mut venue, |events| {
         events.iter().any(|event| {
-            matches!(event, OrderEvent::Expired { .. } | OrderEvent::CancelAccepted { .. })
+            matches!(
+                event,
+                OrderEvent::Expired { .. } | OrderEvent::CancelAccepted { .. }
+            )
         })
     });
     assert!(
-        !events.iter().any(|e| matches!(e, OrderEvent::Rejected { .. })),
+        !events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Rejected { .. })),
         "{events:?}"
     );
     crate::worker::assert_send_timings_unordered(
@@ -933,7 +952,12 @@ fn a_lost_submit_reply_recovers_without_sending_the_order_twice() {
     assert!(venue.check_health().is_ok());
     let state = fake.state.lock().unwrap();
     assert_eq!(state.next_order_seq, 1);
-    assert!(state.orders.values().all(|order| order.status == "CANCELLED"));
+    assert!(
+        state
+            .orders
+            .values()
+            .all(|order| order.status == "CANCELLED")
+    );
 }
 
 #[test]
