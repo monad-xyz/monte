@@ -416,6 +416,7 @@ fn response_cycle(event: OrderEvent) -> StrategyEngineOrderEventCycle {
         order_requests: Default::default(),
         action_records: Vec::new(),
         fill_record: None,
+        filled_while_canceling: false,
     }
 }
 
@@ -900,7 +901,8 @@ fn pruned_fills_preserve_other_fills_in_the_same_poll_without_sending_orders() {
     ));
     std::fs::create_dir(&dir).unwrap();
     let responses = dir.join("responses.csv");
-    let sink = CsvPostTradeWriter::create(&dir.join("actions.csv"), &responses).unwrap();
+    let fills = dir.join("fills.csv");
+    let sink = CsvPostTradeWriter::create(&dir.join("actions.csv"), &responses, &fills).unwrap();
     let mut runner = StrategyRunner::new(engine(), PartialVenue::default(), sink);
     let instrument = InstrumentId::from("KURU1.MONUSDC");
     let manager = &mut runner.engine.order_manager;
@@ -961,8 +963,10 @@ fn pruned_fills_preserve_other_fills_in_the_same_poll_without_sending_orders() {
     );
     assert!(runner.poll_venue().unwrap().is_empty());
     drop(runner);
-    let rows = std::fs::read_to_string(&responses).unwrap();
+    let responses = std::fs::read_to_string(&responses).unwrap();
+    let rows = std::fs::read_to_string(&fills).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(responses.lines().count(), 1, "{responses}");
     let fills: Vec<_> = rows.lines().skip(1).collect();
     assert_eq!(fills.len(), 2);
     assert!(fills[0].contains(",first,"));
@@ -1223,7 +1227,8 @@ fn captured_actions_match_eager_engine_and_keep_decision_values() {
         assert_eq!(record.fair_value, 100.0);
         assert_eq!(record.bbo.best_bid_price, Some(99.0));
         assert!(record.lifecycle_timestamps.decision_ts.is_some());
-        assert!(record.lifecycle_timestamps.action_enqueue_ts.is_some());
+        // Only the venue's worker can say when it took the request.
+        assert!(record.lifecycle_timestamps.worker_receive_ts.is_none());
     }
 }
 

@@ -108,12 +108,12 @@ fn pnl_monitor_enters_reduce_and_shutdown_modes() {
 #[test]
 fn set_mode_records_only_real_changes_and_keeps_the_latest() {
     let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
-    state.set_mode(StrategyMode::Normal, "no change");
+    state.set_mode(StrategyMode::Normal, ModeChangeCause::ControlCommand, "no change");
     assert!(state.take_mode_changes().is_empty());
 
     for _ in 0..100 {
-        state.set_mode(StrategyMode::Stopped, "stop");
-        state.set_mode(StrategyMode::Normal, "resume");
+        state.set_mode(StrategyMode::Stopped, ModeChangeCause::ControlCommand, "stop");
+        state.set_mode(StrategyMode::Normal, ModeChangeCause::ControlCommand, "resume");
     }
     let changes = state.take_mode_changes();
     assert_eq!(changes.len(), 64);
@@ -1749,7 +1749,7 @@ fn engine_stops_reduce_position_after_its_reducing_fill() {
     engine
         .strategy
         .state
-        .set_mode(StrategyMode::ReducePosition, "operator");
+        .set_mode(StrategyMode::ReducePosition, ModeChangeCause::ControlCommand, "operator");
     seed_feeds(&mut engine);
     for (timestamp, instrument, side, price) in [
         (1, "REF.MONUSDC", Side::Buy, 99.0),
@@ -1827,6 +1827,65 @@ fn engine_stops_reduce_position_after_its_reducing_fill() {
             .collect::<Vec<_>>(),
         vec!["strategy mode ReducePosition -> Stopped: flat in ReducePosition"],
     );
+
+    // The venue takes the closing fill back, so there is a long to sell again.
+    let cycle = engine
+        .on_order_event(OrderEvent::FillReversed {
+            timestamp: 9,
+            internal_order_id: sell.internal_order_id.clone(),
+            fill_id: "fill-1".to_owned(),
+            side: Side::Sell,
+            price: sell.price,
+            quantity: 400.0,
+            fee_quote: 0.0,
+        })
+        .unwrap();
+    assert_eq!(engine.strategy.state.mode, StrategyMode::ReducePosition);
+    assert_eq!(cycle.metrics.unwrap().mode, StrategyMode::ReducePosition);
+    let [OrderRequest::Submit(again)] = cycle.order_requests.as_slice() else {
+        panic!("expected one submit, got {:?}", cycle.order_requests);
+    };
+    assert_eq!((again.side, again.quantity), (Side::Sell, 400.0));
+}
+
+/// Only a stop for being flat is undone by a reversed fill, and only into the
+/// reducing mode the PnL marks and trading hours allow.
+#[test]
+fn a_reversed_fill_resumes_reducing_only_after_a_flat_stop() {
+    let stopped = |marks_valid_since| {
+        let mut state =
+            flat_state(DrawdownParams::new(10.0, 20.0).with_pnl_mark_resume_delay_seconds(1.0));
+        state.set_mode(StrategyMode::ReducePosition, ModeChangeCause::ControlCommand, "operator");
+        state.pnl_marks_valid_since = marks_valid_since;
+        state.stop_when_flat("flat".to_owned());
+        state
+    };
+    let now = 5_000_000_000;
+    for (marks_valid_since, expected) in [
+        (Some(1), StrategyMode::ReducePosition),
+        (Some(now - 1), StrategyMode::ReducePositionPaused),
+        (None, StrategyMode::ReducePositionPaused),
+    ] {
+        let mut state = stopped(marks_valid_since);
+        // Cycles in between leave the reason for the stop alone.
+        state.mark_to_position_value_at(100.0, 0.0, 0.0, now);
+        state.pnl_marks_valid_since = marks_valid_since;
+        state.apply_trading_hours(now);
+        state.resume_reducing_after_reversal(now);
+        assert_eq!(state.mode, expected);
+    }
+
+    // An operator, or a shutdown, confirming the stop makes it final.
+    let mut state = stopped(Some(1));
+    state.set_mode(StrategyMode::Stopped, ModeChangeCause::ControlCommand, "operator");
+    state.resume_reducing_after_reversal(now);
+    assert_eq!(state.mode, StrategyMode::Stopped);
+
+    // So does drawdown past the shutdown limit.
+    let mut state = stopped(Some(1));
+    state.mark_to_position_value_at(100.0, -30.0, 0.0, now);
+    state.resume_reducing_after_reversal(now);
+    assert_eq!(state.mode, StrategyMode::Stopped);
 }
 
 #[test]
@@ -6883,7 +6942,7 @@ fn engine_applies_order_events_to_execution_and_strategy_state() {
     let stale_cancel_reject_cycle = engine
         .on_order_event(OrderEvent::CancelRejected {
             timestamp: 9,
-            internal_order_id: buy_order_id,
+            internal_order_id: buy_order_id.clone(),
             reason: RejectReason::OrderAlreadyFilled,
             transaction_hash: Some("0xcancel".to_owned()),
         })
@@ -6896,6 +6955,31 @@ fn engine_applies_order_events_to_execution_and_strategy_state() {
     ));
     assert!(stale_cancel_reject_cycle.order_intents.is_empty());
     assert!(stale_cancel_reject_cycle.order_requests.is_empty());
+
+    // The venue cancels the trade: position, cash and fee go back, once.
+    for applied in [true, false] {
+        let cycle = engine
+            .on_order_event(OrderEvent::FillReversed {
+                timestamp: 9,
+                internal_order_id: buy_order_id.clone(),
+                fill_id: "fill-1".to_owned(),
+                side: Side::Buy,
+                price: buy_price,
+                quantity: 100.0,
+                fee_quote: 0.10,
+            })
+            .unwrap();
+        assert_eq!(cycle.applied_order_event.is_some(), applied);
+        assert!(cycle.fill_record.is_none());
+        assert_close(cycle.metrics.unwrap().pnl, 0.0);
+        assert_close(engine.strategy.state.quote_pnl, 0.0);
+        assert_eq!(
+            engine
+                .strategy
+                .position_for_instrument(&InstrumentId::from("KURU1.MONUSDC")),
+            0.0
+        );
+    }
 }
 
 #[test]
@@ -8833,8 +8917,7 @@ fn shared_actor_notifications_match_per_case_decisions() {
         let cached = feeds
             .with_actor_notifications(&ordinary.strategy, &notifications)
             .with_cached_metrics(last_metrics.as_ref());
-        assert!(!feeds.quiet_inputs());
-        assert_eq!(cached.quiet_inputs(), time == 10);
+        assert!(feeds.all_valid());
         let expected = ordinary
             .on_shared_market_data_cycle(time, 0, &notifications, &snapshots, &books, feeds)
             .unwrap();
@@ -9118,7 +9201,7 @@ fn rejecting_a_shared_cancel_rechecks_the_survivor_while_reducing() {
     engine
         .strategy
         .state
-        .set_mode(StrategyMode::ReducePosition, "operator");
+        .set_mode(StrategyMode::ReducePosition, ModeChangeCause::ControlCommand, "operator");
     let cancel = OrderIntent::CancelOrder {
         actor_id: ActorId::from("Quoter:runner"),
         instrument: InstrumentId::from(instrument),
@@ -9178,7 +9261,7 @@ fn cancel_only_modes_retry_venue_error_cancel_rejection() {
             .state
             .drawdown_params
             .pnl_mark_resume_delay_ns = 1_000_000_000;
-        engine.strategy.state.set_mode(mode, "cancel-only test");
+        engine.strategy.state.set_mode(mode, ModeChangeCause::ControlCommand, "cancel-only test");
         let cancel_requests = engine
             .order_manager
             .apply_intents(
@@ -9223,6 +9306,55 @@ fn cancel_only_modes_retry_venue_error_cancel_rejection() {
             monte_execution::OrderStatus::PendingCancel
         );
     }
+}
+
+/// One poll can hold several fills of an order. Each keeps whether we were
+/// canceling it when that fill was applied.
+#[test]
+fn each_fill_of_a_group_records_whether_its_order_was_being_canceled() {
+    let options = RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:engine");
+    let (mut engine, bid_id, _) = quote_with_ask_resting(options);
+    engine
+        .on_order_event(OrderEvent::Accepted {
+            timestamp: 7,
+            internal_order_id: bid_id.clone(),
+            venue_order_id: VenueOrderId::from("bid-venue"),
+            transaction_hash: None,
+        })
+        .unwrap();
+    engine.request_shutdown_cancels(1_000_000_000).unwrap();
+    let order = engine.order_manager.live_order(&bid_id).unwrap().clone();
+    let fill = |timestamp, fill_id: &str| OrderEvent::Filled {
+        timestamp,
+        internal_order_id: bid_id.clone(),
+        fill_id: fill_id.to_owned(),
+        liquidity: monte_execution::FillLiquidity::Passive,
+        side: order.side,
+        price: order.price,
+        quantity: order.quantity / 4.0,
+        fee_quote: 0.0,
+        transaction_hash: None,
+        left_book: false,
+    };
+    let cycles = engine
+        .on_order_events(vec![
+            fill(1_001_000_000, "canceling"),
+            OrderEvent::CancelRejected {
+                timestamp: 1_002_000_000,
+                internal_order_id: bid_id.clone(),
+                reason: RejectReason::RateLimited("busy".to_owned()),
+                transaction_hash: None,
+            },
+            fill(1_003_000_000, "resting"),
+        ])
+        .unwrap();
+    let flags: Vec<bool> = cycles.iter().map(|cycle| cycle.filled_while_canceling).collect();
+    for cycle in &cycles {
+        if let Some(record) = &cycle.fill_record {
+            assert_eq!(record.while_canceling, Some(cycle.filled_while_canceling));
+        }
+    }
+    assert_eq!(flags, [true, false, false]);
 }
 
 #[test]
@@ -9310,7 +9442,7 @@ fn stopped_already_filled_cancel_rejection_does_not_retry_cancel() {
 #[test]
 fn runtime_reevaluates_only_rejected_actor_on_cancel_rejected_when_stopped() {
     let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
-    state.set_mode(StrategyMode::Stopped, "operator stop");
+    state.set_mode(StrategyMode::Stopped, ModeChangeCause::ControlCommand, "operator stop");
     let mut runtime = StrategyRuntime::new(state);
     runtime.add_actor(ActorSlot::new(
         Box::new(StaticIntentActor::new(
@@ -9772,6 +9904,19 @@ fn batch_quote_hold_requires_current_orders_position_mode_and_valuation() {
         true,
         vec![order(Side::Buy, 99.98), order(Side::Sell, 100.02)],
     );
+    assert!(runtime.holds_quotes(&values));
+    // Each side holds against its own valuation, and only while it is valid.
+    let ask = SignalId::from("Midpoint:ask");
+    for (value, is_valid, holds) in [
+        (100.001, true, true),
+        (100.001, false, false),
+        (101.0, true, false),
+        (100.0, true, true),
+    ] {
+        values.insert(ask.clone(), fair_value(value, is_valid));
+        assert_eq!(runtime.holds_quotes(&values), holds, "{value} {is_valid}");
+    }
+    values.remove(&ask);
     assert!(!runtime.holds_quotes(&values));
     runtime.actors_mut()[0].ask_valuation = None;
     assert!(runtime.holds_quotes(&values));

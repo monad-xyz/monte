@@ -1,6 +1,6 @@
 use crate::{
-    LatencyTrace, OrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig, RewardRanges,
-    RewardSample, SimulatedFillLogRecord, SimulatedOrderLogRecord, SimulatorClock,
+    BookCrossFills, LatencyTrace, OrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig,
+    RewardRanges, RewardSample, SimulatedFillLogRecord, SimulatedOrderLogRecord, SimulatorClock,
     SimulatorTimeline, supports_venue_time,
 };
 use monte_core::{InstrumentId, Timestamp};
@@ -161,6 +161,23 @@ impl MultiInstrumentOrderBookExchangeSimulator {
         }
     }
 
+    /// Keep each instrument's [`crate::VenueActivity`].
+    pub fn with_activity(mut self) -> Self {
+        let next_sequence = Arc::default();
+        for simulator in self.simulators.values_mut() {
+            simulator.log_activity(Arc::clone(&next_sequence));
+        }
+        self
+    }
+
+    /// What each instrument's requests and fills were at the venue so far, in
+    /// the order the strategy sent and received them.
+    pub fn activity(&self) -> impl Iterator<Item = (&InstrumentId, &[crate::VenueActivity])> {
+        self.simulators
+            .iter()
+            .map(|(instrument, simulator)| (instrument, simulator.activity()))
+    }
+
     /// First activation or response delivery across instruments on a common clock.
     pub fn next_work_timestamp(&self) -> Option<Timestamp> {
         self.simulators
@@ -193,12 +210,18 @@ impl MultiInstrumentOrderBookExchangeSimulator {
     }
 
     /// Advance every simulator to `timestamp` and apply any updates in `packet`
-    /// targeting a simulated instrument, restamped onto `timestamp`.
+    /// targeting a simulated instrument, restamped onto `timestamp`. The receive
+    /// time stays in the header, for the simulator to tell which trades a
+    /// reconnect recovered.
     pub fn on_market_data_packet_at(&mut self, packet: &MarketDataPacket, timestamp: Timestamp) {
         self.advance_to(timestamp);
         for update in packet.updates() {
             if let Some(simulator) = self.simulators.get_mut(update.instrument()) {
                 let mut restamped = update.clone();
+                restamped
+                    .header
+                    .source_received_timestamp_ns
+                    .get_or_insert(update.timestamp());
                 restamped.set_timestamp(timestamp);
                 simulator.on_market_data_update(&restamped);
             }
@@ -331,6 +354,13 @@ impl MultiInstrumentOrderBookExchangeSimulator {
             .sum()
     }
 
+    /// `instrument`'s [`OrderBookExchangeSimulator::book_cross_fills`].
+    pub fn book_cross_fills(&self, instrument: &InstrumentId) -> Option<BookCrossFills> {
+        self.simulators
+            .get(instrument)
+            .and_then(OrderBookExchangeSimulator::book_cross_fills)
+    }
+
     /// Check only emitted events. Scheduled actions become visible when
     /// the replay advances their simulator. No cutoff means a full poll.
     pub fn has_pollable_events(&self, until: Option<Timestamp>) -> bool {
@@ -449,6 +479,39 @@ mod tests {
     }
 
     #[test]
+    fn activity_is_numbered_across_instruments() {
+        let [first, last] = ["BYBIT.BTCUSDTP", "BYBIT.ETHUSDTP"].map(InstrumentId::from);
+        let config = OrderBookExchangeSimulatorConfig::new(0, 0);
+        let mut simulator = MultiInstrumentOrderBookExchangeSimulator::new([
+            (first.clone(), config),
+            (last.clone(), config),
+        ])
+        .unwrap()
+        .with_activity();
+        for (id, instrument) in [("a", &last), ("b", &first), ("c", &last)] {
+            let order = SubmitOrderRequest {
+                timestamp: 20,
+                internal_order_id: InternalOrderId::from(id),
+                actor_id: ActorId::from("Actor:test"),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                time_in_force: TimeInForce::Gtc,
+                price: 100.0,
+                quantity: 5.0,
+                post_only: true,
+                reference_price: None,
+            };
+            simulator.submit(order).unwrap();
+        }
+        let sequences: Vec<(&InstrumentId, Vec<u64>)> = simulator
+            .activity()
+            .map(|(id, activity)| (id, activity.iter().map(|activity| activity.sequence).collect()))
+            .collect();
+        assert_eq!(sequences, [(&first, vec![1]), (&last, vec![0, 2])]);
+    }
+
+    #[test]
     fn replay_batch_keeps_mixed_level_queue_models_identical_to_separate_runs() {
         let instrument = InstrumentId::from("BYBIT.BTCUSDTP");
         let power = LevelQueueModel::default();
@@ -534,5 +597,56 @@ mod tests {
         };
         assert_eq!(fills(&batched_events[0]), 1);
         assert_eq!(fills(&batched_events[1]), 0);
+    }
+
+    #[test]
+    fn replay_batch_keeps_each_cases_fill_on_book_cross() {
+        let instrument = InstrumentId::from("BYBIT.BTCUSDTP");
+        let sim = |fill| {
+            let config = OrderBookExchangeSimulatorConfig::new(0, 0).with_fill_on_book_cross(fill);
+            MultiInstrumentOrderBookExchangeSimulator::new([(instrument.clone(), config)]).unwrap()
+        };
+        let image = |timestamp, bid, ask| {
+            MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                timestamp,
+                instrument.clone(),
+                vec![FeedBookLevel::aggregate(bid, 50.0)],
+                vec![FeedBookLevel::aggregate(ask, 50.0)],
+            ))])
+        };
+        let mut batched = vec![sim(true), sim(false), sim(true)];
+        let replay = |sims: &mut Vec<_>, packet: &MarketDataPacket| {
+            MultiInstrumentOrderBookExchangeSimulator::replay_batch(sims, |s| s, None, packet);
+        };
+        replay(&mut batched, &image(10, 100.0, 101.0));
+        for sim in &mut batched {
+            sim.submit(SubmitOrderRequest {
+                timestamp: 20,
+                internal_order_id: InternalOrderId::from("bid"),
+                actor_id: ActorId::from("Actor:test"),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                time_in_force: TimeInForce::Gtc,
+                price: 100.0,
+                quantity: 5.0,
+                post_only: true,
+                reference_price: None,
+            })
+            .unwrap();
+        }
+        // The ask moves through our bid, with no trade printed.
+        replay(&mut batched, &image(30, 99.0, 99.5));
+        let fills: Vec<_> = batched
+            .iter_mut()
+            .map(|sim| {
+                sim.poll();
+                (
+                    sim.fill_count(),
+                    sim.book_cross_fills(&instrument).unwrap().count,
+                )
+            })
+            .collect();
+        assert_eq!(fills, [(1, 1), (0, 0), (1, 1)]);
     }
 }

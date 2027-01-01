@@ -1,3 +1,4 @@
+use crate::ModeChangeCause;
 use crate::ValuationBatch;
 use crate::feed_indices::FeedIndices;
 use crate::pnl_mark::{DefaultPnlMarkError, with_default_pnl_mark_signals};
@@ -8,7 +9,7 @@ use crate::{
     StrategyMetrics, StrategyRuntime, rate_limit_backoff::RateLimitBackoff,
     submit_reject_policy::SubmitRejectPolicy,
 };
-use monte_actors::{ActorOrderEvent, ActorOrderEventKind, OrderIntent, StrategyMode};
+use monte_actors::{ActorOrderEvent, ActorOrderEventKind, HoldRange, OrderIntent, StrategyMode};
 use monte_config::{PnlMarkSignalConfig, StrategyConfig};
 use monte_core::venue_capabilities::venue_capabilities_for_instrument;
 use monte_core::{ActorId, BookEvent, InstrumentId, SignalId, Timestamp};
@@ -39,13 +40,9 @@ pub struct SharedFeeds<'a> {
 }
 
 impl<'a> SharedFeeds<'a> {
-    pub fn shared_valuation_changed(&self) -> bool {
-        self.all_valid && self.actor_valuation_changed == Some(true)
-    }
-
-    /// The batch has no valuation wakeup and no invalid or crossed feed.
-    pub fn quiet_inputs(&self) -> bool {
-        self.all_valid && self.actor_valuation_changed == Some(false)
+    /// Whether no feed is invalid or crossed.
+    pub fn all_valid(&self) -> bool {
+        self.all_valid
     }
 
     pub fn for_batch(data: &'a MarketDataEngine) -> Self {
@@ -59,21 +56,25 @@ impl<'a> SharedFeeds<'a> {
         }
     }
 
-    /// Compute the batch wake-up check once. Only use for cycles with the
-    /// same notifications and Actor valuation IDs (including both sides).
+    /// Check once whether `notifications` wake `strategy`'s Actors.
     /// Individual Actors still receive the original notifications.
     pub fn with_actor_notifications(
-        mut self,
+        self,
         strategy: &StrategyRuntime,
         notifications: &[SignalNotification],
     ) -> Self {
-        self.actor_valuation_changed =
-            Some(strategy.actor_valuation_notifications_changed(notifications));
+        self.with_valuation_changed(strategy.actor_valuation_notifications_changed(notifications))
+    }
+
+    /// Reuse that check among cycles with the same notifications whose Actors
+    /// read the same signals.
+    pub fn with_valuation_changed(mut self, changed: bool) -> Self {
+        self.actor_valuation_changed = Some(changed);
         self
     }
 
     /// Reuse only this case's previous metrics for an unchanged shared mark.
-    /// The batch must still be eligible for quiet-cycle reuse: no intervening
+    /// The case must still be eligible for quiet-cycle reuse: no intervening
     /// orders, deadlines, mode changes, signal tail or accounting changes.
     pub fn with_cached_metrics(mut self, metrics: Option<&'a StrategyMetrics>) -> Self {
         self.cached_metrics = metrics;
@@ -263,6 +264,10 @@ pub struct StrategyEngineOrderEventCycle {
     pub order_requests: monte_execution::OrderRequests,
     pub action_records: Vec<ActionRecord>,
     pub fill_record: Option<FillRecord>,
+    /// Whether the fill reached us after we sent a cancel, or a modify, for its
+    /// order. Kept here because a later event of the same poll can change the
+    /// order before this cycle is recorded.
+    pub filled_while_canceling: bool,
 }
 
 /// Responses already applied before a group failed. The runner can write
@@ -438,7 +443,7 @@ impl StrategyEngine {
 
     /// Only for stable batch cycles with unchanged metrics. A normal hold
     /// still synchronizes resting orders, retries cancels and prunes history.
-    pub fn batch_hold_range(&self) -> Option<(&std::ops::RangeInclusive<f64>, Option<Timestamp>)> {
+    pub fn batch_hold_range(&self) -> Option<(&HoldRange, Option<Timestamp>)> {
         if !matches!(self.resting_order_sync, RestingOrderSync::Clean)
             || !self.cancel_recovery.is_empty()
         {
@@ -855,7 +860,11 @@ impl StrategyEngine {
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         self.strategy
             .state
-            .set_mode(StrategyMode::Stopped, "shutdown requested");
+            .set_mode(
+                StrategyMode::Stopped,
+                ModeChangeCause::Shutdown,
+                "shutdown requested",
+            );
         self.cancel_all_open_orders(timestamp, ActionTriggerType::Shutdown)
     }
 
@@ -1121,7 +1130,10 @@ impl StrategyEngine {
                 }
             };
             if let Some(applied_order_event) = &cycle.applied_order_event {
-                if matches!(applied_order_event, OrderEvent::Filled { .. }) {
+                if matches!(
+                    applied_order_event,
+                    OrderEvent::Filled { .. } | OrderEvent::FillReversed { .. }
+                ) {
                     last_fill = Some(applied_order_event.clone());
                 }
                 last_applied = Some(applied_order_event.clone());
@@ -1242,6 +1254,7 @@ impl StrategyEngine {
         let applied_order_event = self.order_manager.apply_order_event(event)?;
         let mut metrics = None;
         let mut fill_record = None;
+        let mut filled_while_canceling = false;
         let mut actor_order_event = None;
         let response_bbo = self
             .order_manager
@@ -1266,7 +1279,11 @@ impl StrategyEngine {
                         if let Some(stop_reason) = action.stop_reason {
                             self.strategy
                                 .state
-                                .set_mode(StrategyMode::Stopped, stop_reason);
+                                .set_mode(
+                                    StrategyMode::Stopped,
+                                    ModeChangeCause::SubmitRejects,
+                                    stop_reason,
+                                );
                         }
                     }
                     _ => {}
@@ -1281,7 +1298,11 @@ impl StrategyEngine {
             ) {
                 self.strategy
                     .state
-                    .set_mode(StrategyMode::Stopped, stop_reason);
+                    .set_mode(
+                        StrategyMode::Stopped,
+                        ModeChangeCause::RateLimited,
+                        stop_reason,
+                    );
             }
             self.rate_limit_backoff
                 .release_after_order_event(timestamp, &self.order_manager);
@@ -1304,6 +1325,29 @@ impl StrategyEngine {
                     &order.instrument,
                     Fill::new(*side, *price, *quantity, *fee_quote),
                 );
+                filled_while_canceling = order.filled_while_canceling;
+            }
+            if let OrderEvent::FillReversed {
+                side,
+                price,
+                quantity,
+                fee_quote,
+                ..
+            } = applied_order_event
+            {
+                // The opposite trade at the same price, with the fee returned.
+                let opposite = match side {
+                    monte_core::Side::Buy => monte_core::Side::Sell,
+                    monte_core::Side::Sell => monte_core::Side::Buy,
+                };
+                self.strategy.apply_fill(
+                    &order.instrument,
+                    Fill::new(opposite, *price, *quantity, -*fee_quote),
+                );
+                // Before the marks, so a drawdown limit still stops it.
+                self.strategy
+                    .state
+                    .resume_reducing_after_reversal(timestamp);
             }
             fill_record = self.fill_record_for(applied_order_event, &order, fair_values, books);
             debug_assert!(
@@ -1332,6 +1376,7 @@ impl StrategyEngine {
             order_requests: Default::default(),
             action_records: Vec::new(),
             fill_record,
+            filled_while_canceling,
         };
         Ok((cycle, actor_order_event))
     }
@@ -1573,7 +1618,7 @@ impl StrategyEngine {
                 .rate_limit_backoff
                 .has_owed_cancels_due(timestamp, &self.order_manager)
         {
-            self.order_manager.prune_ended_unfilled(timestamp);
+            self.order_manager.prune_ended(timestamp);
             let cycle = StrategyEngineCycle {
                 signal_notifications: signal_notifications.into_stored(),
                 end_of_packet_signal_notifications: Vec::new(),
@@ -2396,6 +2441,7 @@ fn actor_order_event_from_execution(event: &OrderEvent, order: &LiveOrder) -> Ac
 fn order_manager_from_options(options: &RuntimeBuildOptions) -> OrderManager {
     let mut manager = OrderManager::new(options.strategy_id.clone())
         .with_modify_total_fixed_at_intent(options.modify_total_fixed_at_intent)
+        .with_filled_order_pruning(options.prunes_filled_orders)
         .with_cancel_identifier(options.default_cancel_identifier);
     for (instrument, cancel_identifier) in &options.cancel_identifiers {
         manager =
@@ -2433,6 +2479,9 @@ fn actor_order_event_kind(event: &OrderEvent) -> ActorOrderEventKind {
             price: *price,
             quantity: *quantity,
             fee_quote: *fee_quote,
+        },
+        OrderEvent::FillReversed { fill_id, .. } => ActorOrderEventKind::FillReversed {
+            fill_id: fill_id.clone(),
         },
         OrderEvent::GroupFill { .. } => unreachable!("manager normalizes group fills"),
         OrderEvent::Expired { .. } => ActorOrderEventKind::Expired,

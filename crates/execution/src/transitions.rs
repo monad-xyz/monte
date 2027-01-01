@@ -292,10 +292,11 @@ pub(crate) fn apply_fill(
         order.status,
         OrderStatus::PendingCancel | OrderStatus::PendingSubmitAndCancel
     );
-    order.fill_ids.insert(fill_id.to_owned());
+    order.fill_ids.insert(fill_id);
     order.filled_quantity += quantity;
     order.remaining_quantity = (order.remaining_quantity - quantity).max(0.0);
     order.fee_quote += fee_quote;
+    order.filled_while_canceling = is_canceling(order.status);
     order.status = if order.remaining_quantity <= fill_slack(order.quantity) {
         order.remaining_quantity = 0.0;
         OrderStatus::Filled
@@ -363,9 +364,54 @@ fn apply_fill_after_cancel(
             message: "fill after cancel exceeds the order's unfilled quantity".to_owned(),
         });
     }
-    order.fill_ids.insert(fill_id.to_owned());
+    order.fill_ids.insert(fill_id);
     order.filled_quantity += quantity;
     order.fee_quote += fee_quote;
+    // Once expired, it depends on what the order was before. The record of an
+    // ambiguous fill is created canceled, so it keeps what its candidates were.
+    order.filled_while_canceling |=
+        order.status == OrderStatus::Canceled && order.group_members.is_none();
+    order.updated_timestamp = timestamp;
+    Ok(true)
+}
+
+/// The venue cancelled a trade after reporting it. The fill comes off the
+/// order's totals once, however often the venue repeats the cancellation. Its
+/// ID stays known, so a repeat of the original fill cannot bring it back.
+pub(crate) fn apply_fill_reversed(
+    order: &mut LiveOrder,
+    timestamp: Timestamp,
+    fill_id: &str,
+    side: Side,
+    quantity: f64,
+    fee_quote: f64,
+) -> Result<bool, OrderManagerError> {
+    validate_positive_finite("quantity", quantity)?;
+    let invalid = |field: &'static str, message: &str| OrderManagerError::InvalidOrder {
+        field,
+        message: message.to_owned(),
+    };
+    if !order.fill_ids.contains(fill_id) {
+        return Err(invalid("fill_id", "reversed fill was never applied"));
+    }
+    if order.side != side {
+        return Err(invalid(
+            "side",
+            "reversed fill side does not match order side",
+        ));
+    }
+    if order.reversed_fill_ids.contains(fill_id) {
+        return Ok(false);
+    }
+    if quantity > order.filled_quantity + fill_slack(order.quantity) {
+        return Err(invalid(
+            "quantity",
+            "reversal exceeds the order's filled quantity",
+        ));
+    }
+    order.reversed_fill_ids.insert(fill_id);
+    order.filled_quantity = (order.filled_quantity - quantity).max(0.0);
+    order.fee_quote -= fee_quote;
     order.updated_timestamp = timestamp;
     Ok(true)
 }
@@ -383,6 +429,7 @@ pub(crate) fn apply_expired(
         | OrderStatus::PendingCancel
         | OrderStatus::PendingSubmitAndCancel
         | OrderStatus::PendingFill => {
+            order.filled_while_canceling = is_canceling(order.status);
             order.status = OrderStatus::Expired;
             order.remaining_quantity = 0.0;
             order.updated_timestamp = timestamp;
@@ -391,6 +438,15 @@ pub(crate) fn apply_expired(
         OrderStatus::Expired => Ok(false),
         _ => Err(invalid_transition(order, "expired")),
     }
+}
+
+/// Whether we have sent a cancel that the venue has not refused, or refused
+/// only because the order had already filled (`PendingFill`).
+fn is_canceling(status: OrderStatus) -> bool {
+    matches!(
+        status,
+        OrderStatus::PendingCancel | OrderStatus::PendingSubmitAndCancel | OrderStatus::PendingFill
+    )
 }
 
 fn invalid_transition(order: &LiveOrder, event: &'static str) -> OrderManagerError {
