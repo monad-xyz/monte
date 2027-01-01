@@ -60,19 +60,10 @@ const feeds = new Map();
 const strategies = new Map();
 // Unread errors received by this page; opening a log acknowledges them.
 const strategyErrorCounts = new Map();
-// A cancel or modify refused because the order had already filled is logged
-// as an error but not counted: a quoting strategy races its own fills all the
-// time. The bot names the reason (`RejectReason::code`); a replace whose
-// parent had already left the book is one where the fill won.
-const FILL_RACE_KINDS = new Set(["cancel_reject", "modify_reject"]);
-const FILL_RACE_REASONS = new Set(["order_already_filled", "replaced_order_gone"]);
-// Nor is a post-only submit or modify refused because the market moved to its
-// price first: the venue did what post-only asks.
-const POST_ONLY_KINDS = new Set(["reject", "modify_reject"]);
-
+// Every reject is logged as an error, but one that is routine, or a problem
+// only if it persists, is not counted. The backend judges them (`RejectTier`).
 function isExpectedReject(line) {
-  return (FILL_RACE_KINDS.has(line.kind) && FILL_RACE_REASONS.has(line.reject_reason))
-    || (POST_ONLY_KINDS.has(line.kind) && line.reject_reason === "post_only_would_cross");
+  return line.tier === "routine" || line.tier === "watch";
 }
 
 // A refused modify can leave the parent resting. Its rolled-back cancel and

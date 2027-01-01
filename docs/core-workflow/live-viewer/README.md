@@ -314,19 +314,15 @@ account balances on each venue (with a block explorer link for on-chain wallets)
   every one.
 - **Errors badge and expected race conditions:** the strategy table's **Errors**
   column counts error-level lines that arrived while another log was showing,
-  until that strategy's log is opened. It excludes a cancel or modify refused
-  because the order had already filled (`cancel_reject` or `modify_reject` with
-  `reject_reason` of `order_already_filled` or `replaced_order_gone`). In a
-  quoting strategy, sending a cancel at the same moment the venue matches the
-  order is a routine race condition ("racing its own fills"), not a fault. It
-  also excludes a post-only submit or modify refused because it would have
-  traded at once (`reject` or `modify_reject` with `reject_reason` of
-  `post_only_would_cross`). When such a modify leaves the old order resting, the
-  old order's own line (`cancel_reject` with `batch_rolled_back`) is excluded
-  too. If the rollback arrives first in a separate update, the count rises
-  briefly and drops when the matching modify reject arrives. Every other
-  reject counts, and these benign rejects still appear at error level in the
-  log and under **Errors only**.
+  until that strategy's log is opened. It counts a reject only if its
+  [tier](../../concepts/order-management.md#rejects) is Error. A cancel that lost
+  a race with the order's own fill, for example, is routine, and a post-only
+  order that would have crossed matters only if it keeps happening. When a
+  modify refused for such a reason leaves the old order resting, the old
+  order's own line (`cancel_reject` with `batch_rolled_back`) is excluded too.
+  If that line arrives first in a separate update, the count rises briefly and
+  drops when the matching modify reject arrives. Rejects that are not counted
+  still appear at error level in the log and under **Errors only**.
 - Kuru rejects carry the decoded revert: the venue traces reverted
   transactions with `debug_traceTransaction` and names the
   OrderBook/MarginAccount custom error, `Error(string)` message, panic code,

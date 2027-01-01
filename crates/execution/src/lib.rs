@@ -23,7 +23,7 @@ pub use manager::{OrderManager, PRUNED_ORDER_RETENTION_NS, actor_order_status};
 pub use order::{CancelOrderIdentifier, LiveOrder, OrderStatus};
 pub use reject::{
     CANCEL_BATCH_ROLLBACK_REASON, ORDER_ALREADY_FILLED_REASON, REPLACED_ORDER_GONE_REASON,
-    RejectKind, RejectReason,
+    RejectKind, RejectReason, RejectTier,
 };
 pub use replace::Replacement;
 pub use request::{

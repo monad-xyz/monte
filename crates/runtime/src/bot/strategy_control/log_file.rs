@@ -104,6 +104,7 @@ mod tests {
             transaction_hash: None,
             reject_reason: None,
             replaces_order_id: None,
+            time_in_force: None,
             fill_id: None,
             mode_change: None,
             feed_status: None,

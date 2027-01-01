@@ -3,7 +3,7 @@ import { loadLog } from "../../lib/log.ts";
 import { Button, useArrivals, Card, CardHeader, EmptyState, Icon, IconButton, SearchField, Segmented, Skeleton, Switch, cx, useToast } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { txLink } from "../../lib/chains.ts";
-import { countsAsError } from "../../lib/health.ts";
+import { countsAsError, isRoutine } from "../../lib/health.ts";
 import { inWindow, lineMs, type TimeWindow } from "../../lib/logActivity.ts";
 import { withoutRepeatedFeeds } from "../../lib/logLine.ts";
 import { groupProblems } from "../../lib/problems.ts";
@@ -33,7 +33,7 @@ function visible(line: LogLine, filter: LogFilter, query: string) {
 /** A line's identity: its id, or when and what it said for a line without one. */
 const lineKey = (line: LogLine) => String(line.id ?? `${line.timestamp_ns}|${line.text}`);
 
-const LEVEL_WORD: Record<string, string> = { error: "Error", race: "Race", warn: "Warning" };
+const LEVEL_WORD: Record<string, string> = { error: "Error", watch: "Refused", warn: "Warning" };
 
 const within = (line: LogLine, fromMs: number, toMs: number) => {
   const at = lineMs(line);
@@ -63,7 +63,7 @@ function Burst({ lines, sinceMs, untilMs }: { lines: LogLine[]; sinceMs: number;
 
 /** One line. Kept as it is while its neighbours come and go: a busy log changes several times a second. */
 const LogRow = memo(function LogRow({ line, fresh, pointed, onCopy }: { line: LogLine; fresh: boolean; pointed: boolean; onCopy: (hash: string) => void }) {
-  const level = line.level === "error" ? (countsAsError(line) ? "error" : "race") : line.level ?? "info";
+  const level = line.level === "error" ? (countsAsError(line) ? "error" : "watch") : line.level ?? "info";
   // Order actions take the book's side colours; fills keep their own.
   const kind = line.kind ?? "";
   const tint = level !== "info" || !line.side ? null
@@ -127,7 +127,9 @@ export const LogTab = memo(function LogTab({ strategyId }: { strategyId: string 
     };
   }, [strategyId]);
 
-  const log = state.logs.get(strategyId);
+  const stored = state.logs.get(strategyId);
+  // Races every quoting strategy loses now and then would bury the rest.
+  const log = useMemo(() => stored?.filter(line => !isRoutine(line)), [stored]);
   // Once its last line has aged out of the log there is nothing left to choose.
   const chosen = stretch?.id === strategyId && log?.length && stretch.window.to > lineMs(log[0]) ? stretch.window : null;
   const matching = useMemo(() => withoutRepeatedFeeds(log ?? []).filter(line => visible(line, filter, query)), [log, filter, query]);

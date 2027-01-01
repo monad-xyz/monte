@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { applySnapshot, backendAlive, dataLive, waitingForStrategies, setAcked, state, replaceLog, applyLog, sample } from "../src/lib/store.ts";
 import { invalidateLogReads, loadLog } from "../src/lib/log.ts";
+import type { LogLine } from "../src/lib/types.ts";
 
 Object.assign(globalThis, { requestAnimationFrame: () => 1 });
 const status = { connection: "connected" };
@@ -120,6 +121,62 @@ test("log recovery counts each missed error once and preserves the newest mode",
   assert.equal(state.modeChanges.get(id)?.reason, "latest");
   replaceLog(id, [{ id: 7, text: "new session" }]);
   assert.equal(state.modeChanges.has(id), false);
+});
+
+test("a rolled-back cancel counts only if the modify it was sent with does", () => {
+  const rollback: LogLine = { level: "error", kind: "cancel_reject", reject_reason: "batch_rolled_back", tier: "cause", instrument: "KURU2.A", internal_order_id: "old", timestamp_ns: 100 };
+  const cross: LogLine = { level: "error", kind: "modify_reject", reject_reason: "post_only_would_cross", tier: "watch", instrument: "KURU2.A", internal_order_id: "new", replaces_order_id: "old", timestamp_ns: 100 };
+  const counted = (id: string) => [state.unreadErrors.get(id) ?? 0, state.errorTimes.get(id)?.length ?? 0];
+  const send = (id: string, ...updates: LogLine[][]) => {
+    let n = 0;
+    for (const lines of updates) applyLog({ strategy_id: id, lines: lines.map(line => ({ ...line, id: ++n })) });
+    return counted(id);
+  };
+  assert.deepEqual(send("rb-together", [rollback, cross]), [0, 0]);
+  assert.deepEqual(send("rb-first", [rollback], [cross]), [0, 0], "taken back once explained");
+  assert.deepEqual(send("rb-last", [cross], [rollback]), [0, 0]);
+  assert.deepEqual(send("rb-others", [{ level: "error" }, rollback], [cross], [{ level: "info" }]), [1, 1], "other errors stay, and it is taken back once");
+  assert.deepEqual(send("rb-alone", [rollback]), [1, 1]);
+  assert.deepEqual(send("rb-real", [rollback, { ...cross, reject_reason: "venue_error", tier: "error" }]), [2, 2]);
+  // A batch refused for one of its submits: the same market and time, or the same transaction.
+  const submit: LogLine = { ...cross, kind: "reject", replaces_order_id: null };
+  assert.deepEqual(send("rb-batch", [rollback, submit]), [0, 0]);
+  assert.deepEqual(send("rb-tx", [{ ...rollback, transaction_hash: "0x1" }, { ...submit, timestamp_ns: 101, transaction_hash: "0x1" }]), [0, 0]);
+  assert.deepEqual(send("rb-worst", [rollback, submit, { ...submit, reject_reason: "venue_error", tier: "error" }]), [2, 2]);
+  assert.deepEqual(send("rb-other-market", [{ ...rollback, internal_order_id: "other", instrument: "KURU2.B" }, cross]), [1, 1]);
+  assert.deepEqual(send("rb-later", [rollback, { ...cross, timestamp_ns: 200 }]), [1, 1]);
+  // The modify's line went by while the stream was down.
+  applyLog({ strategy_id: "rb-gap", lines: [{ ...rollback, id: 1 }, { id: 3 }] });
+  assert.deepEqual(counted("rb-gap"), [1, 1]);
+  const stored = [{ ...rollback, id: 1 }, { ...cross, id: 2 }, { id: 3 }];
+  replaceLog("rb-gap", stored);
+  replaceLog("rb-gap", stored);
+  assert.deepEqual(counted("rb-gap"), [0, 0]);
+});
+
+test("a venue in post-only mode is one error, not one for each order", () => {
+  const refused = (n: number, s: number, instrument: string): LogLine =>
+    ({ id: n, timestamp_ns: s * 1e9, level: "error", kind: "reject", reject_reason: "post_only_mode", tier: "error", instrument });
+  applyLog({ strategy_id: "pom", lines: [refused(1, 100, "ATLAS.A"), refused(2, 101, "ATLAS.B"), refused(3, 130, "ATLAS.A"), refused(4, 180, "ATLAS.A")] });
+  assert.equal(state.unreadErrors.get("pom"), 1);
+  applyLog({ strategy_id: "pom", lines: [refused(5, 181, "POLYMARKET.A"), refused(6, 400, "ATLAS.A")] });
+  assert.equal(state.unreadErrors.get("pom"), 3, "another venue, and the same one later");
+});
+
+test("refusals that persist raise an alert on the backend's clock", () => {
+  const sent = Date.now();
+  // This strategy's clock is 10 s behind.
+  const at = (ms: number) => (sent - 10_000 + ms) * 1e6;
+  const lines = Array.from({ length: 10 }, (_, i): LogLine => ({
+    id: i + 1, timestamp_ns: at(i * 1000 - 20_000), level: "error", kind: "reject", tier: "watch",
+    reject_reason: "post_only_would_cross", instrument: "KURU2.A", side: "buy", internal_order_id: `Strategy:run|Quoter:q|buy|${i}`,
+  }));
+  applyLog({ strategy_id: "run", lines });
+  applySnapshot({ status, strategies: [{ strategy_id: "run", mode: "Normal", received_unix_ms: sent, timestamp_ns: at(0) }] });
+  const alert = state.alerts.find(a => a.key.startsWith("run|refused:run:"));
+  assert.equal(alert?.title, "Orders keep being refused");
+  assert.ok(Math.abs(alert!.since! - (sent - 20_000)) < 5);
+  assert.equal(state.unreadErrors.has("run"), false);
 });
 
 test("reopening books reuses a stored log but a dropped stream invalidates outstanding reads", async t => {

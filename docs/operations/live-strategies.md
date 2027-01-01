@@ -851,7 +851,7 @@ Each line is one JSON entry tagged with its batch `sequence`:
   some venues cancel it before refusing the new one.
 - **Expiries:** `expired` means the order ended without a cancel, such as the
   unfilled part of an immediate-or-cancel order. `quantity` is what had not
-  filled.
+  filled, and `time_in_force` is the order's, `ioc` or `gtc`.
 - **Fills:** `fill` includes the venue's `fill_id`. If the venue later cancels
   that trade, a `warn` with the same `internal_order_id` and `fill_id` follows.
   Match on both: a `fill_id` may not be unique across orders.

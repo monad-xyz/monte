@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 monte-core.workspace = true
 monte-engine.workspace = true
+monte-execution.workspace = true
 monte-market-data.workspace = true
 monte-signals.workspace = true
 anyhow.workspace = true

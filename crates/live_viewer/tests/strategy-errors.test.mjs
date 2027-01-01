@@ -13,7 +13,7 @@ function page() {
     loadLogHistory: async () => {}, logLineVisible: () => false,
   });
   for (const [start, end] of [
-    ["const FILL_RACE_KINDS =", "const strategyControlDrafts ="],
+    ["function isExpectedReject(", "const strategyControlDrafts ="],
     ["async function selectLogStrategy(", "async function loadLogHistory("],
     ["function applyStrategyLog(", "function renderLog("],
   ]) {
@@ -63,26 +63,17 @@ test("collapsed strategy panel still counts errors", () => {
   assert.equal(count(context, "a"), 1);
 });
 
-test("fill races and post-only crosses are not counted, other rejects are", () => {
-  const counted = (kind, reject_reason) => {
+test("routine and watch rejects are not counted, other errors are", () => {
+  const counted = line => {
     const context = page();
-    context.applyStrategyLog({
-      strategy_id: "a", lines: [{ level: "error", kind, reject_reason }],
-    });
+    context.applyStrategyLog({ strategy_id: "a", lines: [{ level: "error", ...line }] });
     return count(context, "a");
   };
-  for (const [kind, reason] of [
-    ["cancel_reject", "order_already_filled"],
-    ["modify_reject", "replaced_order_gone"],
-    ["reject", "post_only_would_cross"],
-    ["modify_reject", "post_only_would_cross"],
-  ]) assert.equal(counted(kind, reason), 0, `${kind} ${reason}`);
-  for (const [kind, reason] of [
-    ["reject", "rate_limited"],
-    ["reject", "order_already_filled"],
-    ["cancel_reject", "venue_error"],
-    ["error", undefined],
-  ]) assert.equal(counted(kind, reason), 1, `${kind} ${reason}`);
+  assert.equal(counted({ kind: "cancel_reject", tier: "routine" }), 0);
+  assert.equal(counted({ kind: "reject", tier: "watch" }), 0);
+  assert.equal(counted({ kind: "reject", tier: "error" }), 1);
+  assert.equal(counted({ kind: "cancel_reject", tier: "cause" }), 1);
+  assert.equal(counted({ kind: "error" }), 1);
 });
 
 test("a refused modify's rolled-back cancel counts only if the modify does", () => {
@@ -94,10 +85,10 @@ test("a refused modify's rolled-back cancel counts only if the modify does", () 
     return count(context, "a");
   };
   const rollback = internal_order_id => ({
-    kind: "cancel_reject", reject_reason: "batch_rolled_back", internal_order_id,
+    kind: "cancel_reject", reject_reason: "batch_rolled_back", tier: "cause", internal_order_id,
   });
   const modify = (reject_reason, replaces_order_id) => ({
-    kind: "modify_reject", reject_reason, internal_order_id: "new", replaces_order_id,
+    kind: "modify_reject", reject_reason, tier: reject_reason === "post_only_would_cross" ? "watch" : "error", internal_order_id: "new", replaces_order_id,
   });
   const cross = modify("post_only_would_cross", "old");
   assert.equal(counted(rollback("old"), cross), 0);
@@ -105,17 +96,17 @@ test("a refused modify's rolled-back cancel counts only if the modify does", () 
   assert.equal(counted(rollback("old"), modify("venue_error", "old")), 2);
   assert.equal(counted(rollback("other"), cross), 1, "another order's rollback");
   assert.equal(counted(rollback("old")), 1, "no modify to explain it");
-  assert.equal(counted({ ...rollback("old"), reject_reason: "venue_error" }, cross), 1);
+  assert.equal(counted({ ...rollback("old"), reject_reason: "venue_error", tier: "error" }, cross), 1);
   assert.equal(counted(rollback(undefined), modify("post_only_would_cross", undefined)), 1,
     "missing IDs do not match");
 });
 
 const rollbackLine = {
-  level: "error", kind: "cancel_reject", reject_reason: "batch_rolled_back",
+  level: "error", kind: "cancel_reject", reject_reason: "batch_rolled_back", tier: "cause",
   internal_order_id: "old", timestamp_ns: 100,
 };
 const crossLine = {
-  level: "error", kind: "modify_reject", reject_reason: "post_only_would_cross",
+  level: "error", kind: "modify_reject", reject_reason: "post_only_would_cross", tier: "watch",
   replaces_order_id: "old", timestamp_ns: 100,
 };
 

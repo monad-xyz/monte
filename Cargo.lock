@@ -1698,6 +1698,7 @@ dependencies = [
  "hex",
  "monte-core",
  "monte-engine",
+ "monte-execution",
  "monte-market-data",
  "monte-signals",
  "serde",

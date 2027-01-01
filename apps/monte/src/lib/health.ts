@@ -26,8 +26,8 @@ export const DRAWDOWN_WARN_SHARE = 0.75;
 export const ERROR_BURST = 5;
 export const ERROR_WINDOW_MS = 60_000;
 
-// A cancel or modify refused because the order had already filled is an
-// error in the log but not a problem: a quoting strategy races its own fills.
+// A backend from before tiers sends none: then only these, a strategy racing
+// its own fills, are known to be routine.
 const FILL_RACE_KINDS = new Set(["cancel_reject", "modify_reject"]);
 const FILL_RACE_REASONS = new Set(["order_already_filled", "replaced_order_gone"]);
 
@@ -76,9 +76,60 @@ export function strategyLists(strategies: Iterable<Strategy>, liveNow: number | 
   return lists;
 }
 
+/**
+ * How much attention a line about an order deserves, as the backend judged it
+ * (`RejectTier`): "routine" is a race lost now and then, "watch" is a problem
+ * only if it persists (refusals.ts), "error" is worth seeing the first time.
+ */
+export function tierOf(line: LogLine): LogLine["tier"] {
+  if (line.cause_tier ?? line.tier) return line.cause_tier ?? line.tier;
+  return FILL_RACE_KINDS.has(line.kind ?? "") && FILL_RACE_REASONS.has(line.reject_reason ?? "") ? "routine" : null;
+}
+
+/** Left out of the log as it is shown; what an order went through still counts it. */
+export const isRoutine = (line: LogLine) => tierOf(line) === "routine";
+
 export function countsAsError(line: LogLine | null | undefined): boolean {
   if (line?.level !== "error") return false;
-  return !(FILL_RACE_KINDS.has(line.kind ?? "") && FILL_RACE_REASONS.has(line.reject_reason ?? ""));
+  const tier = tierOf(line);
+  return tier !== "routine" && tier !== "watch";
+}
+
+const TIER_RANK = { routine: 0, watch: 1, error: 2 };
+
+/**
+ * Gives a request refused only because of another ("cause") the tier of that
+ * other one's reject: the modify it was half of, or else the worst of its
+ * batch, which has the same transaction or the same market and event time. The
+ * two can come in either order and in separate updates. One without a cause
+ * stays an error: an order that was to be cancelled may still rest.
+ * `resolved` holds the lines as they were before.
+ */
+export function resolveCauses(lines: LogLine[]): { lines: LogLine[]; resolved: LogLine[] } {
+  const resolved: LogLine[] = [];
+  if (!lines.some(line => line.tier === "cause" && !line.cause_tier)) return { lines, resolved };
+  const causes = new Map<string, keyof typeof TIER_RANK>();
+  const parentKey = (id: string, line: LogLine) => `order|${id}|${line.timestamp_ns}`;
+  const batchKeys = (line: LogLine) => [
+    line.transaction_hash ? `tx|${line.transaction_hash}` : null,
+    line.timestamp_ns != null && line.instrument ? `at|${line.instrument}|${line.timestamp_ns}` : null,
+  ];
+  for (const line of lines) {
+    const tier = line.tier;
+    if (!tier || tier === "cause" || !line.reject_reason) continue;
+    for (const key of [line.replaces_order_id ? parentKey(line.replaces_order_id, line) : null, ...batchKeys(line)]) {
+      if (key && TIER_RANK[tier] >= TIER_RANK[causes.get(key) ?? "routine"]) causes.set(key, tier);
+    }
+  }
+  const next = lines.map(line => {
+    if (line.tier !== "cause" || line.cause_tier) return line;
+    const keys = [line.internal_order_id ? parentKey(line.internal_order_id, line) : null, ...batchKeys(line)];
+    const key = keys.find(key => key && causes.has(key));
+    if (!key) return line;
+    resolved.push(line);
+    return { ...line, cause_tier: causes.get(key) };
+  });
+  return { lines: next, resolved };
 }
 
 /** Fees paid on fills this run. Read at the fill (horizon 0); older bots send no horizon 0, then the shortest one. */
@@ -247,6 +298,8 @@ export interface AlertContext {
   modeChange?: ModeChange | null;
   /** When a new session of the strategy was noticed. */
   restartedAt?: number | null;
+  /** Refusals that persist (refusals.ts), `since` on the backend's clock. */
+  refusals?: { key: string; severity: Severity; title: string; detail: string; since: number }[];
 }
 
 
@@ -342,6 +395,8 @@ export function strategyAlerts(strategy: Strategy, nowMs: number, context: Alert
   if (recent >= ERROR_BURST) {
     add("errors", "warning", "Error burst", `${recent} errors in the last minute`);
   }
+
+  for (const { key, severity, title, detail, since } of context.refusals ?? []) add(key, severity, title, detail, since);
 
   return alerts.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
 }

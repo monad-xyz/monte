@@ -348,6 +348,20 @@ four kinds:
 | Unexpected | The venue refused for another reason. | `Reverted`, `RateLimited`, `VenueError` |
 | Unknown outcome | Unsent or without a confirmed outcome. | `NotSent`, `Reconnecting` |
 
+Each reason also has a **tier**, which says how much of an operator's attention
+one reject deserves. Tiers only affect LiveViewer and the operator console:
+the kinds above decide when rejects stop a strategy.
+
+| Tier | Meaning | Reasons |
+| --- | --- | --- |
+| Routine | A race every quoting strategy loses now and then. | `OrderAlreadyFilled`, `ModifyFillPending`, `ReplacedOrderGone`, `ModifyOvertaken` |
+| Watch | Not an error, but a problem if it persists. | `PostOnlyWouldCross`, `OrderNotLive`, `NoFreeSlot`, `RateLimited`, `Reconnecting`, `NotSent` |
+| Error | Worth seeing the first time. | `PostOnlyMode`, `InvalidPrice`, `InvalidSize`, `BelowMinimumValue`, `InvalidOrder`, `VenueError`, `Reverted` |
+| Cause | Refused only because of another request, whose tier it takes. An error if that one is not in the log. | `BatchRolledBack` |
+
+An immediate-or-cancel (IOC) order that finds nothing to trade with is not a
+reject. It expires, and is routine.
+
 ### Submit rejects
 
 A submit reject, including the new order of a failed modify, goes through

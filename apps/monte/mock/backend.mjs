@@ -377,6 +377,14 @@ function entryLevel(kind) {
   return "info";
 }
 
+/** As `RejectTier` in crates/execution, for the reasons given here. */
+const TIERS = { order_already_filled: "routine", post_only_would_cross: "watch" };
+
+function entryTier(entry) {
+  if (entry.kind === "expired") return entry.time_in_force === "ioc" ? "routine" : null;
+  return entryLevel(entry.kind) === "error" && entry.kind !== "error" ? TIERS[entry.reject_reason] ?? "error" : null;
+}
+
 function logLine(strategyId, entry) {
   const line = {
     id: ++nextLogId,
@@ -399,6 +407,7 @@ function logLine(strategyId, entry) {
     internal_order_id: entry.internal_order_id ?? null,
     transaction_hash: entry.transaction_hash ?? null,
     reject_reason: entry.reject_reason ?? null,
+    tier: entryTier(entry),
   };
   const lines = logs.get(strategyId) ?? [];
   lines.push(line);
@@ -600,11 +609,8 @@ class Strategy {
           const id = this.newOrderId(actor, side);
           this.submits += 1;
           this.log({ kind: "submit", internal_order_id: id, instrument: actor.instrument, side, price, quantity: actor.size }, live);
-          if (Math.random() < 0.15) {
-            this.rejects += 1;
-            this.log({ kind: "reject", internal_order_id: id, instrument: actor.instrument, side, price, quantity: actor.size, message: "price moved past the order's limit (IOC not filled)", reject_reason: "would_not_fill" }, live);
-          } else if (Math.random() < 0.1) {
-            this.log({ kind: "expired", internal_order_id: id, instrument: actor.instrument, side, price, quantity: actor.size }, live);
+          if (Math.random() < 0.2) {
+            this.log({ kind: "expired", time_in_force: "ioc", internal_order_id: id, instrument: actor.instrument, side, price, quantity: actor.size }, live);
           } else {
             this.fill(actor, { internal_order_id: id, side, price, quantity: actor.size, order_type: "limit", time_in_force: "ioc", created_timestamp: tsNs }, live);
           }
