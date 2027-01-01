@@ -36,6 +36,7 @@ than deeper prices. See `QueueModel::for_instrument` in
 | Coinbase | Changes | Trades usually first (book first in older recordings) | 100 ms |
 | Extended (spot, perpetual) | Changes (100 ms full + 10 ms BBO) | Mixed (83% trades first) | 5 ms |
 | Gate (spot, perpetual) | Changes every 20 ms | Mixed; book leads in bursts | 200 ms |
+| Gum (perpetual) | Image of up to 100 levels per side, ~100 ms apart | Book first | 25 ms |
 | Hyperliquid (spot, perpetual) | Per-block BBO changes and 20-level snapshots | BBO can arrive first | 5 ms |
 | Hyperliquid (HIP-4 outcomes) | 20-level snapshots only | No per-block BBO | none |
 | [Kalshi](../../venues/market-data/kalshi.md) (Event, Perp) | Changes | Book usually first on Perp, Event unmeasured | 5 ms, provisional on Event |
@@ -471,6 +472,66 @@ of 43,195 matched BTC and ETH perpetual trades first, nearly always by under
 - **Book lead:** 200 ms (covers p95 while avoiding misclassifying genuine
   cancels as shown trades during the 380-645 ms perp trade-lag tail on a 20 ms
   book).
+
+### Gum
+
+- **Book first.** Gum sends the image that shows a trade just before the trade
+  itself. We recorded seven markets for 25 minutes from 19:29 UTC on
+  2026-12-23, and all 13 markets for 13 minutes from 19:51. We matched each
+  trade to the image whose drop at its price equals the trade.
+
+  | Recording | Matched trades | Book first | Lead p50 | p90 | p95 | p97 |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 7 markets, 25 min | 902 | 895 | 2.3 ms | 7.7 ms | 11.9 ms | 13.4 ms |
+  | 13 markets, 13 min | 690 | 682 | 2.2 ms | 7.8 ms | 12.3 ms | 19.9 ms |
+
+- **Book lead:** 25 ms. We counted the two errors described in
+  [ATLAS and Upbit calibration](#atlas-and-upbit-calibration): trades that
+  arrive after the window closes, and earlier drops without a trade that a
+  delayed trade could be matched to by mistake.
+
+  | Window | 7 markets | 13 markets |
+  | ---: | ---: | ---: |
+  | 5 ms | 167 | 123 |
+  | 10 ms | 66 | 53 |
+  | 15 ms | 21 | 32 |
+  | 20 ms | 18 | 25 |
+  | **25 ms** | **18** | **25** |
+  | 50 ms | 20 | 21 |
+  | 100 ms | 23 | 29 |
+  | 300 ms | 51 | 55 |
+
+  Any window from 20 to 50 ms does about equally well. We chose one near the
+  short end, because a longer window treats more cancels as trades when a
+  market is busy.
+- **Held-out check.** We chose 25 ms before recording all 13 markets twice
+  more: for 105 minutes from 07:28 UTC on 2026-12-24, and for 30 minutes from
+  14:46 UTC on 2026-12-30. The leads were about the same as before.
+
+  | Recording | Matched trades | Book first | Lead p50 | p90 | p95 | p97 |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | December 24, 105 min | 5,643 | 5,547 | 2.0 ms | 6.3 ms | 9.2 ms | 11.6 ms |
+  | December 30, 30 min | 1,696 | 1,671 | 2.0 ms | 7.0 ms | 9.8 ms | 12.0 ms |
+
+  Every window from 25 to 40 ms made the fewest errors on both days:
+
+  | Window | December 24 | December 30 |
+  | ---: | ---: | ---: |
+  | 5 ms | 742 | 292 |
+  | 10 ms | 241 | 83 |
+  | 15 ms | 128 | 33 |
+  | 20 ms | 90 | 27 |
+  | **25 ms** | **90** | **24** |
+  | 40 ms | 90 | 24 |
+  | 50 ms | 96 | 25 |
+  | 100 ms | 151 | 32 |
+  | 300 ms | 364 | 75 |
+
+- **About a fifth of trades had no matching drop.** Images are about 100 ms
+  apart, so one can combine a trade with a cancel or a new order at the same
+  price. The simulator then sees only the net change.
+- **Matching** uses the order in which we received the messages. Chain time is
+  in whole seconds, and nothing in the feed links a trade to an image.
 
 ### Hyperliquid
 

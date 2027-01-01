@@ -389,9 +389,10 @@ You can use `ConstantVenue` or `RecordedVenue` for any instrument with a
 simulator fill model whose replay can supply `venue_timestamp_ns` on at least one stream
 (`monte_simulator::supports_venue_time`). This check applies to the feed,
 so even a recording with no timed updates can pass it. On-chain replay and
-HelloTrade supply no separate venue timestamps, and PENDLELOB is excluded:
+HelloTrade supply no separate venue timestamps. PENDLELOB is excluded:
 its fills are stamped with block time, but its book snapshots have no venue
-timestamp.
+timestamp. Gum is excluded because its venue time has a resolution of one
+second.
 
 Check your recording for timestamp coverage, clock drift, and differences
 between book and trade timestamps before interpreting fills. Venue time can
