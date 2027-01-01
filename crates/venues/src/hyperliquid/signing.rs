@@ -734,6 +734,34 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_sessions_on_one_key_never_take_the_same_nonce() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 2_000;
+        let address = "concurrent nonce test";
+        let barrier = std::sync::Barrier::new(THREADS);
+        let mut nonces: Vec<u64> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut clock = NonceClock::shared(address.to_owned());
+                        barrier.wait();
+                        (0..PER_THREAD)
+                            .map(|_| clock.next(NONCE))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        nonces.sort_unstable();
+        let expected: Vec<u64> = (NONCE..).take(THREADS * PER_THREAD).collect();
+        assert_eq!(nonces, expected);
+    }
+
+    #[test]
     fn action_nonces_never_repeat_even_when_the_clock_does() {
         let mut signer = signer(true);
         let mut nonces = Vec::new();
