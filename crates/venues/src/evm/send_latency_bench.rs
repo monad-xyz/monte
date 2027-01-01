@@ -44,7 +44,11 @@ fn signer() -> EvmLocalSigner {
 fn encode_order_call(id: u64) -> Vec<u8> {
     encode_call(
         "replaceOrder(uint256,uint256,uint256)",
-        &[uint_word(id.into()), uint_word(61_346_000), uint_word(20_000)],
+        &[
+            uint_word(id.into()),
+            uint_word(61_346_000),
+            uint_word(20_000),
+        ],
     )
 }
 
@@ -158,7 +162,7 @@ fn send_latency() {
             let timing_tx = timing_tx.clone();
             sender
                 .send::<Value>(signed, String::new(), move |outcome, timing| {
-                    assert!(matches!(outcome, SendOutcome::Receipt(_)));
+                    assert!(matches!(outcome, SendOutcome::Receipt(..)));
                     let start = timing.send_start_ts.unwrap();
                     timing_tx
                         .send([enqueued, received, handed_off, start])

@@ -11,11 +11,11 @@
 use super::kuru_live::{KuruLiveVenue, kuru2_live_venue};
 use super::live::{LiveRunner, LiveRuntime, LiveVenue};
 use super::*;
-use monte_config::KeyUse;
-use monte_execution::LiveOrder;
 use crate::venue_position::venue_starting_positions;
 use crate::worker_venue::{WorkerLiveExecutionVenue, build_worker_live_venue};
 use crate::{has_kuru2_fill_of, kuru2_unmatched_own_fills};
+use monte_config::KeyUse;
+use monte_execution::LiveOrder;
 use monte_venues::strategy_key;
 
 /// One venue of a live run, as built at startup.
@@ -26,11 +26,41 @@ pub(super) enum LiveVenueSlot {
     #[cfg(test)]
     Test {
         label: &'static str,
-        venue: Box<dyn ExecutionVenue>,
+        venue: Box<dyn TestVenue>,
     },
 }
 
+/// What a test's venue may do beyond [`ExecutionVenue`], as KURU2 does.
+#[cfg(test)]
+pub(super) trait TestVenue: ExecutionVenue {
+    fn begin_shutdown(&mut self) {}
+
+    fn rejected_fill(&self) -> Option<&ExecutionError> {
+        None
+    }
+}
+
 impl LiveVenueSlot {
+    fn begin_shutdown(&mut self) {
+        match self {
+            Self::Kuru2(venue) => venue.begin_shutdown(),
+            Self::Worker(_) => {}
+            #[cfg(test)]
+            Self::Test { venue, .. } => venue.begin_shutdown(),
+        }
+    }
+
+    /// A fill the venue refused to count; see
+    /// `KuruLiveSafetyVenue::rejected_fill`.
+    fn rejected_fill(&self) -> Option<&ExecutionError> {
+        match self {
+            Self::Kuru2(venue) => venue.rejected_fill(),
+            Self::Worker(_) => None,
+            #[cfg(test)]
+            Self::Test { venue, .. } => venue.rejected_fill(),
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             Self::Kuru2(_) => "kuru".to_owned(),
@@ -85,17 +115,17 @@ impl LiveVenueSlot {
                 Ok(swept.map(|cancels| format!("kuru2_shutdown_sweep_cancels={cancels}")))
             }
             Self::Worker(venue) => {
-                venue.inner_mut().verify_shutdown().map_err(|error| CliError::Live(error.to_string()))?;
+                venue
+                    .inner_mut()
+                    .verify_shutdown()
+                    .map_err(|error| CliError::Live(error.to_string()))?;
                 if !sweep_worker {
                     return Ok(None);
                 }
                 let label = venue.inner().name().to_ascii_lowercase();
-                let swept = venue
-                    .inner_mut()
-                    .sweep_after_shutdown()
-                    .map_err(|error| {
-                        CliError::Live(format!("{label} shutdown sweep failed: {error}"))
-                    })?;
+                let swept = venue.inner_mut().sweep_after_shutdown().map_err(|error| {
+                    CliError::Live(format!("{label} shutdown sweep failed: {error}"))
+                })?;
                 Ok(swept.map(|cancels| format!("{label}_shutdown_sweep_cancels={cancels}")))
             }
             #[cfg(test)]
@@ -178,10 +208,8 @@ impl MultiLiveVenue {
     /// drained on their own, so one venue's dead worker does not leave the
     /// other's orders resting. One venue alone fails the shutdown as before.
     pub(super) fn begin_shutdown(&mut self) {
-        for venue in &mut self.venues {
-            if let LiveVenueSlot::Kuru2(kuru) = &mut venue.slot {
-                kuru.stop_reconciler();
-            }
+        for slot in self.venues_mut() {
+            slot.begin_shutdown();
         }
         self.shutting_down = self.venues.len() > 1;
         if !self.shutting_down {
@@ -554,8 +582,19 @@ impl LiveVenue for MultiLiveVenue {
     }
 
     fn shutdown_summary(&self) -> Option<String> {
-        let failed = self.failed_venues();
-        (!failed.is_empty()).then(|| format!("failed_venues=[{}]", failed.join(",")))
+        let rejected: Vec<String> = (self.venues.iter())
+            .filter_map(|venue| Some((venue, venue.slot.rejected_fill()?)))
+            .map(|(venue, error)| format!("{}({error})", venue.slot.label()))
+            .collect();
+        let undone = [
+            ("failed_venues", self.failed_venues()),
+            ("rejected_fills", rejected),
+        ]
+        .into_iter()
+        .filter(|(_, venues)| !venues.is_empty())
+        .map(|(name, venues)| format!("{name}=[{}]", venues.join(",")))
+        .collect::<Vec<_>>();
+        (!undone.is_empty()).then(|| undone.join(" "))
     }
 
     /// Every venue's sweep, even after one fails.
@@ -790,10 +829,14 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
             VenueConfig::EdgeX(v) => {
                 let account = crate::edgex::account(v).map_err(CliError::Live)?;
                 let api_fp = strategy_key::api_key_fingerprint(&account.api_key);
-                by_address.entry(format!("edgex:account:{}", v.account_id))
-                    .or_default().push(venue);
-                by_address.entry(format!("edgex:api:{api_fp}"))
-                    .or_default().push(venue);
+                by_address
+                    .entry(format!("edgex:account:{}", v.account_id))
+                    .or_default()
+                    .push(venue);
+                by_address
+                    .entry(format!("edgex:api:{api_fp}"))
+                    .or_default()
+                    .push(venue);
                 let key = strategy_key::from_env_named(venue.private_key_env())
                     .map_err(CliError::Live)?;
                 strategy_key::address(&key).map_err(CliError::Live)?
@@ -805,7 +848,10 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     .map_err(|error| CliError::Live(format!("Extended: {error}")))?;
                 let signer = monte_venues::extended::signing::StarkSigner::from_hex(&stark_key)
                     .map_err(|error| CliError::Live(format!("Extended: {error}")))?;
-                let api_fp = format!("extended:api:{}", strategy_key::api_key_fingerprint(&api_key));
+                let api_fp = format!(
+                    "extended:api:{}",
+                    strategy_key::api_key_fingerprint(&api_key)
+                );
                 by_address.entry(api_fp).or_default().push(venue);
                 format!(
                     "extended:stark:{}",
@@ -819,7 +865,10 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     .map_err(|error| CliError::Live(format!("Polymarket: {error}")))?;
                 let signer_addr = strategy_key::address(&priv_key)
                     .map_err(|error| CliError::Live(format!("Polymarket: {error}")))?;
-                let api_fp = format!("polymarket:api:{}", strategy_key::api_key_fingerprint(&api_key));
+                let api_fp = format!(
+                    "polymarket:api:{}",
+                    strategy_key::api_key_fingerprint(&api_key)
+                );
                 by_address.entry(api_fp).or_default().push(venue);
                 let effective_funder = pm
                     .funder_address
@@ -875,7 +924,10 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                 // Lighter numbers an account's API keys, and each has its own nonces.
                 let key = |index: u8| format!("lighter:account:{account}:key:{index}");
                 if let Some(taker) = lighter.taker_key() {
-                    by_address.entry(key(taker.api_key_index)).or_default().push(venue);
+                    by_address
+                        .entry(key(taker.api_key_index))
+                        .or_default()
+                        .push(venue);
                 }
                 let index = crate::lighter::lighter_api_key_index(lighter)
                     .map_err(|error| CliError::Live(format!("Lighter: {error}")))?;
@@ -923,9 +975,7 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                 .iter()
                 .map(|venue| {
                     let key_env = match venue {
-                        VenueConfig::Kraken(kraken) => {
-                            kraken.api_key_env()
-                        }
+                        VenueConfig::Kraken(kraken) => kraken.api_key_env(),
                         VenueConfig::Okx(okx) => okx.api_key_env(),
                         VenueConfig::Based(based) => based.api_key_env(),
                         VenueConfig::Binance(binance) => binance.api_key_env(),
@@ -935,8 +985,12 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                         VenueConfig::Arcus(_) if !address.starts_with("arcus-key-") => {
                             "account_address"
                         }
-                        VenueConfig::EdgeX(_) if address.starts_with("edgex:account:") => "account_id",
-                        VenueConfig::EdgeX(v) if address.starts_with("edgex:api:") => v.api_key_env(),
+                        VenueConfig::EdgeX(_) if address.starts_with("edgex:account:") => {
+                            "account_id"
+                        }
+                        VenueConfig::EdgeX(v) if address.starts_with("edgex:api:") => {
+                            v.api_key_env()
+                        }
                         VenueConfig::Extended(_) if address.starts_with("extended:stark:") => {
                             venue.private_key_env()
                         }

@@ -457,7 +457,9 @@ impl Exchange {
                     .recent_prioritization_fees
                     .iter()
                     .enumerate()
-                    .map(|(i, &fee)| json!({"slot": self.slot + i as u64, "prioritizationFee": fee}))
+                    .map(
+                        |(i, &fee)| json!({"slot": self.slot + i as u64, "prioritizationFee": fee}),
+                    )
                     .collect();
                 ok(json!(entries))
             }
@@ -508,7 +510,11 @@ fn decode(base64_tx: &str) -> DecodedTx {
         .decode(base64_tx)
         .unwrap();
     assert!(bytes.len() <= crate::solana::MAX_V1_TX_BYTES);
-    assert_eq!(bytes[0], crate::solana::V1_PREFIX, "expected SIMD-0385 v1 tx");
+    assert_eq!(
+        bytes[0],
+        crate::solana::V1_PREFIX,
+        "expected SIMD-0385 v1 tx"
+    );
     let num_sigs = usize::from(bytes[1]);
     assert_eq!(num_sigs, 1, "one signer");
     let config_mask = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
@@ -542,7 +548,9 @@ fn decode(base64_tx: &str) -> DecodedTx {
     for _ in 0..ix_count {
         let program_idx = usize::from(bytes[at]);
         let acct_count = usize::from(bytes[at + 1]);
-        let data_len = usize::from(u16::from_le_bytes(bytes[at + 2..at + 4].try_into().unwrap()));
+        let data_len = usize::from(u16::from_le_bytes(
+            bytes[at + 2..at + 4].try_into().unwrap(),
+        ));
         at += 4;
         headers.push((program_idx, acct_count, data_len));
     }
@@ -1312,7 +1320,8 @@ fn every_request_is_timed() {
     assert!(timing("off-grid").receipt_poll_start_ts.is_none());
     assert!(timing("off-grid").worker_receive_ts.is_none());
     assert!(timing("sent").send_start_ts.is_some());
-    assert!(timing("sent").send_done_ts.is_some());
+    // `sendTransaction` returns only with the node's reply.
+    assert!(timing("sent").send_done_ts.is_none());
     assert!(timing("sent").worker_receive_ts.unwrap() <= timing("sent").send_start_ts.unwrap());
 }
 
@@ -1647,7 +1656,14 @@ fn an_acked_order_whose_transaction_expires_keeps_its_twins_row() {
             panic!("not a submit");
         };
         let op = tracker.admit_submit(&request, now).unwrap();
-        tracker.sent(SentTx::new(signature.to_string(), [0; 32], 0, vec![op], 1, false));
+        tracker.sent(SentTx::new(
+            signature.to_string(),
+            [0; 32],
+            0,
+            vec![op],
+            1,
+            false,
+        ));
         ids.push(request.internal_order_id);
     }
     let (a, b) = (ids[0].clone(), ids[1].clone());
@@ -1705,7 +1721,14 @@ fn an_acked_order_without_a_twin_whose_transaction_fails_is_fatal() {
     let op = tracker
         .admit_submit(&submit("a", Side::Buy, 150.0, 0.1, true), now)
         .unwrap();
-    tracker.sent(SentTx::new("tx-a".to_string(), [0; 32], 0, vec![op], 1, false));
+    tracker.sent(SentTx::new(
+        "tx-a".to_string(),
+        [0; 32],
+        0,
+        vec![op],
+        1,
+        false,
+    ));
     let row = order_row(9, 100, 100);
     tracker
         .on_message(&delta(6, 1, vec![row], vec![]), now, at)
@@ -1727,7 +1750,14 @@ fn a_snapshot_with_two_orders_gone_is_fatal() {
         let op = tracker
             .admit_submit(&submit(id, side, 150.0, 0.1, true), now)
             .unwrap();
-        tracker.sent(SentTx::new(signature.to_string(), [0; 32], 0, vec![op], 1, false));
+        tracker.sent(SentTx::new(
+            signature.to_string(),
+            [0; 32],
+            0,
+            vec![op],
+            1,
+            false,
+        ));
     }
     let ask = json!({"orderSequenceNumber": "10", "side": "ask", "priceTicks": "15000",
         "sizeRemainingLots": "100", "initialSizeLots": "100"});
@@ -1754,7 +1784,14 @@ fn a_maker_row_after_the_size_fell_is_not_a_second_fill() {
         let op = tracker
             .admit_submit(&submit(id, Side::Buy, 150.0, 0.1, true), now)
             .unwrap();
-        tracker.sent(SentTx::new(signature.to_string(), [0; 32], 0, vec![op], 1, false));
+        tracker.sent(SentTx::new(
+            signature.to_string(),
+            [0; 32],
+            0,
+            vec![op],
+            1,
+            false,
+        ));
     }
     let rows = vec![order_row(9, 100, 100), order_row(10, 100, 100)];
     tracker
@@ -2160,6 +2197,22 @@ fn fee_overrides_apply_only_to_the_configured_liquidity() {
     }
 }
 
+/// `sendTransaction` returns only with the node's reply, so `send_done_ts`
+/// stays empty; the stream's row still times the answer.
+#[test]
+fn an_rpc_send_leaves_send_done_ts_empty() {
+    let server = FakePhoenix::start(Exchange::default());
+    let (mut venue, _) = server.connect();
+    venue
+        .submit(submit("timed", Side::Buy, 150.0, 1.0, true))
+        .unwrap();
+    crate::worker::assert_sent_and_answered(
+        &mut venue,
+        "timed",
+        crate::worker::WriteTime::Unmeasured,
+    );
+}
+
 #[test]
 fn action_timing_records_only_the_first_signature_poll() {
     let server = FakePhoenix::start(Exchange {
@@ -2186,8 +2239,8 @@ fn action_timing_records_only_the_first_signature_poll() {
     assert_eq!(timings[0].internal_order_id.as_str(), "timed");
     let timing = timings[0].timing;
     let poll = timing.receipt_poll_start_ts.unwrap();
-    assert!(timing.send_start_ts.unwrap() <= timing.send_done_ts.unwrap());
-    assert!(timing.send_done_ts.unwrap() <= poll && poll <= first);
+    assert_eq!(timing.send_done_ts, None);
+    assert!(timing.send_start_ts.unwrap() <= poll && poll <= first);
 }
 
 #[test]

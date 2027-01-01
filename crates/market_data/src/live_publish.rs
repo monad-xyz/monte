@@ -70,9 +70,15 @@ impl BestEffortNatsPublisher {
         let path = env_var_any(&[DIRECT_SOCKET_ENV])?;
         let ring_mib = env_var_any(&[direct::RING_MIB_ENV]);
         let overrides = env_var_any(&[direct::RING_MIB_OVERRIDES_ENV]);
-        let publisher =
-            direct::RingSizes::from_settings(ring_mib.as_deref(), overrides.as_deref())
-                .and_then(|sizes| direct::DirectPublisher::shared(Path::new(&path), sizes));
+        let waker = env_var_any(&[crate::live_waker::SOCKET_ENV]);
+        let publisher = direct::RingSizes::from_settings(ring_mib.as_deref(), overrides.as_deref())
+            .and_then(|sizes| {
+                direct::DirectPublisher::shared(
+                    Path::new(&path),
+                    sizes,
+                    waker.as_deref().map(Path::new),
+                )
+            });
         match publisher {
             Ok(publisher) => {
                 eprintln!("serving direct market data at {path}");
@@ -99,7 +105,7 @@ impl BestEffortNatsPublisher {
         let sizes = direct::RingSizes::from_settings(None, None)?;
         Ok(Self {
             inner: None,
-            direct: Some(direct::DirectPublisher::shared(path, sizes)?),
+            direct: Some(direct::DirectPublisher::shared(path, sizes, None)?),
         })
     }
 
@@ -404,8 +410,8 @@ pub fn flat_live_updates_for_timestamp(
     };
     let mut out = Vec::with_capacity(updates.len());
     for update in updates {
-        let timestamp_matches = envelope_timestamp_ns
-            .is_none_or(|expected| update.header.timestamp_ns == expected);
+        let timestamp_matches =
+            envelope_timestamp_ns.is_none_or(|expected| update.header.timestamp_ns == expected);
         match update.payload {
             MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snapshot))
                 if timestamp_matches
@@ -1086,7 +1092,10 @@ mod tests {
             (
                 "xnas",
                 "DBMBO.SPY",
-                MarketDataUpdate::order_added("XNAS.DBMBO.SPY", order(Side::Buy, 500.0, "101", 50.0)),
+                MarketDataUpdate::order_added(
+                    "XNAS.DBMBO.SPY",
+                    order(Side::Buy, 500.0, "101", 50.0),
+                ),
             ),
             (
                 "xnas",
@@ -1611,8 +1620,9 @@ mod tests {
             instrument.clone(),
             TradeUpdate::new(100, Side::Buy, 100.0, 1.0),
         );
-        custom_event_trade.header.source_event_type =
-            monte_engine::SourceEventType::Generic(monte_engine::GenericSourceEventType::LevelUpdate);
+        custom_event_trade.header.source_event_type = monte_engine::SourceEventType::Generic(
+            monte_engine::GenericSourceEventType::LevelUpdate,
+        );
         let curved_level = MarketDataUpdate::book_update(
             instrument.clone(),
             BookUpdate::new(100, Side::Buy, 100.0, 0.0, 1.0)
@@ -1657,9 +1667,10 @@ mod tests {
             curved_snapshot,
             venue_timed_scalar,
         ]);
-        assert!(kept
-            .iter()
-            .all(|u| matches!(u, LiveMarketDataUpdate::Update(_))));
+        assert!(
+            kept.iter()
+                .all(|u| matches!(u, LiveMarketDataUpdate::Update(_)))
+        );
     }
 }
 
@@ -1669,7 +1680,7 @@ mod priority_tests;
 
 mod batch;
 mod direct;
-pub(crate) use direct::PROTOCOL_VERSION as DIRECT_PROTOCOL_VERSION;
+pub(crate) use direct::{PROTOCOL_VERSION as DIRECT_PROTOCOL_VERSION, SocketFile};
 mod nats;
 mod wire;
 

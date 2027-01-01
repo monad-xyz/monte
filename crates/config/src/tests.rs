@@ -5,8 +5,14 @@ use std::collections::BTreeSet;
 fn baseline_edge_takes_a_number_or_a_known_signal_on_both_actor_types() {
     let with_edge = |edge: &str| {
         let json = VALID_STRATEGY
-            .replace(r#""baseline_edge_bps": 1"#, &format!(r#""baseline_edge_bps": {edge}"#))
-            .replace(r#""baseline_edge_bps": 2"#, &format!(r#""baseline_edge_bps": {edge}"#));
+            .replace(
+                r#""baseline_edge_bps": 1"#,
+                &format!(r#""baseline_edge_bps": {edge}"#),
+            )
+            .replace(
+                r#""baseline_edge_bps": 2"#,
+                &format!(r#""baseline_edge_bps": {edge}"#),
+            );
         StrategyConfig::from_json(&json)
     };
     for (edge, expected) in [
@@ -922,7 +928,9 @@ fn order_reference_aliases_must_agree() {
     ] {
         let error = config(entries).unwrap_err();
         assert!(
-            error.to_string().contains("conflicting order_reference_price for KURU1.MONUSDC"),
+            error
+                .to_string()
+                .contains("conflicting order_reference_price for KURU1.MONUSDC"),
             "{error}"
         );
     }
@@ -1007,8 +1015,9 @@ fn parses_and_validates_max_order_price_deviation_bps() {
     ))
     .unwrap_err();
     assert!(
-        err.to_string()
-            .contains("max_order_price_deviation_bps.KURU2.MONUSDC: must be a positive number of basis points"),
+        err.to_string().contains(
+            "max_order_price_deviation_bps.KURU2.MONUSDC: must be a positive number of basis points"
+        ),
         "unexpected error: {err}"
     );
 
@@ -1017,8 +1026,9 @@ fn parses_and_validates_max_order_price_deviation_bps() {
     ))
     .unwrap_err();
     assert!(
-        err.to_string()
-            .contains("max_order_price_deviation_bps.KURU2.MONUSDC: must be a positive number of basis points"),
+        err.to_string().contains(
+            "max_order_price_deviation_bps.KURU2.MONUSDC: must be a positive number of basis points"
+        ),
         "unexpected error: {err}"
     );
 
@@ -1027,8 +1037,9 @@ fn parses_and_validates_max_order_price_deviation_bps() {
     ))
     .unwrap_err();
     assert!(
-        err.to_string()
-            .contains("max_order_price_deviation_bps.UNKNOWN.PAIR: names an instrument with no feed"),
+        err.to_string().contains(
+            "max_order_price_deviation_bps.UNKNOWN.PAIR: names an instrument with no feed"
+        ),
         "unexpected error: {err}"
     );
 
@@ -1037,8 +1048,9 @@ fn parses_and_validates_max_order_price_deviation_bps() {
     ))
     .unwrap_err();
     assert!(
-        err.to_string()
-            .contains("max_order_price_deviation_bps.COINBASE.MONUSD: names an instrument no actor trades"),
+        err.to_string().contains(
+            "max_order_price_deviation_bps.COINBASE.MONUSD: names an instrument no actor trades"
+        ),
         "unexpected error: {err}"
     );
 }
@@ -1667,7 +1679,9 @@ fn rejects_invalid_signal_sampling_configs() {
                     "seconds": 1
                 }]
             }),
-            Validation("lookaheads[0].id: lookahead id must have the form LookaheadName:identifier"),
+            Validation(
+                "lookaheads[0].id: lookahead id must have the form LookaheadName:identifier",
+            ),
         ),
         (
             "rejects_lookahead_id_without_component_separator",
@@ -1682,7 +1696,9 @@ fn rejects_invalid_signal_sampling_configs() {
                     "seconds": 1
                 }]
             }),
-            Validation("lookaheads[0].id: lookahead id must have the form LookaheadName:identifier"),
+            Validation(
+                "lookaheads[0].id: lookahead id must have the form LookaheadName:identifier",
+            ),
         ),
         (
             "rejects_feed_without_instrument",
@@ -1967,7 +1983,10 @@ fn hyperliquid_venue_trades_one_main_dex_perp() {
             "venue.target_base_quantity: required for Hyperliquid HIP-4 outcome markets",
         ),
         (
-            hip4_venue.replace("\"target_base_quantity\": 0.0", "\"target_base_quantity\": -1.0"),
+            hip4_venue.replace(
+                "\"target_base_quantity\": 0.0",
+                "\"target_base_quantity\": -1.0",
+            ),
             "venue.target_base_quantity: must be non-negative",
         ),
         (
@@ -1995,14 +2014,12 @@ fn hyperliquid_venue_trades_one_main_dex_perp() {
             "venue.native_id: HYPERLIQUID.OUTCOME.* instrument requires a HIP-4 '#<encoding>' native_id",
         ),
     ] {
-        assert_validation_message_contains(
-            RuntimeConfig::from_json(&hip4_runtime(&bad)),
-            expected,
-        );
+        assert_validation_message_contains(RuntimeConfig::from_json(&hip4_runtime(&bad)), expected);
     }
-    let neg_tbq_err = RuntimeConfig::from_json(&hip4_runtime(
-        &hip4_venue.replace("\"target_base_quantity\": 0.0", "\"target_base_quantity\": -1.0"),
-    ))
+    let neg_tbq_err = RuntimeConfig::from_json(&hip4_runtime(&hip4_venue.replace(
+        "\"target_base_quantity\": 0.0",
+        "\"target_base_quantity\": -1.0",
+    )))
     .unwrap_err()
     .to_string();
     assert_eq!(
@@ -2232,9 +2249,11 @@ fn parses_extended_venue() {
     assert_eq!(venue.market_name.as_deref(), Some("BTC-USD"));
     assert_eq!(venue.network, None);
     assert_eq!(venue.api_key_env, None);
+    assert_eq!(venue.max_requests_per_minute, None);
 
     let spot_venue = r#"    "instrument": "EXTENDED.BTCUSDC",
     "market_name": "BTCSPOT-USD",
+    "max_requests_per_minute": 500,
     "tick_size": 1.0,
     "target_base_quantity": 0.1,
     "network": "testnet",
@@ -2245,6 +2264,7 @@ fn parses_extended_venue() {
     assert_eq!(config.venues[0].target_base_quantity(), Some(0.1));
     let venue = config.venues[0].as_extended().unwrap();
     assert_eq!(venue.market_name.as_deref(), Some("BTCSPOT-USD"));
+    assert_eq!(venue.max_requests_per_minute, Some(500));
     assert_eq!(venue.network, Some(ExtendedNetworkConfig::Testnet));
     assert_eq!(venue.api_key_env.as_deref(), Some("MY_EXTENDED_KEY"));
 }
@@ -2266,6 +2286,11 @@ fn extended_venue_validates_fields() {
             "EXTENDED.BTCUSDCP",
             format!("{EXTENDED_VENUE},\n    \"leverage\": 0"),
             "venue.leverage: must be at least 1",
+        ),
+        (
+            "EXTENDED.BTCUSDCP",
+            format!("{EXTENDED_VENUE},\n    \"max_requests_per_minute\": 99"),
+            "venue.max_requests_per_minute: must be at least 100",
         ),
         (
             "EXTENDED.BTCUSDC",
@@ -3177,12 +3202,9 @@ fn kraken_venue_config_validates_fields_and_rejects_fees_and_modify() {
         }
     });
     let parsed = RuntimeConfig::from_json(&valid.to_string()).unwrap();
-    let mut futures: Value = serde_json::from_str(
-        &valid
-            .to_string()
-            .replace("KRAKEN.BTCUSD", "KRAKEN.BTCUSDP"),
-    )
-    .unwrap();
+    let mut futures: Value =
+        serde_json::from_str(&valid.to_string().replace("KRAKEN.BTCUSD", "KRAKEN.BTCUSDP"))
+            .unwrap();
     futures["venue"]["native_id"] = Value::from("PF_XBTUSD");
     futures["venue"]["tick_size"] = Value::from(1.0);
     assert!(RuntimeConfig::from_json(&futures.to_string()).is_err());
@@ -3323,7 +3345,10 @@ fn okx_spot_and_perp_venue_validation() {
         "OKX.BTCUSDT",
     );
     let errs2 = runtime_error_paths(&bad_spot);
-    assert!(errs2.iter().any(|(p, _)| p == "venue.native_id"), "{errs2:?}");
+    assert!(
+        errs2.iter().any(|(p, _)| p == "venue.native_id"),
+        "{errs2:?}"
+    );
 
     // Fee overrides are refused because OKX fills report fees.
     let with_fees = build(
@@ -3337,7 +3362,10 @@ fn okx_spot_and_perp_venue_validation() {
         "OKX.BTCUSDT",
     );
     let err = RuntimeConfig::from_json(&with_fees.to_string()).unwrap_err();
-    assert!(err.to_string().contains("fills report their own fee"), "{err}");
+    assert!(
+        err.to_string().contains("fills report their own fee"),
+        "{err}"
+    );
 
     // Two OKX venues in one runtime cannot share the same api_key_env.
     let shared_okx = serde_json::json!({
@@ -3399,7 +3427,9 @@ fn okx_spot_and_perp_venue_validation() {
     });
     let errs3 = runtime_error_paths(&shared_okx);
     assert!(
-        errs3.iter().any(|(p, m)| p == "venues[1].api_key_env" && m.contains("OKX_API_KEY")),
+        errs3
+            .iter()
+            .any(|(p, m)| p == "venues[1].api_key_env" && m.contains("OKX_API_KEY")),
         "{errs3:?}"
     );
 }
@@ -3780,11 +3810,14 @@ fn based_perp_and_spot_venue_config_validation() {
 #[test]
 fn arcus_venue_names_its_market_and_account() {
     let json = valid_runtime_json()
-        .replace(DEFAULT_VENUE, r#""venue": {
+        .replace(
+            DEFAULT_VENUE,
+            r#""venue": {
             "type": "Arcus", "instrument": "ARCUS.BTCUSDGP", "market": "BTC-USD",
             "account_address": "0xabcdef0123456789abcdef0123456789abcdef01",
             "tick_size": 1.0, "network": "testnet"
-        }"#)
+        }"#,
+        )
         .replace("KURU2.MONUSDC", "ARCUS.BTCUSDGP");
     let config = RuntimeConfig::from_json(&json).unwrap();
     let venue = &config.venues[0];
@@ -3792,14 +3825,31 @@ fn arcus_venue_names_its_market_and_account() {
     assert_eq!(venue.venue_type(), "Arcus");
     assert_eq!(venue.tick_size(), Some(1.0));
     assert!(venue.signs_with_key());
-    let VenueConfig::Arcus(arcus) = venue else { panic!() };
-    assert_eq!((arcus.account_index, arcus.network), (0, Some(NetworkConfig::Testnet)));
+    let VenueConfig::Arcus(arcus) = venue else {
+        panic!()
+    };
+    assert_eq!(
+        (arcus.account_index, arcus.network),
+        (0, Some(NetworkConfig::Testnet))
+    );
     for (old, new, expected) in [
         (r#""market": "BTC-USD","#, "", "venue.market: missing"),
         ("0xabcdef", "0x", "venue.account_address: expected"),
-        (r#""tick_size": 1.0"#, r#""tick_size": 0"#, "venue.tick_size"),
-        (r#""market""#, r#""account_index": 10, "market""#, "venue.account_index: must be 0 to 9"),
-        (r#""market""#, r#""shutdown_grace_secs": 0, "market""#, "venue.shutdown_grace_secs"),
+        (
+            r#""tick_size": 1.0"#,
+            r#""tick_size": 0"#,
+            "venue.tick_size",
+        ),
+        (
+            r#""market""#,
+            r#""account_index": 10, "market""#,
+            "venue.account_index: must be 0 to 9",
+        ),
+        (
+            r#""market""#,
+            r#""shutdown_grace_secs": 0, "market""#,
+            "venue.shutdown_grace_secs",
+        ),
     ] {
         assert_validation_message_contains(
             RuntimeConfig::from_json(&json.replace(old, new)),
@@ -3811,10 +3861,13 @@ fn arcus_venue_names_its_market_and_account() {
 #[test]
 fn edgex_venue_requires_a_dedicated_key_and_valid_contract() {
     let json = valid_runtime_json()
-        .replace(DEFAULT_VENUE, r#""venue": {
+        .replace(
+            DEFAULT_VENUE,
+            r#""venue": {
             "type": "EdgeX", "instrument": "EDGEX.BTCUSDCP",
             "account_id": 42, "contract_id": 30000001, "tick_size": 0.1
-        }"#)
+        }"#,
+        )
         .replace("KURU2.MONUSDC", "EDGEX.BTCUSDCP");
     let config = RuntimeConfig::from_json(&json).unwrap();
     let venue = &config.venues[0];

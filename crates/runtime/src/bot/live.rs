@@ -77,7 +77,9 @@ pub(super) trait LiveVenue: ExecutionVenue + Sized {
     fn begin_shutdown(&mut self) {}
     /// Added to the shutdown line when shutdown left something undone, such
     /// as a venue that failed while its cancels went out.
-    fn shutdown_summary(&self) -> Option<String> { None }
+    fn shutdown_summary(&self) -> Option<String> {
+        None
+    }
     /// The venue's last step of a graceful shutdown, after the strategy's own
     /// cancels: cancel whatever the account still rests that the strategy
     /// does not know of. `unresolved` lists instruments that still have open
@@ -341,10 +343,7 @@ fn live_loop<V: LiveVenue>(
 
         let preview = monte_market_data::live_consume::recorder_image_preview(&message.payload);
         let deferred = preview.as_ref().map(|_| message.payload.as_slice());
-        match preview.map_or_else(
-            || parser.parse(&message.payload),
-            |e| Ok(Some(e)),
-        ) {
+        match preview.map_or_else(|| parser.parse(&message.payload), |e| Ok(Some(e))) {
             Ok(Some(envelope)) => {
                 let instrument = envelope.meta.instrument.clone();
                 let recovery = match runtime.backlog_delivery_gate(&envelope, packet_receive_ts) {
@@ -474,7 +473,7 @@ fn after_strategy_cycles<V: LiveVenue>(
     if let Some(summary) = maybe_handle_cancel_reject_policy(runtime, stats)? {
         return Ok(Some(summary));
     }
-    runtime.log_mode_changes(now_timestamp_ns());
+    runtime.log_mode_and_feed_changes(now_timestamp_ns());
     runtime.publish_status_if_due(comms, now_timestamp_ns());
     Ok(None)
 }
@@ -503,7 +502,7 @@ pub(super) fn between_messages<V: LiveVenue>(
     if runtime.release_expired_feed_holds(now_timestamp_ns()) {
         runtime.publish_status_if_due(comms, now_timestamp_ns());
     }
-    runtime.log_mode_changes(now_timestamp_ns());
+    runtime.log_mode_and_feed_changes(now_timestamp_ns());
     Ok(None)
 }
 
@@ -600,7 +599,7 @@ pub(super) fn graceful_shutdown<V: LiveVenue>(
     }
     // Includes the shutdown's own change to `Stopped`, and any change the
     // last cycle made before the exit that brought us here.
-    runtime.log_mode_changes(now_timestamp_ns());
+    runtime.log_mode_and_feed_changes(now_timestamp_ns());
     runtime.strategy_log.flush();
     shutdown_outcome(result, sweep)
 }
@@ -741,7 +740,7 @@ fn maybe_handle_cancel_reject_policy<V: LiveVenue>(
                 .strategy_log
                 .error(now_timestamp_ns(), format!("shutdown sweep: {error}"));
         }
-        runtime.log_mode_changes(now_timestamp_ns());
+        runtime.log_mode_and_feed_changes(now_timestamp_ns());
         runtime.strategy_log.flush();
         return shutdown_outcome(Err(CliError::Live(reason)), sweep).map(Some);
     }
@@ -825,10 +824,11 @@ pub(super) struct LiveRuntime<V: LiveVenue> {
     action_diagnostics: strategy_control::StrategyActionDiagnostics,
     fill_markouts: strategy_control::FillMarkouts,
     cancel_reject_policy: CancelRejectPolicy,
-    shutdown_grace: Duration,
+    pub(super) shutdown_grace: Duration,
     /// Validity as of the last packet, so the seeded transition is logged once.
     feeds_valid: bool,
     pub(super) strategy_log: strategy_control::StrategyLog,
+    feed_log: strategy_control::FeedLog,
     feed_sequences: FeedSequences,
     feed_silence: FeedSilence,
     packet_order_event_cycles: Vec<StrategyEngineOrderEventCycle>,
@@ -871,6 +871,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             shutdown_grace,
             feeds_valid: false,
             strategy_log: strategy_control::StrategyLog::disabled(),
+            feed_log: strategy_control::FeedLog::default(),
             feed_sequences: FeedSequences::default(),
             feed_silence: FeedSilence::from_config(config),
             packet_order_event_cycles: Vec::new(),
@@ -1023,11 +1024,8 @@ impl<V: LiveVenue> LiveRuntime<V> {
             );
             self.record_market_cycles(&cycles);
         }
-        self.feed_silence.heard_envelope(
-            &self.runner.engine.market_data,
-            &envelope,
-            now,
-        );
+        self.feed_silence
+            .heard_envelope(&self.runner.engine.market_data, &envelope, now);
         let Some(packet) = envelope.packet else {
             return Ok(cycles);
         };
@@ -1071,6 +1069,8 @@ impl<V: LiveVenue> LiveRuntime<V> {
         // one time, not the recorder's clock the packet carries.
         let now = self.runner.engine.market_data.set_live_now_ns(received_ns);
         let crossed_before = self.runner.engine.crossed_feeds().clone();
+        let instrument = packet.instrument().clone();
+        let gapped_before = self.runner.engine.market_data.feed_is_gapped(&instrument);
         // Marked before the packet is applied, so data the strategy cannot
         // trust never prices an order, and recovering releases the hold in the
         // same cycle. Strictly older out-of-order off-chain packets are dropped
@@ -1107,6 +1107,26 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 &mut self.status_dirty,
                 now,
             )
+        {
+            cycles.push(
+                self.runner
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
+                    .map_err(|error| CliError::Live(format!("{error:?}")))?,
+            );
+        }
+        if let Some(hold) = self.feed_sequences.restarted_feed_change(
+            &self.runner.engine.market_data,
+            &instrument,
+            gapped_before,
+        ) && let Some(trigger) = report_feed_hold(
+            &hold,
+            "live",
+            &mut self.strategy_log,
+            &mut self.status_dirty,
+            now,
+        ) && cycles.is_empty()
         {
             cycles.push(
                 self.runner
@@ -1226,7 +1246,10 @@ impl<V: LiveVenue> LiveRuntime<V> {
     /// for, then the cycle a released feed hold is owed, then a PnL-mark
     /// resume or trading hours boundary.
     #[cfg(test)]
-    pub(super) fn on_timed_event(&mut self, now: u64) -> Result<Vec<StrategyEngineCycle>, CliError> {
+    pub(super) fn on_timed_event(
+        &mut self,
+        now: u64,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
         self.on_timed_event_with_silence_check(now, true)
     }
 
@@ -1250,8 +1273,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 return Ok(cycles);
             }
         }
-        let trigger = if check_silence
-            && std::mem::take(&mut self.feed_sequences.release_cycle_due)
+        let trigger = if check_silence && std::mem::take(&mut self.feed_sequences.release_cycle_due)
         {
             ActionTriggerType::FeedHoldReleased
         } else if live_event_due(self.runner.engine.next_deadline_ns(), now) {
@@ -1298,7 +1320,11 @@ impl<V: LiveVenue> LiveRuntime<V> {
         // Their reconciliation details are only available in this poll.
         let poll = self.runner.poll_venue_all();
         for payment in &poll.funding {
-            let action = if payment.quote < 0.0 { "paid" } else { "received" };
+            let action = if payment.quote < 0.0 {
+                "paid"
+            } else {
+                "received"
+            };
             self.strategy_log.info(
                 payment.timestamp,
                 format!(
@@ -1355,19 +1381,21 @@ impl<V: LiveVenue> LiveRuntime<V> {
 
     pub(super) fn apply_initial_mode(&mut self, mode: Option<StrategyMode>) {
         if let Some(mode) = mode {
-            self.runner
-                .engine
-                .strategy
-                .state
-                .set_mode(mode, "initial mode at startup");
+            self.runner.engine.strategy.state.set_mode(
+                mode,
+                monte_strategy::ModeChangeCause::Startup,
+                "initial mode at startup",
+            );
         }
     }
 
-    /// See [`log_mode_changes`].
-    fn log_mode_changes(&mut self, now: u64) {
+    /// See [`log_mode_changes`] and [`strategy_control::FeedLog`].
+    fn log_mode_and_feed_changes(&mut self, now: u64) {
         if log_mode_changes(&mut self.runner.engine, &mut self.strategy_log, "live", now) {
             self.status_dirty = true;
         }
+        self.feed_log
+            .log_changes(&self.runner.engine.market_data, &mut self.strategy_log, now);
     }
 
     /// The counts kept here, with the gas the venue has spent as of now.
@@ -1479,9 +1507,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
         let orders = &self.runner.engine.order_manager;
         self.cancel_reject_policy
             .check_filled_unconfirmed(instant_now(), |internal_order_id| {
-                orders.live_order(internal_order_id).is_some_and(|order| {
-                    order.status == monte_execution::OrderStatus::PendingFill
-                })
+                orders
+                    .live_order(internal_order_id)
+                    .is_some_and(|order| order.status == monte_execution::OrderStatus::PendingFill)
             });
         self.cancel_reject_policy.take_shutdown_reason()
     }

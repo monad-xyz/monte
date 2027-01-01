@@ -103,6 +103,10 @@ mod tests {
             message: None,
             transaction_hash: None,
             reject_reason: None,
+            replaces_order_id: None,
+            fill_id: None,
+            mode_change: None,
+            feed_status: None,
         }
     }
 
@@ -118,10 +122,8 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "monte-strategy-log-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("monte-strategy-log-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

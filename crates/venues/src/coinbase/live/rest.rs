@@ -27,35 +27,30 @@ pub(crate) struct Rest {
 pub(crate) struct RestCreateOutcome {
     pub reply: CreateOrderReply,
     pub send_start_ts: Timestamp,
-    pub send_done_ts: Timestamp,
 }
 
 pub(crate) struct RestCancelOutcome {
     pub results: Vec<CancelOrderResult>,
     pub send_start_ts: Timestamp,
-    pub send_done_ts: Timestamp,
 }
 
 #[derive(Debug)]
 pub(crate) enum RestError {
-    /// HTTP 401/403 or JWT signing failure (fatal). `send_start_ts`/`send_done_ts`
-    /// are `None` when signing failed before any network send.
+    /// HTTP 401/403 or JWT signing failure (fatal). `send_start_ts` is `None`
+    /// when signing failed before any network send.
     Auth {
         message: String,
         send_start_ts: Option<Timestamp>,
-        send_done_ts: Option<Timestamp>,
     },
     /// HTTP 429: rate-limited (rejects order(s) as `RateLimited`).
     RateLimited {
         message: String,
         send_start_ts: Timestamp,
-        send_done_ts: Timestamp,
     },
     /// Network error, timeout, or 5xx: outcome unknown (triggers recovery).
     Transport {
         message: String,
         send_start_ts: Timestamp,
-        send_done_ts: Timestamp,
     },
 }
 
@@ -227,14 +222,13 @@ impl Rest {
     }
 
     /// Submit one order to `POST /api/v3/brokerage/orders`.
-    /// Timestamps `send_start_ts` and `send_done_ts` bracket the HTTP call
-    /// after JWT signing.
+    /// `send_start_ts` is taken after JWT signing, just before the HTTP call.
     pub(crate) async fn create_order(
         &self,
         payload: &Value,
     ) -> Result<RestCreateOutcome, RestError> {
         let path = "/api/v3/brokerage/orders";
-        let (status, text, send_start_ts, send_done_ts) = self
+        let (status, text, send_start_ts) = self
             .post_timed(path, "create_order", payload.to_string())
             .await?;
 
@@ -243,15 +237,14 @@ impl Rest {
             return Ok(RestCreateOutcome {
                 reply: CreateOrderReply::Rejected { reason },
                 send_start_ts,
-                send_done_ts,
             });
         }
 
-        let parsed: CreateOrderWire = serde_json::from_str(&text).map_err(|e| RestError::Transport {
-            message: format!("Coinbase create_order invalid JSON ({e}): {text}"),
-            send_start_ts,
-            send_done_ts,
-        })?;
+        let parsed: CreateOrderWire =
+            serde_json::from_str(&text).map_err(|e| RestError::Transport {
+                message: format!("Coinbase create_order invalid JSON ({e}): {text}"),
+                send_start_ts,
+            })?;
         let reply = if parsed.success {
             let order_id = parsed
                 .success_response
@@ -260,7 +253,6 @@ impl Rest {
                 .ok_or_else(|| RestError::Transport {
                     message: format!("Coinbase create_order succeeded without order_id: {text}"),
                     send_start_ts,
-                    send_done_ts,
                 })?;
             CreateOrderReply::Accepted { order_id }
         } else {
@@ -278,7 +270,6 @@ impl Rest {
         Ok(RestCreateOutcome {
             reply,
             send_start_ts,
-            send_done_ts,
         })
     }
 
@@ -289,8 +280,7 @@ impl Rest {
     ) -> Result<RestCancelOutcome, RestError> {
         let path = "/api/v3/brokerage/orders/batch_cancel";
         let body = json!({ "order_ids": order_ids }).to_string();
-        let (status, text, send_start_ts, send_done_ts) =
-            self.post_timed(path, "batch_cancel", body).await?;
+        let (status, text, send_start_ts) = self.post_timed(path, "batch_cancel", body).await?;
 
         // Non-5xx 4xx (other than 401/403/429 handled by post_timed) is a
         // client/order refusal, not a transport outage: reject each cancel in
@@ -308,38 +298,36 @@ impl Rest {
             return Ok(RestCancelOutcome {
                 results,
                 send_start_ts,
-                send_done_ts,
             });
         }
 
-        let parsed: BatchCancelWire = serde_json::from_str(&text).map_err(|e| RestError::Transport {
-            message: format!("Coinbase batch_cancel invalid JSON ({e}): {text}"),
-            send_start_ts,
-            send_done_ts,
-        })?;
+        let parsed: BatchCancelWire =
+            serde_json::from_str(&text).map_err(|e| RestError::Transport {
+                message: format!("Coinbase batch_cancel invalid JSON ({e}): {text}"),
+                send_start_ts,
+            })?;
         Ok(RestCancelOutcome {
             results: parsed.results,
             send_start_ts,
-            send_done_ts,
         })
     }
 
     /// Shared timed POST for `create_order` and `batch_cancel`: signs JWT,
-    /// brackets the HTTP send with `send_start_ts`/`send_done_ts`, and maps
-    /// 401/403, 429, 5xx, and transport errors uniformly.
+    /// takes `send_start_ts` just before the HTTP send, and maps 401/403, 429,
+    /// 5xx, and transport errors uniformly. The send returns only with the
+    /// response, so nothing measures `send_done_ts`.
     async fn post_timed(
         &self,
         path: &str,
         what: &str,
         body: String,
-    ) -> Result<(StatusCode, String, Timestamp, Timestamp), RestError> {
+    ) -> Result<(StatusCode, String, Timestamp), RestError> {
         let token = self
             .signer
             .build_rest_jwt("POST", &self.host, path)
             .map_err(|message| RestError::Auth {
                 message,
                 send_start_ts: None,
-                send_done_ts: None,
             })?;
         let url = format!("{}{path}", self.base_url);
         let send_start_ts = now_timestamp_ns();
@@ -351,42 +339,36 @@ impl Rest {
             .body(body)
             .send()
             .await;
-        let send_done_ts = now_timestamp_ns();
 
         let response = response.map_err(|e| RestError::Transport {
             message: format!("Coinbase {what}: {}", e.without_url()),
             send_start_ts,
-            send_done_ts,
         })?;
         let status = response.status();
         let text = response.text().await.map_err(|e| RestError::Transport {
             message: format!("Coinbase {what} body: {e}"),
             send_start_ts,
-            send_done_ts,
         })?;
 
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             return Err(RestError::Auth {
                 message: format!("Coinbase {what} auth refused ({status}): {text}"),
                 send_start_ts: Some(send_start_ts),
-                send_done_ts: Some(send_done_ts),
             });
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(RestError::RateLimited {
                 message: format!("Coinbase {what} rate limited (429): {text}"),
                 send_start_ts,
-                send_done_ts,
             });
         }
         if status.is_server_error() {
             return Err(RestError::Transport {
                 message: format!("Coinbase {what} server error ({status}): {text}"),
                 send_start_ts,
-                send_done_ts,
             });
         }
-        Ok((status, text, send_start_ts, send_done_ts))
+        Ok((status, text, send_start_ts))
     }
 
     async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value, String> {
@@ -414,10 +396,7 @@ impl Rest {
 }
 
 pub(crate) fn extract_host(url: &str) -> Result<String, String> {
-    let without_scheme = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url);
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let host = without_scheme.split('/').next().unwrap_or("").trim();
     if host.is_empty() {
         return Err(format!("Coinbase URL {url:?} has no host"));
@@ -546,7 +525,11 @@ struct ListAccountsPage {
     cursor: Option<String>,
 }
 
-fn parse_balance_amount(opt: Option<&BalanceAmount>, field: &str, currency: &str) -> Result<f64, String> {
+fn parse_balance_amount(
+    opt: Option<&BalanceAmount>,
+    field: &str,
+    currency: &str,
+) -> Result<f64, String> {
     let Some(amount) = opt else {
         return Ok(0.0);
     };
@@ -554,22 +537,29 @@ fn parse_balance_amount(opt: Option<&BalanceAmount>, field: &str, currency: &str
     if text.is_empty() {
         return Ok(0.0);
     }
-    let value = text.parse::<f64>().map_err(|_| {
-        format!("Coinbase {currency} {field} {text:?} is not a number")
-    })?;
+    let value = text
+        .parse::<f64>()
+        .map_err(|_| format!("Coinbase {currency} {field} {text:?} is not a number"))?;
     if !value.is_finite() || value < 0.0 {
         return Err(format!("Coinbase {currency} {field} {text:?} is invalid"));
     }
     Ok(value)
 }
 
-pub(crate) fn sum_currency_balance(accounts: &[AccountEntry], currency: &str) -> Result<f64, String> {
+pub(crate) fn sum_currency_balance(
+    accounts: &[AccountEntry],
+    currency: &str,
+) -> Result<f64, String> {
     let mut total = 0.0;
     for account in accounts {
         if !account.is_spot_trading() || !account.currency.eq_ignore_ascii_case(currency) {
             continue;
         }
-        total += parse_balance_amount(account.available_balance.as_ref(), "available_balance", currency)?;
+        total += parse_balance_amount(
+            account.available_balance.as_ref(),
+            "available_balance",
+            currency,
+        )?;
         total += parse_balance_amount(account.hold.as_ref(), "hold", currency)?;
     }
     Ok(total)
@@ -645,9 +635,7 @@ fn fetch_accounts_blocking(
             return Ok(accounts);
         }
         let Some(next) = page.cursor.filter(|c| !c.is_empty()) else {
-            return Err(
-                "Coinbase accounts returned has_next=true without a cursor".to_owned(),
-            );
+            return Err("Coinbase accounts returned has_next=true without a cursor".to_owned());
         };
         cursor = Some(next);
     }

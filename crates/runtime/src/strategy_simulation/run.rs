@@ -1,10 +1,10 @@
-use super::venue_stream::VenueTimeCursor;
 use super::gas::{Gas, add_gas_to_summary, check_gas_marks};
 #[cfg(feature = "profiling")]
 use super::output::SimulationOutputCounts;
 #[cfg(feature = "profiling")]
 use super::profile::{SimulationProfile, profile_start, record_profile_counter};
 use super::records::SimulationStateRecord;
+use super::venue_stream::VenueTimeCursor;
 use super::{
     batch::MultiSimulationReplayHandler,
     csv::write_state_csv_log,
@@ -16,6 +16,7 @@ use super::{
         LookaheadReplayHandler, SimulatorLookaheadCursor, run_replay_with_simulator_lookahead,
         run_streaming_replay_with_venue_time,
     },
+    order_quota::{case_order_quota, total_quota_cost},
     output::SimulationPostTradeSink,
     spec::{SimulationSpec, SimulationStrategyCaseSpec},
     summary::{
@@ -24,6 +25,7 @@ use super::{
     },
 };
 use crate::markouts::FillMarkouts;
+use anyhow::{Context, Result, anyhow, bail};
 use monte_config::{ArchiveSource, FeedSettings, SignalConfig, StrategyConfig};
 use monte_core::{InstrumentId, SignalId, Timestamp};
 use monte_engine::live_feed_health::independent_depth;
@@ -45,7 +47,6 @@ use monte_strategy::{
     RuntimeBuildOptions, StrategyEngine, StrategyRunner, cancel_identifier_for_instrument,
     pnl_mark::with_default_pnl_mark_signals,
 };
-use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 const DEFAULT_INIT_LOOKBACK_NS: Timestamp = 10 * 1_000_000_000;
@@ -119,8 +120,9 @@ fn run_single_simulation(
     let timelines = simulator_timelines(spec);
     let mut simulator = simulator_from_spec(spec, case, &engine)?;
     simulator.set_log_retention(false);
-    let mut post_trade_sink = SimulationPostTradeSink::create(&case.output, &engine, OriginalIds::new())
-        .with_context(|| "failed to open simulation post-trade CSV logs")?;
+    let mut post_trade_sink =
+        SimulationPostTradeSink::create(&case.output, &engine, OriginalIds::new())
+            .with_context(|| "failed to open simulation post-trade CSV logs")?;
     // The engine has no feed for an instrument the strategy does not read.
     let instruments: Vec<_> = spec
         .instruments
@@ -145,6 +147,7 @@ fn run_single_simulation(
     )?;
     let mut handler =
         SimulationReplayHandler::new(runner, spec.start_ns, profile_enabled, markouts);
+    handler.pnl_periods = spec.pnl_periods.clone();
     handler.feed_silence = replay_feed_silence(spec)?;
     handler.settlements = spec.settlements.clone();
     let run_summary = if timelines.only_receive_time_without_lookahead() {
@@ -289,6 +292,9 @@ fn run_single_simulation(
         .maker_rewards
         .as_ref()
         .map(|rewards| rewards.quote(&handler.runner.venue));
+    summary.order_quota =
+        case_order_quota(&spec.order_quota, &case.simulators, &handler.runner.venue);
+    summary.order_quota_quote = total_quota_cost(&summary.order_quota);
     let rewards = &handler.runner.post_trade_sink.holder_rewards;
     summary.holder_rewards_quote = rewards.as_ref().map(HolderRewards::total_quote);
     summary.ignore_drawdown_limits = spec.ignore_drawdown_limits;
@@ -314,8 +320,9 @@ fn external_feeds(
     let sources = combined_feed_sources(cases, instruments)?;
     let is_external = |instrument: &InstrumentId| match sources.get(instrument) {
         Some(feed) => feed.source == HistoricalArchiveSource::External,
-        None => (instrument.as_str().split_once('.'))
-            .is_some_and(|(venue, _)| is_external_venue(venue)),
+        None => {
+            (instrument.as_str().split_once('.')).is_some_and(|(venue, _)| is_external_venue(venue))
+        }
     };
     Ok(cases
         .iter()
@@ -390,11 +397,8 @@ fn run_multi_simulation(
         combined_signal_configs_from_strategies(&spec.strategy_cases, &case_strategies)?;
     let feed_policy_overrides =
         combined_feed_policy_overrides(&spec.strategy_cases, &spec.instruments)?;
-    let mut market_data = MarketDataEngine::from_signal_configs(
-        &signal_configs,
-        feeds.clone(),
-        registry,
-    )?;
+    let mut market_data =
+        MarketDataEngine::from_signal_configs(&signal_configs, feeds.clone(), registry)?;
     event_groups.scope_signals(&mut market_data);
     market_data.set_feed_policy_overrides(feed_policy_overrides);
     #[cfg(feature = "profiling")]
@@ -441,11 +445,9 @@ fn run_multi_simulation(
         .with_context(|| format!("failed to open post-trade CSV logs for {}", case.name))?;
         post_trade_sink.holder_rewards = HolderRewards::new(spec, &case.starting_positions)?;
         let runner = StrategyRunner::new(engine, simulator, post_trade_sink);
-        groups[group].1.push(SimulationStrategyCase::new(
-            case.name.clone(),
-            runner,
-            markouts,
-        ));
+        let mut replayed = SimulationStrategyCase::new(case.name.clone(), runner, markouts);
+        replayed.pnl_periods = spec.pnl_periods.clone();
+        groups[group].1.push(replayed);
     }
     market_data.set_max_book_depth_bps(
         book_depths
@@ -458,7 +460,10 @@ fn run_multi_simulation(
     let group_timelines: Vec<_> = (0..event_groups.events.len())
         .map(|group| {
             let cases = spec.strategy_cases.iter().zip(&event_groups.of_case);
-            timelines_of(spec, cases.filter(|(_, of)| **of == group).map(|(case, _)| case))
+            timelines_of(
+                spec,
+                cases.filter(|(_, of)| **of == group).map(|(case, _)| case),
+            )
         })
         .collect();
     let replay = replay_for_instruments(spec, &feeds, init_ns, replay_end_ns(spec, &timelines))?;
@@ -626,7 +631,8 @@ fn run_multi_simulation(
         for (case, fair_values) in group.cases_with_final_signals(&final_fair_values) {
             let case_spec = specs[case.name.as_str()];
             #[cfg(feature = "profiling")]
-            let summary = summarize_multi_case(case, case_spec, fair_values, &spec.gas, &mut profile)?;
+            let summary =
+                summarize_multi_case(case, case_spec, fair_values, &spec.gas, &mut profile)?;
             #[cfg(not(feature = "profiling"))]
             let summary = summarize_multi_case(case, case_spec, fair_values, &spec.gas)?;
             let mut summary = summary;
@@ -637,11 +643,13 @@ fn run_multi_simulation(
                 .maker_rewards
                 .as_ref()
                 .map(|rewards| rewards.quote(&case.runner.venue));
+            summary.order_quota =
+                case_order_quota(&spec.order_quota, &case_spec.simulators, &case.runner.venue);
+            summary.order_quota_quote = total_quota_cost(&summary.order_quota);
             let rewards = &case.runner.post_trade_sink.holder_rewards;
             summary.holder_rewards_quote = rewards.as_ref().map(HolderRewards::total_quote);
             summary.ignore_drawdown_limits = spec.ignore_drawdown_limits;
-            summary.silent_feeds = feed_silence
-                .stats(|instrument| case.reads_feed(instrument));
+            summary.silent_feeds = feed_silence.stats(|instrument| case.reads_feed(instrument));
             summary.missing_books = missing_books(&case.runner.engine);
             for stats in summary.instr_stats.values_mut() {
                 if let Some(id) = &mut stats.pnl_mark_signal {
@@ -751,6 +759,7 @@ fn summarize_single_case(
         |engine| final_pnl_marks(engine, last_pnl_marks, last_metrics),
     )?;
     summary.max_drawdown = handler.max_drawdown;
+    summary.pnl_periods = (handler.pnl_periods.take()).map(|periods| periods.finish(summary.pnl));
     attach_markouts(&mut summary, handler.markouts.as_ref());
     Ok(summary)
 }
@@ -780,6 +789,7 @@ fn summarize_multi_case(
         },
     )?;
     summary.max_drawdown = case.max_drawdown;
+    summary.pnl_periods = (case.pnl_periods.take()).map(|periods| periods.finish(summary.pnl));
     attach_markouts(&mut summary, case.markouts.as_ref());
     Ok(summary)
 }
@@ -920,6 +930,9 @@ fn simulator_from_spec(
     if let Some(rewards) = &spec.maker_rewards {
         simulator = rewards.meter(simulator)?;
     }
+    if !spec.order_quota.is_empty() {
+        simulator = simulator.with_activity();
+    }
     for configured in &case.simulators {
         if let Some(trace) = &configured.latency_trace {
             simulator = simulator.with_latency_trace(&configured.instrument, trace.clone())?;
@@ -937,6 +950,10 @@ fn simulator_configs<'a>(
         let config = OrderBookExchangeSimulatorConfig {
             fees: fees.flat,
             taker_fee_per_year_bps: fees.taker_per_year,
+            pendle_lob_pt_decimals: spec
+                .pendle_lob_pt_decimals
+                .get(&simulator.instrument)
+                .copied(),
             split_maker_taker: simulator.order_entry_mode
                 == super::spec::OrderEntryMode::SplitMakerTaker,
             lighter_account_type: simulator.account_type.map(Into::into),
@@ -1270,9 +1287,9 @@ fn historical_feed_source_from_settings(settings: &FeedSettings) -> Option<Histo
             source: HistoricalArchiveSource::Native,
             channel: settings.archive_channel.clone(),
         }),
-        Some(ArchiveSource::External) => {
-            Some(HistoricalFeedSource::external(settings.archive_channel.clone()))
-        }
+        Some(ArchiveSource::External) => Some(HistoricalFeedSource::external(
+            settings.archive_channel.clone(),
+        )),
         None => settings
             .archive_channel
             .clone()
@@ -1296,9 +1313,18 @@ pub(super) fn combined_feed_sources(
         if case_instruments.is_empty() {
             case_instruments.extend(instruments.iter().cloned());
         }
-        case_instruments.extend(case.strategy.actors.iter().map(|actor| actor.instrument().clone()));
+        case_instruments.extend(
+            case.strategy
+                .actors
+                .iter()
+                .map(|actor| actor.instrument().clone()),
+        );
         case_instruments.extend(case.strategy.signals.iter().filter_map(|signal| {
-            signal.params.get("instrument").and_then(serde_json::Value::as_str).map(InstrumentId::from)
+            signal
+                .params
+                .get("instrument")
+                .and_then(serde_json::Value::as_str)
+                .map(InstrumentId::from)
         }));
         case_instruments.extend(case.strategy.feed_settings.keys().cloned());
         for instrument in case_instruments {
@@ -1337,7 +1363,11 @@ mod tests {
     use monte_feed::{BookUpdate, FeedBookLevel, TradeUpdate};
     use serde_json::json;
 
-    fn make_case(name: &str, feeds: &[&str], feed_settings: serde_json::Value) -> SimulationStrategyCaseSpec {
+    fn make_case(
+        name: &str,
+        feeds: &[&str],
+        feed_settings: serde_json::Value,
+    ) -> SimulationStrategyCaseSpec {
         let mut signals = vec![json!({
             "id": "Midpoint:kuru",
             "type": "Midpoint",
@@ -1420,7 +1450,11 @@ mod tests {
                 InstrumentId::from("OKX.BTCUSDTP"),
             ]),
         };
-        assert!(timelines.venue_feeds(std::slice::from_ref(&reference)).is_empty());
+        assert!(
+            timelines
+                .venue_feeds(std::slice::from_ref(&reference))
+                .is_empty()
+        );
         assert_eq!(
             timelines.venue_feeds(&[bybit.clone(), reference, binance.clone()]),
             [bybit, binance]
@@ -1463,10 +1497,9 @@ mod tests {
             .on_book_snapshot(BookSnapshot::new(200, "BINANCE.BTCUSDT", bids, asks));
         assert_eq!(engine.market_data.feeds[&btc].buy_book().levels().len(), 30);
 
-        engine.market_data.on_trade_update(
-            btc.clone(),
-            TradeUpdate::new(300, Side::Buy, 100.1, 4.0),
-        );
+        engine
+            .market_data
+            .on_trade_update(btc.clone(), TradeUpdate::new(300, Side::Buy, 100.1, 4.0));
         assert_eq!(
             engine.market_data.feeds[&btc].best_ask().unwrap().quantity,
             10.0
@@ -1483,7 +1516,9 @@ mod tests {
                 "instrument": instrument, "key": "fair",
             });
             let strategy = &mut reads_scalar.strategy;
-            strategy.signals.push(serde_json::from_value(scalar).unwrap());
+            strategy
+                .signals
+                .push(serde_json::from_value(scalar).unwrap());
             let feed = json!({"instrument": instrument});
             strategy.feeds.push(serde_json::from_value(feed).unwrap());
             let mut rules = BTreeMap::new();
@@ -1559,9 +1594,7 @@ mod tests {
     fn cases_reading_one_feed_must_agree_on_its_silence_limit() {
         let feed = InstrumentId::from("BINANCE.BTCUSDT");
         let instruments = [feed.clone(), InstrumentId::from("OKX.BTCUSDT")];
-        let limit = |seconds: f64| {
-            serde_json::json!({"BINANCE.BTCUSDT": {"max_feed_silence_seconds": seconds}})
-        };
+        let limit = |seconds: f64| serde_json::json!({"BINANCE.BTCUSDT": {"max_feed_silence_seconds": seconds}});
         let two = make_case("two", &["BINANCE.BTCUSDT"], limit(2.0));
         let thirty = make_case("thirty", &["BINANCE.BTCUSDT"], limit(30.0));
         let unset = make_case("unset", &["BINANCE.BTCUSDT"], serde_json::json!({}));
@@ -1634,14 +1667,14 @@ mod tests {
                 }
             }),
         );
-        let default_omitted = make_case(
-            "omitted",
-            &["KURU2.MONUSDC", "BINANCE.BTCUSDT"],
-            json!({}),
-        );
+        let default_omitted =
+            make_case("omitted", &["KURU2.MONUSDC", "BINANCE.BTCUSDT"], json!({}));
         assert!(
-            combined_feed_policy_overrides(&[default_explicit, default_omitted.clone()], &instruments)
-                .is_ok()
+            combined_feed_policy_overrides(
+                &[default_explicit, default_omitted.clone()],
+                &instruments
+            )
+            .is_ok()
         );
 
         // A case that does not subscribe to BINANCE.BTCUSDT does not conflict with one that overrides it.
@@ -1663,11 +1696,14 @@ mod tests {
 
         // A case referencing BINANCE.BTCUSDT only through strategy.signals also conflicts.
         let mut signal_only = make_case("signal_only", &["KURU2.MONUSDC"], json!({}));
-        signal_only.strategy.signals.push(monte_config::SignalConfig {
-            id: Some("Midpoint:btc_mid".into()),
-            signal_type: Some("Midpoint".to_owned()),
-            params: serde_json::from_value(json!({"instrument": "BINANCE.BTCUSDT"})).unwrap(),
-        });
+        signal_only
+            .strategy
+            .signals
+            .push(monte_config::SignalConfig {
+                id: Some("Midpoint:btc_mid".into()),
+                signal_type: Some("Midpoint".to_owned()),
+                params: serde_json::from_value(json!({"instrument": "BINANCE.BTCUSDT"})).unwrap(),
+            });
         let err = combined_feed_policy_overrides(&[c1, signal_only], &instruments)
             .unwrap_err()
             .to_string();
@@ -1680,7 +1716,12 @@ mod tests {
     fn external_feeds_are_those_replayed_from_an_external_archive() {
         let case = make_case(
             "case",
-            &["KURU2.MONUSDC", "CRYSTAL.MONUSDC", "COINBASE.MONUSD", "EXT_MODEL.MONUSDC"],
+            &[
+                "KURU2.MONUSDC",
+                "CRYSTAL.MONUSDC",
+                "COINBASE.MONUSD",
+                "EXT_MODEL.MONUSDC",
+            ],
             json!({
                 "KURU2.MONUSDC": {"archive_source": "external"},
                 "COINBASE.MONUSD": {"archive_channel": "bbo"},
@@ -1697,9 +1738,13 @@ mod tests {
     fn implicit_feeds_cannot_inherit_another_cases_archive() {
         let instruments = [InstrumentId::from("BINANCE.BTCUSDT")];
         for omitted in [true, false] {
-            let external = make_case("external", &["BINANCE.BTCUSDT"], json!({
-                "BINANCE.BTCUSDT": {"archive_source": "external"}
-            }));
+            let external = make_case(
+                "external",
+                &["BINANCE.BTCUSDT"],
+                json!({
+                    "BINANCE.BTCUSDT": {"archive_source": "external"}
+                }),
+            );
             let mut native = make_case("native", &["KURU2.MONUSDC", "BINANCE.BTCUSDT"], json!({}));
             if omitted {
                 native.strategy.feeds.clear();
@@ -1862,8 +1907,11 @@ mod tests {
             }
             batch_spec["strategy_cases"] = json!(strategy_cases);
             let batch_path = run_dir.join("batch_simulation.json");
-            std::fs::write(&batch_path, serde_json::to_string_pretty(&batch_spec).unwrap())
-                .unwrap();
+            std::fs::write(
+                &batch_path,
+                serde_json::to_string_pretty(&batch_spec).unwrap(),
+            )
+            .unwrap();
             let batch_summary = run_simulation(
                 SimulationSpec::from_path(&batch_path).unwrap(),
                 false,
@@ -1987,7 +2035,7 @@ mod tests {
     }
 
     #[test]
-    fn per_case_lighter_account_types_charge_different_fees_in_one_batch() {
+    fn per_case_lighter_account_types_charge_different_fees_and_quota_in_one_batch() {
         use std::path::Path;
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1997,9 +2045,8 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap();
-        let fixture_dir = repo_root.join(
-            "tests/fixtures/simulations/lighter_btcusdcp_2026-10-26_023020_023120",
-        );
+        let fixture_dir =
+            repo_root.join("tests/fixtures/simulations/lighter_btcusdcp_2026-10-26_023020_023120");
         let mut base_spec: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(fixture_dir.join("simulation.json")).unwrap(),
         )
@@ -2043,6 +2090,8 @@ mod tests {
         batch_spec.as_object_mut().unwrap().remove("output");
         batch_spec.as_object_mut().unwrap().remove("simulator");
         batch_spec["simulators"] = json!([standard_sim.clone()]);
+        batch_spec["order_quota"] =
+            json!({"LIGHTER": {"earned_per_quote": 0, "price_quote": 0.0005}});
         batch_spec["strategy_cases"] = json!([
             {
                 "name": "standard",
@@ -2066,7 +2115,11 @@ mod tests {
         std::fs::create_dir_all(scratch.join("standard")).unwrap();
         std::fs::create_dir_all(scratch.join("premium")).unwrap();
         let batch_path = scratch.join("batch.json");
-        std::fs::write(&batch_path, serde_json::to_string_pretty(&batch_spec).unwrap()).unwrap();
+        std::fs::write(
+            &batch_path,
+            serde_json::to_string_pretty(&batch_spec).unwrap(),
+        )
+        .unwrap();
 
         let summary = run_simulation(
             SimulationSpec::from_path(&batch_path).unwrap(),
@@ -2075,19 +2128,37 @@ mod tests {
         )
         .unwrap();
         let summary_json = serde_json::to_value(&summary).unwrap();
-        let std_pnl = summary_json["strategies"]["standard"]["pnl"].as_f64().unwrap();
-        let prem_pnl = summary_json["strategies"]["premium"]["pnl"].as_f64().unwrap();
+        let std_pnl = summary_json["strategies"]["standard"]["pnl"]
+            .as_f64()
+            .unwrap();
+        let prem_pnl = summary_json["strategies"]["premium"]["pnl"]
+            .as_f64()
+            .unwrap();
         let std_fills = std::fs::read_to_string(scratch.join("standard/fills.csv")).unwrap();
         let prem_fills = std::fs::read_to_string(scratch.join("premium/fills.csv")).unwrap();
 
         // Both cases must actually fill, and premium must pay fees that standard does not,
         // so both fills.csv and pnl differ even though latencies are identical.
-        assert!(std_fills.lines().count() > 1, "expected fills on Lighter fixture");
-        assert_ne!(std_fills, prem_fills, "expected different fee_quote in fills.csv");
+        assert!(
+            std_fills.lines().count() > 1,
+            "expected fills on Lighter fixture"
+        );
+        assert_ne!(
+            std_fills, prem_fills,
+            "expected different fee_quote in fills.csv"
+        );
         assert!(
             (std_pnl - prem_pnl).abs() > 1e-6,
             "expected different PnL for standard ({std_pnl}) vs premium ({prem_pnl})"
         );
+        // Only Premium has a volume quota to pay for.
+        let quota_cost = |case: &str| {
+            summary_json["strategies"][case]["order_quota_quote"]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(quota_cost("standard"), 0.0);
+        assert!(quota_cost("premium") > 0.0);
 
         std::fs::remove_dir_all(scratch).unwrap();
     }

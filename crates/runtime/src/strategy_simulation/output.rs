@@ -6,14 +6,15 @@ use super::{
     spec::OutputSpec,
     summary::{SimulationSummary, SimulationSummaryBuilder},
 };
+use crate::markouts::FillCategory;
+use anyhow::{Context, Result};
 use monte_core::{BookEvent, InstrumentId, SignalId};
 use monte_execution::OrderEvent;
 use monte_post_trade::{
-    ActionRecord, BboRecord, FillRecord, PostTradeRecord, PostTradeResponseRecord,
-    PostTradeSink, SignalRecord, SimulationCsvWriter,
+    ActionRecord, BboRecord, FillRecord, PostTradeRecord, PostTradeResponseRecord, PostTradeSink,
+    SignalRecord, SimulationCsvWriter,
 };
 use monte_strategy::StrategyEngine;
-use anyhow::{Context, Result};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -75,7 +76,10 @@ impl SimulationPostTradeSink {
             .filter(|_| !self.original_ids.is_empty())
             .map(|record| {
                 let mut record = record.clone();
-                self.restore_ids(&mut record.fair_value_signal_id, &mut record.top_level_signals);
+                self.restore_ids(
+                    &mut record.fair_value_signal_id,
+                    &mut record.top_level_signals,
+                );
                 record
             });
         let fill_record = renamed.as_ref().or(fill_record);
@@ -99,6 +103,10 @@ impl SimulationPostTradeSink {
             self.counts.response_fills += 1;
         }
         self.summary.record_response(&record, instrument)
+    }
+
+    pub(crate) fn record_fill_category(&mut self, fill: &FillRecord, category: FillCategory) {
+        self.summary.record_fill_category(fill, category);
     }
 
     pub(crate) fn flush(&mut self) -> io::Result<()> {
@@ -153,7 +161,10 @@ impl PostTradeSink for SimulationPostTradeSink {
     fn write_record(&mut self, record: PostTradeRecord) -> Result<(), Self::Error> {
         match record {
             PostTradeRecord::Action(mut record) => {
-                self.restore_ids(&mut record.fair_value_signal_id, &mut record.top_level_signals);
+                self.restore_ids(
+                    &mut record.fair_value_signal_id,
+                    &mut record.top_level_signals,
+                );
                 self.record_action(&record);
                 self.writer.write_action(&record)?;
             }

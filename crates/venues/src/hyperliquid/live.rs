@@ -28,8 +28,10 @@
 //! the heartbeat loop, and disarms it only after a clean sweep with no
 //! pending reconciliation.
 
+mod funding;
 mod recovery;
 
+use self::funding::Funding;
 use super::orders::{CancelAction, HyperliquidOrders};
 use super::signing::HyperliquidSigner;
 use super::units::OrderUnits;
@@ -44,9 +46,9 @@ use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
+use futures_util::StreamExt;
 use monte_core::InstrumentId;
 use monte_execution::{ExecutionError, OrderEvent};
-use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -253,6 +255,12 @@ fn start(
         &account,
         now_timestamp_ns(),
     );
+    let subscribes_to_funding = orders.subscribes_to_funding();
+    let mut funding = Funding::new(
+        config.instrument.clone(),
+        orders.units().coin.clone(),
+        now_timestamp_ns() / 1_000_000,
+    );
     let sweep = |orders: &mut HyperliquidOrders| {
         cancel_resting_at_startup(
             &mut RestingHyperliquidOrders {
@@ -271,14 +279,25 @@ fn start(
             rest.set_leverage(&mut orders, leverage).await?;
         }
         tokio::join!(rest.log_request_budget(), rest.log_account_mode());
-        open_session(&config.websocket_url, &rest.account, |message| {
-            if message["channel"] == "orderUpdates" {
-                updates.push(message);
-            }
-        })
+        open_session(
+            &config.websocket_url,
+            &rest.account,
+            subscribes_to_funding,
+            |message| {
+                if matches!(
+                    message["channel"].as_str(),
+                    Some("orderUpdates" | "userFundings")
+                ) {
+                    updates.push(message);
+                }
+            },
+        )
         .await
     })?;
     for update in updates {
+        for payment in funding.on_message(&update) {
+            output.funding(payment);
+        }
         orders
             .on_text(&update.to_string(), now_timestamp_ns())
             .map_err(|error| error.to_string())?;
@@ -302,6 +321,7 @@ fn start(
         dms_enabled,
         dms_refresh: None,
         orders,
+        funding,
         socket,
         commands,
         output,
@@ -323,6 +343,7 @@ struct Session {
     dms_enabled: bool,
     dms_refresh: Option<DeadManRefreshFuture>,
     orders: HyperliquidOrders,
+    funding: Funding,
     socket: Socket,
     commands: mpsc::Receiver<WorkerCommand>,
     output: WorkerOutput,
@@ -590,6 +611,9 @@ impl Session {
         let events = self.orders.on_text(text, now_timestamp_ns())?;
         self.emit_venue_times();
         self.output.emit_all(events);
+        for payment in self.funding.on_text(text) {
+            self.output.funding(payment);
+        }
         Ok(())
     }
 
@@ -672,7 +696,8 @@ impl Session {
     /// without stalling the trading loop.
     fn start_dead_man_refresh(&mut self) -> Result<DeadManRefreshFuture, ExecutionError> {
         let now = now_timestamp_ns();
-        let trigger_ms = (now / 1_000_000).saturating_add(DEAD_MAN_SWITCH_TIMEOUT.as_millis() as u64);
+        let trigger_ms =
+            (now / 1_000_000).saturating_add(DEAD_MAN_SWITCH_TIMEOUT.as_millis() as u64);
         let body = self
             .orders
             .exchange_body(schedule_cancel_action(Some(trigger_ms)), now)
@@ -764,19 +789,25 @@ pub(crate) fn schedule_cancel_action(trigger_ms: Option<u64>) -> Wire {
     }
 }
 
-/// Connect and subscribe to the account's order updates and fills.
+/// Connect and subscribe to the account's order updates and fills, plus
+/// funding payments for perps.
 async fn open_session(
     url: &str,
     account: &str,
+    subscribes_to_funding: bool,
     mut on_update: impl FnMut(Value),
 ) -> Result<Socket, String> {
     let mut socket = connect(url).await?;
-    for kind in ["orderUpdates", "userFills"] {
+    let mut kinds = vec!["orderUpdates", "userFills"];
+    if subscribes_to_funding {
+        kinds.push("userFundings");
+    }
+    for kind in &kinds {
         let subscribe =
             json!({"method": "subscribe", "subscription": {"type": kind, "user": account}});
         send_text(&mut socket, subscribe.to_string()).await?;
     }
-    let mut pending = vec!["orderUpdates", "userFills"];
+    let mut pending = kinds;
     within(HANDSHAKE_TIMEOUT, "the subscriptions", async {
         while !pending.is_empty() {
             let message = next_json(&mut socket, VENUE).await?;
@@ -843,7 +874,9 @@ pub(crate) fn account_mode_message(reply: Result<Value, String>) -> Option<Strin
         Ok(other) => format!("unexpected reply {other}"),
         Err(error) => error,
     };
-    Some(format!("Hyperliquid: cannot read the account mode: {error}"))
+    Some(format!(
+        "Hyperliquid: cannot read the account mode: {error}"
+    ))
 }
 
 impl Rest {
@@ -971,9 +1004,9 @@ impl Rest {
         }
         let units = match definition.kind {
             MarketKind::Perp if definition.dex.is_none() => {
-                let leverage = config.leverage.ok_or_else(|| {
-                    format!("Hyperliquid main-dex perp {coin} requires leverage")
-                })?;
+                let leverage = config
+                    .leverage
+                    .ok_or_else(|| format!("Hyperliquid main-dex perp {coin} requires leverage"))?;
                 // A main-dex perp's asset index is its place in the dex's universe.
                 let (asset, listing) = perps[""]
                     .universe
@@ -991,8 +1024,8 @@ impl Rest {
                         "leverage {leverage}x is above Hyperliquid's {max}x maximum for {coin}"
                     ));
                 }
-                let asset = u32::try_from(asset)
-                    .map_err(|_| format!("{coin} asset index out of range"))?;
+                let asset =
+                    u32::try_from(asset).map_err(|_| format!("{coin} asset index out of range"))?;
                 OrderUnits::new(asset, coin, definition.sz_decimals)
             }
             MarketKind::Outcome => {
@@ -1080,7 +1113,10 @@ impl Rest {
     fn parse_position(orders: &HyperliquidOrders, state: &Value) -> Result<i128, String> {
         if orders.units().kind() == MarketKind::Outcome {
             let balance_coin = orders.units().balance_coin().ok_or_else(|| {
-                format!("Hyperliquid outcome {} has no balance token", orders.units().coin)
+                format!(
+                    "Hyperliquid outcome {} has no balance token",
+                    orders.units().coin
+                )
             })?;
             orders.spot_balance_position(state, &balance_coin)
         } else {
@@ -1149,9 +1185,13 @@ impl Rest {
                 ("type", Wire::str("cancel")),
                 ("cancels", Wire::Array(cancels)),
             ]);
-            if let Err(error) = within(per_chunk, "Hyperliquid cancel", self.exchange(orders, action))
-                .await
-                .and_then(|response| check_cancel_statuses(&response, chunk.len()))
+            if let Err(error) = within(
+                per_chunk,
+                "Hyperliquid cancel",
+                self.exchange(orders, action),
+            )
+            .await
+            .and_then(|response| check_cancel_statuses(&response, chunk.len()))
             {
                 first_error.get_or_insert(error);
             }
@@ -1179,7 +1219,9 @@ impl Rest {
                 Some(name) if name == coin => match order["oid"].as_u64() {
                     Some(oid) => {
                         // Keep evidence even if cancellation or another row fails.
-                        let time = order["timestamp"].as_u64().unwrap_or_else(|| now_timestamp_ns() / 1_000_000);
+                        let time = order["timestamp"]
+                            .as_u64()
+                            .unwrap_or_else(|| now_timestamp_ns() / 1_000_000);
                         orders.observe_resting(oid, time);
                         oids.push(oid);
                     }

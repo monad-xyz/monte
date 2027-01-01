@@ -28,6 +28,10 @@ pub struct ExtendedVenueConfig {
     /// Optional target leverage for perpetual markets (applied via `PATCH /api/v1/user/leverage`).
     #[serde(default)]
     pub leverage: Option<u32>,
+    /// Extended's limit on requests per minute, or this process's share of it:
+    /// the limit is per IP address. Defaults to 1,000.
+    #[serde(default)]
+    pub max_requests_per_minute: Option<u32>,
     /// How long graceful shutdown waits for cancels to be confirmed.
     #[serde(default)]
     pub shutdown_grace_secs: Option<u64>,
@@ -61,7 +65,10 @@ pub(crate) fn validate_extended_venue(
     errors: &mut Vec<ValidationError>,
 ) {
     match venue.instrument.as_ref() {
-        None => errors.push(ValidationError::new("venue.instrument", "missing string field")),
+        None => errors.push(ValidationError::new(
+            "venue.instrument",
+            "missing string field",
+        )),
         Some(instrument) if !instrument.as_str().starts_with("EXTENDED.") => {
             errors.push(ValidationError::new(
                 "venue.instrument",
@@ -71,7 +78,10 @@ pub(crate) fn validate_extended_venue(
         Some(_) => {}
     }
     match venue.tick_size {
-        None => errors.push(ValidationError::new("venue.tick_size", "missing numeric field")),
+        None => errors.push(ValidationError::new(
+            "venue.tick_size",
+            "missing numeric field",
+        )),
         Some(v) if !v.is_finite() || v <= 0.0 => {
             errors.push(ValidationError::new("venue.tick_size", "must be positive"));
         }
@@ -89,10 +99,7 @@ pub(crate) fn validate_extended_venue(
     }
     if let Some(lev) = venue.leverage {
         if lev == 0 {
-            errors.push(ValidationError::new(
-                "venue.leverage",
-                "must be at least 1",
-            ));
+            errors.push(ValidationError::new("venue.leverage", "must be at least 1"));
         } else if let Some(instrument) = venue.instrument.as_ref()
             && let Some((_, symbol)) = instrument.as_str().split_once('.')
             && !monte_core::is_perp_symbol(symbol)
@@ -103,6 +110,15 @@ pub(crate) fn validate_extended_venue(
                 "spot markets on Extended always trade at 1x leverage",
             ));
         }
+    }
+    if venue
+        .max_requests_per_minute
+        .is_some_and(|limit| limit < 100)
+    {
+        errors.push(ValidationError::new(
+            "venue.max_requests_per_minute",
+            "must be at least 100, to leave room for cancels and dead-man switch refreshes",
+        ));
     }
     if let Some(0) = venue.shutdown_grace_secs {
         errors.push(ValidationError::new(

@@ -93,6 +93,7 @@ fn pending(after_block: u64, state: SendState) -> Pending {
         max_priority_fee_per_gas: 1,
         gas_limit: 300_000,
         state,
+        answered: None,
     }
 }
 
@@ -126,7 +127,13 @@ fn a_sync_receipt_is_returned_once_polling_reaches_its_block() {
         ("eth_getLogs", json!({"result":[]})),
     ]);
     client.rpc = JsonRpc::new(url, None).unwrap();
+    let polled_from = now_timestamp_ns();
     let receipts = client.poll().unwrap();
+    let answered = client.take_answer_times();
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0].0, hash);
+    // When polling found the receipt.
+    assert!((polled_from..=now_timestamp_ns()).contains(&answered[0].1));
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].transaction_hash, hash);
     assert!(receipts[0].success);
@@ -138,6 +145,7 @@ fn a_sync_receipt_is_returned_once_polling_reaches_its_block() {
     assert_eq!(timings.len(), 1);
     assert_eq!(timings[0].0, hash);
     assert!(timings[0].1.send_start_ts.is_some());
+    assert_eq!(timings[0].1.send_done_ts, None);
     server.join().unwrap();
 }
 
@@ -159,7 +167,7 @@ fn a_receipt_from_the_send_needs_no_receipt_call() {
         .sent_tx
         .send(Sent {
             hash: hash.clone(),
-            outcome: SendOutcome::Receipt(executed(&hash, 10, "0x0")),
+            outcome: SendOutcome::Receipt(executed(&hash, 10, "0x0"), 1),
             timing: ActionLifecycleTimestamps::default(),
         })
         .unwrap();
@@ -167,6 +175,9 @@ fn a_receipt_from_the_send_needs_no_receipt_call() {
     assert_eq!(receipts.len(), 1);
     assert!(!receipts[0].success);
     assert!(client.pending.is_empty());
+    // Answered when the send returned, not when polling read the block.
+    assert_eq!(client.take_answer_times(), [(hash, 1)]);
+    assert!(client.take_answer_times().is_empty());
     // A reverted transaction still pays for its gas.
     assert_eq!(client.gas_spent().wei(), 300_000 * 100);
     server.join().unwrap();
@@ -199,6 +210,7 @@ fn a_partial_sync_receipt_is_fetched_in_full() {
             hash: hash.clone(),
             outcome: SendOutcome::Receipt(
                 json!({"transactionHash": hash, "blockNumber": "0xa", "blockHash": block_hash(10)}),
+                1,
             ),
             timing: ActionLifecycleTimestamps::default(),
         })
@@ -780,6 +792,7 @@ fn sweep_sends_bypass_latched_fault_and_reseed_nonce() {
             max_priority_fee_per_gas: 1,
             gas_limit: 250_000,
             state: SendState::Unconfirmed,
+            answered: None,
         },
     );
 
@@ -867,10 +880,7 @@ fn bloom_for_log(address: &str, topics: &[&str]) -> String {
     let mut b = [0u8; 256];
     bloom::bloom_insert(&mut b, &parse_contract_address(address).unwrap());
     for topic in topics {
-        bloom::bloom_insert(
-            &mut b,
-            &crate::evm::hex::decode_hex_data(topic).unwrap(),
-        );
+        bloom::bloom_insert(&mut b, &crate::evm::hex::decode_hex_data(topic).unwrap());
     }
     format!("0x{}", hex::encode(b))
 }
@@ -1367,20 +1377,27 @@ fn unanchored_head_reorg_does_not_evict_in_flight_send_or_skip_gas() {
         ("eth_getTransactionReceipt", json!({"result": full_receipt})),
         ("eth_getBlockByNumber", reorged_header_11),
         ("eth_getLogs", json!({"result": [partial_log]})),
-        ("eth_getBlockByNumber", json!({"result":{
-            "hash": block_hash(12),
-            "parentHash": reorged_hash_11,
-            "timestamp": "0x66",
-            "transactions": [],
-            "logsBloom": empty_bloom_hex(),
-        }})),
+        (
+            "eth_getBlockByNumber",
+            json!({"result":{
+                "hash": block_hash(12),
+                "parentHash": reorged_hash_11,
+                "timestamp": "0x66",
+                "transactions": [],
+                "logsBloom": empty_bloom_hex(),
+            }}),
+        ),
         ("eth_getLogs", json!({"result": []})),
     ]);
     client.rpc = JsonRpc::new(url, None).unwrap();
     let receipts = client.poll().unwrap();
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].transaction_hash, hash);
-    assert_eq!(receipts[0].logs.len(), 2, "must include unfiltered receipt logs");
+    assert_eq!(
+        receipts[0].logs.len(),
+        2,
+        "must include unfiltered receipt logs"
+    );
     assert!(client.pending.is_empty());
     assert_eq!(client.gas_spent().wei(), 300_000 * 100);
     assert_eq!(client.next_block, 12);
@@ -1409,6 +1426,7 @@ fn overlapping_sends_while_head_advances_do_not_starve_polling() {
             max_priority_fee_per_gas: 1,
             gas_limit: 200_000,
             state: SendState::Executed(tx1_receipt),
+            answered: None,
         },
     );
 
@@ -1516,11 +1534,15 @@ fn stale_forked_executed_receipt_at_another_height_is_demoted_and_refetched() {
             max_priority_fee_per_gas: 1,
             gas_limit: 300_000,
             state: SendState::Executed(stale_receipt),
+            answered: None,
         },
     );
     assert!(client.poll().unwrap().is_empty());
     assert_eq!(client.next_block, 11);
-    assert!(matches!(client.pending[&tx_hash].state, SendState::Unconfirmed));
+    assert!(matches!(
+        client.pending[&tx_hash].state,
+        SendState::Unconfirmed
+    ));
     assert_eq!(client.gas_spent().wei(), 0);
     server_1.join().unwrap();
 
@@ -1531,7 +1553,10 @@ fn stale_forked_executed_receipt_at_another_height_is_demoted_and_refetched() {
     let (url, server_2) = mock_rpc(vec![
         ("eth_getBlockByNumber", header(10)),
         ("eth_blockNumber", json!({"result": "0xc"})),
-        ("eth_getTransactionReceipt", json!({"result": canonical_receipt})),
+        (
+            "eth_getTransactionReceipt",
+            json!({"result": canonical_receipt}),
+        ),
         ("eth_getBlockByNumber", header(11)),
         ("eth_getLogs", json!({"result": [canonical_log]})),
         ("eth_getBlockByNumber", header(12)),

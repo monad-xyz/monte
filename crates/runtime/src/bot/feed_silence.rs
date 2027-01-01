@@ -6,12 +6,13 @@
 //! See `docs/architecture/feed-validity.md`.
 
 use super::*;
+use crate::live_feed_health::{
+    self, DEFAULT_FEED_GAP_HOLD_NS, DEFAULT_STALE_FEED_AGE_NS, FeedAgeChange, OutOfOrderDrop,
+    PreparePacketOutcome, SequenceEvent, UnexpectedSnapshotDrop, session_clause,
+};
 #[cfg(test)]
 use crate::live_feed_health::{FRESH_FEED_AGE_NS, FeedAgePolicy};
-use crate::live_feed_health::{
-    self, DEFAULT_FEED_GAP_HOLD_NS, DEFAULT_STALE_FEED_AGE_NS, FeedAgeChange,
-    OutOfOrderDrop, PreparePacketOutcome, SequenceEvent, UnexpectedSnapshotDrop, session_clause,
-};
+use monte_engine::SourceExchange;
 
 /// Data that arrives older than this marks its feed stale, and so invalid.
 pub(super) const STALE_FEED_AGE_NS: u64 = DEFAULT_STALE_FEED_AGE_NS;
@@ -108,12 +109,20 @@ impl FeedSilence {
         // The runtime config replaces the strategy's own limits.
         let mut limits =
             monte_config::max_feed_silence_from_settings(&config.strategy.feed_settings);
-        limits.extend(config.feed_overrides.iter().filter_map(|(instrument, settings)| {
-            Some((instrument.clone(), settings.max_feed_silence_seconds?))
-        }));
+        limits.extend(
+            config
+                .feed_overrides
+                .iter()
+                .filter_map(|(instrument, settings)| {
+                    Some((instrument.clone(), settings.max_feed_silence_seconds?))
+                }),
+        );
         limits.extend(config.max_feed_silence_seconds.clone());
         Self {
-            inner: live_feed_health::FeedSilence::from_seconds(feed_overrides::age_policy(config), &limits),
+            inner: live_feed_health::FeedSilence::from_seconds(
+                feed_overrides::age_policy(config),
+                &limits,
+            ),
         }
     }
 
@@ -257,9 +266,15 @@ impl FeedSequences {
             } => FeedHold {
                 message: format!(
                     "feed {instrument} publisher session changed from {} to {} (a \
-                     recorder restart or resync); the feed is not held",
+                     recorder restart or resync){}",
                     previous_session.as_deref().unwrap_or("none"),
                     session.as_deref().unwrap_or("none"),
+                    // Kraken Futures is held next, unless its book comes first:
+                    // see `restarted_feed_change`.
+                    match SourceExchange::from_instrument(&instrument) {
+                        SourceExchange::KrakenFutures => "",
+                        _ => "; the feed is not held",
+                    },
                 ),
                 holds: false,
                 trigger: ActionTriggerType::FeedGap,
@@ -287,6 +302,35 @@ impl FeedSequences {
                 holds: true,
                 trigger: ActionTriggerType::FeedGap,
             },
+        })
+    }
+
+    /// What to report when preparing a packet changed whether `instrument` is
+    /// gapped: a restarted Kraken Futures recorder, whose feed waits for its
+    /// new session's book. `None` if nothing changed, or if the feed started
+    /// over with [`Self::restart`], which reports its own recovery.
+    pub(super) fn restarted_feed_change(
+        &self,
+        market_data: &MarketDataEngine,
+        instrument: &InstrumentId,
+        gapped_before: bool,
+    ) -> Option<FeedHold> {
+        let holds = market_data.feed_is_gapped(instrument);
+        if holds == gapped_before || self.restarted.contains_key(instrument) {
+            return None;
+        }
+        let message = if holds {
+            format!(
+                "feed {instrument} restarted without its book; cancelling open orders and \
+                 holding until the book arrives"
+            )
+        } else {
+            format!("feed {instrument} has its book again after a restart; no longer held for it")
+        };
+        Some(FeedHold {
+            message,
+            holds,
+            trigger: ActionTriggerType::FeedGap,
         })
     }
 

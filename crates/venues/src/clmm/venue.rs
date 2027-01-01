@@ -24,7 +24,7 @@ use crate::evm::gas_spent::GasSpent;
 use crate::evm::live::PolledVenue;
 use crate::evm::transport::{ChainTransport, SendWaker};
 use crate::worker::VenueEvent;
-use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
+use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
     BatchSendError, CancelOrderRequest, ExecutionError, ExecutionVenue, OrderEvent, RejectReason,
     ReplaceOrderRequest, SubmitOrderRequest, TimedActionLifecycle,
@@ -288,8 +288,12 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
         // v4: negative = exactInput, positive = exactOutput.
         // In both orientations, Sell = exactInput of named base and Buy = exactOutput of named base.
         let amount_specified = match (&self.params.target, request.side) {
-            (ClmmTarget::V3 { .. }, Side::Sell) | (ClmmTarget::V4 { .. }, Side::Buy) => raw_qty_i128,
-            (ClmmTarget::V3 { .. }, Side::Buy) | (ClmmTarget::V4 { .. }, Side::Sell) => -raw_qty_i128,
+            (ClmmTarget::V3 { .. }, Side::Sell) | (ClmmTarget::V4 { .. }, Side::Buy) => {
+                raw_qty_i128
+            }
+            (ClmmTarget::V3 { .. }, Side::Buy) | (ClmmTarget::V4 { .. }, Side::Sell) => {
+                -raw_qty_i128
+            }
         };
 
         let cloid = self.alloc_cloid();
@@ -387,8 +391,10 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
         );
         self.cloid_to_id
             .insert(cloid, request.internal_order_id.clone());
-        self.pending
-            .insert(tx_hash, PendingAction::PlaceLimit(request.internal_order_id));
+        self.pending.insert(
+            tx_hash,
+            PendingAction::PlaceLimit(request.internal_order_id),
+        );
         Ok(())
     }
 
@@ -675,10 +681,7 @@ impl<T: ChainTransport> ExecutionVenue for ClmmExecutionVenue<T> {
                 error: err,
             });
         }
-        let ids: Vec<InternalOrderId> = cancels
-            .into_iter()
-            .map(|c| c.internal_order_id)
-            .collect();
+        let ids: Vec<InternalOrderId> = cancels.into_iter().map(|c| c.internal_order_id).collect();
         let gas = CANCEL_ALL_BASE_GAS
             .saturating_add(CANCEL_ALL_PER_ORDER_GAS.saturating_mul(ids.len().max(1) as u64));
         let calldata = encode_cancel_all(&self.params.target);
@@ -721,6 +724,10 @@ impl<T: ChainTransport> PolledVenue for ClmmExecutionVenue<T> {
 
     fn take_action_timings(&mut self) -> Vec<TimedActionLifecycle> {
         ClmmExecutionVenue::take_action_timings(self)
+    }
+
+    fn take_answer_times(&mut self) -> Vec<(String, Timestamp)> {
+        self.transport_mut().take_answer_times()
     }
 
     fn has_left_book(&self, id: &InternalOrderId) -> bool {

@@ -191,7 +191,12 @@ mod tests {
         cases: &[(f64, f64)],
         rows: &[(Timestamp, &str, Settlement)],
     ) -> Vec<SimulationSummary> {
-        hold_marking(name, cases, rows, &[(PT, "Midpoint:pt"), (YT, "Midpoint:yt")])
+        hold_marking(
+            name,
+            cases,
+            rows,
+            &[(PT, "Midpoint:pt"), (YT, "Midpoint:yt")],
+        )
     }
 
     /// [`hold`], with positions only on the instruments of `marked`, each
@@ -227,6 +232,7 @@ mod tests {
         let simulator = |id| json!({"instrument": id, "latency_model": {"type": "constant_receive", "alo_submit_ms": 0, "non_alo_submit_ms": 0, "cancel_ms": 0}});
         let spec = json!({
             "include_yield": true,
+            "pnl_period_s": 60,
             "market_data_root": fixtures,
             "instruments": [PT, YT],
             "start_ns": START,
@@ -322,7 +328,10 @@ mod tests {
             let batch = hold_marking(NAME, &cases, &rows, &[(PT, "Midpoint:pt")]);
             for (case, summary) in cases.iter().zip(&batch) {
                 assert_eq!(summary.instr_stats[&PT.into()].ending_mark_price, price);
-                assert_eq!(&hold_marking(NAME, &[*case], &rows, &[(PT, "Midpoint:pt")])[0], summary);
+                assert_eq!(
+                    &hold_marking(NAME, &[*case], &rows, &[(PT, "Midpoint:pt")])[0],
+                    summary
+                );
             }
             assert!(batch[0].pnl * sign > 1.0, "{}", batch[0].pnl);
             assert_close(batch[0].pnl, -2.0 * batch[1].pnl);
@@ -350,6 +359,11 @@ mod tests {
                     assert_eq!(stats[&PT.into()].ending_mark_price, price);
                     assert!(stats[&YT.into()].ending_mark_price > 0.0);
                     assert_close(summary.pnl, kept.pnl);
+                    // The token redeems as the second of three minutes starts,
+                    // so that is the minute it counts in.
+                    let changes = &summary.pnl_periods.as_ref().unwrap().changes;
+                    assert!(changes[1].abs() > 0.1, "{changes:?}");
+                    assert_close(changes[0] + changes[1], kept.pnl);
                 }
             }
         }

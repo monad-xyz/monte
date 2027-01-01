@@ -18,6 +18,7 @@ mod live;
 #[cfg(test)]
 mod order_entry_tests;
 mod orders;
+mod requests;
 pub(crate) mod rest;
 mod signing;
 mod units;
@@ -405,11 +406,7 @@ mod tests {
     #[test]
     fn resolves_known_travix_contracts_and_pins_instrument_names() {
         let defs = resolve(
-            &[
-                "BTC-USDC".into(),
-                "MON-USDC".into(),
-                "H100-USDC".into(),
-            ],
+            &["BTC-USDC".into(), "MON-USDC".into(), "H100-USDC".into()],
             &sample_pairs(),
             &sample_details(),
         )

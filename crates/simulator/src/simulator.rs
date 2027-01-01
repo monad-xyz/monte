@@ -1,3 +1,4 @@
+mod activity;
 mod level_queue;
 pub(crate) mod level_queue_probe;
 mod level_venue;
@@ -22,6 +23,10 @@ use crate::{
         trade_price_crosses_order, validate_positive_finite,
     },
 };
+pub use activity::{VenueActivity, VenueActivityKind};
+pub(crate) use level_queue::LevelQueuePosition;
+use level_queue::{LevelBook, LevelFeed, QueueModel};
+pub use maker_rewards::{QualifyingOrders, RewardRanges, RewardSample};
 use monte_core::venue_capabilities::{
     FilledTotal, ModifySupport, VenueCapabilities, child_cancel_reaches_parent, modify_total_rule,
     venue_capabilities_for_instrument,
@@ -37,9 +42,6 @@ use monte_execution::{
 use monte_feed::{
     BookOrder, FeedBookLevel, OrderBookUpdate, TradeUpdate, remove_orders_crossed_by,
 };
-pub(crate) use level_queue::LevelQueuePosition;
-use level_queue::{LevelBook, LevelFeed, QueueModel};
-pub use maker_rewards::{QualifyingOrders, RewardRanges, RewardSample};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Bound,
@@ -239,6 +241,8 @@ pub struct OrderBookExchangeSimulator {
     simulated_only_real_orders: BTreeSet<OrderId>,
     events: VecDeque<QueuedOrderEvent>,
     retain_logs: bool,
+    /// `None` unless asked for.
+    activity: Option<activity::ActivityLog>,
     submitted_order_count: usize,
     fill_count: usize,
     book_cross_fills: BookCrossFills,
@@ -260,6 +264,10 @@ impl OrderBookExchangeSimulator {
             exchange == SourceExchange::PendleLob || config.taker_fee_per_year_bps.is_none(),
             "taker_fee_per_year_bps is only supported on PENDLELOB instruments; got {instrument}"
         );
+        assert!(
+            exchange == SourceExchange::PendleLob || config.pendle_lob_pt_decimals.is_none(),
+            "pendle_lob_pt_decimals is only supported on PENDLELOB instruments; got {instrument}"
+        );
         let is_lighter = exchange == SourceExchange::Lighter;
         assert!(
             is_lighter || (config.lighter_account_type.is_none() && !config.split_maker_taker),
@@ -270,8 +278,13 @@ impl OrderBookExchangeSimulator {
             "level_queue_model pendle_front is only supported on PENDLELOB instruments; got \
              {instrument}"
         );
-        let queue_model =
+        let mut queue_model =
             QueueModel::for_instrument(&instrument).unwrap_or(QueueModel::OrderByOrder);
+        if let (QueueModel::PendleLob(model), Some(pt_decimals)) =
+            (&mut queue_model, config.pendle_lob_pt_decimals)
+        {
+            model.set_pt_decimals(pt_decimals);
+        }
         Self {
             capabilities: venue_capabilities_for_instrument(&instrument),
             modify_total_rule: modify_total_rule(&instrument),
@@ -311,6 +324,7 @@ impl OrderBookExchangeSimulator {
             simulated_only_real_orders: BTreeSet::new(),
             events: VecDeque::new(),
             retain_logs: true,
+            activity: None,
             submitted_order_count: 0,
             fill_count: 0,
             book_cross_fills: BookCrossFills::default(),
@@ -511,6 +525,7 @@ impl OrderBookExchangeSimulator {
             immediate_or_cancel,
             post_only,
         });
+        self.record_request(visible_timestamp, VenueActivityKind::Order);
         Ok(exchange_order)
     }
 
@@ -581,6 +596,7 @@ impl OrderBookExchangeSimulator {
                 None,
             );
         }
+        self.record_request(visible_timestamp, VenueActivityKind::Cancel);
         Ok(request)
     }
 
@@ -673,6 +689,7 @@ impl OrderBookExchangeSimulator {
         } else {
             self.reject_replace_with_gone_parent(timestamp, &replace, None);
         }
+        self.record_request(visible_timestamp, VenueActivityKind::Order);
         Ok(request)
     }
 
@@ -789,7 +806,10 @@ impl OrderBookExchangeSimulator {
         let submissions = self.pending_submissions.iter().map(|p| p.visible_timestamp);
         let cancels = self.pending_cancels.iter().map(|p| p.visible_timestamp);
         let replaces = self.pending_replaces.iter().map(|p| p.visible_timestamp);
-        let order_events = self.pending_order_events.iter().map(|p| p.visible_timestamp);
+        let order_events = self
+            .pending_order_events
+            .iter()
+            .map(|p| p.visible_timestamp);
         events
             .chain(submissions)
             .chain(cancels)
@@ -827,7 +847,8 @@ impl OrderBookExchangeSimulator {
     }
 
     /// Restamp events with when the strategy receives them.
-    fn mark_received(&self, events: &mut [OrderEvent]) {
+    fn mark_received(&mut self, events: &mut [OrderEvent]) {
+        self.record_fills(events);
         for event in events {
             let stamped = event.timestamp();
             let received = self.response_arrival(stamped);
@@ -2006,7 +2027,8 @@ impl OrderBookExchangeSimulator {
             None,
         );
         let crossing_rests = !pending.immediate_or_cancel && self.crossing_orders_rest();
-        if !crossing_rests && (!pending.post_only || !matches!(self.queue_model, QueueModel::Clmm)) {
+        if !crossing_rests && (!pending.post_only || !matches!(self.queue_model, QueueModel::Clmm))
+        {
             self.match_crossing_order(pending.visible_timestamp, &local_order_id, pending.held);
         }
         if pending.immediate_or_cancel {
@@ -2718,7 +2740,10 @@ impl OrderBookExchangeSimulator {
     /// The old order of a refused modify, while the strategy has yet to
     /// receive the refusal and so may still cancel the new order `child`.
     fn unreported_refusal_parent(&self, child: &InternalOrderId) -> Option<InternalOrderId> {
-        let (_, parent) = self.unreported_refusals.iter().find(|(id, _)| id == child)?;
+        let (_, parent) = self
+            .unreported_refusals
+            .iter()
+            .find(|(id, _)| id == child)?;
         self.unreported_order_event(child)?;
         Some(parent.clone())
     }
