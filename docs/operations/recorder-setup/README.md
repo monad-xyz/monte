@@ -441,8 +441,9 @@ becomes one JSON object:
   module that logged it. A recorder's lines also have `venue`, the name it was
   started with. Some lines add fields of their own.
 - **Most lines are still plain text**, even with `json`. So far only the startup
-  line goes through `tracing`; the rest are being moved over. Until then, a log
-  reader must accept both. The error a recorder exits with is also plain text.
+  line, the error a recorder exits with, and warnings from some libraries it uses
+  go through `tracing`; the rest are being moved over. Until then, a log reader
+  must accept both.
 - **Set it in the process environment.** A value in a `.env` file is read too
   late to apply. An unknown value logs a warning and uses `text`.
 
@@ -451,7 +452,7 @@ Every other Monte binary reads the same setting.
 If you run a recorder from your own Rust program, call
 `monte_core::logging::init_for_venue("okx")` first, or install your own `tracing`
 subscriber, the part that receives log lines. With neither, lines logged through
-`tracing` are lost. `feed_thread::run` warns about that on stderr:
+`tracing` are lost, and the recorder warns about that on stderr as it starts:
 
 ```rust
 fn main() -> anyhow::Result<()> {

@@ -15,6 +15,7 @@
 use serde_json::{Map, Value};
 use std::fmt::{self, Write as _};
 use std::io::Write as _;
+use std::sync::Once;
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::subscriber::NoSubscriber;
@@ -26,9 +27,18 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 pub const LOG_FORMAT_ENV: &str = "MONTE_LOG_FORMAT";
 
-/// Dependencies that log through `tracing` themselves. Their lines are left
-/// out. Others are let through, so an extension repo's crates can log too.
-const QUIET_DEPENDENCIES: [&str; 5] = ["databento", "h2", "hyper_util", "tonic", "tower"];
+/// Dependencies that log through `tracing` themselves, and the least severe
+/// line kept from each. Any other crate logs at `INFO`, so an extension repo's
+/// lines appear too.
+const DEPENDENCIES: [(&str, LevelFilter); 6] = [
+    // Prints a malformed API key. Its live client, below, does not.
+    ("databento", LevelFilter::OFF),
+    ("databento::live", LevelFilter::WARN),
+    ("h2", LevelFilter::WARN),
+    ("hyper_util", LevelFilter::WARN),
+    ("tonic", LevelFilter::WARN),
+    ("tower", LevelFilter::WARN),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
@@ -75,14 +85,18 @@ fn install(venue: Option<String>) {
     }
 }
 
-/// Say so on stderr if this thread has no subscriber, for a program that
-/// embeds Monte: it would otherwise never learn that it is missing warnings.
+/// Say so on stderr, once per process, if this thread has no subscriber. Every
+/// recorder calls this as it starts, for a program that embeds one: it would
+/// otherwise never learn that it is missing warnings.
 pub fn warn_if_discarded() {
+    static WARNED: Once = Once::new();
     if tracing::dispatcher::get_default(|current| current.is::<NoSubscriber>()) {
-        eprintln!(
-            "no tracing subscriber is installed, so Monte's log lines are discarded; call \
-             monte_core::logging::init() at startup or install your own"
-        );
+        WARNED.call_once(|| {
+            eprintln!(
+                "no tracing subscriber is installed, so Monte's log lines are discarded; call \
+                 monte_core::logging::init() at startup or install your own"
+            );
+        });
     }
 }
 
@@ -92,7 +106,7 @@ where
 {
     let targets = Targets::new()
         .with_default(LevelFilter::INFO)
-        .with_targets(QUIET_DEPENDENCIES.map(|name| (name, LevelFilter::OFF)));
+        .with_targets(DEPENDENCIES);
     tracing_subscriber::registry().with(targets).with(lines)
 }
 
@@ -277,13 +291,15 @@ mod tests {
     }
 
     #[test]
-    fn leaves_out_debug_lines_and_dependencies() {
+    fn keeps_only_warnings_from_dependencies() {
         let text = written(Format::Text, None, || {
             tracing::debug!("debug");
-            tracing::error!(target: "databento::live", "dependency");
+            tracing::error!(target: "databento", "API key");
+            tracing::info!(target: "databento::live::client", "dependency info");
+            tracing::warn!(target: "databento::live::client", "dependency warning");
             tracing::info!(target: "my_signals", "extension");
         });
-        assert_eq!(text, "extension\n");
+        assert_eq!(text, "dependency warning\nextension\n");
     }
 
     #[test]
