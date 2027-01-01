@@ -575,7 +575,9 @@ def _bootstrap_command(
     )
     commands = [
         f"{become}apt-get update",
-        f"{env_become}DEBIAN_FRONTEND=noninteractive apt-get install -y {package_list}",
+        # Install only what is missing. Upgrading nats-server restarts it, which
+        # shuts down every live strategy, and a routine deploy also runs this.
+        f"{env_become}DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade {package_list}",
         f"{become}groupadd --system {shlex.quote(services_config.group)} 2>/dev/null || true",
         (
             f"id -u {shlex.quote(services_config.user)} >/dev/null 2>&1 || "
@@ -637,11 +639,11 @@ def _repo_checkout_command(
                 (
                     f"if [ ! -d {repo_path_q}/.git ]; then "
                     f"{git} clone --branch {branch} {repo_url} {repo_path_q}; "
-                    f"else cd {repo_path_q} && {git} fetch origin {branch} "
+                    f"else cd {repo_path_q} && git remote set-url origin {repo_url} "
+                    f"&& {git} fetch origin {branch} "
                     f"&& git checkout {branch} && {git} pull --ff-only origin {branch}; "
                     "fi"
                 ),
-                f"cd {repo_path_q} && git remote set-url origin {repo_url}",
                 (
                     f"cd {repo_path_q} && git config core.sshCommand "
                     f"{shlex.quote(host_config.git_ssh_command)}"

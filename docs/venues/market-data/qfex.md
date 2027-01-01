@@ -6,7 +6,7 @@ Live-only 500 ms pulsed L2 order book and real-time public trade stream for QFEX
 | --- | --- |
 | **Products & IDs** | Perpetuals (`QFEX.AAPLUSDP`, `QFEX.NVDAUSDP`, `QFEX.US100USDP`, `QFEX.GOLDUSDP`, `QFEX.BRKBUSDP`) |
 | **Book** | 500 ms pulsed full 20-level L2 snapshots (`level2`), displayed liquidity only (private resting orders excluded by QFEX); shallow image (`caps_book_depth = false`) |
-| **Trades vs. book** | **Local cleaning** (`trades_lead_the_book = true`): real-time `trade` prints arrive 167–497 ms before the next 500 ms `level2` snapshot that reflects them |
+| **Trades vs. book** | **Local cleaning** (`trades_lead_the_book = true`): real-time `trade` prints arrive 167–497 ms before the next 500 ms `level2` snapshot that reflects them. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27. Hidden (`dark`) orders can fill ordinary takers, and those trades are not flagged |
 | **Per-event updates** | **No** for book (`level2` pulses conflated top-20 snapshots every 500 ms); **Yes** for trades (`trade` emits per-match prints in real time; private-on-private matches are omitted). |
 | **Same-event correlation** | **No** — `sourceSequence` (`sequence`) is a per-connection monotonic counter across all subscribed channels and symbols, and `trade` archives `tradeId` (`trade_id`, UUID) and `executionType`, but no order or match ID groups fills from one sweep or links them to the `level2` snapshot reflecting them. |
 | **Venue time ⇒ distinct event** | **No** — `trade` stamps real-time match `time` while `level2` stamps the 500 ms snapshot `time` (~45 ms higher publish latency than `trade`), so a trade and the subsequent `level2` snapshot reflecting it carry different `timestampNs` values. |
@@ -71,7 +71,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
 
 ### Configuration
 
-- **Binary & code:** `qfex_recorder` (`crates/market_data_recorder/src/bin/qfex_recorder.rs`), recorder in `crates/market_data/src/qfex.rs`, market definitions in `crates/venues/src/qfex.rs`, replay in `crates/market_data/src/replay/qfex.rs`.
+- **Binary & code:** `qfex_recorder` (`crates/market_data_recorder/src/bin/recorder.rs`), recorder in `crates/market_data/src/qfex.rs`, market definitions in `crates/venues/src/qfex.rs`, replay in `crates/market_data/src/replay/qfex.rs`.
 - **`production-services.json` recorder entry:**
 
   ```json
@@ -101,7 +101,7 @@ MARKET_DATA_ROOT=/tmp/qfex-md \
 MARKET_DATA_SEGMENT_SPOOL=none \
 MARKET_DATA_RECORDED_INSTRUMENTS=/tmp/qfex-recorded.json \
 RUN_SECONDS=15 \
-cargo run -p monte-market-data-recorder --bin qfex_recorder
+cargo run -p monte-market-data-recorder --bin recorder -- qfex
 ```
 :::
 

@@ -150,15 +150,6 @@ struct BulletTradeExtra {
 }
 
 impl TradeExtra for BulletTradeExtra {
-    // One socket read may include trades with different execution times.
-    // Keep each trade's own header so live Signals group them as replay does.
-    fn live_public_trade(
-        &self,
-        trade: monte_feed::TradeUpdate,
-    ) -> Option<monte_feed::PublicTradeUpdate> {
-        Some(monte_feed::PublicTradeUpdate::TradeUpdate(trade))
-    }
-
     fn avro_fields(self) -> Vec<(String, Avro)> {
         vec![("txHash".into(), Avro::String(self.tx_hash))]
     }
@@ -173,7 +164,7 @@ impl SequencedObuVenue for Bullet {
     const BOOK_SILENCE_WARNING: Option<Duration> = Some(Duration::from_secs(60));
     // `@aggTrade` streams live executions without subscription history.
     const FILTER_SUBSCRIPTION_HISTORY: bool = false;
-    const RECONNECT: bool = true;
+    const MAX_MARKETS: usize = MAX_MARKETS;
     const LABEL: &'static str = "Bullet";
     const VENUE_ID: &'static str = bullet::VENUE;
     const EXCHANGE_KEY: &'static str = "bullet";

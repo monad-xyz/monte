@@ -150,15 +150,17 @@ pub enum FeedAgeChange {
     },
 }
 
-// These feeds publish trades independently of depth. Only depth establishes
-// book freshness, and only a full image repairs a missed level. Gum sends
-// nothing but full images, so any of its book messages does.
-fn independent_depth(instrument: &InstrumentId) -> bool {
+/// These feeds publish trades independently of depth. Only depth establishes
+/// book freshness, and only a full image repairs a missed level. Gum sends
+/// nothing but full images, so any of its book messages does.
+pub fn independent_depth(instrument: &InstrumentId) -> bool {
     matches!(
         SourceExchange::from_instrument(instrument),
         SourceExchange::Kalshi
+            | SourceExchange::Arcus
             | SourceExchange::Aster
             | SourceExchange::Bullet
+            | SourceExchange::Bulk
             | SourceExchange::Gum
     )
 }
@@ -290,6 +292,15 @@ enum BookRecovery {
     AnyBookUpdate,
 }
 
+impl FeedSequence {
+    fn awaiting_book_for(&self, instrument: &InstrumentId, meta: FeedEnvelopeRef<'_>) -> bool {
+        self.awaiting_book
+            && meta.instrument == instrument
+            && meta.publisher_sequence == Some(self.last_sequence)
+            && meta.publisher_session_id == self.session.as_deref()
+    }
+}
+
 impl FeedSequences {
     /// Account for `envelope` on its own feed, holding it invalid for
     /// `gap_hold_ns` when its sequence skipped.
@@ -390,17 +401,34 @@ impl FeedSequences {
         market_data.set_feed_gapped(instrument, true)
     }
 
+    // A Bitget minute image carries the last depth receive time. On the
+    // gap envelope it can replace invalidated levels even if a more recent
+    // trade advanced the packet clock. Never rewind the book itself.
+    fn bitget_gap_image(
+        &self,
+        packet: &MarketDataPacket,
+        envelope: Option<FeedEnvelopeRef<'_>>,
+        feed: &monte_feed::Feed,
+    ) -> bool {
+        let instrument = packet.instrument();
+        matches!(packet.updates(), [update] if update.as_book_snapshot().is_some())
+            && SourceExchange::from_instrument(instrument) == SourceExchange::Bitget
+            && feed
+                .last_book_timestamp()
+                .is_some_and(|ts| packet.timestamp() >= ts)
+            && self.feeds.get(instrument).is_some_and(|tracked| {
+                matches!(tracked.recovery, BookRecovery::SnapshotOnly)
+                    && envelope.is_some_and(|meta| tracked.awaiting_book_for(instrument, meta))
+            })
+    }
+
     /// Only updates that survive packet filtering can satisfy a gap hold.
     pub fn note_packet(&mut self, packet: &MarketDataPacket, envelope: FeedEnvelopeRef<'_>) {
         let instrument = packet.instrument();
         let Some(tracked) = self.feeds.get_mut(instrument) else {
             return;
         };
-        if !tracked.awaiting_book
-            || envelope.instrument != instrument
-            || envelope.publisher_sequence != Some(tracked.last_sequence)
-            || envelope.publisher_session_id != tracked.session.as_deref()
-        {
+        if !tracked.awaiting_book_for(instrument, envelope) {
             return;
         }
         if self.reseeding.contains(instrument)
@@ -464,6 +492,11 @@ impl FeedSequences {
             tracked.hold_until_ns = None;
             tracked.awaiting_book = false;
         }
+    }
+
+    /// Whether a skipped sequence still holds `instrument`.
+    pub fn holds_for_gap(&self, instrument: &InstrumentId) -> bool {
+        (self.feeds.get(instrument)).is_some_and(|tracked| tracked.hold_until_ns.is_some())
     }
 
     /// Forget sequence history for `instrument` so the next envelope starts a
@@ -671,7 +704,10 @@ impl FeedSilence {
             .filter(|_| !without_depth && !SourceExchange::from_instrument(instrument).is_onchain())
             .map(MarketDataPacket::timestamp);
         if let Some(feed) = self.feeds.get_mut(instrument) {
-            if without_depth {
+            // Empty Bitget rows count for sequence continuity, not freshness.
+            let empty_bitget = packet.is_none()
+                && SourceExchange::from_instrument(instrument) == SourceExchange::Bitget;
+            if without_depth || empty_bitget {
                 feed.last_packet_order = PacketTimeOrder::New;
                 return;
             }
@@ -680,9 +716,9 @@ impl FeedSilence {
                 feed.last_packet_ts_ns = None;
             }
             // A join or recovery image can arrive long after the depth it
-            // describes. Bullet's recorder leaves its minute images untagged so
-            // that a valid feed applies them, so any Bullet snapshot may be
-            // one. Only the remaining silence interval is available.
+            // describes. The Arcus, BULK and Bullet recorders leave their minute
+            // images untagged so that a valid feed applies them, so any of
+            // their snapshots may be one. Only the remaining silence interval is available.
             let use_depth_time = tracks_depth
                 && (feed.last_packet_ts_ns.is_none()
                     || packet.is_some_and(|packet| {
@@ -692,8 +728,12 @@ impl FeedSilence {
                             .any(|update| {
                                 update.is_recorder_book_snapshot()
                                     || (update.as_book_snapshot().is_some()
-                                        && SourceExchange::from_instrument(instrument)
-                                            == SourceExchange::Bullet)
+                                        && matches!(
+                                            SourceExchange::from_instrument(instrument),
+                                            SourceExchange::Arcus
+                                                | SourceExchange::Bulk
+                                                | SourceExchange::Bullet
+                                        ))
                             })
                     }));
             if let Some(ts) = packet_ts_ns {

@@ -28,6 +28,7 @@ mod previous_packet;
 mod price_for_notional;
 mod price_for_resting_quantity;
 mod price_for_size;
+mod realized_apy;
 mod rolling_rank;
 mod time_clock;
 mod time_lag;
@@ -66,6 +67,7 @@ pub(crate) use previous_packet::build_previous_packet_signal;
 pub(crate) use price_for_notional::build_price_for_notional_signal;
 pub(crate) use price_for_resting_quantity::build_price_for_resting_quantity_signal;
 pub(crate) use price_for_size::build_price_for_size_signal;
+pub(crate) use realized_apy::build_realized_apy_signal;
 pub(crate) use rolling_rank::RollingRankFactory;
 pub(crate) use time_clock::build_time_clock_signal;
 pub use time_clock::time_clock_interval_ns;
@@ -100,8 +102,7 @@ impl PropagationGate {
 
 /// Returns `true` when `clock` is valid, finite, and nonzero.
 fn clock_active(ctx: &crate::SignalContext, clock: &crate::Dependency) -> bool {
-    ctx.valid_finite_number(clock)
-        .is_some_and(|value| value != 0.0)
+    crate::context::is_active_clock(ctx.numeric_or_nan(clock))
 }
 
 /// Standard EMA smoothing factor `2 / (max(length, 2) + 1)`.

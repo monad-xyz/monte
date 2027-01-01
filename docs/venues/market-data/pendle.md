@@ -7,7 +7,7 @@ On-chain yield-tokenization AMM feed for Pendle V2 markets (`PendleMarketV7` and
 | **Products & IDs** | Multi-chain Pendle PT and YT instruments (`PENDLE.<chain ID>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>`, e.g. `PENDLE.143.PT_SUSDE_28JAN2027_9BF15C`, `PENDLE.143.YT_SUSDE_28JAN2027_9BF15C`) |
 | **Chain & finality** | Ethereum (`1`), BNB Smart Chain (`56`), Monad (`143`), X Layer (`196`), HyperEVM (`999`), Robinhood Chain (`4663`), Base (`8453`), Plasma (`9745`), Arbitrum One (`42161`) · `default` records **finalized** blocks. With the default endpoints, only Monad can publish earlier updates on `.proposed`. |
 | **Book** | **Level** book drawn from `MarketMathCore` on a 2-tier implied-APY grid (100 × `0.5 bp` near touch + 100 × `5.0 bp` deep, ≤ 200 levels/side) with marginal telescoping prices in `accountingAsset` (`caps_book_depth: false`); two streams (`incremental` events + 1-minute `snapshot`s) |
-| **Trades vs. book** | Each instrument has its own packet. Only the packet for the traded instrument includes a `TradeUpdate` before the book update. |
+| **Trades vs. book** | Each instrument has its own packet. Only the packet for the traded instrument includes a `TradeUpdate` before the book update. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none. The pool holds no orders |
 | **Per-event updates** | Yes for pool-state-moving logs: correlated `Swap`, `Mint`, `Burn`, standalone `UpdateImpliedRate`, and deduplicated `YT.NewInterestIndex` rows (every one from maturity on) archive and redraw the book; minute snapshots capture `timeToExpiry` drift and dynamic `pyIndex` / router fee overrides |
 | **Same-event correlation** | Yes in Avro and on book updates via `(blockNumber, transactionIndex)` / `transactionHash` and `logIndex` (`BlockchainAttrs`); a `Swap`'s `TradeUpdate` is paired positionally right before its `MultiLevelBookUpdate` |
 | **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (`venue_timestamp_ns` is `None` downstream) |
@@ -61,9 +61,10 @@ Each instrument ID follows the form `PENDLE.<chain_id>.<PT|YT>_<ASSET>_<DDMMMYYY
 
 1. **Near touch:** 100 steps × `0.5 bp` (`0.00005`) implied APY per side (±0.50% APY).
 2. **Deep book:** 100 steps × `5.0 bp` (`0.0005`) implied APY per side (out to ±5.50% APY), capped by Pendle's hard contract limits (`MAX_MARKET_PROPORTION = 0.96` when selling PT, and `postFeeExchangeRate >= 1.0` when buying PT).
-3. **Marginal telescoping prices:** each slice `[Q_{k-1}, Q_k]` carries `ΔC_k / ΔQ_k` (asks) or `ΔR_k / ΔQ_k` (bids) so walking to a grid point reproduces the continuous single-swap cost. Partial slices interpolate between grid points. Token rounding and the V7 minimum LP fee can make small swaps unavailable on chain, particularly near maturity. Above 1000% spot implied APY (near maturity or on distressed pools), `PendlePoolBook` switches from fixed APY steps to a dimensionless 2-tier logit grid so depth does not collapse under floating-point precision or `expm1` overflow. Exact PT/YT duality (`P_YT_bid = 1 - P_PT_ask`, `P_YT_ask = 1 - P_PT_bid`) holds at every level when the books use the same pool state and effective fee; near maturity, any sub-`1e-9` prefix slices on `YT` asks (and zero-fee top-of-book collisions on `YT` bids) merge into the first valid level to keep both telescoping and strict `best_bid < best_ask`. Separate PT and YT entries may use different routers. If their fees differ, opposite-side prices need not sum to one.
+3. **Marginal telescoping prices:** each slice `[Q_{k-1}, Q_k]` carries `ΔC_k / ΔQ_k` (asks) or `ΔR_k / ΔQ_k` (bids) so walking to a grid point reproduces the continuous single-swap cost. A partial fill inside a slice pays that slice's average price: levels carry no curve metadata, so neither signals nor the simulator interpolate within a slice. A swap after earlier ones is priced differently, see [Consumed liquidity invariants](#consumed-liquidity-invariants). Token rounding and the V7 minimum LP fee can make small swaps unavailable on chain, particularly near maturity. Above 1000% spot implied APY (near maturity or on distressed pools), `PendlePoolBook` switches from fixed APY steps to a dimensionless 2-tier logit grid so depth does not collapse under floating-point precision or `expm1` overflow. Exact PT/YT duality (`P_YT_bid = 1 - P_PT_ask`, `P_YT_ask = 1 - P_PT_bid`) holds at every level when the books use the same pool state and effective fee; near maturity, any sub-`1e-9` prefix slices on `YT` asks (and zero-fee top-of-book collisions on `YT` bids) merge into the first valid level to keep both telescoping and strict `best_bid < best_ask`. Separate PT and YT entries may use different routers. If their fees differ, opposite-side prices need not sum to one.
 4. **Time decay and `pyIndex`:** `YT.NewInterestIndex` updates `pyIndex` on the exact block it occurs; minute snapshots and `PendleReplay::refresh_on_continue` redraw the book across 1-minute continuation windows as `timeToExpiry` shrinks and whenever `verify()` picks up updated `pyIndex` or router fee overrides.
-5. **Live stream subjects:** publishes on `md.pendle.<symbol>.default` (with `.` replaced by `_`, e.g. `md.pendle.143_pt_susde_28jan2027_9bf15c.default`) and on `.proposed`.
+5. **`pyIndex` for Signals:** both instruments carry the index as the scalar `py_index`, what one `SY` is worth in the accounting asset in whole tokens. It comes with the first book and each time it changes, and live also with every minute snapshot. Read it with [`ExternalScalar`](../../signals/external-scalar.md), or get the yield it implies with [`RealizedApy`](../../signals/realized-apy.md).
+6. **Live stream subjects:** publishes on `md.pendle.<symbol>.default` (with `.` replaced by `_`, e.g. `md.pendle.143_pt_susde_28jan2027_9bf15c.default`) and on `.proposed`.
 
 ### Trades and book alignment
 
@@ -153,9 +154,13 @@ each reserve within one raw token unit of the proportional amount.
 
 For snapshots and older updates without a redraw cause, the simulator
 estimates which levels correspond by projecting prices at constant implied
-rate. When replay or live delivery restamps a Pendle update, the header
-retains the original block time for pricing. Receive time still controls
-order scheduling and expiry.
+rate. Unlike the tagged changes above, such an update loses the consumption of
+levels it does not show, for example on a side hidden by fees. Those levels
+are fresh when they return.
+
+When replay or live delivery restamps a Pendle update, the header retains the
+original block time for pricing. Receive time still controls order scheduling
+and expiry.
 
 The simulator parses UTC maturity from
 the canonical instrument ID and invalidates the book as soon as simulated time
@@ -194,7 +199,8 @@ it, and the strategy receives 4.75 in the `accountingAsset`.
   position stays open at that mark. The contract settles `YT` on the first
   call after maturity, so the last interest is the `pyIndex` of the first call
   archived in the hour that follows, or the first higher one in the snapshots
-  if there is no call. `end_ns` must be later than maturity to include it.
+  if there is no call. `end_ns` must be later than maturity to include it, and a run that starts
+  at or after maturity fails.
   The run fails if the archive holds no such call and stops before the end of
   that hour, because the last interest is then unknown. A remote run fetches
   data only up to `end_ns`, so set `end_ns` at least an hour after maturity.
@@ -209,7 +215,8 @@ it, and the strategy receives 4.75 in the `accountingAsset`.
   `instruments` so that it is fetched. The run fails if more than an hour
   passes without a reading.
 
-Reward tokens and points are not counted. Interest is booked as cash when the
+Reward tokens are counted only if you give their rate, as
+[below](#rewards-for-holding-pt-or-yt), and points never are. Interest is booked as cash when the
 index rises, so it does not itself earn interest before being claimed. On
 chain, a claim also uses the index at the exact purchase block, while a
 simulation uses the last archived one, at most 15 minutes old while the
@@ -219,13 +226,84 @@ Simulate with a submit latency above zero. At zero, an order sent on the same
 snapshot that shows a rise can fill before the interest is paid, and so earn
 interest it did not hold the `YT` for.
 
+### Rewards for holding PT or YT
+
+Some markets pay an extra reward, often in another token such as MON, to
+whoever holds their `YT`. `pyIndex` does not include it, and Monte does not
+record it. Give its rate in `holder_rewards` instead:
+
+```python
+YT = "PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8"
+StrategySimulation(
+    ...,
+    holder_rewards={
+        YT: [
+            {"apr": 0.0285},  # 3% in USDC, minus Pendle's 5% fee
+            {"apr": 0.0401, "end_ns": 1_798_416_000_000_000_000},  # MON, until 28 December
+        ]
+    },
+)
+```
+
+Holding 10,000 `YT` for a day earns `10000 * (0.0285 + 0.0401) / 365 = 1.88`
+in the `accountingAsset`. The summary reports the total as
+`holder_rewards_quote`.
+
+- **Rate.** `apr` is the yearly reward per token held, divided by one
+  `accountingAsset`, not by the token's price. Sites that divide by the price
+  of a `YT` show hundreds of percent for the same reward.
+- **Dates.** A reward applies from `start_ns` to `end_ns`, by default the whole
+  run, and always stops at maturity. Rewards on the same token add up. When a
+  rate changes during the run, list one entry per period.
+- **Position.** Each position earns for exactly as long as it is held. A short
+  position earns and pays nothing.
+- **Outside `pnl`.** The reward changes no order, `pnl` or drawdown. Add
+  `holder_rewards_quote` to `pnl` for the total. It values the reward token at
+  the price behind your `apr`, and ignores any later move.
+
+**Where to find today's rate:**
+
+- **Pendle's API.** `underlyingRewardApyBreakdown` in a market's
+  [data](https://api-v2.pendle.finance/core/v1/143/markets/0x88c5d8a908834e44b421cb67aec9a931782f9538)
+  lists each reward as `absoluteApy`:
+
+  | Entry | Who earns it |
+  | --- | --- |
+  | `lpExclusive: true` | Liquidity providers only: leave it out |
+  | `ytExclusive: true` | `YT` holders |
+  | `source: "DYNAMIC_INCENTIVE"` without `ytExclusive` | `PT` holders ([Dynamic Incentives](https://docs.pendle.finance/pendle-v2/ProtocolMechanics/Mechanisms/DynamicIncentives)) |
+  | `source: "EXTERNAL_REWARD"` | `YT` holders, minus Pendle's 5% fee: multiply by 0.95 |
+
+- **[Merkl](https://app.merkl.xyz/protocols/pendle)**, which pays some of these
+  rewards. Its APR for a `YT` is divided by the `YT` price, so use
+  `daily rewards / YT supply / accountingAsset price * 365` instead, with the
+  rewards and the price in dollars. In December 2026 it showed 354% for `YT`
+  earnAUSD on Monad, which is 2.3% by this measure. The same campaign can also
+  be in Pendle's API: count it once.
+
+Do not skip the `accountingAsset` price unless it is about $1. If it is ETH at
+$3,000, a reward of $0.30 a year per `YT` is an `apr` of `0.30 / 3000 = 0.0001`.
+Entering `0.30` would pass the 0 to 1 check and count 3,000 times too much.
+
+**For a past period**, Pendle publishes most of what it paid, usually week by
+week, in
+[merkle-distributions](https://github.com/pendle-finance/merkle-distributions/tree/main/external-rewards).
+Since mid-September 2026, each entry of a `campaign.json` names the market
+(`assetId`), who was paid (`position`: `PT`, `YT` or `LP`), the dates and the
+total (`sumAmount`, in the token's smallest unit). The rate is then
+`tokens paid * token price / PT or YT supply / accountingAsset price * 365 / days`,
+with both prices in dollars. For example, 3,292,900 MON at $0.00914 over 14 days,
+shared by 19.5 million `YT` whose `accountingAsset` is worth $1, is 4.0% a year.
+The total is often fixed, so the rate falls as more `YT` is minted.
+Rewards paid through Merkl are not in that repository.
+
 ## Recording and Development
 
 Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/recorder-setup/onchain.md).
 
 ### Configuration
 
-- **Binary & code:** `pendle_recorder` (`monte-market-data-recorder`), run as a per-chain unit such as `monte-recorder-pendle-monad.service`. Market definitions live in `crates/venues/src/pendle/`; curve math, book projection, event correlation, Avro schemas, recorder, and replay live in `crates/market_data/src/pendle/`.
+- **Binary & code:** `pendle_recorder` (`monte-market-data-recorder`), run as a per-chain unit such as `monte-recorder-pendle-monad.service`. Market definitions live in `crates/venues/src/pendle/`; curve math, book projection, event correlation, recorder, and replay live in `crates/market_data/src/pendle/`; Avro schemas live in `crates/market_data/schemas/`.
 - **`production-services.json` recorder entry:**
 
   ```json
@@ -248,7 +326,7 @@ Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/reco
   }
   ```
 
-  `"kind"` defaults to `"both"` (`"pt"`, `"yt"`, or `"both"`); `"comment"` is optional and ignored by the recorder; `"factory_address"` and `"router_address"` optionally override the chain's defaults; `"expected_instrument"` (for single-side entries) and `"expected_pt_instrument"` / `"expected_yt_instrument"` assert resolved instrument IDs at startup. For manual runs or backfills, pass the same `{"instruments": [...]}` JSON via `MARKET_DATA_RECORDED_INSTRUMENTS`. Restart `monte-recorder-<name>` after editing `instruments`.
+  `"kind"` defaults to `"both"` (`"pt"`, `"yt"`, or `"both"`); `"comment"` is optional and ignored by the recorder; `"factory_address"` and `"router_address"` optionally override the chain's defaults; `"expected_instrument"` (for single-side entries) and `"expected_pt_instrument"` / `"expected_yt_instrument"` assert resolved instrument IDs at startup. For manual runs or backfills, set `MARKET_DATA_RECORDED_INSTRUMENTS` to the path of a JSON file containing that `{"instruments": [...]}` object. Restart `monte-recorder-<name>` after editing `instruments`.
 
 - **Chain deployments & environment variables:**
 
@@ -266,9 +344,11 @@ Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/reco
 
   Public endpoints that prune historical state ahead of `finalized` (such as Ethereum or Robinhood Chain) require pointing `<CHAIN>_RPC_URL` at an archive RPC for `pendle_recorder` seeding, verification, and backfills.
 
+  In follow mode `pendle_recorder` also accepts the shared event-stream variables `ONCHAIN_EVENT_STREAM_URL` and `ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS`; see [Chain Event Stream Integration](../../operations/recorder-setup/chain-event-stream.md).
+
 ::: details Avro schemas
 - **`crates/market_data/schemas/pendle_pool_event.avsc` (`PendlePoolEvent`):** correlated `Swap`, `Mint`, `Burn`, standalone `UpdateImpliedRate`, and `NewInterestIndex` rows (only when the index moves before maturity) carrying `timestampNs`, `blockNumber`, `transactionIndex`, `logIndex`, `transactionHash`, `eventType`, addresses (`caller`, `receiver`), raw integer amounts as decimal strings (`netPtAmount`, `netSyAmount`, `netLpAmount`, `netSyFee`, `netSyToReserve`), `lastLnImpliedRate`, `pyIndex`, `isYtTrade`, `ytAmount` (absent in older recordings), and `receivedTimestampNs`.
-- **`crates/market_data/schemas/pendle_pool_snapshot.avsc` (`PendlePoolSnapshot`):** `snapshotTimestampNs`, `blockNumber`, `blockHash`, `totalPt`, `totalSy`, `totalLp`, `scalarRoot`, `lnFeeRateRoot`, `lastLnImpliedRate`, `pyIndex`, `expiry`, and `reserveFeePercent`.
+- **`crates/market_data/schemas/pendle_pool_snapshot.avsc` (`PendlePoolSnapshot`):** `snapshotTimestampNs`, `blockNumber`, `blockHash`, `totalPt`, `totalSy`, `totalLp`, `scalarRoot`, `lnFeeRateRoot`, `lastLnImpliedRate`, `pyIndex`, `expiry`, `reserveFeePercent`, and `receivedTimestampNs`.
 :::
 
 ### Output

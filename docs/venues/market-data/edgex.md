@@ -7,7 +7,7 @@ Live-only incremental level book and public trades for EdgeX V2 USDC perpetuals.
 | **Products & IDs** | USDC perpetuals, e.g. `EDGEX.BTCUSDCP` for contract `30000001` |
 | **Subscribed sources** | `depth.<contractId>.200` and `trades.<contractId>` on one public WebSocket |
 | **Book** | Up to 200 levels per side, absolute size updates and local minute images. The Engine caps depth at `max_book_depth_bps` (200 bps by default) |
-| **Trades vs. book** | **Trades lead**. The Engine applies trade impact on arrival |
+| **Trades vs. book** | **Trades lead**. The Engine applies trade impact on arrival. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **No** for depth, which can span multiple versions. **Yes** for trades, with one row per ticket |
 | **Same-event correlation** | **Partial**. Maker and taker order IDs link prints involving the same order. No shared ID links a print to a depth change |
 | **Venue time ⇒ distinct event** | **No**. Trades can share a millisecond, and depth carries no venue time |
@@ -51,7 +51,7 @@ The recorder groups events from one socket read into a packet. Each trade retain
 
 - **Seeding.** The Feed waits for a snapshot before using incremental changes. See [Feed Validity](../../architecture/feed-validity.md).
 - **Sequence gap.** The recorder clears the book with an empty snapshot, resubscribes to depth and discards changes until a fresh snapshot arrives. Three consecutive gaps on a market stop the recorder.
-- **Connection loss.** The recorder sends a ping every 10 s and answers venue pings. A close frame, socket error or 60 s of silence ends the run. The service must restart and subscribe again.
+- **Connection loss.** The recorder sends a ping every 10 s and answers venue pings. On a close frame, socket error or 60 s of silence, it empties every book and [reconnects in process](../../operations/recorder-setup/README.md#reconnects), and new subscribe snapshots seed the books again. Trades during the gap are lost, since the initial trade snapshot is skipped.
 
 ## Simulation
 

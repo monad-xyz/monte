@@ -9,11 +9,52 @@ const NS_PER_SECOND: f64 = 1_000_000_000.0;
 /// such as a simulation, keeps only the latest.
 const MAX_PENDING_MODE_CHANGES: usize = 64;
 
+/// Why the strategy's mode changed, for readers that act on it. The text next
+/// to it says more, such as which limit was reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeChangeCause {
+    Startup,
+    ControlCommand,
+    Shutdown,
+    Reset,
+    PnlMarksInvalid,
+    PnlMarksValid,
+    DrawdownReduce,
+    DrawdownShutdown,
+    TradingHours,
+    Flat,
+    FillReversed,
+    SubmitRejects,
+    RateLimited,
+}
+
+impl ModeChangeCause {
+    /// A stable name for logs. Do not rename one: readers match on it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::ControlCommand => "control_command",
+            Self::Shutdown => "shutdown",
+            Self::Reset => "reset",
+            Self::PnlMarksInvalid => "pnl_marks_invalid",
+            Self::PnlMarksValid => "pnl_marks_valid",
+            Self::DrawdownReduce => "drawdown_reduce",
+            Self::DrawdownShutdown => "drawdown_shutdown",
+            Self::TradingHours => "trading_hours",
+            Self::Flat => "flat",
+            Self::FillReversed => "fill_reversed",
+            Self::SubmitRejects => "submit_rejects",
+            Self::RateLimited => "rate_limited",
+        }
+    }
+}
+
 /// The strategy's mode changed, and why.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModeChange {
     pub from: StrategyMode,
     pub to: StrategyMode,
+    pub cause: ModeChangeCause,
     pub reason: String,
 }
 
@@ -73,6 +114,9 @@ pub struct StrategyState {
     pub launch_fair_value_initialized: bool,
     pub high_water_mark: f64,
     pub mode: StrategyMode,
+    /// In `Stopped` only because `ReducePosition` ran out of position to
+    /// reduce. Any later request for a mode, even `Stopped`, clears it.
+    stopped_when_flat: bool,
     pub drawdown_params: DrawdownParams,
     pub max_short_position: Option<f64>,
     pub pnl_marks_valid_since: Option<Timestamp>,
@@ -135,6 +179,7 @@ impl StrategyState {
             launch_fair_value_initialized: true,
             high_water_mark: 0.0,
             mode: StrategyMode::Normal,
+            stopped_when_flat: false,
             drawdown_params,
             max_short_position: None,
             pnl_marks_valid_since: None,
@@ -153,6 +198,7 @@ impl StrategyState {
             launch_fair_value_initialized: false,
             high_water_mark: 0.0,
             mode: StrategyMode::Normal,
+            stopped_when_flat: false,
             drawdown_params,
             max_short_position: None,
             pnl_marks_valid_since: None,
@@ -219,7 +265,7 @@ impl StrategyState {
             && drawdown >= self.drawdown_params.drawdown_shutdown
         {
             let threshold = self.drawdown_params.drawdown_shutdown;
-            self.set_mode_with(StrategyMode::Stopped, || {
+            self.set_mode_with(StrategyMode::Stopped, ModeChangeCause::DrawdownShutdown, || {
                 format!("drawdown {drawdown:.4} reached drawdown_shutdown {threshold}")
             });
         } else if self.mode != StrategyMode::Stopped
@@ -244,13 +290,11 @@ impl StrategyState {
     /// marks have not been valid for the resume delay comes back paused.
     /// Runs after the PnL marks, so they see the mode an operator set.
     pub fn apply_trading_hours(&mut self, timestamp: Timestamp) {
+        let marks_ready = self.pnl_marks_ready(timestamp);
         let Some(clock) = &mut self.trading_hours else {
             return;
         };
         let open = clock.open_at(timestamp);
-        let marks_ready = self.pnl_marks_valid_since.is_some_and(|valid_since| {
-            timestamp.saturating_sub(valid_since) >= self.drawdown_params.pnl_mark_resume_delay_ns
-        });
         let mode = match (open, self.mode) {
             (false, StrategyMode::Normal | StrategyMode::NormalPaused) => {
                 StrategyMode::NormalOutsideTradingHours
@@ -266,9 +310,9 @@ impl StrategyState {
             (true, StrategyMode::ReducePositionOutsideTradingHours) => {
                 StrategyMode::ReducePositionPaused
             }
-            (_, mode) => mode,
+            _ => return,
         };
-        self.set_mode_with(mode, || {
+        self.set_mode_with(mode, ModeChangeCause::TradingHours, || {
             if open {
                 "inside trading hours".to_owned()
             } else {
@@ -315,17 +359,32 @@ impl StrategyState {
     }
 
     pub fn reset_to_normal(&mut self) {
-        self.set_mode(StrategyMode::Normal, "reset to normal");
+        self.set_mode(
+            StrategyMode::Normal,
+            ModeChangeCause::Reset,
+            "reset to normal",
+        );
     }
 
     /// Set the mode, recording the change and `reason` if it changes.
-    pub fn set_mode(&mut self, mode: StrategyMode, reason: impl Into<String>) {
-        self.set_mode_with(mode, || reason.into());
+    pub fn set_mode(
+        &mut self,
+        mode: StrategyMode,
+        cause: ModeChangeCause,
+        reason: impl Into<String>,
+    ) {
+        self.set_mode_with(mode, cause, || reason.into());
     }
 
     /// [`Self::set_mode`], building the reason only if the mode changes: for
     /// callers that run every cycle and would otherwise format one each time.
-    pub fn set_mode_with(&mut self, mode: StrategyMode, reason: impl FnOnce() -> String) {
+    pub fn set_mode_with(
+        &mut self,
+        mode: StrategyMode,
+        cause: ModeChangeCause,
+        reason: impl FnOnce() -> String,
+    ) {
+        self.stopped_when_flat = false;
         if mode == self.mode {
             return;
         }
@@ -335,9 +394,46 @@ impl StrategyState {
         self.mode_changes.push_back(ModeChange {
             from: self.mode,
             to: mode,
+            cause,
             reason: reason(),
         });
         self.mode = mode;
+    }
+
+    /// Move `ReducePosition` to `Stopped` because it has nothing left to
+    /// reduce; see [`Self::resume_reducing_after_reversal`].
+    pub(crate) fn stop_when_flat(&mut self, reason: String) {
+        self.set_mode(StrategyMode::Stopped, ModeChangeCause::Flat, reason);
+        self.stopped_when_flat = true;
+    }
+
+    /// The venue took back a fill, which can reopen the position whose closing
+    /// moved the strategy to `Stopped`. Return it to `ReducePosition`, paused
+    /// or outside trading hours as those rules require, so it closes the
+    /// position again. If nothing tradable reopened, the next cycle moves it
+    /// back to `Stopped`. A stop for any other reason stands.
+    pub(crate) fn resume_reducing_after_reversal(&mut self, timestamp: Timestamp) {
+        if !self.stopped_when_flat || self.mode != StrategyMode::Stopped {
+            return;
+        }
+        let mode = if self.pnl_marks_ready(timestamp) {
+            StrategyMode::ReducePosition
+        } else {
+            StrategyMode::ReducePositionPaused
+        };
+        self.set_mode(
+            mode,
+            ModeChangeCause::FillReversed,
+            "venue reversed a fill after the strategy stopped flat",
+        );
+        self.apply_trading_hours(timestamp);
+    }
+
+    /// Whether the PnL marks have been valid for the resume delay.
+    fn pnl_marks_ready(&self, timestamp: Timestamp) -> bool {
+        self.pnl_marks_valid_since.is_some_and(|valid_since| {
+            timestamp.saturating_sub(valid_since) >= self.drawdown_params.pnl_mark_resume_delay_ns
+        })
     }
 
     /// The mode changes since the last call, oldest first.
@@ -349,9 +445,9 @@ impl StrategyState {
         let mode = match self.mode {
             StrategyMode::Normal => StrategyMode::NormalPaused,
             StrategyMode::ReducePosition => StrategyMode::ReducePositionPaused,
-            mode => mode,
+            _ => return,
         };
-        self.set_mode(mode, "PnL marks invalid");
+        self.set_mode(mode, ModeChangeCause::PnlMarksInvalid, "PnL marks invalid");
     }
 
     /// When a paused strategy resumes, if its PnL marks stay valid until then:
@@ -377,9 +473,9 @@ impl StrategyState {
         let mode = match self.mode {
             StrategyMode::NormalPaused => StrategyMode::Normal,
             StrategyMode::ReducePositionPaused => StrategyMode::ReducePosition,
-            mode => mode,
+            _ => return,
         };
-        self.set_mode(mode, "PnL marks valid again");
+        self.set_mode(mode, ModeChangeCause::PnlMarksValid, "PnL marks valid again");
     }
 
     fn enter_reduce_position(&mut self, drawdown: f64) {
@@ -395,7 +491,7 @@ impl StrategyState {
             _ => StrategyMode::ReducePosition,
         };
         let threshold = self.drawdown_params.drawdown_reduce;
-        self.set_mode_with(mode, || {
+        self.set_mode_with(mode, ModeChangeCause::DrawdownReduce, || {
             format!("drawdown {drawdown:.4} reached drawdown_reduce {threshold}")
         });
     }

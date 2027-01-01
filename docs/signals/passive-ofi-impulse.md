@@ -69,8 +69,8 @@ the resulting contributions within the packet.
   zero. Other tracked levels swept by a leading trade remain passive
   cancellations even when the execution price is outside the tracked window.
 - An off-book trade fills an order the visible book never showed, such as a
-  Retail Price Improvement (RPI) order on Bybit or OKX. It takes nothing from
-  visible depth, so it never changes this signal. This relies on the venue
+  Retail Price Improvement (RPI) order on Binance, Bitget, Bybit, KuCoin or OKX. It
+  takes nothing from visible depth, so it never changes this signal. This relies on the venue
   flagging the trade. Recordings made before the flag was archived treat it
   as an ordinary trade.
 - Apply `power` to each transition's signed residual after weighting and
@@ -93,6 +93,9 @@ the resulting contributions within the packet.
 - Invalid until the first valid book snapshot is observed (seeding the baseline
   book without emitting a spurious delta), and invalid across feed resets or
   empty/crossed books.
+- **Full snapshots are resyncs:** a full snapshot update (`is_snapshot`, such as
+  every `PENDLELOB` image) reseeds the baseline and contributes no passive flow,
+  so changes to resting depth shown only through snapshots score zero.
 - Otherwise emits the packet's passive OFI delta and resets to `0.0` during
   after-packet cleanup.
 

@@ -103,6 +103,11 @@ fn empty_archived_trade(
         trade_id: None,
         buyer: None,
         seller: None,
+        maker: None,
+        taker: None,
+        maker_fee: None,
+        taker_fee: None,
+        reason_code: None,
         trade_id_core_seq: None,
         batch_start: false,
         trade_type,
@@ -146,7 +151,7 @@ fn unmarked_lighter_trades_stay_within_their_receive_time_and_book_boundaries() 
         print(2, None),
         print(2, Some(3)),
     ];
-    order_lighter_trades(&InstrumentId::from("LIGHTER.BTCUSDCP"), &mut rows);
+    order_trade_batches(&InstrumentId::from("LIGHTER.BTCUSDCP"), &mut rows);
     assert_eq!(
         rows.map(|row| row.source_sequence),
         [
@@ -200,7 +205,7 @@ fn trade_type_preserves_utf8_at_and_beyond_the_inline_limit() {
         let kind = archived_trade_type(&value);
         assert_eq!(
             matches!(kind, ArchivedTradeType::Inline { .. }),
-            value.len() <= TRADE_TYPE_BYTES
+            value.len() <= crate::trade_order::INLINE_BYTES
         );
         assert!(kind.matches(&value));
         assert_eq!(kind.into_string(), value);
@@ -326,6 +331,11 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         trade_id: None,
         buyer: None,
         seller: None,
+        maker: None,
+        taker: None,
+        maker_fee: None,
+        taker_fee: None,
+        reason_code: None,
         trade_id_core_seq: None,
         batch_start: false,
         trade_type: None,
@@ -379,6 +389,11 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         trade_id: None,
         buyer: None,
         seller: None,
+        maker: None,
+        taker: None,
+        maker_fee: None,
+        taker_fee: None,
+        reason_code: None,
         trade_id_core_seq: None,
         batch_start: false,
         trade_type: Some(archived_trade_type("long-unrecognized-liquidation-type")),
@@ -435,6 +450,11 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
         trade_id: None,
         buyer: None,
         seller: None,
+        maker: None,
+        taker: None,
+        maker_fee: None,
+        taker_fee: None,
+        reason_code: None,
         trade_id_core_seq: None,
         batch_start: false,
         trade_type: None,
@@ -477,6 +497,11 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
         trade_id: None,
         buyer: None,
         seller: None,
+        maker: None,
+        taker: None,
+        maker_fee: None,
+        taker_fee: None,
+        reason_code: None,
         trade_id_core_seq: None,
         batch_start: false,
         trade_type: None,

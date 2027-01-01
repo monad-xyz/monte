@@ -133,7 +133,8 @@ class DeploymentHostsTests(unittest.TestCase):
         )
         bootstrap = plan.actions[0].argv[-1]
         self.assertIn("apt-get update", bootstrap)
-        self.assertIn("apt-get install -y", bootstrap)
+        # Upgrading nats-server would restart it under live strategies.
+        self.assertIn("apt-get install -y --no-upgrade ", bootstrap)
         self.assertIn("postgresql-client", bootstrap)
         self.assertIn("/data/hourly-market-stats", bootstrap)
         self.assertIn("/data/historical_outputs", bootstrap)
@@ -572,6 +573,31 @@ class DeploymentHostsTests(unittest.TestCase):
             "check host checkout is at the bundle's commit",
             [action.description for action in unchecked.actions],
         )
+
+    def test_checkout_follows_a_changed_repo_url(self) -> None:
+        with TemporaryDirectory() as tmp:
+            old, new, checkout = (Path(tmp) / name for name in ("old", "new", "checkout"))
+            author = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+            old.mkdir()
+            _git(old, "init", "-q", "-b", "main")
+            _git(old, *author, "commit", "-q", "--allow-empty", "-m", "old")
+            _git(old, "clone", "-q", ".", str(new))
+            _git(new, *author, "commit", "-q", "--allow-empty", "-m", "new")
+            for repo in (old, new):
+                plan = build_host_deploy_plan(
+                    host_config=HostDeployConfig.from_dict(
+                        {"host": "research.example.com", "repo_url": str(repo), "install_services": False}
+                    ),
+                    services_config=DeploymentConfig.from_dict({"repo_path": str(checkout), "colo": "fal"}),
+                    services_config_path="services.json",
+                )
+                command = next(
+                    action.argv[-1]
+                    for action in plan.actions
+                    if action.description == "checkout monte repository"
+                )
+                subprocess.run(["sh", "-c", _as_service_user(command)], check=True, capture_output=True)
+            self.assertEqual(_git(checkout, "log", "-1", "--format=%s").strip(), "new")
 
     def test_cli_can_allow_a_commit_mismatch(self) -> None:
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"MONTE_CONTROL_REPO": tmp}):
@@ -1249,6 +1275,111 @@ class EnvFileRootsCheckTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn("next", result.stdout)
                 self.assertIn(line.split("=")[0], result.stderr)
+
+    def test_reads_lines_with_blanks_around_the_name_as_systemd_does(self) -> None:
+        for blanks in (" {}=", "\t{}=", "{} =", " {} = "):
+            with self.subTest(blanks=blanks):
+                root = blanks.format("MARKET_DATA_ROOT")
+                self.assertEqual(self._check(f"{root}/data/market_data\n").returncode, 1)
+                right = self._check(f"{root}/data/market_data/fal\n")
+                self.assertEqual((right.stdout, right.stderr), ("next\n", ""))
+                level = blanks.format("AVRO_ZSTD_LEVEL") + "19\n"
+                owned = self._check(level, segment_compaction={"enabled": True})
+                self.assertEqual(owned.returncode, 1)
+                socket = blanks.format("MARKET_DATA_DIRECT_SOCKET") + "/tmp/md.sock\n"
+                self.assertEqual(self._check(socket).returncode, 1)
+                self.assertEqual(self._check(f"#{socket}").stdout, "next\n")
+
+    def test_refuses_a_direct_socket_shared_by_every_recorder(self) -> None:
+        # Refused whether or not a recorder has direct_socket: either way, all
+        # of them would try to serve this one path.
+        recorder = {
+            "name": "atlas",
+            "binary": "atlas_recorder",
+            "instruments": [{"market_id": 0}],
+            "direct_socket": True,
+        }
+        for overrides in ({}, {"recorders": [recorder]}):
+            with self.subTest(overrides=overrides):
+                result = self._check("MARKET_DATA_DIRECT_SOCKET=/tmp/md.sock\n", **overrides)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("next", result.stdout)
+                self.assertIn("MARKET_DATA_DIRECT_SOCKET", result.stderr)
+
+    def test_refuses_other_direct_settings_shared_by_every_recorder(self) -> None:
+        for key, value in (
+            ("MARKET_DATA_DIRECT_RING_MIB", "4"),
+            ("MARKET_DATA_DIRECT_RING_MIB_OVERRIDES", "BINANCE.BTCUSDTP=16"),
+            ("MARKET_DATA_DIRECT_WAKER", "/tmp/waker.sock"),
+        ):
+            with self.subTest(key=key):
+                result = self._check(f"{key}={value}\n")
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("next", result.stdout)
+                self.assertIn(f"sets {key},", result.stderr)
+
+
+class RecorderProgramCheckTests(unittest.TestCase):
+    """An install must not restart recorders into a program nobody built."""
+
+    @staticmethod
+    def _commands(repo_path: str, *, enable_recorders: bool = True) -> list[str]:
+        from monte.deployment.services import DeploymentConfig
+        from monte.deployment.staging import BundleFiles, install_services_commands
+
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": repo_path,
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "coinbase",
+                        "binary": "coinbase_recorder",
+                        "instruments": [{"product_id": "MON-USD"}],
+                    }
+                ],
+            }
+        )
+        return install_services_commands(
+            services_config=config,
+            become="",
+            enable_recorders=enable_recorders,
+            runs_market_stats_job=False,
+            bundle_dir="/tmp/bundle",
+            bundle=BundleFiles(units=(), recorded_instruments=()),
+        )
+
+    def test_refuses_until_the_program_is_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as repo:
+            check = next(c for c in self._commands(repo) if "test -x" in c)
+            program = Path(repo) / "target/release/recorder"
+
+            def run() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", "-c", f"({check}) && (echo next)"], capture_output=True, text=True
+                )
+
+            missing = run()
+            self.assertEqual((missing.returncode, missing.stdout), (1, ""))
+            self.assertIn(f"{program} is missing or not executable", missing.stderr)
+
+            program.parent.mkdir(parents=True)
+            program.touch(mode=0o644)
+            self.assertEqual(run().returncode, 1)
+
+            program.chmod(0o755)
+            built = run()
+            self.assertEqual((built.returncode, built.stdout, built.stderr), (0, "next\n", ""))
+
+    def test_runs_before_anything_is_installed(self) -> None:
+        commands = self._commands("/srv/monte")
+        check = next(i for i, c in enumerate(commands) if "test -x" in c)
+        first_install = next(i for i, c in enumerate(commands) if c.startswith("install "))
+        self.assertLess(check, first_install)
+
+    def test_skipped_when_the_install_starts_no_recorder(self) -> None:
+        commands = self._commands("/srv/monte", enable_recorders=False)
+        self.assertFalse(any("test -x" in c for c in commands))
 
 
 if __name__ == "__main__":

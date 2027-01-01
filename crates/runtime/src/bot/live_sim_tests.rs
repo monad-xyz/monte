@@ -152,6 +152,47 @@ fn feed_trade(
 }
 
 #[test]
+fn live_sim_quotes_at_the_constant_edge_signal() {
+    let _clock = SimulatedClock::install(BASE_NS);
+    let mut config: serde_json::Value =
+        serde_json::from_str(lighter_runtime_config_json()).unwrap();
+    let strategy = &mut config["strategy"];
+    strategy["signals"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "Constant:edge", "type": "Constant", "value": 5.0
+        }));
+    strategy["actors"][0]["baseline_edge_bps"] = serde_json::json!("Constant:edge");
+    let mut runtime = build_sim_runtime(
+        &config.to_string(),
+        Some(r#"{ "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10, "default_cancel_latency_ms": 10 }"#),
+    );
+    feed_snapshot(
+        &mut runtime,
+        "LIGHTER.ETHUSDCP",
+        BASE_NS,
+        BASE_NS,
+        1999.5,
+        2000.5,
+    );
+    let prices: Vec<_> = runtime
+        .runner
+        .engine
+        .order_manager
+        .orders()
+        .values()
+        .filter(|order| order.is_open())
+        .map(|order| order.price)
+        .collect();
+    assert_eq!(prices.len(), 2);
+    assert!(
+        prices.contains(&1999.0) && prices.contains(&2001.0),
+        "{prices:?}"
+    );
+}
+
+#[test]
 fn live_runtime_batches_actor_valuations_but_keeps_marks_eager() {
     let _clock = SimulatedClock::install(BASE_NS);
     let mut config: serde_json::Value =
@@ -1589,7 +1630,7 @@ fn kalshi_live_sim_parent_fill_before_amend_ack_leaves_no_phantom_order() {
 
 #[test]
 fn live_sim_config_accepts_level_queue_models_and_rejects_contradictions() {
-    // Valid risk_averse without exponent.
+    // Valid risk_averse without exponent, and no fills on book crosses.
     let _runtime = build_sim_runtime(
         lighter_runtime_config_json(),
         Some(
@@ -1598,7 +1639,8 @@ fn live_sim_config_accepts_level_queue_models_and_rejects_contradictions() {
                     "instrument": "LIGHTER.ETHUSDCP",
                     "alo_submit_latency_ms": 10, "non_alo_submit_latency_ms": 10,
                     "cancel_latency_ms": 10,
-                    "level_queue_model": {"type": "risk_averse"}
+                    "level_queue_model": {"type": "risk_averse"},
+                    "fill_on_book_cross": false
                 }]
             }"#,
         ),
@@ -1617,36 +1659,49 @@ fn live_sim_config_accepts_level_queue_models_and_rejects_contradictions() {
             }"#,
         ),
     );
-    // Reject risk_averse with an exponent.
+    // Reject risk_averse with an exponent, and pendle_front off Pendle.
     let mut config = RuntimeConfig::from_json(lighter_runtime_config_json()).unwrap();
     config
         .strategy
         .pnl_monitor_params
         .pnl_mark_resume_delay_seconds = Some(0.0);
     let config = isolate_live_sim_config(&config).unwrap();
-    let sim_path = write_temp_sim_config(
-        "bad-queue-model",
-        r#"{
-            "simulators": [{
-                "instrument": "LIGHTER.ETHUSDCP",
-                "alo_submit_latency_ms": 10, "non_alo_submit_latency_ms": 10,
-                "cancel_latency_ms": 10,
-                "level_queue_model": {"type": "risk_averse", "cancel_ahead_exponent": 2.0}
-            }]
-        }"#,
-    );
-    let sink = open_post_trade_sink(&config, &test_output()).unwrap();
-    let err = match live_sim_runtime(
-        &config,
-        sink,
-        Some(sim_path.as_path()),
-        &SignalRegistry::with_builtins(),
-    ) {
-        Ok(_) => panic!("expected error for risk_averse with explicit exponent"),
-        Err(err) => err.to_string(),
-    };
-    if let Some(dir) = sim_path.parent() {
-        let _ = fs::remove_dir_all(dir);
+    for (model, reason) in [
+        (
+            r#"{"type": "risk_averse", "cancel_ahead_exponent": 2.0}"#,
+            "cancel_ahead_exponent",
+        ),
+        (
+            r#"{"type": "pendle_front"}"#,
+            "LIGHTER.ETHUSDCP.level_queue_model pendle_front is only supported on PENDLELOB",
+        ),
+    ] {
+        let sim_path = write_temp_sim_config(
+            "bad-queue-model",
+            &format!(
+                r#"{{
+                "simulators": [{{
+                    "instrument": "LIGHTER.ETHUSDCP",
+                    "alo_submit_latency_ms": 10, "non_alo_submit_latency_ms": 10,
+                    "cancel_latency_ms": 10,
+                    "level_queue_model": {model}
+                }}]
+            }}"#
+            ),
+        );
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let err = match live_sim_runtime(
+            &config,
+            sink,
+            Some(sim_path.as_path()),
+            &SignalRegistry::with_builtins(),
+        ) {
+            Ok(_) => panic!("expected error for {model}"),
+            Err(err) => err.to_string(),
+        };
+        if let Some(dir) = sim_path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        assert!(err.contains(reason), "{err}");
     }
-    assert!(err.contains("cancel_ahead_exponent"), "{err}");
 }

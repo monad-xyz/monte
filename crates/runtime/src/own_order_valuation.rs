@@ -1,4 +1,4 @@
-//! Names the valuations that would move with the strategy's own quotes.
+//! Names valuation and edge inputs that would move with the strategy's own quotes.
 //!
 //! A live venue's book shows our resting orders. An Actor valued with a Signal
 //! that reads a book the strategy quotes sees our quote there, so a quote at
@@ -30,9 +30,14 @@ pub fn warnings(strategy: &StrategyConfig) -> Vec<String> {
                 .filter_map(|signal| signal.id.as_ref().map(ToString::to_string))
                 .collect();
             (!signals.is_empty()).then(|| {
+                let (usage, target) = if actor.fields().baseline_edge_bps.signal().is_some() {
+                    ("uses", "valuation or edge")
+                } else {
+                    ("is valued with", "valuation")
+                };
                 format!(
-                    "{} is valued with {}, which counts this strategy's own orders on a book it \
-                     quotes: live, its quotes can move their own valuation. Set \
+                    "{} {usage} {}, which counts this strategy's own orders on a book it \
+                     quotes: live, its quotes can move their own {target}. Set \
                      exclude_own_orders to leave them out",
                     actor.id(),
                     signals.join(", ")
@@ -42,7 +47,7 @@ pub fn warnings(strategy: &StrategyConfig) -> Vec<String> {
         .collect()
 }
 
-/// Every Signal behind the Actor's valuations.
+/// Every Signal behind the Actor's valuations and edge.
 fn valuation_signals<'a>(
     strategy: &'a StrategyConfig,
     actor: &ActorConfig,
@@ -52,6 +57,7 @@ fn valuation_signals<'a>(
         Some(fields.valuation),
         fields.bid_valuation,
         fields.ask_valuation,
+        fields.baseline_edge_bps.signal(),
     ]
     .into_iter()
     .flatten()
@@ -79,7 +85,13 @@ fn valuation_signals<'a>(
 fn counts_own_orders(signal: &SignalConfig, quoted: &BTreeSet<&InstrumentId>) -> bool {
     let param = |name| signal.params.get(name).and_then(Value::as_str);
     let can_exclude = match signal.signal_type.as_deref() {
-        Some("Midpoint" | "Microprice") => true,
+        Some(
+            "Midpoint"
+            | "Microprice"
+            | "PriceForSize"
+            | "PriceForNotional"
+            | "PriceForRestingQuantity",
+        ) => true,
         Some("BookField") => matches!(param("field"), Some("price" | "quantity")),
         _ => false,
     };
@@ -91,6 +103,7 @@ fn counts_own_orders(signal: &SignalConfig, quoted: &BTreeSet<&InstrumentId>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monte_config::EdgeConfig;
 
     /// A Quoter on KURU2.MONUSDC valued with `valuation`.
     fn strategy(valuation: &str, signals: &str) -> StrategyConfig {
@@ -116,6 +129,19 @@ mod tests {
         r#"{"id": "Midpoint:other", "type": "Midpoint", "instrument": "OKX.MONUSDT"}"#;
 
     #[test]
+    fn warns_when_only_the_edge_signal_reads_our_orders() {
+        let mut config = strategy("Midpoint:other", &[OTHER, OWN].join(","));
+        let ActorConfig::Quoter(actor) = &mut config.actors[0] else {
+            unreachable!()
+        };
+        actor.baseline_edge_bps = EdgeConfig::Signal("Midpoint:own".into());
+        let messages = warnings(&config);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("Midpoint:own"));
+        assert!(messages[0].contains("valuation or edge"));
+    }
+
+    #[test]
     fn names_a_book_signal_that_counts_our_quotes() {
         let warnings = warnings(&strategy("Midpoint:own", OWN));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -123,6 +149,28 @@ mod tests {
             warnings[0].starts_with("Quoter:q is valued with Midpoint:own, which"),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn names_the_depth_prices_that_count_our_quotes() {
+        for (kind, params) in [
+            ("PriceForSize", r#""target_qty": 1000"#),
+            ("PriceForNotional", r#""target_notional": 1000"#),
+            ("PriceForRestingQuantity", r#""max_depth_bps": 25"#),
+        ] {
+            let signal = |exclude: &str| {
+                format!(
+                    r#"{{"id": "{kind}:own", "type": "{kind}",
+                    "instrument": "KURU2.MONUSDC", {params}{exclude}}}"#
+                )
+            };
+            let id = format!("{kind}:own");
+            let counted = warnings(&strategy(&id, &signal("")));
+            assert_eq!(counted.len(), 1, "{counted:?}");
+            assert!(counted[0].contains(&id), "{counted:?}");
+            let excluding = signal(r#", "exclude_own_orders": true"#);
+            assert!(warnings(&strategy(&id, &excluding)).is_empty());
+        }
     }
 
     #[test]

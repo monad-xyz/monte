@@ -13,9 +13,13 @@ from monte.signals import (
     Expression,
     Hold,
     ImpliedApy,
+    RealizedApy,
     LinearCombination,
     Midpoint,
     PreviousPacket,
+    PriceForNotional,
+    PriceForRestingQuantity,
+    PriceForSize,
     Signal,
     TimeClock,
     TreeEnsemble,
@@ -33,6 +37,12 @@ class SignalDependencyTests(unittest.TestCase):
             (
                 BookField(name, "bid", "price"),
                 BookField(name, "bid", "price", exclude_own_orders=True),
+            ),
+            (PriceForSize(name, 1), PriceForSize(name, 1, exclude_own_orders=True)),
+            (PriceForNotional(name, 1000), PriceForNotional(name, 1000, exclude_own_orders=True)),
+            (
+                PriceForRestingQuantity(name, 25),
+                PriceForRestingQuantity(name, 25, exclude_own_orders=True),
             ),
         ):
             with self.subTest(signal=plain.name):
@@ -62,9 +72,11 @@ class SignalDependencyTests(unittest.TestCase):
             EWCovariance(price, weight, clock),
             WeightedEMA(price, weight, clock, length),
             BollingerBand(price, clock, length, weight, "upper"),
+            BollingerBand(price, clock, length, weight, "percent_b", min_std=weight),
             RollingRank(price, clock, 20),
             VolumeClockedEMA(price, weight, length),
             ImpliedApy(price, expiry_s=1_900_000_000),
+            RealizedApy(price, window_s=604_800, min_window_s=3_600),
             Expression("s0 + s1", [price, weight]),
             LinearCombination([1, 2], [price, weight]),
             TreeEnsemble([price, weight], trees=[], clock=clock),

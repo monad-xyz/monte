@@ -1,8 +1,9 @@
 # Simulator Invariants
 
 Use this checklist for every venue enabled in strategy simulation and every
-change to how the exchange simulator fills orders. Link the tests in the
-change description and explain any venue-specific exceptions.
+change to how the exchange simulator fills orders, or to how a batch (several
+Strategies simulated in one run) replays data. Link the tests in the change
+description and explain any venue-specific exceptions.
 
 ## Which checks apply?
 
@@ -17,6 +18,8 @@ change description and explain any venue-specific exceptions.
 - **Change to an existing fill rule.** Test the affected invariants and
   check for regressions on other venues that use the rule. If the change
   also enables a venue, run its integration checks too.
+- **Change to replay, clocks, deadlines, feed state or anything else batch
+  cases share.** Run the [batch checks](#does-each-batch-case-match-its-solo-run).
 
 ## Venue integration checks
 
@@ -35,6 +38,60 @@ to establish how trades and book updates are ordered.
 - [ ] For each feed behavior the shared tests do not cover, exercise the
   relevant checks below. For example, if snapshots truncate depth, check
   what happens when a resting order's level leaves the snapshot and returns.
+
+## Does each batch case match its solo run?
+
+**Invariant:** simulating Strategies A and B in one batch gives each the same
+result as simulating it alone with the same run settings, including
+`instruments`. The summary and every CSV must match byte for byte. A batch may
+refuse cases that cannot share a run, but must never change their results.
+
+A batch shares one replay and one Signal graph, so a peer (another case in the
+batch) can leak into a case through more than fills. Comparing PnL alone misses
+this: an order can move by milliseconds and leave PnL unchanged.
+
+- [ ] Run `PYTHONPATH=src python3 -m unittest tests.test_batch_case_isolation`.
+  For new shared state, add a test there with a peer that exercises it.
+- [ ] Run `python3 scripts/simulation/fuzz_batch_isolation.py --batches 200`,
+  which takes a few minutes. It makes the same comparison on random Strategies,
+  and is not part of CI. It finds only leaks that its Strategies can show, so
+  extend it when you add a Signal or a kind of shared state it does not cover.
+- [ ] Make the peer different. Two copies of one Strategy need the same things
+  from the shared state, so they can agree with each other and both be wrong.
+  Vary the feeds read, `TimeClock` intervals, trading hours, latency and
+  subscription type (book, trade or scalar).
+- [ ] Include a Signal that changes with time alone, such as `TimeLag`. It
+  exposes a case that runs when only a peer should.
+- [ ] On a mismatch, find the first differing row in `actions.csv` or
+  `states.csv`. Its timestamp usually matches the packet, clock tick or
+  deadline that leaked.
+
+How a batch keeps the invariant: cases are grouped by the feeds they read and
+the `TimeClock` intervals they use, and each packet or clock tick runs only the
+groups that would have seen it alone. The groups still share one replay and
+every Signal that changes only with its inputs. Signals that react to every
+event, such as `TimeLag`, are computed once per group. For example, with one
+case reading Coinbase and another Binance, a Binance packet neither runs the
+first case nor makes its `TimeLag` take a sample.
+
+Within a group, a case also sits out an event that could not change anything for
+it. For example, a Quoter whose bid and ask would both stay where they are does
+not run when its valuation ticks. `idle_cases.rs` decides this for each case.
+
+- [ ] When something other than a packet or clock tick can change what a case
+  would do next, such as an order event, call `IdleCases::disturb` for that case,
+  or `disturb_all` if it can affect every case.
+- [ ] When changing how a Quoter decides to reprice, change `Quoter::hold_range`
+  to match. It must never cover a fair value at which the Quoter would act.
+- [ ] Let nothing a group reads depend on an event it does not take. State that
+  every packet or tick updates belongs to the group (`CaseGroup`), not to the
+  shared engine.
+- [ ] A Signal that events other than its inputs can change must return `true`
+  from `sees_every_event`. The default covers Signals that subscribe to time or
+  to the end of every packet.
+- [ ] Refuse cases that need different values of something the batch keeps once.
+  For example, only book updates show that a Kalshi feed is current, unless a
+  Strategy reads only its scalars, so a batch refuses to mix the two.
 
 ## Can the same liquidity fill twice?
 

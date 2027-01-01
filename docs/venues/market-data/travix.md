@@ -6,7 +6,7 @@ Live-only level-book and trade feed for Travix perpetual markets over public Web
 | --- | --- |
 | **Products & IDs** | Perpetuals (`TRAVIX.BTCUSDCP`, `TRAVIX.MONUSDCP`) |
 | **Book** | Venue snapshot on subscribe + strictly sequenced level deltas (`v1_orderbook/<pair_id>`) with `book_epoch` and FNV-1a 64-bit checksum, plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **No local cleaning** (`trades_lead_the_book = false`, unmeasured pending live production volume) |
+| **Trades vs. book** | **No local cleaning** (`trades_lead_the_book = false`, unmeasured pending live production volume). [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): unknown. Trades carry no flag for them |
 | **Per-event updates** | **Strictly sequenced book deltas (`sequence == prev + 1`) and per-trade prints** (whether each book `sequence` is 1:1 with a matching-engine event or batched is unmeasured pending live volume). |
 | **Same-event correlation** | **No** — book rows archive `sourceSequence` (`sequence`), `bookEpoch`, and `checksum`, while trade rows set those to `None` and carry `tradeId`; no shared ID links trades to each other or to book deltas. |
 | **Venue time ⇒ distinct event** | **No** — book frames carry no venue timestamp (`timestampNs = receivedTimestampNs`), while trades carry ms `timestamp`. |
@@ -71,7 +71,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
 
 ### Configuration
 
-- **Binary & code:** `travix_recorder` (`crates/market_data_recorder/src/bin/travix_recorder.rs`), recorder in `crates/market_data/src/travix/mod.rs` (`wire.rs`), market definitions in `crates/venues/src/travix.rs`, replay in `crates/market_data/src/replay/travix.rs`.
+- **Binary & code:** `travix_recorder` (`crates/market_data_recorder/src/bin/recorder.rs`), recorder in `crates/market_data/src/travix/mod.rs` (`wire.rs`), market definitions in `crates/venues/src/travix.rs`, replay in `crates/market_data/src/replay/travix.rs`.
 - **`production-services.json` recorder entry:**
 
   ```json
@@ -115,7 +115,7 @@ MARKET_DATA_RECORDED_INSTRUMENTS=/tmp/travix-recorded.json \
 TRAVIX_REST_URL=https://perp.travix.so \
 TRAVIX_WS_URL=wss://perp.travix.so/ws \
 RUN_SECONDS=15 \
-cargo run -p monte-market-data-recorder --bin travix_recorder
+cargo run -p monte-market-data-recorder --bin recorder -- travix
 ```
 :::
 

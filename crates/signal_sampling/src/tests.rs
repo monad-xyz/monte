@@ -732,7 +732,7 @@ fn clock_sampler_injects_rows_at_absolute_intervals() {
 
     assert_eq!(
         signal_sampling.to_csv(),
-        "timestamp,ClockSampler:1s\n1000000000,1\n2000000000,1\n"
+        "timestamp,ClockSampler:1s\n0,1\n1000000000,1\n2000000000,1\n"
     );
 }
 
@@ -816,7 +816,7 @@ fn time_clock_drives_signals_on_clock_rows() {
 
     assert_eq!(
         signal_sampling.to_csv(),
-        "timestamp,ClockSampler:1s,TimeClock:1s,EMA:clocked\n1000000000,1,1,10\n2000000000,1,1,10\n"
+        "timestamp,ClockSampler:1s,TimeClock:1s,EMA:clocked\n0,1,0,\n1000000000,1,1,10\n2000000000,1,1,10\n"
     );
 }
 
@@ -860,7 +860,7 @@ fn time_clock_ticks_run_packet_end_signals_before_sampling() {
 
     assert_eq!(
         signal_sampling.to_csv(),
-        "timestamp,ClockSampler:500ms,TimeClock:1s,Accumulator:clock_count\n500000000,1,0,0\n1000000000,1,1,1\n1500000000,1,0,1\n2000000000,1,1,2\n2500000000,1,0,2\n"
+        "timestamp,ClockSampler:500ms,TimeClock:1s,Accumulator:clock_count\n0,1,0,0\n500000000,1,0,0\n1000000000,1,1,1\n1500000000,1,0,1\n2000000000,1,1,2\n2500000000,1,0,2\n"
     );
 }
 
@@ -1201,6 +1201,57 @@ fn signal_lookahead_min_heap_handles_out_of_order_and_equal_targets_with_streami
             "100,1,10,21\n",
             "200,1,12,15\n",
             "300,1,15,21\n",
+        )
+    );
+}
+
+#[test]
+fn time_lookahead_handles_a_backwards_step_in_replay_order() {
+    let json = r#"{
+        "samplers": [
+            {"id": "TradeSampler:any", "type": "TradeSampler", "instrument": "KURU1.MONUSDC"}
+        ],
+        "signals": [
+            {"id": "TradePacketAccumulatorImpulse:quantity", "type": "TradePacketAccumulatorImpulse",
+             "instrument": "KURU1.MONUSDC", "attr": "quantity"},
+            {"id": "Aggregate:volume", "type": "Aggregate",
+             "input_signal": "TradePacketAccumulatorImpulse:quantity", "mode": "sum", "start_ns": 0}
+        ],
+        "lookaheads": [
+            {"id": "TimeLookahead:volume", "type": "TimeLookahead",
+             "signal": "Aggregate:volume", "seconds": 0.0000001}
+        ],
+        "output_signals": ["Aggregate:volume"],
+        "feeds": [{"instrument": "KURU1.MONUSDC"}],
+        "start_ts": 0,
+        "end_ts": 300,
+        "output_format": "csv"
+    }"#;
+    let config = SignalSamplingConfig::from_json(json).unwrap();
+    let mut market_data = sampling_engine(&config);
+    let mut sampling = SignalSamplingProcess::new(&config, 0, 300).unwrap();
+
+    // The trade at 210 changes volume between the second row's target (200)
+    // and the first row's target (220). CSV rows must stay in replay order.
+    run_sampling_packets_with_event_loop(
+        &config,
+        &mut market_data,
+        &mut sampling,
+        0,
+        300,
+        vec![
+            trade_packet(120, Side::Buy, 1.0),
+            trade_packet(100, Side::Buy, 2.0),
+            trade_packet(210, Side::Buy, 4.0),
+        ],
+    );
+    assert_eq!(
+        sampling.to_csv(),
+        concat!(
+            "timestamp,TradeSampler:any,Aggregate:volume,TimeLookahead:volume\n",
+            "120,1,1,7\n",
+            "100,1,3,3\n",
+            "210,1,7,\n",
         )
     );
 }

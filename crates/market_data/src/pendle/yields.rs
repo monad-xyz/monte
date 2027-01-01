@@ -67,6 +67,25 @@ fn chain_and_symbol(instrument: &InstrumentId) -> Option<(&str, &str)> {
         .flatten()
 }
 
+/// The `PENDLE` instrument of the same token as `instrument`, which is on
+/// `PENDLE` or `PENDLELOB`.
+pub(super) fn pool_instrument(instrument: &InstrumentId) -> String {
+    instrument.as_str().replacen("PENDLELOB.", "PENDLE.", 1)
+}
+
+/// The `PENDLE` archive of `instrument`'s market, whichever of its two tokens
+/// was recorded.
+pub(super) fn pool_archive(root: &Path, instrument: &InstrumentId) -> Result<PendleMarket> {
+    let token = pool_instrument(instrument);
+    let other = if token.contains(".YT_") {
+        token.replacen(".YT_", ".PT_", 1)
+    } else {
+        token.replacen(".PT_", ".YT_", 1)
+    };
+    resolve_archived_market(root, &token.as_str().into())
+        .or_else(|_| resolve_archived_market(root, &other.as_str().into()))
+}
+
 /// The interest one `YT` earns in `[start_ns, end_ns)`, before Pendle's fee:
 /// each time `pyIndex` rose and by what fraction. Accrual ends at maturity, on
 /// the index of the first later call, as `PostExpiryData.firstPYIndex` does
@@ -80,15 +99,10 @@ pub fn yt_interest(
     start_ns: Timestamp,
     end_ns: Timestamp,
 ) -> Result<Vec<(Timestamp, f64)>> {
-    let (chain, symbol) = chain_and_symbol(instrument)
-        .with_context(|| format!("{instrument} is not a Pendle instrument"))?;
     let (_, maturity) =
         token_and_maturity(instrument).with_context(|| format!("{instrument} has no maturity"))?;
-    let yt = format!("PENDLE.{chain}.{symbol}");
-    let pt = format!("PENDLE.{chain}.{}", symbol.replacen("YT_", "PT_", 1));
     let read = || {
-        let market = resolve_archived_market(root, &yt.as_str().into())
-            .or_else(|_| resolve_archived_market(root, &pt.as_str().into()))?;
+        let market = pool_archive(root, instrument)?;
         let (start, end) = (i64::try_from(start_ns)?, i64::try_from(end_ns)?);
         let maturity = i64::try_from(maturity)?;
         let read_until = if maturity < end {
@@ -102,8 +116,9 @@ pub fn yt_interest(
     read().with_context(|| {
         format!(
             "no complete pyIndex history for {instrument} in [{start_ns},{end_ns}) under {}. \
-             Record or backfill {yt} with pendle_recorder",
-            root.display()
+             Record or backfill {} with pendle_recorder",
+            root.display(),
+            pool_instrument(instrument)
         )
     })
 }
@@ -143,11 +158,12 @@ fn read_index(
         for StoredSnapshot {
             snapshot_timestamp_ns,
             py_index,
+            received_timestamp_ns,
             ..
         } in read_snapshots(&path)?
         {
             readings.push(Reading {
-                at: snapshot_timestamp_ns,
+                at: received_timestamp_ns.unwrap_or(snapshot_timestamp_ns),
                 block: snapshot_timestamp_ns - 1,
                 index: py_index.parse()?,
                 call: false,
@@ -167,9 +183,29 @@ fn read_index(
             Ok(())
         })?;
     }
+    open_at_start(&mut readings, start_ns);
     readings.retain(|reading| (from..end_ns).contains(&reading.at));
     readings.sort_unstable();
     Ok(readings)
+}
+
+/// Where no reading was received by `start_ns`, as when a recording begins
+/// there, open on the newest snapshot stamped by then. It was received moments
+/// later, but a segment must be enough to start from, and the index feeds
+/// accounting, not Signals.
+fn open_at_start(readings: &mut Vec<Reading>, start_ns: i64) {
+    if readings.iter().any(|reading| reading.at <= start_ns) {
+        return;
+    }
+    let opening = readings
+        .iter()
+        .filter(|reading| !reading.call && reading.block < start_ns)
+        .max_by_key(|reading| reading.block)
+        .copied();
+    readings.extend(opening.map(|reading| Reading {
+        at: start_ns,
+        ..reading
+    }));
 }
 
 /// End `readings` (oldest first) at `maturity`: keep those of earlier blocks,
@@ -309,6 +345,43 @@ mod tests {
         assert_eq!(rises.iter().map(|r| r.0).collect::<Vec<_>>(), [20, 30]);
         let total: f64 = rises.iter().map(|r| 1.0 + r.1).product();
         assert!((total - 1.005).abs() < 1e-12, "{total}");
+    }
+
+    #[test]
+    fn a_recording_that_begins_at_the_start_opens_on_its_first_snapshot() {
+        let second = 1_000_000_000;
+        let snapshot = |stamp, at, index| Reading {
+            at,
+            block: stamp - 1,
+            index,
+            call: false,
+        };
+        let first = snapshot(0, 2 * second, 11);
+        let event = |at, block, index| Reading {
+            at,
+            block,
+            index,
+            call: true,
+        };
+        // The first event is received after the start, but the snapshot
+        // already holds it: the position does not earn it.
+        let held = event(second, -second, 11);
+        let later = event(12 * second, 10 * second, 12);
+        let mut readings = vec![first, held, later];
+        open_at_start(&mut readings, 0);
+        readings.sort_unstable();
+        assert_eq!(readings[0], Reading { at: 0, ..first });
+        assert!(ensure_covered(&readings, 0, HOUR).is_ok());
+        let rises = index_rises(readings, 0).unwrap();
+        assert_eq!(rises, [(12 * second as u64, 1.0 / 11.0)]);
+        // What had been received by the start wins over the later snapshot.
+        let mut readings = vec![snapshot(-60 * second, -58 * second, 10), first];
+        open_at_start(&mut readings, 0);
+        assert_eq!(readings.len(), 2);
+        // A recording that begins after the start still has no opening index.
+        let mut readings = vec![snapshot(60 * second, 62 * second, 10)];
+        open_at_start(&mut readings, 0);
+        assert!(ensure_covered(&readings, 0, HOUR).is_err());
     }
 
     #[test]

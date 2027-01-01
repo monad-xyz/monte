@@ -1710,7 +1710,9 @@ impl MarketDataEngine {
         instrument: &InstrumentId,
         orders: OwnRestingOrders,
     ) -> Vec<SignalNotification> {
-        self.signal_graph.set_own_resting_orders(instrument, orders)
+        let feed = self.feeds.get(instrument);
+        self.signal_graph
+            .set_own_resting_orders(instrument, orders, feed)
     }
 
     /// Updates this strategy's orders the venue's book shows on `instrument`
@@ -2259,9 +2261,15 @@ mod aggregate_books_for_tests {
                 ("OKX.BTCUSDT", okx(price, Some(true))),
                 ("BYBIT.BTCUSDTP", bybit(price, None, Some(true))),
                 ("BYBIT.BTCUSDTP", bybit(price, Some(true), None)),
+                ("BINANCE.BTCUSDTP", PublicTradeUpdate::Rpi(trade(price))),
+                ("BITGET.BTCUSDTP", PublicTradeUpdate::Rpi(trade(price))),
                 (
                     "KALSHI.KXTEST",
                     PublicTradeUpdate::KalshiBlock(trade(price)),
+                ),
+                (
+                    "KUCOIN.BTCUSDTP",
+                    PublicTradeUpdate::Rpi(trade(price)),
                 ),
             ] {
                 for print_first in [true, false] {

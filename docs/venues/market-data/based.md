@@ -6,7 +6,7 @@ Live-only diff-depth and trade feed for **Based** on **Atlas** (LayerZero's Zero
 | --- | --- |
 | **Products & IDs** | Perpetuals (`BASED.BTCUSDTP`, live) and spot (`BASED.BTCUSDT`, wired for when enabled), addressed by `{"category": "perp" \| "spot", "symbol": "BTCUSDT"}` |
 | **Book** | Diff-depth stream `<symbol>@depth@0ms` seeded from REST `GET /fapi/v1/depth?limit=500` (optional `BASED_BOOK_STREAM=partial`); capped at `max_book_depth_bps` |
-| **Trades vs. book** | Not measured; `trades_lead_the_book` is off |
+| **Trades vs. book** | Trades usually first (91% of 738 matched trades); the Engine does not subtract them (`trades_lead_the_book: false`). [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): unknown. The venue's docs do not mention them, and the few live trades seen on 2026-12-27 were `X: MARKET`. The recorder archives other types, but they do not reach consumers |
 | **Per-event updates** | **Event-driven (not fixed-interval conflated)** — default `<symbol>@depth@0ms` streams Atlas book diffs as they arrive with chained `pu` → `u` IDs (`U = 2p + 1`, `u = 2q`, `pu = 2p`), and `<symbol>@trade` emits one row per print (whether each `0ms` frame is strictly 1:1 with a matching-engine event vs. batched per block is unmeasured). |
 | **Same-event correlation** | **No** — book diffs archive `sourceSequence` (`u`), `firstUpdateId` (`U`), and `prevUpdateId` (`pu`), while trade rows carry `tradeId` (`t`) and leave book sequence fields `null`; no shared sequence or order ID links trades to each other or to book updates. |
 | **Venue time ⇒ distinct event** | **Unmeasured (assume No)** — both `@depth@0ms` and `@trade` carry millisecond matching-engine time `T` (`timestampNs`) and publish time `E` (`eventTimestampNs`), but clock alignment between the two streams has not been measured. |
@@ -14,6 +14,7 @@ Live-only diff-depth and trade feed for **Based** on **Atlas** (LayerZero's Zero
 | **Seeding & backfill** | 1-minute full book images archived & published (`feed_waits_for_a_snapshot: true`); empty-snapshot unseed marker on sequence gaps; **live-only** (no backfill) |
 | **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#based) (provisional, no book lead) · [Based (Atlas) Order Entry](../order-entry/based.md) *(perps live; spot wired)* |
 | **Units** | Base units (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
+| **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s. Restart to remove markets |
 
 ::: warning Watch out
 - **Spot endpoints not yet live:** spot config, naming, and `/api/v3/*` paths are wired ahead of Based enabling spot markets.
@@ -37,7 +38,7 @@ Live-only diff-depth and trade feed for **Based** on **Atlas** (LayerZero's Zero
 ### Trades and book alignment
 
 - **Trades:** subscribes to `<symbol>@trade`. `m` (`buyerIsMaker`) maps to aggressor side (`m == true` → `Sell` because the buyer was the passive resting bid hit by an aggressive seller; `m == false` → `Buy`), and `X` (`MARKET`) is preserved in `tradeType` (non-`MARKET` rows are filtered consistently on live and replay).
-- **Trades leading the book:** not measured yet (`trades_lead_the_book: false`).
+- **Trades leading the book:** trades came first on 91% of 738 matched trades in the Tokyo recordings of 2026-12-23 and 2026-12-26, and nearly all the rest followed the book by under 5 ms. `trades_lead_the_book` stays `false` while the sample is this small; see the [December 2026 recheck](../../analysis/leading-trades.md#december-2026-recheck).
 
 ### Clock and latency
 

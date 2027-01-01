@@ -72,6 +72,7 @@ pub(crate) fn map_status_reason(reason: Option<&str>, is_replace: bool) -> Rejec
 #[derive(Clone, Debug)]
 pub(crate) struct TrackedOrder {
     pub venue_id: Option<u64>,
+    price: f64,
     core: Order,
     pub is_replace: bool,
     terminal_at: Option<Stamp>,
@@ -95,6 +96,18 @@ pub(crate) struct WsOrder {
 }
 
 impl WsOrder {
+    /// `status`, corrected where Extended's word for how an order ended is
+    /// not ours: a crossing post-only order is a rejection even when Extended
+    /// cancels it, and an IOC that found no liquidity is not one even when
+    /// Extended rejects it.
+    fn outcome(&self, ioc: bool) -> &str {
+        match (self.status.as_str(), self.status_reason.as_deref()) {
+            ("CANCELLED", Some("POST_ONLY_FAILED")) => "REJECTED",
+            ("REJECTED", Some("NO_LIQUIDITY")) if ioc => "CANCELLED",
+            (status, _) => status,
+        }
+    }
+
     pub(super) fn check_account_status(&self) -> Result<(), ExecutionError> {
         // Account-level liquidation / negative equity is fatal regardless of market.
         if matches!(
@@ -245,6 +258,7 @@ impl OrderTracker {
             req.internal_order_id.clone(),
             TrackedOrder {
                 core,
+                price: req.price,
                 venue_id: None,
                 is_replace: false,
                 terminal_at: None,
@@ -270,6 +284,31 @@ impl OrderTracker {
         Ok((child_ext, parent_ext))
     }
 
+    /// The limit price of an order sent this session.
+    pub(super) fn price(&self, id: &InternalOrderId) -> Option<f64> {
+        self.orders.get(id).map(|order| order.price)
+    }
+
+    /// Whether the order may still rest or fill, as far as we have been told.
+    pub(super) fn is_active(&self, id: &InternalOrderId) -> bool {
+        self.orders.get(id).is_some_and(|order| order.core.active())
+    }
+
+    /// Whether nothing has yet said that the venue took or refused the order.
+    pub(super) fn is_unanswered(&self, id: &InternalOrderId) -> bool {
+        self.orders.get(id).is_some_and(|order| order.core.uncertain())
+    }
+
+    /// Whether `trade` names only a venue order ID we have not seen. While a
+    /// submit is unanswered, it can be that order's fill.
+    pub(super) fn cannot_place(&self, trade: &WsTrade) -> bool {
+        trade.market == self.market
+            && trade.external_order_id.is_none()
+            && !self.by_venue_id.contains_key(&trade.order_id)
+            && !self.seen_trade_ids.contains(&trade.id)
+            && trade.check_account_status().is_ok()
+    }
+
     pub(crate) fn revert_cancel_requested(&mut self, id: &InternalOrderId) {
         if let Some(order) = self.orders.get_mut(id) {
             order.core.cancel_pending = false;
@@ -285,11 +324,24 @@ impl OrderTracker {
         }
     }
 
-    pub(crate) fn record_venue_id(&mut self, id: &InternalOrderId, venue_id: u64) {
+    /// Take the venue's ID from the reply to a submit. An account event may
+    /// have given it first, and must agree.
+    pub(crate) fn record_venue_id(
+        &mut self,
+        id: &InternalOrderId,
+        venue_id: u64,
+    ) -> Result<(), ExecutionError> {
+        if self.by_venue_id.get(&venue_id).is_some_and(|owner| owner != id) {
+            return Err(ExecutionError::new("conflicting Extended venue order ID"));
+        }
         if let Some(order) = self.orders.get_mut(id) {
+            if order.venue_id.is_some_and(|old| old != venue_id) {
+                return Err(ExecutionError::new("conflicting Extended venue order ID"));
+            }
             order.venue_id = Some(venue_id);
         }
         self.by_venue_id.insert(venue_id, id.clone());
+        Ok(())
     }
 
     /// Seed `seen_trade_ids` from historical account trades at startup so reconnect
@@ -332,12 +384,11 @@ impl OrderTracker {
             }
             self.by_venue_id.insert(msg.id, id.clone());
             order.venue_id = Some(msg.id);
-            if msg.status == "REJECTED"
-                || (msg.status == "CANCELLED" && msg.status_reason.as_deref() == Some("POST_ONLY_FAILED"))
-            {
+            let outcome = msg.outcome(order.core.ioc);
+            if outcome == "REJECTED" {
                 order.core.fills.reject().map_err(ExecutionError::new)?;
             }
-            let reported = match (msg.status.as_str(), msg.filled_qty.as_deref()) {
+            let reported = match (outcome, msg.filled_qty.as_deref()) {
                 ("FILLED", _) => order.core.quantity as f64 * self.size_step,
                 ("PARTIALLY_FILLED", None) => {
                     return Err(ExecutionError::new(format!(
@@ -345,6 +396,8 @@ impl OrderTracker {
                         msg.id
                     )));
                 }
+                // A missed IOC filled nothing, whether or not the report says so.
+                ("CANCELLED", None) if msg.status == "REJECTED" => 0.0,
                 (_, None) => continue,
                 (_, Some(raw)) => raw
                     .parse::<f64>()
@@ -361,7 +414,7 @@ impl OrderTracker {
                         ))
                     })?,
             };
-            let terminal = matches!(msg.status.as_str(), "FILLED" | "CANCELLED" | "EXPIRED");
+            let terminal = matches!(outcome, "FILLED" | "CANCELLED" | "EXPIRED");
             order
                 .core
                 .fills
@@ -424,11 +477,8 @@ impl OrderTracker {
         let stamp = Stamp::from_ms(msg.updated_time.or(msg.created_time), now);
         let venue = VenueOrderId::from(msg.id.to_string());
         let mut actions = vec![];
-        match msg.status.as_str() {
-            "REJECTED" | "CANCELLED"
-                if msg.status == "REJECTED"
-                    || msg.status_reason.as_deref() == Some("POST_ONLY_FAILED") =>
-            {
+        match msg.outcome(order.core.ioc) {
+            "REJECTED" => {
                 if order.core.venue().is_some() {
                     return Err(ExecutionError::new("Extended rejection after acceptance"));
                 }

@@ -1,7 +1,7 @@
 use super::DmsRefusalPolicy;
 use super::live::{
-    HyperliquidLiveConfig, RecoveryLimits, schedule_cancel_action, spawn_live_venue_with,
-    spawn_live_venue_with_heartbeat,
+    HyperliquidLiveConfig, RecoveryLimits, account_mode_message, schedule_cancel_action,
+    spawn_live_venue_with, spawn_live_venue_with_heartbeat,
 };
 use super::orders::{
     ACCEPT_WAIT_NS, CancelAction, Cloid, HyperliquidOrders, MAX_BATCH_SIZE, MAX_POSTS_IN_FLIGHT,
@@ -13,8 +13,8 @@ use crate::worker::{VenueEvent, wait_for_events};
 use monte_core::{ActorId, InstrumentId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::VenueTime;
 use monte_execution::{
-    CancelOrderRequest, ExecutionVenue, FillLiquidity, OrderEvent, RejectKind, RejectReason,
-    ReplaceOrderRequest, SubmitOrderRequest,
+    CancelOrderRequest, ExecutionVenue, FillLiquidity, FundingPayment, OrderEvent, RejectKind,
+    RejectReason, ReplaceOrderRequest, SubmitOrderRequest,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -2822,6 +2822,7 @@ struct MockSocket {
     /// How many cancels to come it refuses, as the exchange refuses an action.
     refused_cancels: Arc<AtomicUsize>,
     hold_replies: tokio::sync::watch::Sender<Hold>,
+    before_subscribe_reply: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 impl MockSocket {
@@ -2843,6 +2844,8 @@ impl MockSocket {
         let refused_cancels = Arc::new(AtomicUsize::new(0));
         let refusals = refused_cancels.clone();
         let (hold_replies, held) = tokio::sync::watch::channel(Hold::None);
+        let before_subscribe_reply = Arc::new(Mutex::new(HashMap::new()));
+        let early = before_subscribe_reply.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2860,6 +2863,7 @@ impl MockSocket {
                         refusals.clone(),
                         held.clone(),
                         cancel_error,
+                        early.clone(),
                     ));
                 }
             });
@@ -2870,7 +2874,15 @@ impl MockSocket {
             connections,
             refused_cancels,
             hold_replies,
+            before_subscribe_reply,
         }
+    }
+
+    fn send_before_subscription_reply(&self, kind: &str, message: Value) {
+        self.before_subscribe_reply
+            .lock()
+            .unwrap()
+            .insert(kind.to_owned(), message);
     }
 
     /// Hold automatic replies after recording each request, until [`Self::release_replies`].
@@ -2932,6 +2944,7 @@ async fn serve(
     refused_cancels: Arc<AtomicUsize>,
     mut held: tokio::sync::watch::Receiver<Hold>,
     cancel_error: Option<&'static str>,
+    before_subscribe_reply: Arc<Mutex<HashMap<String, Value>>>,
 ) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
@@ -2973,6 +2986,15 @@ async fn serve(
                     }
                     _ => None,
                 };
+                let early = if request["method"] == "subscribe" {
+                    let kind = request["subscription"]["type"].as_str().unwrap_or_default();
+                    before_subscribe_reply.lock().unwrap().remove(kind)
+                } else {
+                    None
+                };
+                if let Some(early) = early {
+                    socket.send(Message::Text(early.to_string().into())).await.unwrap();
+                }
                 let hold = held.borrow().clone();
                 if let Hold::CancelAfterUpdate(update) = &hold
                     && request["subscription"]["type"] == "userFills"
@@ -3156,6 +3178,7 @@ impl MockApi {
             "userRateLimit",
             json!({"cumVlm": "0.0", "nRequestsUsed": 3, "nRequestsCap": 10000}),
         );
+        api.reply("userAbstraction", json!("default"));
         api.reply("orderStatus", json!({"status": "unknownOid"}));
         api.reply("userFillsByTime", json!([]));
         api.reply(
@@ -3398,6 +3421,32 @@ fn the_live_venue_starts_trades_and_replaces() {
     assert_eq!(action(&modify)["modifies"][0]["oid"], first_cloid);
     assert_eq!(action(&modify)["modifies"][0]["order"]["p"], "60001");
     assert_eq!(action(&modify)["modifies"][0]["order"]["c"], first_cloid);
+}
+
+#[test]
+fn only_modes_without_order_priority_are_warned_about() {
+    for mode in ["default", "disabled"] {
+        assert_eq!(account_mode_message(Ok(json!(mode))), None);
+    }
+    for mode in ["unifiedAccount", "portfolioMargin", "dexAbstraction"] {
+        let message = account_mode_message(Ok(json!(mode))).unwrap();
+        assert!(message.starts_with("WARNING") && message.contains(mode), "{message}");
+    }
+    for unreadable in [Ok(Value::Null), Err("timed out".to_owned())] {
+        let message = account_mode_message(unreadable).unwrap();
+        assert!(message.contains("cannot read"), "{message}");
+    }
+}
+
+#[test]
+fn startup_reads_the_account_mode_and_continues_whatever_it_is() {
+    for reply in [json!("unifiedAccount"), json!("mock-429"), Value::Null] {
+        let socket = MockSocket::start();
+        let api = MockApi::start();
+        api.reply("userAbstraction", reply);
+        let _venue = spawn(live_config(&socket, &api), Duration::from_secs(1)).unwrap();
+        assert_eq!(api.route_count("userAbstraction"), 1);
+    }
 }
 
 #[test]
@@ -5865,19 +5914,158 @@ fn invalidation_survives_a_fill_parked_at_disconnect() {
 }
 
 #[test]
-fn invalidation_excludes_modifies_and_unwritten_posts() {
+fn invalidation_of_a_modify_needs_history_and_excludes_unwritten_posts() {
     let mut book = orders();
     resting(&mut book, "parent", 0.003, 77);
     book.replace(&replace("parent", "child", 60_100.0), NOW)
         .unwrap();
     let modify = posts(&mut book).remove(0);
-    assert!(modify["request"]["payload"]["expiresAfter"].is_null());
+    let payload = &modify["request"]["payload"];
+    assert!(payload["expiresAfter"].is_null());
     book.submit(&submit("local", Side::Buy, 60_000.0, 0.003), NOW)
         .unwrap();
     assert_eq!(book.take_posts(NOW).unwrap().len(), 1);
     assert_eq!(book.lose_connection(NOW).len(), 1);
-    let unknown = (1..=3).map(|n| cloid_text(cloid(n))).collect();
+    events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+    // `orderStatus` never asks about the child, so it cannot rule it out.
+    let unknown = [cloid_text(cloid(1))].into_iter().collect();
     assert!(book.take_invalidations(&unknown, None).is_empty());
+
+    let plan = book.stage_history(&json!([]), NOW, &mut vec![]).unwrap();
+    let missing = book.missing_from_history(&plan);
+    assert_eq!(missing, [cloid_text(cloid(2))].into_iter().collect());
+    let ready = book.take_invalidations(&missing, Some(&plan));
+    assert_eq!(ready.len(), 1);
+    assert_eq!(payload["nonce"], ready[0].0);
+    assert!(book.take_invalidations(&missing, Some(&plan)).is_empty());
+    book.record_invalidation(ready[0].1.clone());
+    let released = book.release_invalidations(NOW, Some(&plan));
+    assert!(matches!(released.as_slice(), [OrderEvent::Rejected {
+        internal_order_id, reason: RejectReason::Reconnecting(_), ..
+    }] if internal_order_id.as_str() == "child"));
+    assert!(!book.has_open_orders());
+}
+
+#[test]
+fn modify_invalidation_waits_for_unbound_updates_and_fills() {
+    for evidence in ["update", "fill"] {
+        for before_noop in [true, false] {
+            let mut book = orders();
+            resting(&mut book, "parent", 0.003, 77);
+            book.replace(&replace("parent", "child", 60_100.0), NOW)
+                .unwrap();
+            posts(&mut book);
+            book.lose_connection(NOW);
+            events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+            let missing = [cloid_text(cloid(2))].into_iter().collect();
+            let mut ready = Vec::new();
+            if !before_noop {
+                ready = book.take_invalidations(&missing, None);
+                assert_eq!(ready.len(), 1);
+            }
+            // The venue names the child's oid before history lists it.
+            events(
+                &mut book,
+                if evidence == "update" {
+                    update(cloid(1), 78, "open", "0.003", "0.003")
+                } else {
+                    fills(vec![fill_json(78, 1, "B", "0.001", false)])
+                },
+            );
+            if before_noop {
+                assert!(book.take_invalidations(&missing, None).is_empty());
+            } else {
+                book.record_invalidation(ready.remove(0).1);
+                assert!(book.release_invalidations(NOW, None).is_empty());
+            }
+            assert!(book.has_open_orders(), "{evidence} {before_noop}");
+        }
+    }
+}
+
+/// Two unanswered modifies ask for the same price and size, and history
+/// lists one order. Invalidating the other's nonce says which one it was.
+#[test]
+fn invalidation_resolves_identical_modifies_when_one_never_arrived() {
+    let mut book = orders();
+    resting(&mut book, "a", 0.003, 77);
+    for (old, new, price) in [("a", "b", 60_001.), ("b", "c", 60_002.), ("c", "d", 60_001.)] {
+        book.replace(&replace(old, new, price), NOW).unwrap();
+        posts(&mut book);
+    }
+    book.lose_connection(NOW);
+    events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+    let history = json!([requote_row(78, "canceled"), requote_row(79, "canceled")]);
+    let plan = book.stage_history(&history, NOW, &mut vec![]).unwrap();
+    let missing = book.missing_from_history(&plan);
+    assert_eq!(
+        missing,
+        [cloid_text(cloid(2)), cloid_text(cloid(4))].into_iter().collect()
+    );
+    let ready = book.take_invalidations(&missing, Some(&plan));
+    assert_eq!(ready.len(), 2);
+    // Only the last modify's nonce was still unused.
+    book.record_invalidation(vec![cloid(4)]);
+    assert_eq!(book.release_invalidations(NOW, Some(&plan)).len(), 1);
+    book.settle_history(&history, NOW).unwrap();
+    assert!(!book.has_open_orders());
+}
+
+#[test]
+fn lost_modify_recovers_only_after_its_nonce_is_invalidated() {
+    for case in ["success", "used nonce", "failed history"] {
+        let socket = MockSocket::missing_order();
+        let api = MockApi::start();
+        let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(600)).unwrap();
+        api.expect_action("scheduleCancel");
+        venue
+            .submit(submit("parent", Side::Buy, 60_000.0, 0.003))
+            .unwrap();
+        let first = socket.expect("order");
+        let wire = action(&first)["orders"][0]["c"].clone();
+        socket.send(reply(&first, json!([{"resting":{"oid":77}}])));
+        wait_for_events(&mut venue, |ev| !ev.is_empty());
+        venue.replace(replace("parent", "child", 60_001.)).unwrap();
+        let modify = socket.expect("batchModify");
+        let mut terminal = update(cloid(1), 77, "canceled", "0.003", "0.003")["data"][0].clone();
+        terminal["order"]["cloid"] = wire;
+        api.reply("orderStatus", json!({"status":"order","order":terminal}));
+        if case == "failed history" {
+            api.replies("historicalOrders", vec![]);
+        } else {
+            api.reply("historicalOrders", json!([]));
+        }
+        api.reply(
+            "exchange:noop",
+            if case == "used nonce" {
+                json!({"status":"err","response":"nonce already used"})
+            } else {
+                json!({"status":"ok","response":{"type":"default"}})
+            },
+        );
+        socket.close();
+        socket.expect("cancelByCloid");
+        if case == "success" {
+            let noop = api.expect_action("noop");
+            assert_eq!(noop["nonce"], modify["request"]["payload"]["nonce"]);
+            api.expect_action("scheduleCancel");
+            let recovered = wait_for_events(&mut venue, |events| events.len() >= 2);
+            assert!(recovered.iter().any(|event| matches!(event, OrderEvent::Rejected {
+                internal_order_id, reason: RejectReason::Reconnecting(_), ..
+            } if internal_order_id.as_str() == "child")));
+            assert!(recovered.iter().any(|event| matches!(event, OrderEvent::CancelAccepted {
+                internal_order_id, ..
+            } if internal_order_id.as_str() == "parent")));
+            venue.check_health().unwrap();
+        } else {
+            assert!(wait_unhealthy(&mut venue).contains("child"), "{case}");
+        }
+        assert_eq!(
+            api.route_count("exchange:noop"),
+            usize::from(case != "failed history"),
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -7124,4 +7312,259 @@ fn repeated_terminal_reports_cannot_lower_the_execution_total() {
             .is_err()
     );
     assert!(orders.has_open_orders());
+}
+
+// --- Live funding ---
+
+fn funding_row(time: u64, coin: &str, usdc: &str) -> Value {
+    json!({"time": time, "coin": coin, "usdc": usdc, "szi": "1", "fundingRate": "0"})
+}
+
+fn user_fundings(is_snapshot: bool, rows: Vec<Value>) -> Value {
+    let mut message = json!({"channel": "userFundings",
+        "data": {"user": ACCOUNT, "fundings": rows}});
+    // The venue leaves it out of hourly payments.
+    if is_snapshot {
+        message["data"]["isSnapshot"] = json!(true);
+    }
+    message
+}
+
+fn funding_payment(quote: f64, time_ms: u64) -> FundingPayment {
+    FundingPayment {
+        instrument: instrument(),
+        quote,
+        timestamp: time_ms * 1_000_000,
+    }
+}
+
+fn wait_for_funding(venue: &mut impl ExecutionVenue, count: usize) -> Vec<FundingPayment> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut payments = Vec::new();
+    while payments.len() < count && Instant::now() < deadline {
+        payments.extend(venue.poll_funding());
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(payments.len(), count, "got {payments:?}");
+    payments
+}
+
+fn assert_no_funding(venue: &mut impl ExecutionVenue) {
+    thread::sleep(Duration::from_millis(50));
+    assert!(venue.poll_funding().is_empty());
+}
+
+fn expect_subscriptions(socket: &MockSocket, funding: bool) {
+    let mut kinds = vec!["orderUpdates", "userFills"];
+    if funding {
+        kinds.push("userFundings");
+    }
+    for kind in kinds {
+        assert_eq!(socket.expect(kind)["subscription"]["user"], ACCOUNT);
+    }
+}
+
+fn live_funding() -> (MockSocket, MockApi, crate::worker::WorkerVenue) {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let venue = spawn(live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    expect_subscriptions(&socket, true);
+    // API must stay alive while the venue runs.
+    (socket, api, venue)
+}
+
+#[test]
+fn new_funding_payments_are_reported_once_with_their_sign() {
+    let (socket, _api, mut venue) = live_funding();
+    socket.send(user_fundings(true, vec![]));
+    socket.send(user_fundings(
+        false,
+        vec![
+            funding_row(1_000, "BTC", "-0.25"),
+            funding_row(2_000, "BTC", "0.5"),
+            funding_row(2_000, "BTC", "0.5"),
+        ],
+    ));
+    assert_eq!(
+        wait_for_funding(&mut venue, 2),
+        vec![funding_payment(-0.25, 1_000), funding_payment(0.5, 2_000)]
+    );
+    assert_no_funding(&mut venue);
+}
+
+fn check_first_funding_snapshot_is_history(before_reply: bool) {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    if before_reply {
+        socket.send_before_subscription_reply(
+            "userFundings",
+            user_fundings(true, vec![funding_row(1_000, "BTC", "9")]),
+        );
+    }
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    expect_subscriptions(&socket, true);
+    if before_reply {
+        assert_no_funding(&mut venue);
+        socket.close();
+        assert_eq!(
+            socket.expect("userFundings")["subscription"]["user"],
+            ACCOUNT
+        );
+        socket.send(user_fundings(
+            true,
+            vec![
+                funding_row(1_000, "BTC", "9"),
+                funding_row(2_000, "BTC", "0.5"),
+            ],
+        ));
+    } else {
+        socket.send(user_fundings(true, vec![funding_row(1_000, "BTC", "9")]));
+        assert_no_funding(&mut venue);
+        socket.send(user_fundings(false, vec![funding_row(2_000, "BTC", "0.5")]));
+    }
+    assert_eq!(
+        wait_for_funding(&mut venue, 1),
+        vec![funding_payment(0.5, 2_000)]
+    );
+    assert_no_funding(&mut venue);
+}
+
+#[test]
+fn first_funding_snapshot_is_history_before_and_after_subscription_reply() {
+    check_first_funding_snapshot_is_history(true);
+    check_first_funding_snapshot_is_history(false);
+}
+
+#[test]
+fn other_coins_are_not_reported_as_funding() {
+    let (socket, _api, mut venue) = live_funding();
+    socket.send(user_fundings(
+        true,
+        vec![
+            funding_row(1_000, "BTC", "9"),
+            funding_row(1_500, "ETH", "8"),
+        ],
+    ));
+    assert_no_funding(&mut venue);
+    socket.send(user_fundings(
+        false,
+        vec![
+            funding_row(2_000, "ETH", "-1"),
+            funding_row(3_000, "BTC", "0.5"),
+        ],
+    ));
+    assert_eq!(
+        wait_for_funding(&mut venue, 1),
+        vec![funding_payment(0.5, 3_000)]
+    );
+    assert_no_funding(&mut venue);
+}
+
+#[test]
+fn malformed_funding_is_skipped_without_stopping_the_session() {
+    let (socket, _api, mut venue) = live_funding();
+    socket.send(user_fundings(true, vec![]));
+    socket.send(user_fundings(
+        false,
+        vec![
+            funding_row(1_000, "BTC", "not-a-number"),
+            json!({"time": "bad", "coin": "BTC", "usdc": "1"}),
+            json!({"coin": "BTC", "usdc": "1"}),
+            json!({"time": 1_500, "usdc": "1"}),
+        ],
+    ));
+    assert_no_funding(&mut venue);
+    venue.check_health().unwrap();
+    partially_fill_order(&mut venue, &socket);
+    socket.send(user_fundings(
+        false,
+        vec![funding_row(2_000, "BTC", "-0.25")],
+    ));
+    assert_eq!(
+        wait_for_funding(&mut venue, 1),
+        vec![funding_payment(-0.25, 2_000)]
+    );
+    assert_no_funding(&mut venue);
+}
+
+#[test]
+fn a_funding_payment_missed_while_disconnected_is_counted_once_after_reconnect() {
+    let (socket, _api, mut venue) = live_funding();
+    socket.send(user_fundings(true, vec![funding_row(1_000, "BTC", "9")]));
+    socket.send(user_fundings(false, vec![funding_row(2_000, "BTC", "0.5")]));
+    assert_eq!(
+        wait_for_funding(&mut venue, 1),
+        vec![funding_payment(0.5, 2_000)]
+    );
+    assert_no_funding(&mut venue);
+
+    socket.close();
+    assert_eq!(
+        socket.expect("userFundings")["subscription"]["user"],
+        ACCOUNT
+    );
+    socket.send(user_fundings(
+        true,
+        vec![
+            funding_row(1_000, "BTC", "9"),
+            funding_row(2_000, "BTC", "0.5"),
+            funding_row(3_000, "BTC", "-0.25"),
+        ],
+    ));
+    assert_eq!(
+        wait_for_funding(&mut venue, 1),
+        vec![funding_payment(-0.25, 3_000)]
+    );
+    assert_no_funding(&mut venue);
+}
+
+#[test]
+fn a_payment_missed_before_the_first_funding_snapshot_is_counted() {
+    let (socket, _api, mut venue) = live_funding();
+    // The connection drops before the first snapshot arrives.
+    socket.close();
+    assert_eq!(
+        socket.expect("userFundings")["subscription"]["user"],
+        ACCOUNT
+    );
+    let missed = crate::worker::now_timestamp_ns() / 1_000_000;
+    let snapshot = user_fundings(
+        true,
+        vec![
+            funding_row(1_000, "BTC", "9"),
+            funding_row(missed, "BTC", "0.5"),
+        ],
+    );
+    socket.send(snapshot.clone());
+    socket.send(snapshot);
+    assert_eq!(
+        wait_for_funding(&mut venue, 1),
+        vec![funding_payment(0.5, missed)]
+    );
+    assert_no_funding(&mut venue);
+}
+
+#[test]
+fn hip4_outcome_does_not_subscribe_to_funding() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply("outcomeMeta", hip4_outcome_meta());
+    api.reply("allMids", json!({"BTC": "60000.0"}));
+    api.reply("openOrders", json!([]));
+    api.reply(
+        "spotClearinghouseState",
+        json!({"balances": [
+            {"coin": "USDC", "total": "1000"},
+            {"coin": "+713380", "total": "10"}
+        ]}),
+    );
+    let _venue = spawn(hip4_live_config(&socket, &api), Duration::from_secs(1)).unwrap();
+    for kind in ["orderUpdates", "userFills"] {
+        assert_eq!(socket.expect(kind)["subscription"]["user"], ACCOUNT);
+    }
+    assert!(
+        socket
+            .try_expect("userFundings", Duration::from_millis(100))
+            .is_none()
+    );
 }

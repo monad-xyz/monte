@@ -13,12 +13,16 @@ use std::{
     path::Path,
 };
 
+/// A batch keeps up to three files open per case, so 1 MiB each, as live
+/// trading uses, would hold hundreds of megabytes.
+const BUFFER_CAPACITY: usize = 64 * 1024;
+
 /// Writes a simulation's actions, responses, and fills to whichever of the
 /// three files it was given.
 ///
 /// Fills go to the fills file, never the responses file: the responses file
 /// holds every other response (accepts, rejects, cancel responses,
-/// expirations). Both files have the same columns, so a reader of one reads
+/// expirations, fill reversals). Both files have the same columns, so a reader of one reads
 /// the other. Rows refer to each other through display order ids, which
 /// every action and response advances whether or not its file is written, so
 /// a row reads the same whichever files a run asks for.
@@ -38,7 +42,8 @@ impl SimulationCsvWriter<BufWriter<File>> {
         fills_path: Option<&Path>,
     ) -> io::Result<Self> {
         let create = |path: Option<&Path>, header| {
-            path.map(|path| CsvFile::create(path, header)).transpose()
+            path.map(|path| CsvFile::create_with_capacity(path, header, BUFFER_CAPACITY))
+                .transpose()
         };
         Ok(Self {
             actions_csv: create(actions_path, ACTIONS_CSV_HEADER)?,
@@ -59,11 +64,7 @@ impl<W: Write> SimulationCsvWriter<W> {
     }
 
     pub fn write_response(&mut self, record: &PostTradeResponseRecord) -> io::Result<()> {
-        let csv = if matches!(record, PostTradeResponseRecord::Fill(_)) {
-            self.fills_csv.as_mut()
-        } else {
-            self.responses_csv.as_mut()
-        };
+        let csv = record.route(self.responses_csv.as_mut(), self.fills_csv.as_mut());
         if let Some(csv) = csv {
             csv.write_row(|row| write_response_csv_row(row, record, &self.context))?;
         }
@@ -89,7 +90,10 @@ impl<W: Write> SimulationCsvWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActionTriggerType, ActionType, BboRecord, FillRecord, RecordStrategyMode};
+    use crate::{
+        ActionTriggerType, ActionType, BboRecord, CsvPostTradeWriter, FillRecord,
+        RecordStrategyMode,
+    };
     use monte_core::{
         ActionLifecycleTimestamps, ActorId, InstrumentId, InternalOrderId, OrderType,
         ResponseLifecycleTimestamps, Side, SignalId, StrategyId, TimeInForce,
@@ -179,10 +183,14 @@ mod tests {
             actor_type: "Quoter".to_owned(),
             internal_order_id: InternalOrderId::from(ORDER_ID),
             group_members: None,
+            venue_order_id: Some("venue-7".into()),
             group_venue_order_id: None,
             fill_id: "fill-1".to_owned(),
             transaction_hash: None,
             liquidity: FillLiquidity::Passive,
+            while_canceling: Some(false),
+            time_in_force: Some(TimeInForce::Gtc),
+            post_only: Some(true),
             instrument: InstrumentId::from("KURU1.MONUSDC"),
             side: Side::Buy,
             price: 99.98,
@@ -212,6 +220,8 @@ mod tests {
         );
         record.internal_order_id = format!("{ORDER_ID}|group-88").into();
         record.group_members = Some(vec![ORDER_ID.into(), "other".into()].into_boxed_slice());
+        // As in a log from before every fill had its order's venue ID.
+        record.venue_order_id = None;
         record.group_venue_order_id = Some("88".into());
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(json["group_members"][0], ORDER_ID);
@@ -314,5 +324,176 @@ mod tests {
         let [no_actions, no_responses, only_fills] = run(false, false, true);
         assert_eq!((no_actions, no_responses), (None, None));
         assert_eq!(rows(only_fills), fills);
+    }
+
+    /// One order partly fills, then fills while its cancel is in flight, so the
+    /// cancel is rejected and the last fill later reversed. Three more orders
+    /// are rejected, cancelled, and expired.
+    fn write_every_response(
+        mut write_action: impl FnMut(&ActionRecord),
+        mut write_response: impl FnMut(&PostTradeResponseRecord),
+    ) {
+        let id = |nonce: u64| format!("Strategy:s|Quoter:q|buy|{nonce}");
+        let act = |nonce, action_type| ActionRecord {
+            action_type,
+            internal_order_id: Some(id(nonce).into()),
+            ..action()
+        };
+        let filled = |fill_id: &str, quantity, remaining_quantity, liquidity, canceling| {
+            let PostTradeResponseRecord::Fill(record) = fill() else {
+                unreachable!()
+            };
+            PostTradeResponseRecord::Fill(FillRecord {
+                internal_order_id: id(7).into(),
+                fill_id: fill_id.to_owned(),
+                quantity,
+                remaining_quantity,
+                liquidity,
+                while_canceling: Some(canceling),
+                ..record
+            })
+        };
+        let timing = ResponseLifecycleTimestamps::default();
+
+        write_action(&act(7, ActionType::Submit));
+        write_response(&filled("partial", 400.0, 600.0, FillLiquidity::Passive, false));
+        write_action(&act(7, ActionType::Cancel));
+        write_response(&filled("last", 600.0, 0.0, FillLiquidity::Aggressive, true));
+        write_response(&PostTradeResponseRecord::CancelRejected {
+            timestamp: 104,
+            prod_strategy_id: 42,
+            internal_order_id: id(7),
+            reject_reason: "already filled".to_owned(),
+            transaction_hash: None,
+            bbo: None,
+            timing,
+        });
+        write_response(&PostTradeResponseRecord::FillReversed {
+            timestamp: 105,
+            prod_strategy_id: 42,
+            internal_order_id: id(7),
+            fill_id: "last".to_owned(),
+            side: Side::Buy,
+            price: 99.98,
+            quantity: 600.0,
+            fee_quote: 0.0,
+            bbo: None,
+            timing,
+        });
+        write_action(&act(8, ActionType::Submit));
+        write_response(&PostTradeResponseRecord::Rejected {
+            timestamp: 106,
+            prod_strategy_id: 42,
+            internal_order_id: id(8),
+            reject_reason: "would cross".to_owned(),
+            transaction_hash: None,
+            bbo: None,
+            timing,
+        });
+        write_action(&act(9, ActionType::Submit));
+        write_response(&PostTradeResponseRecord::Accepted {
+            timestamp: 107,
+            prod_strategy_id: 42,
+            internal_order_id: id(9),
+            venue_order_id: "venue-9".to_owned(),
+            transaction_hash: None,
+            bbo: None,
+            timing,
+        });
+        write_action(&act(9, ActionType::Cancel));
+        write_response(&PostTradeResponseRecord::CancelAccepted {
+            timestamp: 108,
+            prod_strategy_id: 42,
+            internal_order_id: id(9),
+            transaction_hash: None,
+            bbo: None,
+            timing,
+        });
+        write_action(&act(10, ActionType::Submit));
+        write_response(&PostTradeResponseRecord::Expired {
+            timestamp: 109,
+            prod_strategy_id: 42,
+            internal_order_id: id(10),
+            transaction_hash: None,
+            bbo: None,
+            timing,
+        });
+    }
+
+    #[test]
+    fn live_and_simulation_write_the_same_rows_to_the_same_files() {
+        let mut live = CsvPostTradeWriter::create_in_memory().unwrap();
+        let mut simulation = SimulationCsvWriter::in_memory(true, true, true);
+        {
+            let writers = std::cell::RefCell::new((&mut live, &mut simulation));
+            write_every_response(
+                |action| {
+                    let (live, simulation) = &mut *writers.borrow_mut();
+                    live.write_action(action).unwrap();
+                    simulation.write_action(action).unwrap();
+                },
+                |response| {
+                    let (live, simulation) = &mut *writers.borrow_mut();
+                    live.write_response(response).unwrap();
+                    simulation.write_response(response).unwrap();
+                },
+            );
+        }
+        let live = live.into_strings();
+        assert_eq!(live.clone().map(Some), simulation.into_strings());
+
+        let [actions, responses, fills] = live;
+        let columns = |csv: &str, names: [&str; 2]| -> Vec<(String, String)> {
+            let mut lines = csv.lines().map(|line| line.split(',').collect::<Vec<_>>());
+            let header = lines.next().unwrap();
+            let [a, b] = names.map(|name| header.iter().position(|col| *col == name).unwrap());
+            lines
+                .map(|row| (row[a].to_owned(), row[b].to_owned()))
+                .collect()
+        };
+        let pairs = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect()
+        };
+        // Order 7 has the same ID in all three files, before and after it fills.
+        assert_eq!(
+            columns(&actions, ["action_type", "internal_order_id"]),
+            pairs(&[
+                ("submit", "7"),
+                ("cancel", "7"),
+                ("submit", "8"),
+                ("submit", "9"),
+                ("cancel", "9"),
+                ("submit", "10"),
+            ])
+        );
+        assert_eq!(
+            columns(&responses, ["response_type", "internal_order_id"]),
+            pairs(&[
+                ("cancel_rejected", "7"),
+                ("fill_reversed", "7"),
+                ("rejected", "8"),
+                ("accepted", "9"),
+                ("cancel_accepted", "9"),
+                ("expired", "10"),
+            ])
+        );
+        assert_eq!(
+            columns(&fills, ["response_type", "internal_order_id"]),
+            pairs(&[("fill", "7"), ("fill", "7")])
+        );
+        assert_eq!(
+            columns(&fills, ["fill_id", "remaining_quantity"]),
+            pairs(&[("partial", "600"), ("last", "0")])
+        );
+        assert_eq!(
+            columns(&fills, ["venue_order_id", "liquidity"]),
+            pairs(&[("venue-7", "passive"), ("venue-7", "aggressive")])
+        );
+        assert_eq!(
+            columns(&fills, ["while_canceling", "post_only"]),
+            pairs(&[("false", "true"), ("true", "true")])
+        );
     }
 }

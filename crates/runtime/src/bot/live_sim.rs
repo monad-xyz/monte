@@ -55,6 +55,8 @@ struct LiveSimInstrumentSpec {
     fill_delta_vs_md_ms: Option<i64>,
     #[serde(default)]
     level_queue_model: LevelQueueModelSpec,
+    #[serde(default)]
+    fill_on_book_cross: Option<bool>,
     kraken_futures: Option<LiveFuturesRules>,
 }
 
@@ -301,7 +303,8 @@ pub(super) fn live_sim_runtime(
             fill_delta_vs_md_ms: fill_delta_ms,
         })
             .with_fees(fees[instrument].flat)
-            .with_level_queue_model(queue_model);
+            .with_level_queue_model(queue_model)
+            .with_fill_on_book_cross(spec.and_then(|s| s.fill_on_book_cross).unwrap_or(true));
         sim_cfg.taker_fee_per_year_bps = fees[instrument].taker_per_year;
         let rules = spec.and_then(|s| s.kraken_futures.as_ref());
         if monte_engine::SourceExchange::from_instrument(instrument)
@@ -424,6 +427,13 @@ fn validate_sim_config(
             return Err(CliError::Usage(format!(
                 "--sim-config simulators.{}.fill_delta_vs_md_ms must be non-negative in \
                  --live-sim, got {fill_delta_ms}",
+                spec.instrument
+            )));
+        }
+        if !spec.level_queue_model.0.supports(&spec.instrument) {
+            return Err(CliError::Usage(format!(
+                "--sim-config simulators.{}.level_queue_model pendle_front is only supported on \
+                 PENDLELOB",
                 spec.instrument
             )));
         }

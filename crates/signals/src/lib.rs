@@ -12,6 +12,7 @@
 //! to `on_before_end_of_packet`, which runs after packet feed callbacks and
 //! before `on_after_packet`.
 
+use dependents::Dependents;
 use monte_config::{SignalConfig, ValidationRegistry};
 use monte_core::{Candle, InstrumentId, SignalId};
 use monte_feed::{
@@ -31,6 +32,8 @@ use std::time::Instant;
 mod book_pricing;
 mod candles;
 mod context;
+mod dependents;
+mod event_scope;
 mod own_orders;
 mod packet;
 pub use packet::PacketFormula;
@@ -57,10 +60,10 @@ use signals::{
     build_implied_apy_signal, build_invalid_signal, build_linear_combination_signal,
     build_market_data_counter_signal, build_microprice_signal, build_midpoint_signal,
     build_now_signal, build_previous_packet_signal, build_price_for_notional_signal,
-    build_price_for_resting_quantity_signal, build_price_for_size_signal, build_time_clock_signal,
-    build_time_lag_signal, build_time_to_expiry_signal, build_trade_attr_impulse_signal,
-    build_trade_impact_impulse_signal, build_tree_ensemble_signal,
-    build_volume_clocked_ema_signal, build_weighted_ema_signal,
+    build_price_for_resting_quantity_signal, build_price_for_size_signal, build_realized_apy_signal,
+    build_time_clock_signal, build_time_lag_signal, build_time_to_expiry_signal,
+    build_trade_attr_impulse_signal, build_trade_impact_impulse_signal,
+    build_tree_ensemble_signal, build_volume_clocked_ema_signal, build_weighted_ema_signal,
 };
 pub use signals::{PropagationGate, time_clock_interval_ns};
 
@@ -160,6 +163,24 @@ pub trait Signal {
     fn id(&self) -> &SignalId;
     fn dependencies(&self) -> &[SignalId];
 
+    /// The dependency, if any, that must be active (valid, finite, and nonzero)
+    /// for this signal to do anything when a dependency changes, as `clock` is
+    /// for `EMA`. The graph then does not call the signal for a change that
+    /// happens while the clock is idle, including the clock turning off.
+    ///
+    /// Return it only if [`Self::on_signal_update`],
+    /// [`Self::on_signal_valid_update`], and
+    /// [`Self::on_after_packet_signal_changed`] all return no changes and leave
+    /// the signal's state alone while the clock is idle. A signal that rearms
+    /// when its clock turns off (`Aggregate`), or that applies another
+    /// dependency right away (`BollingerBand` with `num_std`), must not.
+    ///
+    /// It must be one of [`Self::dependencies`], and the graph reads it once,
+    /// when it is built.
+    fn gating_clock(&self) -> Option<&SignalId> {
+        None
+    }
+
     fn book_update_subscriptions(&self) -> &[InstrumentId] {
         &[]
     }
@@ -220,6 +241,20 @@ pub trait Signal {
         false
     }
 
+    /// Whether an event that changes none of this signal's inputs can still
+    /// change what it publishes, then or later, as `TimeLag` samples its input
+    /// whenever `now_ns` advances. Strategies simulated in one batch share a
+    /// signal only when it cannot, or when they take exactly the same events.
+    ///
+    /// The default says it can for every signal called on such events. Override
+    /// it only when those calls do nothing, such as a reset of a value already
+    /// reset.
+    fn sees_every_event(&self) -> bool {
+        self.now_subscribed()
+            || self.before_end_of_packet_subscribed()
+            || (self.after_packet_subscribed() && !self.after_packet_only_when_updated())
+    }
+
     /// The interval, in nanoseconds, of the time clock this signal pulses
     /// on, if any. The graph calls `on_time_clock` only on ticks where a clock
     /// with exactly this interval fires.
@@ -240,8 +275,10 @@ pub trait Signal {
         &[]
     }
 
-    /// Number of external levels needed on each own-order subscription,
-    /// in [bid, ask] order.
+    /// Number of external levels the graph keeps for this signal on each
+    /// own-order subscription, in [bid, ask] order. Zero for a signal that
+    /// walks the feed itself, through
+    /// [`Self::on_own_resting_orders_update_with_feed`].
     fn adjusted_depth(&self) -> [usize; 2] {
         [0, 0]
     }
@@ -345,6 +382,18 @@ pub trait Signal {
         SignalUpdate::none()
     }
 
+    /// What the graph calls when our orders on `instrument` change. Override
+    /// it instead of [`Self::on_own_resting_orders_update`] to read the book
+    /// as it stands; `feed` is `None` before the instrument has one.
+    fn on_own_resting_orders_update_with_feed(
+        &mut self,
+        ctx: &SignalContext,
+        instrument: &InstrumentId,
+        _feed: Option<&Feed>,
+    ) -> SignalUpdate {
+        self.on_own_resting_orders_update(ctx, instrument)
+    }
+
     fn value(&self) -> SignalValue;
     fn is_valid(&self) -> bool;
 }
@@ -412,6 +461,7 @@ impl SignalRegistry {
         registry.register("Now", build_now_signal);
         registry.register("TimeToExpiry", build_time_to_expiry_signal);
         registry.register("ImpliedApy", build_implied_apy_signal);
+        registry.register("RealizedApy", build_realized_apy_signal);
         registry.register("TreeEnsemble", build_tree_ensemble_signal);
         registry.register("TimeLag", build_time_lag_signal);
         registry.register("TradeImpactImpulse", build_trade_impact_impulse_signal);
@@ -495,7 +545,7 @@ pub struct SignalGraph {
     context: SignalContext,
     order: Vec<SignalId>,
     signal_indices: SignalIndices,
-    dependents_by_index: Vec<Vec<usize>>,
+    dependents_by_index: Vec<Dependents>,
     /// Signals that run `on_after_packet` on every packet (e.g. `PreviousPacket`).
     always_after_packet_subscribers: Vec<usize>,
     /// Indexed by signal index: true when a signal is `after_packet_subscribed()`
@@ -506,6 +556,8 @@ pub struct SignalGraph {
     before_end_of_packet_subscribers: Vec<usize>,
     time_clock_subscribers: Vec<usize>,
     now_subscribers: Vec<usize>,
+    /// Set only when strategies that take different events share this graph.
+    event_scopes: Option<event_scope::EventScopes>,
     candle_subscribers: Vec<usize>,
     own_resting_order_subscribers: Vec<usize>,
     feed_subscriptions: BTreeMap<InstrumentId, FeedSubscriptions>,
@@ -578,7 +630,7 @@ impl SignalGraph {
         let order = topological_order(&dependencies)?;
         let signal_indices = Self::build_signal_indices(&order);
         let dependents_by_index =
-            Self::build_dependents_by_index(&dependencies, &signal_indices, order.len());
+            Self::build_dependents_by_index(&signals, &signal_indices, &order);
         let (always_after_packet_subscribers, after_packet_on_update) =
             Self::build_after_packet_subscribers(&signals, &order);
         let before_end_of_packet_subscribers =
@@ -596,6 +648,9 @@ impl SignalGraph {
             signal.resolve_dependencies(&context);
             // Topological order: every input's type is already known.
             context.push_value_type(signal.value_type(&context));
+            if signal.adjusted_depth() == [0, 0] {
+                continue;
+            }
             for instrument in signal.own_resting_order_subscriptions() {
                 context
                     .adjusted_books
@@ -625,6 +680,7 @@ impl SignalGraph {
             before_end_of_packet_subscribers,
             time_clock_subscribers,
             now_subscribers,
+            event_scopes: None,
             candle_subscribers,
             own_resting_order_subscribers,
             feed_subscriptions,
@@ -699,8 +755,10 @@ impl SignalGraph {
         }
     }
 
-    /// Swap a precomputed selection in for a packet, then restore it before
-    /// processing the packet tail. None emits every notification.
+    /// Swap in the signals to emit notifications for, leaving the previous
+    /// selection in `filter`. None emits every notification. Install one for a
+    /// whole replay when the caller reads only some signals' notifications, or
+    /// swap it back to restore full output.
     pub fn swap_notification_filter(&mut self, filter: &mut Option<NotificationFilter>) {
         assert!(filter.as_ref().is_none_or(|f| f.graph_id == self.id));
         std::mem::swap(&mut self.notification_filter, filter);
@@ -1032,6 +1090,11 @@ impl SignalGraph {
         let mut always_pos = 0usize;
         let always_len = self.always_after_packet_subscribers.len();
         loop {
+            while always_pos < always_len
+                && !self.event_reaches(self.always_after_packet_subscribers[always_pos])
+            {
+                always_pos += 1;
+            }
             let next_always = (always_pos < always_len)
                 .then(|| self.always_after_packet_subscribers[always_pos]);
             let next_dirty = dirty_after_packet.first();
@@ -1125,6 +1188,9 @@ impl SignalGraph {
 
         for subscriber_index in 0..self.before_end_of_packet_subscribers.len() {
             let index = self.before_end_of_packet_subscribers[subscriber_index];
+            if !self.event_reaches(index) {
+                continue;
+            }
             // Flush pending dependency updates up through this subscriber's
             // topological index so it sees settled inputs from earlier EOP
             // callbacks and their non-EOP dependents, without eagerly running
@@ -1183,15 +1249,17 @@ impl SignalGraph {
         now_ns: u64,
         notifications: &mut Vec<SignalNotification>,
     ) {
-        if now_ns == self.context.now_ns() {
-            return;
-        }
+        let advances = match &mut self.event_scopes {
+            Some(scopes) => scopes.advance(now_ns),
+            None => now_ns != self.context.now_ns(),
+        };
         self.context.set_now_ns(now_ns);
-        if self.now_subscribers.is_empty() {
+        if !advances || self.now_subscribers.is_empty() {
             return;
         }
         self.process_subscriber_callbacks_into(
             |graph| &graph.now_subscribers,
+            Self::now_advances,
             notifications,
             |signal, ctx| signal.on_now_changed(ctx),
         );
@@ -1241,10 +1309,12 @@ impl SignalGraph {
     /// and when they changed, calls the signals that read them. Only a live
     /// strategy calls this: the books signal sampling and simulation replay
     /// were recorded without its orders, so there is nothing to take off.
+    /// `feed` is `instrument`'s, if it has one yet: a depth price walks it.
     pub fn set_own_resting_orders(
         &mut self,
         instrument: &InstrumentId,
         orders: OwnRestingOrders,
+        feed: Option<&Feed>,
     ) -> Vec<SignalNotification> {
         if !self.context.set_own_resting_orders(instrument, orders) {
             return Vec::new();
@@ -1256,7 +1326,7 @@ impl SignalGraph {
                     .own_resting_order_subscriptions()
                     .contains(instrument)
                 {
-                    signal.on_own_resting_orders_update(ctx, instrument)
+                    signal.on_own_resting_orders_update_with_feed(ctx, instrument, feed)
                 } else {
                     SignalUpdate::none()
                 }
@@ -1331,13 +1401,19 @@ impl SignalGraph {
         callback: impl FnMut(&mut dyn Signal, &SignalContext) -> SignalUpdate,
     ) -> Vec<SignalNotification> {
         let mut notifications = Vec::new();
-        self.process_subscriber_callbacks_into(subscribers, &mut notifications, callback);
+        self.process_subscriber_callbacks_into(
+            subscribers,
+            Self::event_reaches,
+            &mut notifications,
+            callback,
+        );
         notifications
     }
 
     fn process_subscriber_callbacks_into(
         &mut self,
         subscribers: fn(&Self) -> &Vec<usize>,
+        reaches: fn(&Self, usize) -> bool,
         notifications: &mut Vec<SignalNotification>,
         mut callback: impl FnMut(&mut dyn Signal, &SignalContext) -> SignalUpdate,
     ) {
@@ -1345,6 +1421,9 @@ impl SignalGraph {
 
         for subscriber_index in 0..subscribers(self).len() {
             let index = subscribers(self)[subscriber_index];
+            if !reaches(self, index) {
+                continue;
+            }
             let update = {
                 let signal = self.signals[index].as_mut();
                 callback(signal, &self.context)
@@ -1742,23 +1821,24 @@ impl SignalGraph {
     }
 
     fn build_dependents_by_index(
-        dependencies: &BTreeMap<SignalId, Vec<SignalId>>,
+        signals: &BTreeMap<SignalId, Box<dyn Signal>>,
         signal_indices: &SignalIndices,
-        signal_count: usize,
-    ) -> Vec<Vec<usize>> {
-        let mut dependents_by_index = vec![Vec::new(); signal_count];
-        for (id, dependencies) in dependencies {
-            let dependent_index = *signal_indices.get(id).expect("topological id exists");
-            for dependency in dependencies {
-                let dependency_index = *signal_indices
-                    .get(dependency)
-                    .expect("dependency id exists");
-                dependents_by_index[dependency_index].push(dependent_index);
+        order: &[SignalId],
+    ) -> Vec<Dependents> {
+        let mut dependents_by_index: Vec<Dependents> = Vec::new();
+        dependents_by_index.resize_with(order.len(), Dependents::default);
+        for (index, id) in order.iter().enumerate() {
+            let signal = &signals[id];
+            let gating_clock = signal.gating_clock().map(|clock| {
+                assert!(
+                    signal.dependencies().contains(clock),
+                    "{id}: gating clock {clock} is not one of its dependencies"
+                );
+                signal_indices[clock]
+            });
+            for dependency in signal.dependencies() {
+                dependents_by_index[signal_indices[dependency]].insert(index, gating_clock);
             }
-        }
-        for dependents in &mut dependents_by_index {
-            dependents.sort_unstable();
-            dependents.dedup();
         }
         dependents_by_index
     }
@@ -1878,9 +1958,7 @@ impl SignalGraph {
     }
 
     fn schedule_dependents_for_index(&self, index: usize, pending: &mut PendingSignals) {
-        for dependent in &self.dependents_by_index[index] {
-            pending.insert(*dependent);
-        }
+        self.dependents_by_index[index].schedule(&self.context.numeric, pending);
     }
 
     fn pop_next_dependency_up_to(
@@ -2357,6 +2435,21 @@ pub fn required_signal_id_param(config: &SignalConfig, field: &str) -> Result<Si
         None => Err(BuildError::MissingField {
             signal: config.id.clone(),
             field: field.to_owned(),
+        }),
+    }
+}
+
+pub fn optional_signal_id_param(
+    config: &SignalConfig,
+    field: &str,
+) -> Result<Option<SignalId>, BuildError> {
+    match config.params.get(field) {
+        Some(Value::String(value)) => Ok(Some(SignalId::from(value.as_str()))),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(BuildError::InvalidField {
+            signal: config.id.clone(),
+            field: field.to_owned(),
+            message: "must be a signal id string or null".to_owned(),
         }),
     }
 }

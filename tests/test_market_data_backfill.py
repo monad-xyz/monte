@@ -110,7 +110,7 @@ class MarketDataBackfillTests(unittest.TestCase):
 
             self.assertEqual(
                 plan.writer_command,
-                ("/repo/target/release/kuru_recorder",),
+                ("/repo/target/release/recorder", "kuru"),
             )
             self.assertEqual(
                 plan.finalize_command,
@@ -162,7 +162,9 @@ class MarketDataBackfillTests(unittest.TestCase):
                         "-p",
                         "monte-market-data-recorder",
                         "--bin",
-                        f"{exchange}_recorder",
+                        "recorder",
+                        "--",
+                        exchange,
                     ),
                 )
                 # The recorder resolves the markets the caller's recorded
@@ -539,7 +541,7 @@ class MarketDataBackfillTests(unittest.TestCase):
             plan = build_backfill_plan(request)
 
             def fake_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
-                if "kuru_recorder" in argv:
+                if "recorder" in argv:
                     path = (
                         plan.staging_market_data_root
                         / "kuru"
@@ -580,7 +582,9 @@ class MarketDataBackfillTests(unittest.TestCase):
             during_the_next_copy = []
             calls = []
 
-            def rclone(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            def rclone(
+                argv: list[str], timeout: float | None = None
+            ) -> subprocess.CompletedProcess[str]:
                 source = Path(argv[2])
                 calls.append(argv)
                 if source.suffix == ".avro" and during_the_next_copy:
@@ -674,6 +678,74 @@ class MarketDataBackfillTests(unittest.TestCase):
             self.assertEqual(payload["exchange"], "tardis")
             self.assertIn("tardis_backfill", payload["writer_command"])
             self.assertIsNone(payload["end_block"])
+
+    def test_bullet_plan_uses_timestamp_only_backfill(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            request = BackfillRequest(
+                exchange="bullet",
+                write_start_ns=100,
+                write_end_ns=200,
+                market_data_root=root / "market_data",
+                staging_root=root / "staging",
+                repo_root=Path("/repo"),
+                binary_dir=Path("/repo/target/release"),
+                avro_codec="null",
+                segment_seconds=900,
+                skip_catalog=True,
+            )
+
+            plan = build_backfill_plan(request)
+
+            self.assertEqual(plan.writer_command, ("/repo/target/release/bullet_backfill",))
+            self.assertIsNone(plan.replay_start_block)
+            self.assertIsNone(plan.end_block)
+            self.assertEqual(plan.writer_env["MARKET_DATA_ROOT"], str(plan.staging_market_data_root))
+            self.assertEqual(plan.writer_env["WRITE_START_NS"], "100")
+            self.assertEqual(plan.writer_env["WRITE_END_NS"], "200")
+            self.assertEqual(plan.writer_env["AVRO_CODEC"], "null")
+            self.assertEqual(plan.writer_env["SEGMENT_SECONDS"], "900")
+            self.assertTrue(plan.definition.writer_finalizes_segments)
+            self.assertNotIn("START_BLOCK", plan.writer_env)
+            self.assertNotIn("END_BLOCK", plan.writer_env)
+
+    def test_cryptohftdata_cli_plan_and_timestamp_only_validation(self) -> None:
+        with TemporaryDirectory() as tmp:
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = main(
+                    [
+                        "plan",
+                        "--exchange",
+                        "cryptohftdata",
+                        "--start",
+                        "2026-12-23T03:00:00Z",
+                        "--end",
+                        "2026-12-23T04:00:00Z",
+                        "--market-data-root",
+                        str(Path(tmp) / "chft"),
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["exchange"], "cryptohftdata")
+            self.assertIn("cryptohftdata_backfill", payload["writer_command"])
+            self.assertTrue(payload["writer_finalizes_segments"])
+            self.assertIsNone(payload["end_block"])
+
+            bad_request = BackfillRequest(
+                exchange="cryptohftdata",
+                write_start_ns=100,
+                write_end_ns=200,
+                market_data_root=Path(tmp) / "chft",
+                staging_root=Path(tmp) / "staging",
+                repo_root=Path("."),
+                replay_start_block=10,
+                skip_catalog=True,
+            )
+            with self.assertRaisesRegex(ValueError, "timestamp-based"):
+                build_backfill_plan(bad_request)
 
 
 if __name__ == "__main__":

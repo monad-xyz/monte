@@ -162,8 +162,13 @@ impl Session {
 
     async fn open_and_cancel_all(&mut self) -> Result<Socket, String> {
         let updates = &mut self.handshake_updates;
-        let mut socket =
-            open_session(&self.websocket_url, &self.rest.account, |v| updates.push(v)).await?;
+        let mut socket = open_session(
+            &self.websocket_url,
+            &self.rest.account,
+            self.orders.subscribes_to_funding(),
+            |v| updates.push(v),
+        )
+        .await?;
         let mut first_error = None;
         for (id, post, count) in self.orders.cancel_all_posts(now_timestamp_ns())? {
             send_text(&mut socket, post).await?;
@@ -323,8 +328,15 @@ impl Session {
                     self.output.emit_all(rejected);
                     // Evidence covered by this plan may have blocked the first
                     // attempt. A late noop needs a new fill read on the next pass.
-                    if plan.is_some() {
-                        self.invalidate_unknown(&mut schedule, &unknown, plan)
+                    if let Some(plan) = plan {
+                        let missing = self.orders.missing_from_history(plan);
+                        if !missing.is_empty() {
+                            eprintln!(
+                                "Hyperliquid recovery requests missing from history: {missing:?}"
+                            );
+                        }
+                        unknown.extend(missing);
+                        self.invalidate_unknown(&mut schedule, &unknown, Some(plan))
                             .await?;
                     }
                 }

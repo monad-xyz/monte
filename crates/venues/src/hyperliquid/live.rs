@@ -28,8 +28,10 @@
 //! the heartbeat loop, and disarms it only after a clean sweep with no
 //! pending reconciliation.
 
+mod funding;
 mod recovery;
 
+use self::funding::Funding;
 use super::orders::{CancelAction, HyperliquidOrders};
 use super::signing::HyperliquidSigner;
 use super::units::OrderUnits;
@@ -253,6 +255,12 @@ fn start(
         &account,
         now_timestamp_ns(),
     );
+    let subscribes_to_funding = orders.subscribes_to_funding();
+    let mut funding = Funding::new(
+        config.instrument.clone(),
+        orders.units().coin.clone(),
+        now_timestamp_ns() / 1_000_000,
+    );
     let sweep = |orders: &mut HyperliquidOrders| {
         cancel_resting_at_startup(
             &mut RestingHyperliquidOrders {
@@ -270,15 +278,26 @@ fn start(
         if let Some(leverage) = config.leverage {
             rest.set_leverage(&mut orders, leverage).await?;
         }
-        rest.log_request_budget().await;
-        open_session(&config.websocket_url, &rest.account, |message| {
-            if message["channel"] == "orderUpdates" {
-                updates.push(message);
-            }
-        })
+        tokio::join!(rest.log_request_budget(), rest.log_account_mode());
+        open_session(
+            &config.websocket_url,
+            &rest.account,
+            subscribes_to_funding,
+            |message| {
+                if matches!(
+                    message["channel"].as_str(),
+                    Some("orderUpdates" | "userFundings")
+                ) {
+                    updates.push(message);
+                }
+            },
+        )
         .await
     })?;
     for update in updates {
+        for payment in funding.on_message(&update) {
+            output.funding(payment);
+        }
         orders
             .on_text(&update.to_string(), now_timestamp_ns())
             .map_err(|error| error.to_string())?;
@@ -302,6 +321,7 @@ fn start(
         dms_enabled,
         dms_refresh: None,
         orders,
+        funding,
         socket,
         commands,
         output,
@@ -323,6 +343,7 @@ struct Session {
     dms_enabled: bool,
     dms_refresh: Option<DeadManRefreshFuture>,
     orders: HyperliquidOrders,
+    funding: Funding,
     socket: Socket,
     commands: mpsc::Receiver<WorkerCommand>,
     output: WorkerOutput,
@@ -590,6 +611,9 @@ impl Session {
         let events = self.orders.on_text(text, now_timestamp_ns())?;
         self.emit_venue_times();
         self.output.emit_all(events);
+        for payment in self.funding.on_text(text) {
+            self.output.funding(payment);
+        }
         Ok(())
     }
 
@@ -764,19 +788,25 @@ pub(crate) fn schedule_cancel_action(trigger_ms: Option<u64>) -> Wire {
     }
 }
 
-/// Connect and subscribe to the account's order updates and fills.
+/// Connect and subscribe to the account's order updates and fills, plus
+/// funding payments for perps.
 async fn open_session(
     url: &str,
     account: &str,
+    subscribes_to_funding: bool,
     mut on_update: impl FnMut(Value),
 ) -> Result<Socket, String> {
     let mut socket = connect(url).await?;
-    for kind in ["orderUpdates", "userFills"] {
+    let mut kinds = vec!["orderUpdates", "userFills"];
+    if subscribes_to_funding {
+        kinds.push("userFundings");
+    }
+    for kind in &kinds {
         let subscribe =
             json!({"method": "subscribe", "subscription": {"type": kind, "user": account}});
         send_text(&mut socket, subscribe.to_string()).await?;
     }
-    let mut pending = vec!["orderUpdates", "userFills"];
+    let mut pending = kinds;
     within(HANDSHAKE_TIMEOUT, "the subscriptions", async {
         while !pending.is_empty() {
             let message = next_json(&mut socket, VENUE).await?;
@@ -826,6 +856,24 @@ pub(crate) struct Rest {
     api_url: String,
     /// The account traded, lowercase.
     account: String,
+}
+
+/// What to log for a `userAbstraction` reply, or `None` in Standard mode, which
+/// reads `disabled` once chosen and `default` before that. Hyperliquid
+/// prioritizes cancels and post-only orders only for Standard accounts.
+pub(crate) fn account_mode_message(reply: Result<Value, String>) -> Option<String> {
+    let error = match reply {
+        Ok(Value::String(mode)) if mode == "default" || mode == "disabled" => return None,
+        Ok(Value::String(mode)) => {
+            return Some(format!(
+                "WARNING: Hyperliquid account mode is {mode}: cancels and post-only orders \
+                 are slower without mempool priority. Switch the account to Manual (Standard) mode"
+            ));
+        }
+        Ok(other) => format!("unexpected reply {other}"),
+        Err(error) => error,
+    };
+    Some(format!("Hyperliquid: cannot read the account mode: {error}"))
 }
 
 impl Rest {
@@ -1082,6 +1130,17 @@ impl Rest {
                 limit["nRequestsUsed"], limit["nRequestsCap"], limit["cumVlm"]
             ),
             Err(error) => eprintln!("Hyperliquid: cannot read the request budget: {error}"),
+        }
+    }
+
+    /// Warn if the account's mode slows its orders. It can still trade, so a
+    /// slow mode or a failed read does not stop startup.
+    async fn log_account_mode(&self) {
+        let reply = self
+            .info(json!({"type": "userAbstraction", "user": self.account}))
+            .await;
+        if let Some(message) = account_mode_message(reply) {
+            eprintln!("{message}");
         }
     }
 

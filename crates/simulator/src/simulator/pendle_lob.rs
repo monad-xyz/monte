@@ -32,7 +32,7 @@ use crate::util::{QTY_EPSILON, limit_price_crosses_resting, opposite_side, side_
 use monte_core::{BookLevel, InstrumentId, Side, Timestamp};
 use monte_engine::BookSnapshot;
 use monte_feed::FeedBookLevel;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 /// Seconds per Pendle 365-day year (`MarketMathCore.IMPLIED_RATE_TIME`), in ns.
 const YEAR_NS: f64 = 365.0 * 86_400.0 * 1_000_000_000.0;
@@ -67,6 +67,17 @@ pub(super) enum PendleLobKind {
     Yt,
 }
 
+/// Whether a `PENDLELOB` market's token decimals are explicitly known from its
+/// recorded `market_definition` or inferred from observed quantities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenDecimals {
+    /// Explicit `pt_decimals` from `market_definition`.
+    Configured(u8),
+    /// Fallback heuristic (`Some(true)` = 6 decimals, `Some(false)` = finer,
+    /// `None` = not yet observed) used only when `pt_decimals` is unavailable.
+    Inferred(Option<bool>),
+}
+
 /// Static parameters for one `PENDLELOB` simulator instance, parsed from its
 /// canonical `PENDLELOB.<chain_id>.<PT|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,8 +85,7 @@ pub(super) struct PendleLobModel {
     pub(super) kind: PendleLobKind,
     pub(super) expiry_ns: Timestamp,
     pub(super) feed: LevelFeed,
-    /// Whether PT and YT have 6 decimals rather than 18, once a quantity told.
-    six_decimals: Option<bool>,
+    decimals: TokenDecimals,
 }
 
 impl PendleLobModel {
@@ -88,32 +98,55 @@ impl PendleLobModel {
             kind,
             expiry_ns,
             feed,
-            six_decimals: None,
+            decimals: TokenDecimals::Inferred(None),
         })
     }
 
-    /// Learn the token's decimals from quantities the venue sent. The
-    /// instrument does not carry them.
+    /// Pin the market's token decimals from `market_definition.pt_decimals`,
+    /// disabling quantity-based inference.
+    pub(super) fn set_pt_decimals(&mut self, pt_decimals: u8) {
+        self.decimals = TokenDecimals::Configured(pt_decimals);
+    }
+
+    /// Learn the token's decimals from quantities the venue sent when
+    /// `pt_decimals` was not configured from `market_definition`.
     pub(super) fn observe_quantities(&mut self, quantities: impl Iterator<Item = f64>) {
+        let TokenDecimals::Inferred(six_decimals) = &mut self.decimals else {
+            return;
+        };
         for quantity in quantities {
             let units = quantity / TOKEN_UNIT;
             let off = (units - units.round()).abs();
-            if !(units < 1e14) || self.six_decimals == Some(false) {
+            if !(units < 1e14) || *six_decimals == Some(false) {
                 continue;
             }
             if off > 1e-6 + 4.0 * f64::EPSILON * units {
-                self.six_decimals = Some(false);
+                *six_decimals = Some(false);
             } else if units.round() % 1_000.0 != 0.0 {
                 // A round quantity fits both.
-                self.six_decimals = Some(true);
+                *six_decimals = Some(true);
             }
         }
     }
 
-    /// Whether amounts settle in whole units of [`TOKEN_UNIT`]. The units of a
-    /// token with 18 decimals are below what `f64` can hold.
+    /// Raw token units per `1.0` token when whole-unit settlement fits in `f64`
+    /// (`pt_decimals <= 8`, e.g. `1e6` for 6-decimal tokens, or inferred 6
+    /// decimals). `None` for 18-decimal tokens, whose smallest units are below
+    /// `f64` precision.
+    pub(super) fn units_per_token(self) -> Option<f64> {
+        match self.decimals {
+            TokenDecimals::Configured(decimals) if decimals <= 8 => {
+                Some(10f64.powi(i32::from(decimals)))
+            }
+            TokenDecimals::Configured(_) => None,
+            TokenDecimals::Inferred(Some(true)) => Some(1.0 / TOKEN_UNIT),
+            TokenDecimals::Inferred(_) => None,
+        }
+    }
+
+    /// Whether amounts settle in whole representable token units.
     pub(super) fn settles_in_token_units(self) -> bool {
-        self.six_decimals == Some(true)
+        self.units_per_token().is_some()
     }
 
     /// Whether makers on `side` buy PT, and so are filled as rates rise.
@@ -138,12 +171,10 @@ impl PendleLobModel {
             PendleLobKind::Pt => 1.0 - price,
             PendleLobKind::Yt => price,
         };
-        let units = if self.six_decimals == Some(true) {
-            1.0 / yt_price
-        } else {
-            1.0
-        };
-        TOKEN_UNIT * units / quantity
+        match self.units_per_token() {
+            Some(units_per_token) => (1.0 / units_per_token) / yt_price / quantity,
+            None => TOKEN_UNIT / quantity,
+        }
     }
 
     /// How far rounding to whole tokens can move the price of a fill.
@@ -216,6 +247,47 @@ impl PendleLobModel {
             }
         };
         (key > 0.0 && key < 1.0 && key.is_finite()).then_some(key)
+    }
+
+    /// The rate of an [`Self::apy_key`], to the 0.001% Pendle labels levels with.
+    pub(super) fn key_apy(self, key: f64) -> f64 {
+        match self.kind {
+            PendleLobKind::Pt => 1.0 / key - 1.0,
+            PendleLobKind::Yt => key / (1.0 - key),
+        }
+    }
+
+    /// Whether a level Pendle labels `apy` holds orders in `range`. The label is
+    /// rounded up where makers buy PT and down where they sell it, so an order
+    /// right at the edge can show up to one bucket past it. Large makers quote
+    /// there.
+    pub(super) fn label_in_range(self, side: Side, apy: f64, range: &RangeInclusive<f64>) -> bool {
+        const NOISE: f64 = 1e-9;
+        let (below, above) = if self.buys_pt(side) {
+            (NOISE, MIN_QUANTIZED_APY + NOISE)
+        } else {
+            (MIN_QUANTIZED_APY + NOISE, NOISE)
+        };
+        (range.start() - below..=range.end() + above).contains(&apy)
+    }
+
+    /// The `PT` price of an implied APY.
+    pub(super) fn pt_price(self, apy: f64, timestamp: Timestamp) -> f64 {
+        let years = self.expiry_ns.saturating_sub(timestamp) as f64 / YEAR_NS;
+        libm::exp(-libm::log1p(apy) * years)
+    }
+
+    /// The `PT` price and implied APY of `price`, or `None` where it has none.
+    pub(super) fn pt_price_and_apy(self, price: f64, timestamp: Timestamp) -> Option<(f64, f64)> {
+        let pt_price = match self.kind {
+            PendleLobKind::Pt => price,
+            PendleLobKind::Yt => 1.0 - price,
+        };
+        if timestamp >= self.expiry_ns || !(pt_price > 0.0 && pt_price < 1.0) {
+            return None;
+        }
+        let years = (self.expiry_ns - timestamp) as f64 / YEAR_NS;
+        Some((pt_price, libm::expm1(-libm::log(pt_price) / years)))
     }
 
     /// Monotonic queue key for any positive strategy order price, including
@@ -310,7 +382,7 @@ impl RealPriceSlice {
     fn still_shown_by(&self, level: &FeedBookLevel, model: PendleLobModel) -> bool {
         let off = (level.price - self.price).abs();
         off <= f64::EPSILON
-            || (model.six_decimals == Some(true)
+            || (model.settles_in_token_units()
                 && off
                     <= model.unit_error(self.price, self.quantity)
                         + model.unit_error(level.price, level.quantity())
@@ -329,14 +401,14 @@ impl RealPriceSlice {
     fn rounding_hides_refresh(&self, level: &FeedBookLevel, model: PendleLobModel) -> bool {
         let rounding = model.unit_error(self.price, self.quantity)
             + model.unit_error(level.price, level.quantity());
-        model.six_decimals == Some(true)
+        model.settles_in_token_units()
             && rounding > model.drift(self.price, self.clock, REFRESH_NS / 3)
     }
 
     /// Whether an order resting at `rest` has the rate this level shows. With 6
     /// decimals the shown price is rounded.
     fn shows_rate_of(&self, rest: PendleRest, model: PendleLobModel) -> bool {
-        let rounding = if model.six_decimals == Some(true) {
+        let rounding = if model.settles_in_token_units() {
             model.unit_error(self.price, self.quantity)
         } else {
             0.0
@@ -372,6 +444,19 @@ impl RealPriceSlice {
 struct PendleLobBucket {
     total_quantity: f64,
     slices: Vec<RealPriceSlice>,
+}
+
+impl PendleLobBucket {
+    /// The price of each slice and what is left of it, best first: `visible` is
+    /// what trades left of the bucket, and our IOCs took from single slices.
+    fn available(&self, visible: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
+        let mut traded = (self.total_quantity - visible).max(0.0);
+        self.slices.iter().map(move |slice| {
+            let untraded = (slice.quantity - traded).max(0.0);
+            traded = (traded - slice.quantity).max(0.0);
+            (slice.price, (untraded - slice.aggressed).max(0.0))
+        })
+    }
 }
 
 /// When Pendle priced the levels of one side.
@@ -802,6 +887,18 @@ impl PendleLobState {
         removed
     }
 
+    /// What is left of each bucket of the last image after trades and our IOCs.
+    pub(super) fn remaining_levels(
+        &self,
+        book: &LevelBook,
+    ) -> impl Iterator<Item = (LevelKey, f64)> {
+        self.buckets.iter().map(|(&key, bucket)| {
+            let visible = book.visible_quantity(key).unwrap_or_default();
+            let left = bucket.available(visible).map(|(_, quantity)| quantity);
+            (key, left.sum())
+        })
+    }
+
     /// Record aggressive or passive-crossing consumption against one exact slice.
     pub(super) fn aggress_slice(&mut self, key: LevelKey, real_price: f64, quantity: f64) {
         let Some(bucket) = self.buckets.get_mut(&key) else {
@@ -850,8 +947,9 @@ fn infer_clock(
             };
             let log = -libm::log(pt_price);
             (log > 0.0 && log.is_finite()).then(|| {
+                let unit = model.units_per_token().map_or(TOKEN_UNIT, |u| 1.0 / u);
                 let errors = [
-                    TOKEN_UNIT / level.quantity(),
+                    unit / level.quantity(),
                     model.unit_error(level.price, level.quantity()),
                 ];
                 (log, errors.map(|error| error + 2.0 * f64::EPSILON))
@@ -1049,16 +1147,12 @@ impl OrderBookExchangeSimulator {
             if visible <= QTY_EPSILON {
                 continue;
             }
-            let mut traded_skip = (bucket.total_quantity - visible).max(0.0);
-            for slice in &bucket.slices {
-                let rem_visible = (slice.quantity - traded_skip).max(0.0);
-                traded_skip = (traded_skip - slice.quantity).max(0.0);
-                if !limit_price_crosses_resting(side, limit_price, slice.price) {
+            for (price, available) in bucket.available(visible) {
+                if !limit_price_crosses_resting(side, limit_price, price) {
                     break;
                 }
-                let rem_available = (rem_visible - slice.aggressed).max(0.0);
-                if rem_available > QTY_EPSILON {
-                    best = Some((key, rem_available, slice.price));
+                if available > QTY_EPSILON {
+                    best = Some((key, available, price));
                     break 'outer;
                 }
             }
@@ -1203,8 +1297,8 @@ mod tests {
         let level = move |apy: f64, clock: u64, quantity: f64| {
             let years = (model.expiry_ns - clock * SEC) as f64 / YEAR_NS;
             let pt = libm::pow(1.0 + apy, -years);
-            let pt = if model.six_decimals == Some(true) {
-                (pt * quantity * 1e6).round() / 1e6 / quantity
+            let pt = if let Some(units_per_token) = model.units_per_token() {
+                (pt * quantity * units_per_token).round() / units_per_token / quantity
             } else {
                 pt
             };
@@ -1321,6 +1415,42 @@ mod tests {
         ));
     }
 
+    /// Days are counted one by one from 1 January 2024.
+    #[test]
+    fn dates_follow_the_calendar() {
+        const MONTHS: [(&str, u32); 12] = [
+            ("JAN", 31),
+            ("FEB", 28),
+            ("MAR", 31),
+            ("APR", 30),
+            ("MAY", 31),
+            ("JUN", 30),
+            ("JUL", 31),
+            ("AUG", 31),
+            ("SEP", 30),
+            ("OCT", 31),
+            ("NOV", 30),
+            ("DEC", 31),
+        ];
+        let mut day_number = 19_723;
+        for year in 2024..2032 {
+            for (month, days) in MONTHS {
+                let days = days + u32::from(month == "FEB" && year % 4 == 0);
+                for day in 1..=days {
+                    assert_eq!(
+                        parse_ddmmmyyyy_utc_seconds(&format!("{day:02}{month}{year}")),
+                        Some(day_number * 86_400)
+                    );
+                    day_number += 1;
+                }
+                for day in [0, days + 1] {
+                    let raw = format!("{day:02}{month}{year}");
+                    assert_eq!(parse_ddmmmyyyy_utc_seconds(&raw), None, "{raw}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn quantities_tell_the_decimals() {
         let decimals = |quantities: &[f64]| {
@@ -1330,13 +1460,37 @@ mod tests {
             )
             .unwrap();
             model.observe_quantities(quantities.iter().copied());
-            model.six_decimals
+            match model.decimals {
+                TokenDecimals::Inferred(inferred) => inferred,
+                TokenDecimals::Configured(_) => unreachable!(),
+            }
         };
         assert_eq!(decimals(&[13_000.0, 0.5]), None);
         assert_eq!(decimals(&[13_000.0, 32_813.066_709]), Some(true));
         assert_eq!(decimals(&[7_991_623.835_287_116]), Some(false));
         // One finer quantity settles it, whatever comes next.
         assert_eq!(decimals(&[50.107_227_046_711_88, 1.234_567]), Some(false));
+
+        // Explicit pt_decimals pins settlement regardless of observed quantities.
+        let mut model_18 = PendleLobModel::from_instrument(
+            &InstrumentId::from("PENDLELOB.1.PT_STRCX_28JAN2027_B6FE0F"),
+            LevelFeed::default(),
+        )
+        .unwrap();
+        model_18.set_pt_decimals(18);
+        model_18.observe_quantities([100.123_456, 32_813.066_709].into_iter());
+        assert_eq!(model_18.units_per_token(), None);
+        assert!(!model_18.settles_in_token_units());
+
+        let mut model_6 = PendleLobModel::from_instrument(
+            &InstrumentId::from("PENDLELOB.1.PT_USD3_28JAN2027_B6FE0F"),
+            LevelFeed::default(),
+        )
+        .unwrap();
+        model_6.set_pt_decimals(6);
+        model_6.observe_quantities([1_000.0, 5_000.0].into_iter());
+        assert_eq!(model_6.units_per_token(), Some(1e6));
+        assert!(model_6.settles_in_token_units());
     }
 
     #[test]

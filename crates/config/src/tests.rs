@@ -1,6 +1,34 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[test]
+fn baseline_edge_takes_a_number_or_a_known_signal_on_both_actor_types() {
+    let with_edge = |edge: &str| {
+        let json = VALID_STRATEGY
+            .replace(r#""baseline_edge_bps": 1"#, &format!(r#""baseline_edge_bps": {edge}"#))
+            .replace(r#""baseline_edge_bps": 2"#, &format!(r#""baseline_edge_bps": {edge}"#));
+        StrategyConfig::from_json(&json)
+    };
+    for (edge, expected) in [
+        ("3", EdgeConfig::Fixed(3.0)),
+        ("1e-05", EdgeConfig::Fixed(1e-5)),
+        (
+            r#""Midpoint:okx""#,
+            EdgeConfig::Signal(SignalId::from("Midpoint:okx")),
+        ),
+    ] {
+        let config = with_edge(edge).unwrap();
+        assert_eq!(config.actors.len(), 2);
+        for actor in &config.actors {
+            assert_eq!(actor.fields().baseline_edge_bps, &expected);
+        }
+    }
+    for edge in ["-1", r#""Midpoint:missing""#, "true", "null", "[2]"] {
+        let error = with_edge(edge).unwrap_err().to_string();
+        assert!(error.contains("baseline_edge_bps"), "{edge}: {error}");
+    }
+}
+
 const VALID_STRATEGY: &str = r#"
     {
       "actors": [
@@ -2204,9 +2232,11 @@ fn parses_extended_venue() {
     assert_eq!(venue.market_name.as_deref(), Some("BTC-USD"));
     assert_eq!(venue.network, None);
     assert_eq!(venue.api_key_env, None);
+    assert_eq!(venue.max_requests_per_minute, None);
 
     let spot_venue = r#"    "instrument": "EXTENDED.BTCUSDC",
     "market_name": "BTCSPOT-USD",
+    "max_requests_per_minute": 500,
     "tick_size": 1.0,
     "target_base_quantity": 0.1,
     "network": "testnet",
@@ -2217,6 +2247,7 @@ fn parses_extended_venue() {
     assert_eq!(config.venues[0].target_base_quantity(), Some(0.1));
     let venue = config.venues[0].as_extended().unwrap();
     assert_eq!(venue.market_name.as_deref(), Some("BTCSPOT-USD"));
+    assert_eq!(venue.max_requests_per_minute, Some(500));
     assert_eq!(venue.network, Some(ExtendedNetworkConfig::Testnet));
     assert_eq!(venue.api_key_env.as_deref(), Some("MY_EXTENDED_KEY"));
 }
@@ -2238,6 +2269,11 @@ fn extended_venue_validates_fields() {
             "EXTENDED.BTCUSDCP",
             format!("{EXTENDED_VENUE},\n    \"leverage\": 0"),
             "venue.leverage: must be at least 1",
+        ),
+        (
+            "EXTENDED.BTCUSDCP",
+            format!("{EXTENDED_VENUE},\n    \"max_requests_per_minute\": 99"),
+            "venue.max_requests_per_minute: must be at least 100",
         ),
         (
             "EXTENDED.BTCUSDC",
@@ -3747,6 +3783,37 @@ fn based_perp_and_spot_venue_config_validation() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("BASED spot has no native modify"), "{err}");
+}
+
+#[test]
+fn arcus_venue_names_its_market_and_account() {
+    let json = valid_runtime_json()
+        .replace(DEFAULT_VENUE, r#""venue": {
+            "type": "Arcus", "instrument": "ARCUS.BTCUSDGP", "market": "BTC-USD",
+            "account_address": "0xabcdef0123456789abcdef0123456789abcdef01",
+            "tick_size": 1.0, "network": "testnet"
+        }"#)
+        .replace("KURU2.MONUSDC", "ARCUS.BTCUSDGP");
+    let config = RuntimeConfig::from_json(&json).unwrap();
+    let venue = &config.venues[0];
+    assert_eq!(venue.key_use(), KeyUse::Unshared);
+    assert_eq!(venue.venue_type(), "Arcus");
+    assert_eq!(venue.tick_size(), Some(1.0));
+    assert!(venue.signs_with_key());
+    let VenueConfig::Arcus(arcus) = venue else { panic!() };
+    assert_eq!((arcus.account_index, arcus.network), (0, Some(NetworkConfig::Testnet)));
+    for (old, new, expected) in [
+        (r#""market": "BTC-USD","#, "", "venue.market: missing"),
+        ("0xabcdef", "0x", "venue.account_address: expected"),
+        (r#""tick_size": 1.0"#, r#""tick_size": 0"#, "venue.tick_size"),
+        (r#""market""#, r#""account_index": 10, "market""#, "venue.account_index: must be 0 to 9"),
+        (r#""market""#, r#""shutdown_grace_secs": 0, "market""#, "venue.shutdown_grace_secs"),
+    ] {
+        assert_validation_message_contains(
+            RuntimeConfig::from_json(&json.replace(old, new)),
+            expected,
+        );
+    }
 }
 
 #[test]

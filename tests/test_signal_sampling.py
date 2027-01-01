@@ -590,6 +590,25 @@ class SignalSamplingSpecTests(unittest.TestCase):
             BollingerBand(*inputs, "percent_b").id, BollingerBand(*inputs, "upper").id
         )
 
+    def test_bollinger_band_min_std_is_optional(self) -> None:
+        inputs = (Midpoint("COINBASE.MONUSD"), TimeClock(1), Constant(20.0), Constant(2.0))
+        default = BollingerBand(*inputs, "percent_b")
+        self.assertIsNone(default.min_std)
+        self.assertNotIn("min_std", default.params)
+        self.assertNotIn("min_std", default._readable_str())
+        self.assertEqual(default.id, BollingerBand(*inputs, "percent_b", min_std=None).id)
+
+        floor = Midpoint("BINANCE.MONUSDTP")
+        floored = BollingerBand(*inputs, "percent_b", min_std=floor)
+        self.assertIs(floored.min_std, floor)
+        self.assertNotEqual(default.id, floored.id)
+        self.assertIn("min_std=", floored._readable_str())
+        self.assertEqual(
+            floored.required_instruments, {"COINBASE.MONUSD", "BINANCE.MONUSDTP"}
+        )
+        with self.assertRaisesRegex(TypeError, "min_std"):
+            BollingerBand(*inputs, "percent_b", min_std=1.0)
+
     def test_signal_id_is_deterministic_for_same_params(self) -> None:
         first = Signal(
             name="PriceForSize",
@@ -1964,7 +1983,8 @@ output_path.write_text("timestamp,value\\n1,2\\n")
         rows = list(csv.DictReader(io.StringIO(output)))
         self.assertGreaterEqual(len(rows), 10)
         clock_rows = 0
-        last_nonzero_trade_price: str | None = None
+        # The first clock row, at the start, comes before any trade.
+        last_nonzero_trade_price = ""
         for row in rows:
             if row["trade_price"] != "0":
                 last_nonzero_trade_price = row["trade_price"]
@@ -1972,9 +1992,9 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             if row[clock.id] == "1":
                 clock_rows += 1
                 self.assertEqual(row["trade_price"], "0")
-                self.assertIsNotNone(last_nonzero_trade_price)
                 self.assertEqual(row[last_trade_price.id], last_nonzero_trade_price)
-        self.assertGreater(clock_rows, 0)
+        self.assertEqual(clock_rows, 2)
+        self.assertTrue(last_nonzero_trade_price)
         self.assert_matches_fixture(output, fixture_stem)
 
     def test_binance_mon_accumulator_csv_signal_sampling_uses_rust_engine(

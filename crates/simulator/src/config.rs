@@ -1,5 +1,6 @@
-use monte_core::Timestamp;
 use monte_core::fees::{MAX_FEE_BPS, valid_fee_bps};
+use monte_core::{InstrumentId, Timestamp};
+use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
 use std::{error::Error, fmt};
 
@@ -10,8 +11,9 @@ const NS_PER_MS: Timestamp = 1_000_000;
 /// front half a quarter.
 pub const DEFAULT_CANCEL_AHEAD_EXPONENT: f64 = 2.0;
 
-/// How a level (L2) venue splits an unexplained cancellation between real
-/// quantity ahead of and behind a simulated resting order.
+/// What a level (L2) venue, which shows only each level's total, is assumed to
+/// hold ahead of a simulated resting order: where the order joins, and how an
+/// unexplained cancellation splits between ahead of it and behind.
 ///
 /// See `docs/concepts/simulator-fill-model/level-venues.md`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,6 +25,19 @@ pub enum LevelQueueModel {
     /// advancing `ahead` only when the remaining displayed quantity drops
     /// below it.
     RiskAverse,
+    /// PENDLELOB only: the order joins ahead of the quantity its level shows,
+    /// so no cancel can be ahead of it. The other models join behind. Pendle
+    /// publishes no rule for makers at one rate.
+    PendleFront,
+}
+
+impl LevelQueueModel {
+    /// Whether the model can be used for `instrument`. Other venues fill one
+    /// price in time order, so an order cannot join in front there.
+    pub fn supports(self, instrument: &InstrumentId) -> bool {
+        self != Self::PendleFront
+            || SourceExchange::from_instrument(instrument) == SourceExchange::PendleLob
+    }
 }
 
 impl Default for LevelQueueModel {
@@ -132,15 +147,25 @@ impl LatencyModel {
 pub struct OrderBookExchangeSimulatorConfig {
     pub kraken_futures: Option<KrakenFuturesRules>,
     pub latency_model: LatencyModel,
-    /// How a level venue splits unexplained cancellations between ahead and
-    /// behind a simulated resting order.
+    /// What a level venue is assumed to hold ahead of a simulated resting
+    /// order. A model that does not support the instrument is rejected.
     pub level_queue_model: LevelQueueModel,
+    /// On a plain level venue, whether a book message showing the other side at
+    /// or through a resting order of ours fills it before any trade reaches it.
+    /// True by default. False leaves the order waiting for a trade. CLMM pool orders
+    /// always fill from the pool's curve when a swap crosses them.
+    pub fill_on_book_cross: bool,
     /// The fees each fill pays.
     pub fees: FeeBps,
     /// On `PENDLELOB`, the market's annual taker fee rate. It replaces the
     /// taker side of `fees` with the contract's fee, which falls with the time
     /// left. Setting this on any other venue is rejected.
     pub taker_fee_per_year_bps: Option<f64>,
+    /// On `PENDLELOB`, `pt_decimals` from the recorded `market_definition`
+    /// segment header (e.g. `6` or `18`). When `None`, the simulator falls back
+    /// to inferring 6 vs. 18 decimals from observed quantities. Setting this on
+    /// any other venue is rejected.
+    pub pendle_lob_pt_decimals: Option<u8>,
     /// Lighter tier. Defaults to Premium.
     /// Setting this on any other venue is rejected.
     pub lighter_account_type: Option<LighterAccountType>,
@@ -221,8 +246,10 @@ impl OrderBookExchangeSimulatorConfig {
         Self {
             latency_model,
             level_queue_model: LevelQueueModel::default(),
+            fill_on_book_cross: true,
             fees: FeeBps::ZERO,
             taker_fee_per_year_bps: None,
+            pendle_lob_pt_decimals: None,
             split_maker_taker: false,
             lighter_account_type: None,
             kraken_futures: None,
@@ -249,6 +276,11 @@ impl OrderBookExchangeSimulatorConfig {
         self
     }
 
+    pub fn with_fill_on_book_cross(mut self, fill: bool) -> Self {
+        self.fill_on_book_cross = fill;
+        self
+    }
+
     /// Set the fill delta of a [`LatencyModel::ConstantReceive`]. Panics on
     /// venue time, which has none.
     pub fn with_fill_delta_vs_md_ms(mut self, delta_ms: i64) -> Self {
@@ -264,6 +296,11 @@ impl OrderBookExchangeSimulatorConfig {
 
     pub fn with_lighter_account_type(mut self, account_type: LighterAccountType) -> Self {
         self.lighter_account_type = Some(account_type);
+        self
+    }
+
+    pub fn with_pendle_lob_pt_decimals(mut self, pt_decimals: u8) -> Self {
+        self.pendle_lob_pt_decimals = Some(pt_decimals);
         self
     }
 

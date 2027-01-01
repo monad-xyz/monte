@@ -202,6 +202,18 @@ fn populate_fake_chain(chain: &mut FakeChain, state: &PendlePoolState) {
     chain.view(USDE, "symbol()", &[], hex_str("USDe"));
 }
 
+/// The `pyIndex` values `updates` publish as feed scalars.
+fn py_indexes(updates: &[MarketDataUpdate]) -> Vec<f64> {
+    updates
+        .iter()
+        .filter_map(MarketDataUpdate::as_scalar_update)
+        .map(|scalar| {
+            assert_eq!(scalar.key, "py_index");
+            scalar.finite_value().unwrap()
+        })
+        .collect()
+}
+
 #[test]
 fn paired_pt_yt_venue_matches_archive_replay_and_attributes_trades_exclusively() {
     let pt_def = sample_definition(PendleTokenKind::Pt);
@@ -385,6 +397,14 @@ fn paired_pt_yt_venue_matches_archive_replay_and_attributes_trades_exclusively()
             .count(),
         1
     );
+
+    // Both publish the new index once, and only for the event that moved it.
+    for index in 0..2 {
+        assert_eq!(
+            py_indexes(&live_by_mkt[&index]),
+            [(initial.py_index + 1_000_000) as f64 / 1e18]
+        );
+    }
 
     // Exact live-vs-archive parity for both PT and YT!
     let mut replayed_pt_updates = Vec::new();
@@ -572,12 +592,24 @@ async fn fake_chain_records_backfill_and_replays_continuous_windows() {
         "quiet boundary must not resync"
     );
     assert_eq!(proposed.sink().0, sink.0);
-    assert_eq!(sink.0.len(), 6);
+    // Each of the four snapshots carries the index after its book.
+    assert_eq!(sink.0.len(), 10);
+    let index = initial.py_index as f64 / 1e18;
+    assert_eq!(py_indexes(&sink.0), [index; 4]);
+    for pair in [0, 2, 6, 8].map(|at| &sink.0[at..at + 2]) {
+        assert!(pair[0].is_recorder_book_snapshot());
+        assert!(pair[1].as_scalar_update().is_some());
+    }
+    let books: Vec<_> = sink
+        .0
+        .iter()
+        .filter(|update| update.as_scalar_update().is_none())
+        .collect();
     // A continuous subscriber applying the diff must match a new subscriber.
     for index in 0..2 {
-        let old = sink.0[index].as_book_snapshot().unwrap();
-        let delta = sink.0[2 + index].as_multi_level_book_update().unwrap();
-        let fresh = sink.0[4 + index].as_book_snapshot().unwrap();
+        let old = books[index].as_book_snapshot().unwrap();
+        let delta = books[2 + index].as_multi_level_book_update().unwrap();
+        let fresh = books[4 + index].as_book_snapshot().unwrap();
         assert_ne!(old.bids[0].price, fresh.bids[0].price);
         for (side, before, after) in [
             (monte_core::Side::Buy, &old.bids, &fresh.bids),
@@ -631,6 +663,7 @@ async fn fake_chain_records_backfill_and_replays_continuous_windows() {
         assert!(!p1.is_empty(), "{inst_str} window 1 should seed snapshot");
         let snap = p1[0].updates()[0].as_book_snapshot().unwrap();
         assert!(snap.bids[0].price < snap.asks[0].price);
+        assert_eq!(py_indexes(p1[0].updates()), [index]);
 
         // Second window invokes `refresh_on_continue` (time-to-expiry drift redraw!).
         let p2 = PendleHistoricalSource
@@ -649,6 +682,10 @@ async fn fake_chain_records_backfill_and_replays_continuous_windows() {
             !p2.is_empty(),
             "{inst_str} window 2 should emit refresh_on_continue update for timeToExpiry drift"
         );
+        // The index did not move, so only the seed publishes it.
+        for packet in p1[1..].iter().chain(&p2) {
+            assert!(py_indexes(packet.updates()).is_empty());
+        }
     }
 }
 
@@ -774,9 +811,19 @@ async fn verify_repairs_dynamic_fee_py_index_and_core_reserve_drift_on_pt_and_yt
     assert!(outcome.state_changed);
     assert_eq!(
         outcome.updates.len(),
-        2,
-        "dynamic fee/pyIndex drift must emit redraw updates for both PT and YT"
+        4,
+        "dynamic fee/pyIndex drift must emit a redraw and the index for both PT and YT"
     );
+    for index in 0..2 {
+        let updates: Vec<_> = outcome
+            .updates
+            .iter()
+            .filter(|(market, _)| *market == index)
+            .map(|(_, update)| update.clone())
+            .collect();
+        assert!(updates[0].as_multi_level_book_update().is_some());
+        assert_eq!(py_indexes(&updates), [fee_drifted.py_index as f64 / 1e18]);
+    }
     for idx in 0..2 {
         assert_eq!(
             state.books()[idx].pool().ln_fee_rate_root,
@@ -1155,10 +1202,11 @@ fn replay_starting_before_first_snapshot_does_not_double_apply_same_block_event(
     after_burn.total_sy = 900_000_000_000_000_000_000;
     after_burn.total_lp = 950_000_000_000_000_000_000;
 
-    let snap_val = apache_avro::to_value(
-        to_stored_snapshot(&after_burn, t_snap_ns, 100, &format!("0x{:064x}", 100)).unwrap(),
-    )
-    .unwrap();
+    let mut snapshot =
+        to_stored_snapshot(&after_burn, t_snap_ns, 100, &format!("0x{:064x}", 100)).unwrap();
+    let received_ns = t_snap_ns + 2_000_000_000;
+    snapshot.received_timestamp_ns = Some(received_ns);
+    let snap_val = apache_avro::to_value(snapshot).unwrap();
     publish_window(
         &WindowFile {
             market_dir: snapshot_root(tmp.path(), &pt_mkt),
@@ -1246,6 +1294,17 @@ fn replay_starting_before_first_snapshot_does_not_double_apply_same_block_event(
             .flat_map(|p| p.updates())
             .any(|u| u.as_book_snapshot().is_some()),
         "replay must emit the seeded snapshot at t_snap_ns"
+    );
+    let seeded = packets
+        .iter()
+        .find(|p| p.updates().iter().any(|u| u.as_book_snapshot().is_some()))
+        .unwrap();
+    assert!(
+        seeded
+            .updates()
+            .iter()
+            .all(|u| u.header.source_received_timestamp_ns == Some(received_ns as u64)),
+        "a snapshot met mid-replay shows when it was received"
     );
     assert_eq!(
         packets

@@ -257,9 +257,10 @@ fn reloading_config_does_not_reclaim_the_archive() {
 
 /// What the strategy reads off the live stream is what replay builds from
 /// the archive, packet for packet: the frames of one socket read (two book
-/// deltas and a two-trade message here) are one envelope, so one strategy
+/// deltas and a three-trade message here) are one envelope, so one strategy
 /// cycle, as replay merges them into one packet, and each delta stays its
-/// own level batch inside it.
+/// own level batch inside it. The trades are one order that filled an RPI
+/// order between two ordinary ones.
 #[test]
 fn live_packets_are_the_packets_replay_builds() {
     use crate::test_env::{batched_socket, capturing_nats};
@@ -271,10 +272,10 @@ fn live_packets_are_the_packets_replay_builds() {
             "data": {"s": "DOGEUSDT", "b": bids, "a": asks, "u": update_id, "seq": update_id}
         })
     };
-    let trade = |id: &str, price: &str| {
+    let trade = |id: &str, price: &str, rpi: bool| {
         json!({
             "T": now_ms, "s": "DOGEUSDT", "S": "Buy", "v": "10", "p": price,
-            "L": "PlusTick", "i": id, "BT": false, "seq": 3
+            "L": "PlusTick", "i": id, "BT": false, "RPI": rpi, "seq": 3
         })
     };
     let snapshot = book(
@@ -288,7 +289,11 @@ fn live_packets_are_the_packets_replay_builds() {
         book("delta", 3, json!([["0.2", "4"]]), json!([])),
         json!({
             "topic": "publicTrade.DOGEUSDT", "type": "snapshot", "ts": now_ms,
-            "data": [trade("a", "0.2001"), trade("b", "0.2002")]
+            "data": [
+                trade("a", "0.2001", false),
+                trade("b", "0.20015", true),
+                trade("c", "0.2002", false)
+            ]
         }),
     ];
     let linear = runtime.block_on(batched_socket(1, vec![vec![snapshot], sweep]));
@@ -355,6 +360,7 @@ fn live_packets_are_the_packets_replay_builds() {
                 })
                 .collect();
             assert_eq!(live, replayed);
+            crate::test_env::assert_one_aggressor_order(&instrument, &live, 3);
 
             let sweep = live.last().expect("the sweep's packet").updates();
             assert_eq!(
@@ -370,8 +376,18 @@ fn live_packets_are_the_packets_replay_builds() {
                         }
                     })
                     .collect::<Vec<_>>(),
-                ["levels", "levels", "trade", "trade"],
+                ["levels", "levels", "trade", "trade", "trade"],
                 "one cycle for the read, each delta its own level batch"
+            );
+            let off_book = sweep.iter().filter_map(|update| match &update.payload {
+                monte_engine::MarketDataUpdatePayload::PublicTrade(trade) => {
+                    Some((trade.is_rpi_trade(), trade.is_book_trade()))
+                }
+                _ => None,
+            });
+            assert_eq!(
+                off_book.collect::<Vec<_>>(),
+                [(false, true), (true, false), (false, true)]
             );
         },
     );
@@ -952,4 +968,98 @@ fn refresh_config_subscribes_new_markets_on_both_lanes_and_guards_sbe_url_change
             assert!(deep_sent.lock().unwrap().is_empty());
         },
     );
+}
+
+/// Losing either lane drops both and reconnects in process: the archive and
+/// the live stream both get an empty book, no change from before the new
+/// snapshot applies, and the segment stays whole. Then the recorder gives up
+/// on a venue that is down.
+#[test]
+fn losing_either_lane_reconnects_both_in_process() {
+    use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
+    use crate::test_env::{
+        Hangup, LaneSession, assert_both_lanes_make_health, assert_live_replay_equivalence,
+        capturing_nats, captured_envelopes, frames, parity_signals, reconnect_books,
+        reconnecting_lanes,
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let book = |depth: u16, seq: i64, snapshot: bool, bid: i64| {
+        json!({
+            "topic": format!("orderbook.{depth}.DOGEUSDT"),
+            "type": if snapshot { "snapshot" } else { "delta" },
+            "ts": now_ms + seq, "cts": now_ms + seq,
+            "data": {"s": "DOGEUSDT", "b": [[bid.to_string(), "1"]], "a": [["200", "1"]],
+                     "u": seq, "seq": seq}
+        })
+    };
+    let deep = |seq: i64, snapshot: bool| book(200, seq, snapshot, 100 + seq);
+    let touch = |seq: i64| book(1, seq, true, 100 + seq);
+    let with = |url: &str, vars: &[(&str, Option<&str>)], body: &mut dyn FnMut(&std::path::Path)| {
+        with_bybit_vars(
+            &runtime,
+            "bybit_reconnect",
+            &[("linear", "DOGEUSDT")],
+            ("ws://unused", url),
+            Some("perp"),
+            vars,
+            |root| body(root),
+        );
+    };
+    let sessions = vec![
+        LaneSession {
+            deep: frames([deep(10, true)]),
+            fast: frames([touch(11)]),
+            lose_deep: false,
+            hangup: Hangup::Away,
+        },
+        // The first follows on from the lost book, so only clearing it keeps
+        // the change out.
+        LaneSession {
+            deep: frames([deep(11, false), deep(20, true)]),
+            fast: frames([touch(21)]),
+            lose_deep: true,
+            hangup: Hangup::Drop,
+        },
+    ];
+    let socket = runtime.block_on(reconnecting_lanes("orderbook.200.", None, sessions));
+    let (nats_url, payloads) = capturing_nats();
+    let vars = [
+        ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+        (RECONNECT_LIMIT_ENV, Some("3")),
+        ("BYBIT_ORDERBOOK_DEPTHS", Some("1,200")),
+    ];
+    with(&socket.url, &vars, &mut |root| {
+        let before_ns = now_timestamp_ns().unwrap() - 60_000_000_000;
+        let error = run_until_done(&runtime, run_from_env).expect_err("gave up");
+        let after_ns = now_timestamp_ns().unwrap() + 60_000_000_000;
+        assert_eq!(error.to_string(), "gave up after 3 reconnects in a row", "{error:#}");
+        assert_eq!(socket.connections.load(Ordering::SeqCst), 4, "two lanes, twice");
+
+        let rows = reconnect_books(&root.join("market_data/bybit/linear/events/DOGEUSDT"));
+        assert_eq!(
+            rows,
+            [
+                "Snapshot [110.0]", "L2Update []", "Snapshot []",
+                "Snapshot [120.0]", "L2Update []", "Snapshot []",
+            ]
+        );
+        let instrument = monte_core::InstrumentId::from("BYBIT.DOGEUSDTP");
+        let live = captured_envelopes(&payloads, instrument.as_str(), rows.len());
+        let replay =
+            crate::replay::HistoricalMarketDataReader::new(Some(root.join("market_data")))
+                .unwrap()
+                .load_packets(&instrument, before_ns as u64, after_ns as u64)
+                .unwrap();
+        let signals = parity_signals(instrument.as_str());
+        assert_live_replay_equivalence(instrument, live, replay, &signals);
+    });
+
+    let healthy = (frames([deep(10, true)]), frames([touch(11)]));
+    assert_both_lanes_make_health(&runtime, "orderbook.200.", healthy, |url| {
+        let vars = [(RECONNECT_LIMIT_ENV, Some("1")), ("BYBIT_ORDERBOOK_DEPTHS", Some("1,200"))];
+        let mut ended = None;
+        with(url, &vars, &mut |_| ended = Some(run_until_done(&runtime, run_from_env)));
+        ended.unwrap()
+    });
 }

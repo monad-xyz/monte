@@ -120,6 +120,7 @@ impl Default for ValidationRegistry {
             "Now",
             "TimeToExpiry",
             "ImpliedApy",
+            "RealizedApy",
             "TreeEnsemble",
             "TimeLag",
             "TradeImpactImpulse",
@@ -452,10 +453,22 @@ pub(crate) fn validate_actors(
             }
         }
 
+        if let Some(signal) = fields.baseline_edge_bps.signal()
+            && !signal_ids.contains(signal)
+        {
+            errors.push(ValidationError::new(
+                format!("{path}.baseline_edge_bps"),
+                format!("unknown signal {signal}"),
+            ));
+        }
+
         // Iterations divide by the quantity, so it must be positive.
         validate_positive_option(Some(fields.quantity), &format!("{owner}.quantity"), errors);
+        if let Some(edge) = fields.baseline_edge_bps.fixed() {
+            let path = format!("{owner}.baseline_edge_bps");
+            validate_non_negative_option(Some(edge), &path, errors);
+        }
         for (field, value) in [
-            ("baseline_edge_bps", fields.baseline_edge_bps),
             ("prop_skew_entry", fields.prop_skew_entry),
             ("prop_skew_exit", fields.prop_skew_exit),
         ] {
@@ -1143,7 +1156,7 @@ pub(crate) fn validate_separate_signing_keys(
             format!(
                 "{} all sign with {name}, and their nonces would collide; give each venue \
                  that sends its own transactions (Crystal, Kuru2 direct, Univ3, Univ4) or trades \
-                 HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay or multiple Solana (Phoenix) venues may share \
+                 HelloTrade, Hyperliquid, Kraken, Lighter, Arcus, Atlas, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay or multiple Solana (Phoenix) venues may share \
                  one",
                 paths.join(", ")
             ),
@@ -1341,6 +1354,7 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
         VenueConfig::Kraken(config) => crate::venues::kraken::validate_kraken_venue(config, errors),
         VenueConfig::Atlas(config) => crate::atlas::validate_atlas_venue(config, errors),
         VenueConfig::Based(config) => crate::based::validate_based_venue(config, errors),
+        VenueConfig::Arcus(config) => crate::venues::arcus::validate_arcus_venue(config, errors),
         VenueConfig::EdgeX(config) => config.validate(errors),
         VenueConfig::Extended(config) => {
             crate::venues::extended::validate_extended_venue(config, errors)

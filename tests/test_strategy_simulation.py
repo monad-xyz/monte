@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import csv
 import os
 import json
+import math
 import shutil
 from pathlib import Path
 from dataclasses import replace
@@ -29,6 +30,7 @@ from monte.strategy import (
     ConstantVenue,
     LevelQueueModel,
     LinearProjector,
+    PendleFrontQueue,
     PowerQueue,
     Quoter,
     RecordedVenue,
@@ -43,6 +45,11 @@ from monte.strategy import (
     TradingHours,
 )
 from monte.strategy.simulation import run_strategy_simulation_binary
+from tests.fixtures.market_data.external.generate_synthetic import (
+    _book_snapshot,
+    _canonical_row,
+    _write_avro_ocf,
+)
 from tests.simulator_latency import receive_latency, venue_latency
 
 
@@ -189,6 +196,7 @@ class StrategySimulationTests(unittest.TestCase):
             "volume",
             "pass_volume",
             "aggr_volume",
+            "fills_by_category",
             "num_submit_attempts",
             "num_submit_rejects",
             "num_submit_successes",
@@ -204,7 +212,10 @@ class StrategySimulationTests(unittest.TestCase):
             for stats in instr_stats.values()
         )
         for stats in instr_stats.values():
-            self.assertEqual(set(stats), expected_stat_fields)
+            # Both on a level venue, neither elsewhere.
+            book_cross_fields = {"num_book_cross_fills", "book_cross_volume"}
+            self.assertIn(book_cross_fields & set(stats), (set(), book_cross_fields))
+            self.assertEqual(set(stats) - book_cross_fields, expected_stat_fields)
             self.assertGreaterEqual(
                 stats["num_submit_attempts"],
                 stats["num_submit_successes"] + stats["num_submit_rejects"],
@@ -217,6 +228,17 @@ class StrategySimulationTests(unittest.TestCase):
                 stats["pass_volume"] + stats["aggr_volume"],
                 stats["volume"],
             )
+            categories = stats["fills_by_category"]
+            self.assertEqual(
+                sum(fills["num_fills"] for fills in categories.values()), stats["num_fills"]
+            )
+            for total, names in (
+                ("pass_volume", ("passive_not_canceling", "passive_canceling")),
+                ("aggr_volume", ("aggressive_gtc", "aggressive_ioc")),
+            ):
+                self.assertAlmostEqual(
+                    sum(categories[name]["volume"] for name in names), stats[total]
+                )
         self.assertAlmostEqual(summary["closed_usd"] + mark_value, summary["pnl"])
 
     def test_lighter_order_entry_mode(self) -> None:
@@ -363,13 +385,80 @@ class StrategySimulationTests(unittest.TestCase):
                 {"type": "power", "cancel_ahead_exponent": 3.0},
             ),
             (RiskAverseQueue(), {"type": "risk_averse"}),
+            (PendleFrontQueue(), {"type": "pendle_front"}),
         ):
             self.assertEqual(payload(model)["level_queue_model"], expected)
-        with self.assertRaisesRegex(TypeError, "PowerQueue or RiskAverseQueue"):
+        with self.assertRaisesRegex(TypeError, "RiskAverseQueue or PendleFrontQueue"):
             payload("risk_averse")  # type: ignore[arg-type]
         for exponent in (0.0, -1.0, float("nan"), float("inf"), True):
             with self.assertRaisesRegex(ValueError, "cancel_ahead_exponent"):
                 PowerQueue(cancel_ahead_exponent=exponent)
+
+    def test_book_cross_fills_can_be_turned_off(self) -> None:
+        """Fills from the book moving through our quotes, with no trade, are
+        counted in the summary, and gone with the setting off, alone and in a
+        batch."""
+        traded = "BYBIT.BTCUSDTP"
+        on = SimulatorConfig(traded, receive_latency(50))
+        off = replace(on, fill_on_book_cross=False)
+        self.assertNotIn("fill_on_book_cross", on.to_dict())
+        self.assertIs(off.to_dict()["fill_on_book_cross"], False)
+        with self.assertRaisesRegex(TypeError, "fill_on_book_cross must be a bool"):
+            replace(on, fill_on_book_cross=0)  # type: ignore[arg-type]
+
+        cargo = shutil.which("cargo")
+        if cargo is None:
+            self.skipTest("cargo is required to run the Rust simulation backend")
+        fixture = self.FIXTURES / "simulations/bybit_btcusdtp_2026-10-26_023020_023120"
+        window = json.loads((fixture / "simulation.json").read_text())
+        midpoint = Midpoint(traded)
+        strategy = Strategy(
+            actors=[
+                Quoter(
+                    valuation=midpoint,
+                    instrument=traded,
+                    quantity=0.01,
+                    iterations_widen=5,
+                    iterations_max=10,
+                    baseline_edge_bps=0,
+                    prop_skew_entry=0,
+                    prop_skew_exit=0,
+                    prop_maintain=0,
+                )
+            ],
+            pnl_mark_signal=midpoint,
+            pnl_monitor_params={"drawdown_reduce": 500, "drawdown_shutdown": 1000},
+        )
+        with TemporaryDirectory() as tmp:
+            batch = StrategySimulationBatch(
+                cases=[
+                    SimulationCase(
+                        name, strategy, SimulationOutput(Path(tmp, name)), simulator=simulator
+                    )
+                    for name, simulator in (("on", on), ("off", off))
+                ],
+                market_data_root=self.FIXTURES / "market_data",
+                start_ns=window["start_ns"],
+                end_ns=window["end_ns"],
+                simulator=on,
+                instruments=[traded],
+                tick_sizes=window["tick_sizes"],
+                config_json=Path(tmp, "simulation.json"),
+            )
+            strategies = batch.run(self.REPO_ROOT, cargo=cargo).summary["strategies"]
+            alone = replace(
+                batch, cases=batch.cases[1:], config_json=Path(tmp, "alone.json")
+            ).run(self.REPO_ROOT, cargo=cargo)
+        self.assertEqual(alone.summary, strategies["off"])
+        crossed, traded_only = (
+            strategies[name]["instr_stats"][traded] for name in ("on", "off")
+        )
+        self.assertGreater(crossed["num_book_cross_fills"], 0)
+        self.assertLess(crossed["num_book_cross_fills"], crossed["num_fills"])
+        self.assertLess(crossed["book_cross_volume"], crossed["volume"])
+        self.assertGreater(traded_only["num_fills"], 0)
+        self.assertEqual(traded_only["num_book_cross_fills"], 0)
+        self.assertEqual(traded_only["book_cross_volume"], 0)
 
     def test_level_queue_models_change_when_a_quote_fills(self) -> None:
         """The more cancels a model takes from ahead of our quotes, the sooner
@@ -472,6 +561,24 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertEqual(
             gassed.to_dict()["gas"], {"KURU2.MONUSDC": {"priority_fee_gwei": 2}}
         )
+
+    def test_simulation_order_quota_belongs_to_the_spec(self) -> None:
+        simulation = self._simulation(SimulationOutput(Path("/tmp")))
+        self.assertNotIn("order_quota", simulation.to_dict())
+        quota = {"KURU2": {"earned_per_quote": 1, "price_quote": 0.0005}}
+        self.assertEqual(replace(simulation, order_quota=quota).to_dict()["order_quota"], quota)
+        for name in ("KURU.MONUSDC", "KURU1.MONUSDC"):
+            quota = {
+                "KURU1": {
+                    "earned_per_quote": 1,
+                    "earned_per_quote_by_instrument": {name: 0.5},
+                    "price_quote": 0.0005,
+                }
+            }
+            payload = replace(simulation, order_quota=quota).to_dict()["order_quota"]
+            self.assertEqual(
+                payload["KURU1"]["earned_per_quote_by_instrument"], {"KURU1.MONUSDC": 0.5}
+            )
 
     def test_fee_overrides_replace_an_instrument_s_default_fees(self) -> None:
         """At zero fees the aggressor fixture pays nothing, and makes what it
@@ -966,6 +1073,52 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertTrue(all(",fill," in row for row in fills[1:]))
         self.assertNotIn(",fill,", written["responses"][0])
 
+    def test_constant_edge_reproduces_fixed_fills(self) -> None:
+        cargo = shutil.which("cargo")
+        if cargo is None:
+            self.skipTest("cargo is required to run the Rust simulation backend")
+
+        level = self.FIXTURES / "simulations/binance_btcusdt_2026-10-25_222220_222320"
+        for case in ("level", "order_by_order", "aggressor"):
+            with self.subTest(case=case), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if case == "level":
+                    config = json.loads((level / "simulation.json").read_text())
+                    strategy = json.loads((level / "strategy.json").read_text())
+                else:
+                    output = SimulationOutput(root, {"fills"})
+                    simulation = (
+                        self._aggressor_simulation(output)
+                        if case == "aggressor"
+                        else self._simulation(output, latency_model=receive_latency(400))
+                    )
+                    config = simulation.to_dict()
+                    strategy = json.loads(simulation.strategy.to_json())
+
+                # Keep the actor ID fixed because it is included in every fill.
+                (actor,) = strategy["actors"]
+                edge = 0.25 if case == "aggressor" else actor["baseline_edge_bps"]
+                actor["baseline_edge_bps"] = edge
+                config["market_data_root"] = str(self.FIXTURES / "market_data")
+                config["strategy_path"] = "strategy.json"
+                path = root / "simulation.json"
+
+                def fills(name: str, root: Path, config: dict, path: Path, strategy: dict) -> bytes:
+                    target = root / name
+                    config["output"] = {"fills_csv": str(target)}
+                    path.write_text(json.dumps(config))
+                    (root / "strategy.json").write_text(json.dumps(strategy))
+                    result = run_strategy_simulation_binary(path, self.REPO_ROOT, cargo=cargo)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return target.read_bytes()
+
+                fixed = fills("fixed.csv", root, config, path, strategy)
+                self.assertGreater(len(fixed.splitlines()), 1)
+                signal = Constant(edge)
+                strategy["signals"].append(signal.to_json())
+                actor["baseline_edge_bps"] = signal.id
+                self.assertEqual(fills("signal.csv", root, config, path, strategy), fixed)
+
     def test_kuru2_coinbase_quoter_simulation_matches_fixtures(self) -> None:
         cargo = shutil.which("cargo")
         if cargo is None:
@@ -1238,6 +1391,102 @@ class StrategySimulationTests(unittest.TestCase):
             ).run(self.REPO_ROOT, cargo=cargo)
             for case in batch.summary["strategies"].values():
                 self.assertEqual(case["silent_feeds"], silent)
+
+    def test_a_run_can_end_in_a_recording_gap(self) -> None:
+        """The recording loses its book, an empty snapshot, 20 s into a 30 s
+        window and never recovers. The strategy quoted until then and cancels at
+        the gap, alone and in a batch, and the summary says when it lost the
+        book. One that recovers is not listed. A book that is empty throughout still
+        fails as never seeded."""
+        cargo = shutil.which("cargo")
+        if cargo is None:
+            self.skipTest("cargo is required to run the Rust simulation backend")
+        feed = "BYBIT.BTCUSDTP"
+        second = 1_000_000_000
+        start_ns = 1_792_981_820 * second
+        init_ns, end_ns = start_ns - 10 * second, start_ns + 30 * second
+        gap_ns = start_ns + 20 * second
+        valuation = Midpoint(feed)
+        strategy = Strategy(
+            actors=[
+                Quoter(
+                    valuation=valuation,
+                    instrument=feed,
+                    quantity=0.001,
+                    iterations_widen=1,
+                    iterations_max=1,
+                    baseline_edge_bps=0.5,
+                    prop_skew_entry=0,
+                    prop_skew_exit=0,
+                    prop_maintain=0,
+                )
+            ],
+            pnl_mark_signal=valuation,
+            pnl_monitor_params={"drawdown_reduce": 500, "drawdown_shutdown": 1000},
+            feed_settings={feed: {"archive_source": "external"}},
+        )
+
+        def run(
+            root: Path, lost_from_ns: int, names: tuple[str, ...], lost_until_ns: int = end_ns
+        ) -> list[tuple[SimulationOutput, dict[str, Any]]]:
+            rows = []
+            for seq, timestamp in enumerate(range(init_ns, end_ns, second // 2)):
+                bid = 79_999 - seq % 2
+                book = _book_snapshot([(bid, 1)], [(bid + 2, 1)])
+                lost = lost_from_ns <= timestamp < lost_until_ns
+                rows.append((timestamp, _book_snapshot([], []) if lost else book))
+            archive = root / "market_data"
+            _write_avro_ocf(
+                archive / "external/bybit/btcusdtp/default/2026/10/26" / f"{init_ns}_{end_ns + second}.avro",
+                {},
+                [
+                    _canonical_row(timestamp, "BYBIT", feed, "default", seq, [book])
+                    for seq, (timestamp, book) in enumerate(rows)
+                ],
+            )
+            outputs = [SimulationOutput(root / name, SIMULATION_CSVS) for name in names]
+            settings: dict[str, Any] = dict(
+                market_data_root=archive,
+                start_ns=start_ns,
+                end_ns=end_ns,
+                init_ns=init_ns,
+                simulator=SimulatorConfig(feed, latency_model=receive_latency(50)),
+                instruments=[feed],
+                tick_sizes={feed: 0.1},
+            )
+            if len(names) == 1:
+                simulation: StrategySimulation | StrategySimulationBatch = StrategySimulation(
+                    strategy=strategy, output=outputs[0], **settings
+                )
+            else:
+                simulation = StrategySimulationBatch(
+                    cases=[SimulationCase(name, strategy, output) for name, output in zip(names, outputs)],
+                    config_json=root / "simulation.json",
+                    **settings,
+                )
+            summary = simulation.run(self.REPO_ROOT, cargo=cargo).summary
+            summaries = [summary] if len(names) == 1 else [summary["strategies"][name] for name in names]
+            return list(zip(outputs, summaries))
+
+        for names in (("single",), ("first", "second")):
+            with self.subTest(cases=len(names)), TemporaryDirectory() as tmp:
+                for output, summary in run(Path(tmp), gap_ns, names):
+                    self.assertEqual(summary["missing_books"], {feed: {"open_since_ns": gap_ns}})
+                    with output.actions_csv.open() as handle:
+                        actions = list(csv.DictReader(handle))
+                    times = [int(row["timestamp"]) for row in actions]
+                    self.assertGreater(len([time for time in times if time < gap_ns]), 10)
+                    self.assertEqual(max(times), gap_ns)
+                    self.assertEqual(
+                        {row["action_type"] for row in actions if int(row["timestamp"]) == gap_ns},
+                        {"cancel"},
+                    )
+            with self.subTest(cases=len(names), recovers=True), TemporaryDirectory() as tmp:
+                for _, summary in run(Path(tmp), gap_ns, names, lost_until_ns=gap_ns + 5 * second):
+                    self.assertNotIn("missing_books", summary)
+            with self.subTest(cases=len(names), seeded=False), TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(RuntimeError, f"never seeded {feed}"):
+                    run(Path(tmp), init_ns, names)
 
     def test_onchain_snapshots_reset_the_silence_timer(self) -> None:
         """Live, an on-chain recorder's snapshot at each UTC minute resets its
@@ -1896,6 +2145,7 @@ class StrategySimulationTests(unittest.TestCase):
         modify: bool,
         gas: dict[str, Any] | None,
         market_data_root: Path | None = None,
+        order_quota: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, str]]]:
         """A Quoter on the KURU2 fixture, quoting the book's own midpoint."""
         cargo = shutil.which("cargo")
@@ -1940,10 +2190,15 @@ class StrategySimulationTests(unittest.TestCase):
             },
             "strategy_path": "strategy.json",
             "tick_sizes": {"KURU2.MONUSDC": 1e-06},
-            "output": {"actions_csv": str(tmp_path / "actions.csv")},
+            "output": {
+                "actions_csv": str(tmp_path / "actions.csv"),
+                "fills_csv": str(tmp_path / "fills.csv"),
+            },
         }
         if gas is not None:
             config["gas"] = gas
+        if order_quota is not None:
+            config["order_quota"] = order_quota
         config_path = tmp_path / "simulation.json"
         config_path.write_text(json.dumps(config), encoding="utf-8")
         completed = run_strategy_simulation_binary(config_path, self.REPO_ROOT, cargo=cargo)
@@ -1956,6 +2211,64 @@ class StrategySimulationTests(unittest.TestCase):
         with (tmp_path / "actions.csv").open() as handle:
             actions = list(csv.DictReader(handle))
         return json.loads(completed.stdout), actions
+
+    def test_order_quota_costs_what_trading_did_not_earn(self) -> None:
+        """The summary's cost is what replaying the run's own orders and fills
+        against the rates gives, and trading itself is unchanged."""
+        with TemporaryDirectory() as tmp:
+            plain, _ = self._run_kuru2_gas_simulation(Path(tmp), modify=True, gas=None)
+        self.assertNotIn("order_quota", plain)
+        self.assertNotIn("order_quota_quote", plain)
+        for count_cancels in (False, True):
+            rates = {
+                "earned_per_quote": 0.02,
+                "price_quote": 0.0005,
+                "starting": 3,
+                "free_every_s": 15,
+                "count_cancels": count_cancels,
+            }
+            with self.subTest(count_cancels=count_cancels), TemporaryDirectory() as tmp:
+                summary, actions = self._run_kuru2_gas_simulation(
+                    Path(tmp),
+                    modify=not count_cancels,
+                    gas=None,
+                    order_quota={"KURU2": rates},
+                )
+                with (Path(tmp) / "fills.csv").open() as handle:
+                    fills = list(csv.DictReader(handle))
+            # Orders use quota when they reach the venue, 400 ms after they are sent.
+            events = [
+                (int(row["timestamp"]), 0, float(row["price"]) * float(row["quantity"]))
+                for row in fills
+            ] + [
+                (int(row["timestamp"]) + 400_000_000, 1, 0.0)
+                for row in actions
+                if count_cancels or row["action_type"] != "cancel"
+            ]
+            left, used, free, earned, bought = 3.0, 0, 0, 0.0, 0.0
+            last_free = None
+            for at, is_request, quote in sorted(events):
+                if not is_request:
+                    earned += quote * 0.02
+                    left += quote * 0.02
+                elif last_free is None or at - last_free >= 15 * 10**9:
+                    last_free = at
+                    free += 1
+                else:
+                    used += 1
+                    bought += max(1 - left, 0)
+                    left = max(left - 1, 0)
+            quota = summary["order_quota"]["KURU2"]
+            self.assertGreater(earned, 0)
+            self.assertGreater(bought, 0)
+            self.assertLess(bought, used - 3)
+            self.assertEqual((quota["used"], quota["free"]), (used, free))
+            self.assertAlmostEqual(quota["earned"], earned)
+            self.assertAlmostEqual(quota["bought"], bought)
+            self.assertAlmostEqual(quota["cost_quote"], bought * 0.0005)
+            self.assertEqual(summary["order_quota_quote"], quota["cost_quote"])
+            if not count_cancels:
+                self.assertEqual({key: summary[key] for key in plain}, plain)
 
     def test_kuru2_gas_needs_what_prices_mon_without_a_recorded_base(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -2890,13 +3203,27 @@ class StrategySimulationTests(unittest.TestCase):
 
     def test_order_events_between_packets_are_answered_in_time_order(self) -> None:
         """The pool can go minutes without a packet while acks and cancels come due."""
-        name = "univ3_monusdc_3000_2026-11-29_081510_084500"
+        name = "univ3_monusdc_3000_2026-11-29_081510_110000"
         self.assert_batch_matches_fixture(name)
         with (self.FIXTURES / "simulations" / name / "actions.csv").open() as handle:
             times = [int(row["timestamp"]) for row in csv.DictReader(handle)]
         self.assertEqual(times, sorted(times))
 
-    def assert_batch_matches_fixture(self, name: str) -> None:
+    def test_batch_ignores_signals_no_case_reads(self) -> None:
+        """Signals that change at the end of most packets and clock ticks, but
+        that no Actor or PnL mark reads, leave a batch's outputs alone."""
+        name = "kuru2_monusdc_20261204"
+        strategy = json.loads((self.FIXTURES / "simulations" / name / "strategy.json").read_text())
+        price = next(s["id"] for s in strategy["signals"] if s["type"] == "PriceForNotional")
+        unread = [
+            {"id": "Aggregate:unread", "type": "Aggregate", "input_signal": price, "mode": "count"},
+            {"id": "Aggregate:unread_last", "type": "Aggregate", "input_signal": price, "mode": "last"},
+        ]
+        self.assert_batch_matches_fixture(name, unread)
+
+    def assert_batch_matches_fixture(
+        self, name: str, extra_signals: list[dict[str, Any]] | None = None
+    ) -> None:
         if not shutil.which("cargo"):
             self.skipTest("cargo is required to run the Rust simulation backend")
         fixture = self.FIXTURES / "simulations" / name
@@ -2906,6 +3233,11 @@ class StrategySimulationTests(unittest.TestCase):
         outputs = config.pop("output")
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
+            if extra_signals:
+                extended = json.loads(strategy.read_text())
+                extended["signals"] += extra_signals
+                strategy = root / "strategy.json"
+                strategy.write_text(json.dumps(extended))
             config["strategy_cases"] = [
                 {
                     "name": name,
@@ -3082,6 +3414,23 @@ class StrategySimulationTests(unittest.TestCase):
             for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
                 self.assert_matches_fixture(tmp, fixture, name)
 
+    def test_arcus_btcusdgp_simulation_matches_fixtures(self) -> None:
+        """Nine passive fills over 20 s of live data: one from a ten-trade sell
+        sweep, the rest from the book moving through the Quoter's prices.
+        """
+        stats, responses = self.run_level_venue_quoter(
+            "arcus_btcusdgp", "ARCUS.BTCUSDGP", window="2026-12-28"
+        )
+        self.assertEqual(stats["num_fills"], 9)
+        self.assertEqual(stats["num_submit_rejects"], 6)
+        self.assertAlmostEqual(stats["pass_volume"], 0.009)
+        self.assertAlmostEqual(stats["ending_position"], 0.003)
+        fills = [row for row in responses if row["response_type"] == "fill"]
+        (swept,) = [row for row in fills if row["timestamp"].startswith("1798421173")]
+        self.assertEqual((swept["side"], float(swept["price"])), ("buy", 48976.4))
+        for fill in fills:
+            self.assertAlmostEqual(float(fill["fee_quote"]), float(fill["price"]) * 0.001 * 1.5e-4)
+
     def test_edgex_btcusdcp_simulation_matches_fixtures(self) -> None:
         """The book moves through two asks, then three bids. All five fills are passive."""
         stats, responses = self.run_level_venue_quoter(
@@ -3126,11 +3475,7 @@ class StrategySimulationTests(unittest.TestCase):
             self.assertEqual(stats["aggr_volume"], 0.0)
             self.assertEqual(stats["num_submit_rejects"], 18)
             for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
-                self.assertEqual(
-                    (tmp / name).read_text(encoding="utf-8"),
-                    (fixture / name).read_text(encoding="utf-8"),
-                    f"Extended simulation fixture mismatch in {name}",
-                )
+                self.assert_matches_fixture(tmp, fixture, name)
 
     def test_polymarket_btcupdown5m_up_simulation_matches_fixtures(self) -> None:
         """POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172, a level venue with
@@ -3168,11 +3513,7 @@ class StrategySimulationTests(unittest.TestCase):
             self.assertEqual(stats["aggr_volume"], 0.0)
             self.assertEqual(stats["num_submit_rejects"], 0)
             for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
-                self.assertEqual(
-                    (tmp / name).read_text(encoding="utf-8"),
-                    (fixture / name).read_text(encoding="utf-8"),
-                    f"Polymarket simulation fixture mismatch in {name}",
-                )
+                self.assert_matches_fixture(tmp, fixture, name)
 
     def test_ondo_btcusdp_simulation(self) -> None:
         """Ten fills from recorded buys and thirteen from crossing images."""
@@ -3224,11 +3565,7 @@ class StrategySimulationTests(unittest.TestCase):
             self.assertEqual(stats["num_cancel_attempts"], 1)
             self.assertEqual(stats["num_cancel_successes"], 1)
             for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
-                self.assertEqual(
-                    (tmp / name).read_text(encoding="utf-8"),
-                    (fixture / name).read_text(encoding="utf-8"),
-                    f"QFEX simulation fixture mismatch in {name}",
-                )
+                self.assert_matches_fixture(tmp, fixture, name)
 
     def test_phoenix_relisting_during_warmup_is_rejected(self) -> None:
         fixture = self.FIXTURES / "simulations" / "phoenix_solusdcp_2026-12-22"
@@ -3308,11 +3645,7 @@ class StrategySimulationTests(unittest.TestCase):
             self.assertEqual(stats["num_cancel_attempts"], 23)
             self.assertEqual(stats["num_cancel_successes"], 23)
             for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
-                self.assertEqual(
-                    (tmp / name).read_text(encoding="utf-8"),
-                    (fixture / name).read_text(encoding="utf-8"),
-                    f"Phoenix simulation fixture mismatch in {name}",
-                )
+                self.assert_matches_fixture(tmp, fixture, name)
 
     def test_lighter_account_type_standard_applies_zero_fees_and_given_latency(self) -> None:
         fixture = self.FIXTURES / "simulations" / "lighter_btcusdcp_2026-10-26_023020_023120"
@@ -3472,15 +3805,32 @@ class StrategySimulationTests(unittest.TestCase):
         fills = [row for row in responses if row["response_type"] == "fill"]
         self.assertEqual(len(fills), stats["num_fills"])
         self.assertEqual({fill["actor_type"] for fill in fills}, {"Quoter", "Aggressor"})
+        # Both recording windows have zero protocol fee. Buys pay
+        # quote on top of the pre-fee cost, sells pay from gross base.
+        rate = int(instrument.rsplit("_", 1)[1]) / 1_000_000
         filled = Counter()
         for fill in fills:
             order = accepted[fill["internal_order_id"]]
             self.assertEqual(fill["side"], order["side"])
+            price, limit = float(fill["price"]), float(order["price"])
+            notional = price * float(fill["quantity"])
             if fill["actor_type"] == "Quoter":
-                self.assertEqual(fill["price"], order["price"])
-                self.assertLess(float(fill["fee_quote"]), 0.0)
+                # A range order fills at its snapped edge, at or better than
+                # its limit and less than one tick spacing from it.
+                spacing = {3000: 60, 500: 10}[round(rate * 1e6)]
+                gain = (limit / price if fill["side"] == "buy" else price / limit) - 1
+                self.assertGreaterEqual(gain, -1e-9)
+                self.assertLess(gain, 1.0001**spacing - 1)
+                tick = math.log(price * 1e-12) / math.log(1.0001) / spacing
+                self.assertAlmostEqual(tick, round(tick), places=6)
+                expected_fee = -notional * rate
+            elif fill["side"] == "buy":
+                self.assertLessEqual(price, limit)
+                expected_fee = notional * rate / (1 - rate)
             else:
-                self.assertGreater(float(fill["fee_quote"]), 0.0)
+                self.assertGreaterEqual(price, limit)
+                expected_fee = notional * rate
+            self.assertAlmostEqual(float(fill["fee_quote"]), expected_fee, places=12)
             filled[fill["internal_order_id"]] += float(fill["quantity"])
         self.assertLessEqual(max(filled.values()), quantity + 1e-12)
         for reject in (row for row in responses if row["response_type"] == "rejected"):
@@ -3496,17 +3846,20 @@ class StrategySimulationTests(unittest.TestCase):
 
     def test_univ3_monusdc_3000_simulation_matches_fixtures(self) -> None:
         """UNIV3.143.MONUSDC_3000 (0.3% fee tier), post-only modify Quoter
-        plus inventory-flattening IOC Aggressor over 08:15:10-08:45:00 UTC on
-        2026-11-29 with 400 ms block latency.
+        plus inventory-flattening IOC Aggressor over 08:15:10-11:00:00 UTC on
+        2026-11-29 with 400 ms block latency. Orders rest only on the
+        60-tick grid, so maker fills are infrequent and the window is long.
+        prop_skew_exit=10 sends an IOC after a single full maker fill, which
+        exercises IOC fills on both sides.
         """
         stats, _ = self.run_clmm_venue_simulation(
-            "univ3_monusdc_3000_2026-11-29_081510_084500",
+            "univ3_monusdc_3000_2026-11-29_081510_110000",
             "UNIV3.143.MONUSDC_3000",
         )
-        self.assertEqual(stats["num_fills"], 63)
-        self.assertAlmostEqual(stats["pass_volume"], 4500.0)
-        self.assertAlmostEqual(stats["aggr_volume"], 1800.0)
-        self.assertEqual(stats["num_submit_rejects"], 36)
+        self.assertEqual(stats["num_fills"], 40)
+        self.assertAlmostEqual(stats["pass_volume"], 1400.0)
+        self.assertAlmostEqual(stats["aggr_volume"], 2400.0)
+        self.assertEqual(stats["num_submit_rejects"], 14)
 
     def test_univ4_monusdc_500_simulation_matches_fixtures(self) -> None:
         """UNIV4.143.MONUSDC_500 (0.05% fee tier), post-only modify Quoter
@@ -3517,10 +3870,10 @@ class StrategySimulationTests(unittest.TestCase):
             "univ4_monusdc_500_2026-11-29_074510_080000",
             "UNIV4.143.MONUSDC_500",
         )
-        self.assertEqual(stats["num_fills"], 86)
-        self.assertAlmostEqual(stats["pass_volume"], 6700.0246160216475)
-        self.assertAlmostEqual(stats["aggr_volume"], 1500.0)
-        self.assertEqual(stats["num_submit_rejects"], 46)
+        self.assertEqual(stats["num_fills"], 32)
+        self.assertAlmostEqual(stats["pass_volume"], 2200.0)
+        self.assertAlmostEqual(stats["aggr_volume"], 1000.0)
+        self.assertEqual(stats["num_submit_rejects"], 16)
 
     def test_pendle_lob_monad_pt_and_yt_simulation(self) -> None:
         """PENDLELOB PT (6 decimals, USDat) and YT (18 decimals, sUSDe) over
@@ -3659,8 +4012,13 @@ class StrategySimulationTests(unittest.TestCase):
                 fees_bps={susde_yt: {"taker_per_year": 14.414}},
                 skew_exit=1500.0,
             )
+            reward_end_ns = start_ns + 200 * 1_000_000_000
+            rewards = {susde_yt: [{"apr": 0.03}, {"apr": 0.5, "end_ns": reward_end_ns}]}
+            sim_yt = replace(sim_yt, holder_rewards=rewards)
             yt_run = sim_yt.run(self.REPO_ROOT, cargo=cargo or "cargo")
-            self.assert_summary_pnl_identity(yt_run.summary)
+            yt_summary = dict(yt_run.summary)
+            holder_rewards_quote = yt_summary.pop("holder_rewards_quote")
+            self.assert_summary_pnl_identity(yt_summary)
             yt_stats = yt_run.summary["instr_stats"][susde_yt]
             self.assertGreater(yt_stats["aggr_volume"], 0.0)
             self.assertGreater(yt_stats["num_fills"], 0)
@@ -3682,6 +4040,45 @@ class StrategySimulationTests(unittest.TestCase):
                     self.assertGreater(fee / (price * qty), 0.02)
                 else:
                     self.assertAlmostEqual(fee, 0.0, places=12)
+
+            # 5. Holding the YT earns the given rewards on each position held.
+            position, since, expected = 500.0, start_ns, 0.0
+            held = [
+                (int(f["timestamp"]), float(f["quantity"]) * (1 if f["side"] == "buy" else -1))
+                for f in yt_fills
+            ]
+            for at, change in [*held, (end_ns, 0.0)]:
+                for apr, until in ((0.03, end_ns), (0.5, reward_end_ns)):
+                    paid_ns = max(min(at, until) - since, 0)
+                    expected += max(position, 0.0) * apr * paid_ns / (365 * 86_400e9)
+                position, since = position + change, at
+            self.assertGreater(expected, 0.0)
+            self.assertAlmostEqual(holder_rewards_quote, expected, places=12)
+            self.assertNotIn("holder_rewards_quote", pt_run.summary)
+            batch = StrategySimulationBatch(
+                cases=[
+                    SimulationCase(name, sim_yt.strategy, SimulationOutput(tmp_path / name))
+                    for name in ("one", "two")
+                ],
+                market_data_root=sim_yt.market_data_root,
+                init_ns=init_ns,
+                start_ns=start_ns,
+                end_ns=end_ns,
+                simulator=sim_yt.simulator,
+                instruments=[susde_yt],
+                tick_sizes=sim_yt.tick_sizes,
+                fees_bps=sim_yt.fees_bps,
+                starting_positions=sim_yt.starting_positions,
+                holder_rewards=rewards,
+            )
+            summaries = batch.run(self.REPO_ROOT, cargo=cargo or "cargo").summary["strategies"]
+            for summary in summaries.values():
+                self.assertEqual(summary, yt_run.summary)
+
+            # 6. A reward on an instrument the run cannot hold is a mistake.
+            wrong = replace(sim_yt, holder_rewards={usdat_pt: [{"apr": 0.03}]})
+            with self.assertRaisesRegex(RuntimeError, "neither simulated nor held"):
+                wrong.run(self.REPO_ROOT, cargo=cargo or "cargo")
 
     def test_kuru2_monusdc_20261204_simulation_rejects_cutoff_tail(self) -> None:
         cargo = shutil.which("cargo")
@@ -4004,6 +4401,173 @@ class StrategySimulationTests(unittest.TestCase):
                 self.assertEqual(spec.to_dict()["yield_fee_rate"], 0.03)
             with self.assertRaisesRegex(Exception, f"no complete pyIndex history for {yt}"):
                 single.run(self.REPO_ROOT, cargo=cargo or "cargo")
+
+    def test_bullet_btcusdcp_simulation_receive_and_venue_time(self) -> None:
+        """BULLET.BTCUSDCP runs end-to-end on its synthetic recording under
+        both receive time (ConstantReceive) and venue time (ConstantVenue)."""
+        cargo = shutil.which("cargo")
+        if cargo is None and not os.environ.get("MONTE_STRATEGY_SIMULATION_BINARY"):
+            self.skipTest("cargo is required to run the Rust simulation backend")
+        instrument = "BULLET.BTCUSDCP"
+        start_ns = 1_797_768_000_000_000_000
+        end_ns = 1_797_768_022_000_000_000
+        mid = Midpoint(instrument)
+        strategy = Strategy(
+            actors=[
+                Quoter(
+                    instrument=instrument,
+                    valuation=mid,
+                    quantity=0.01,
+                    baseline_edge_bps=0.1,
+                    iterations_widen=10,
+                    iterations_max=10,
+                    prop_skew_entry=0.1,
+                    prop_skew_exit=0,
+                    prop_maintain=0.1,
+                    price_change_mode="cancel_and_submit",
+                ),
+            ],
+            pnl_mark_signal=mid,
+            pnl_monitor_params={
+                "drawdown_reduce": 1000,
+                "drawdown_shutdown": 2000,
+                "pnl_mark_resume_delay_seconds": 0,
+            },
+            max_short_position=1.0,
+        )
+        for label, latency_model in (
+            (
+                "receive",
+                ConstantReceive(alo_submit_ms=10, non_alo_submit_ms=10, cancel_ms=10),
+            ),
+            (
+                "venue",
+                ConstantVenue(
+                    alo_submit_ms=10,
+                    non_alo_submit_ms=10,
+                    cancel_ms=10,
+                    response_ms=10,
+                ),
+            ),
+        ):
+            with self.subTest(clock=label), TemporaryDirectory() as tmp:
+                sim = StrategySimulation(
+                    strategy=strategy,
+                    market_data_root=self.FIXTURES / "market_data",
+                    start_ns=start_ns,
+                    end_ns=end_ns,
+                    output=SimulationOutput(Path(tmp), SIMULATION_CSVS),
+                    simulator=SimulatorConfig(
+                        instrument,
+                        latency_model=latency_model,
+                    ),
+                    instruments=[instrument],
+                )
+                result = sim.run(self.REPO_ROOT, cargo=cargo or "cargo")
+                stats = result.summary["instr_stats"][instrument]
+                self.assertGreater(stats["num_submit_attempts"], 0, label)
+                self.assertGreater(stats["num_submit_successes"], 0, label)
+                self.assertGreater(stats["num_fills"], 0, label)
+
+    def test_maker_rewards_are_reported_beside_the_pnl(self) -> None:
+        """Both spec types report the same rewards, trading and PnL do not
+        change, and a market without its archived pool fails the run."""
+        cargo = shutil.which("cargo")
+        if cargo is None and not os.environ.get("MONTE_STRATEGY_SIMULATION_BINARY"):
+            self.skipTest("cargo is required to run the Rust simulation backend")
+        susde_yt = "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C"
+        usdat_yt = "PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8"
+
+        def simulation(root: Path, instrument: str) -> StrategySimulation:
+            mid = Midpoint(instrument)
+            quoter = Quoter(
+                valuation=mid,
+                instrument=instrument,
+                quantity=100.0,
+                iterations_widen=1,
+                iterations_max=1,
+                baseline_edge_bps=2.0,
+                prop_skew_entry=0,
+                prop_skew_exit=0,
+                prop_maintain=0.5,
+                price_change_mode="cancel_and_submit",
+                post_only=True,
+            )
+            return StrategySimulation(
+                strategy=Strategy(
+                    actors=[quoter],
+                    pnl_mark_signal=mid,
+                    pnl_monitor_params={
+                        "drawdown_reduce": 500,
+                        "drawdown_shutdown": 1000,
+                        "pnl_mark_resume_delay_seconds": 0,
+                    },
+                    max_short_position=1000.0,
+                ),
+                market_data_root=self.FIXTURES / "market_data",
+                init_ns=1_797_428_020_000_000_000,
+                start_ns=1_797_428_031_000_000_000,
+                end_ns=1_797_428_313_000_000_000,
+                output=SimulationOutput(root, SIMULATION_CSVS),
+                simulator=SimulatorConfig(instrument, receive_latency(10)),
+                instruments=[instrument],
+                tick_sizes={instrument: 1e-6},
+                fees_bps={instrument: {"taker_per_year": 14.414}},
+                starting_positions={instrument: 500.0},
+            )
+
+        with TemporaryDirectory() as tmp:
+            roots = [Path(tmp) / name for name in ("off", "on", "batch", "missing")]
+            for root in roots:
+                root.mkdir()
+            off, on, batch, missing = roots
+            plain = simulation(off, susde_yt)
+            self.assertNotIn("maker_rewards", plain.to_dict())
+            without = plain.run(self.REPO_ROOT, cargo=cargo or "cargo").summary
+            self.assertNotIn("maker_rewards_quote", without)
+
+            single = replace(
+                simulation(on, susde_yt),
+                maker_rewards={susde_yt: {"long_per_day": 10.0, "short_per_day": 10.0}},
+            )
+            summary = single.run(self.REPO_ROOT, cargo=cargo or "cargo").summary
+            rewards = summary["maker_rewards_quote"]
+            self.assertGreater(rewards, 0.0)
+            self.assertLess(rewards, 20.0 * 282 / 86_400)
+            for key in ("pnl", "closed_usd", "max_drawdown", "num_actions", "instr_stats"):
+                self.assertEqual(summary[key], without[key], key)
+            for name in ("actions.csv", "responses.csv"):
+                self.assertEqual((on / name).read_text(), (off / name).read_text())
+
+            case = replace(single, output=SimulationOutput(batch, SIMULATION_CSVS))
+            other = SimulationOutput(batch / "two", SIMULATION_CSVS)
+            result = StrategySimulationBatch(
+                cases=[
+                    SimulationCase("one", case.strategy, case.output),
+                    SimulationCase("two", case.strategy, other),
+                ],
+                market_data_root=case.market_data_root,
+                init_ns=case.init_ns,
+                start_ns=case.start_ns,
+                end_ns=case.end_ns,
+                simulator=case.simulator,
+                instruments=case.instruments,
+                tick_sizes=case.tick_sizes,
+                fees_bps=case.fees_bps,
+                starting_positions=case.starting_positions,
+                maker_rewards=case.maker_rewards,
+            ).run(self.REPO_ROOT, cargo=cargo or "cargo")
+            for name in ("one", "two"):
+                batched = result.summary["strategies"][name]
+                self.assertEqual(batched["maker_rewards_quote"], rewards)
+
+            unrecorded = replace(
+                simulation(missing, usdat_yt), maker_rewards={usdat_yt: {"long_per_day": 1.0}}
+            )
+            with self.assertRaisesRegex(
+                RuntimeError, f"no complete implied APY history for {usdat_yt}"
+            ):
+                unrecorded.run(self.REPO_ROOT, cargo=cargo or "cargo")
 
 
 if __name__ == "__main__":

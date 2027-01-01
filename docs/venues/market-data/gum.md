@@ -10,7 +10,7 @@ Use these recordings for replay, signal sampling and live Signals. Monte cannot 
 | --- | --- |
 | **Products & IDs** | USDC perpetuals (`BTC` → `GUM.BTCUSDCP`, `NVDA` → `GUM.NVDAUSDCP`) |
 | **Book** | `orderbook` sends the whole visible book after it changes, up to 100 price levels per side. No sequence numbers. The Engine keeps every level it receives |
-| **Trades vs. book** | **Book leads**. The image that shows a trade usually arrives 1–12 ms before the trade itself, so the Engine never subtracts trades from the book |
+| **Trades vs. book** | **Book leads**. The image that shows a trade usually arrives 1–12 ms before the trade itself, so the Engine never subtracts trades from the book. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **No** for the book: one image can reflect several changes, about 100 ms apart on active markets. **Yes** for trades: one row per fill |
 | **Same-event correlation** | **Trades only**. Fills from one transaction share a `tradeId`. Nothing links a trade to a book image |
 | **Venue time ⇒ distinct event** | **No**. Chain time has a resolution of one second, so many events share it |
@@ -18,7 +18,7 @@ Use these recordings for replay, signal sampling and live Signals. Monte cannot 
 | **Seeding & backfill** | Every image is a complete starting book, live and in replay. Live-only, no backfill |
 | **Simulation & trading** | Signals only. No simulator queue model and no order entry |
 | **Units** | Base units (`0.5` means 0.5 BTC). No `instrument-metadata.json` entry needed |
-| **Config hot-reload** | Yes for additions, checked every 60 s by default. Restart to remove markets |
+| **Config hot-reload** | Yes for additions, checked every 60 s by default. Restart to remove markets. Removed markets count toward the 100-market limit until then, and additions that would pass it are refused |
 | **Tardis support** | No |
 
 ::: warning Watch out
@@ -144,7 +144,7 @@ MARKET_DATA_ROOT="$workdir/data" \
 MARKET_DATA_SEGMENT_SPOOL=none \
 MARKET_DATA_RECORDED_INSTRUMENTS="$workdir/instruments.json" \
 RUN_SECONDS=60 \
-cargo run -p monte-market-data-recorder --bin gum_recorder
+cargo run -p monte-market-data-recorder --bin recorder -- gum
 ```
 :::
 

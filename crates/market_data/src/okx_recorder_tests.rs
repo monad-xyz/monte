@@ -862,12 +862,14 @@ fn an_rpi_print_leaves_the_visible_book_alone_live_and_in_replay() {
     use crate::test_env::{captured_envelopes, capturing_nats};
     use monte_core::Side;
     let runtime = tokio::runtime::Runtime::new().unwrap();
+    // One order: both fills share a venue time.
+    let ts = chrono::Utc::now().timestamp_millis().to_string();
     let buy = |price: &str, source: &str| {
         json!({
             "arg": {"channel": "trades", "instId": "BTC-USDT"},
             "data": [{
                 "instId": "BTC-USDT", "tradeId": price, "px": price, "sz": "1", "side": "buy",
-                "ts": chrono::Utc::now().timestamp_millis().to_string(),
+                "ts": ts,
                 "count": "1", "source": source
             }]
         })
@@ -911,7 +913,7 @@ fn an_rpi_print_leaves_the_visible_book_alone_live_and_in_replay() {
             let after_ns = now_timestamp_ns().unwrap() + 60_000_000_000;
 
             let instrument = monte_core::InstrumentId::from("OKX.BTCUSDT");
-            let live = captured_envelopes(&payloads, instrument.as_str(), 3)
+            let live: Vec<_> = captured_envelopes(&payloads, instrument.as_str(), 3)
                 .into_iter()
                 .filter_map(|envelope| envelope.packet)
                 .collect();
@@ -921,7 +923,10 @@ fn an_rpi_print_leaves_the_visible_book_alone_live_and_in_replay() {
                     .load_packets(&instrument, before_ns as u64, after_ns as u64)
                     .unwrap();
 
+            // The trades match in full, venue time included.
+            assert_eq!(live[1..], replayed[1..]);
             for packets in [live, replayed] {
+                crate::test_env::assert_one_aggressor_order(&instrument, &packets, 2);
                 let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
                     &[],
                     vec![instrument.clone()],
@@ -1865,4 +1870,125 @@ fn hot_reload_subscribes_new_market_on_both_fast_and_deep_lanes() {
             app.close_writers().unwrap();
         },
     );
+}
+
+/// Losing either lane drops both and reconnects in process: the archive and
+/// the live stream both get an empty book, no change from before the new
+/// snapshot applies, and the segment stays whole. Then the recorder gives up
+/// on a venue that is down.
+#[test]
+fn losing_either_lane_reconnects_both_in_process() {
+    use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
+    use crate::test_env::{
+        Hangup, LaneSession, assert_both_lanes_make_health, assert_live_replay_equivalence,
+        capturing_nats, captured_envelopes, frames, parity_signals, reconnect_books,
+        reconnecting_lanes,
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let deep = |seq: i64, snapshot: bool| {
+        json!({
+            "arg": {"channel": "books", "instId": "BTC-USDT"},
+            "action": if snapshot { "snapshot" } else { "update" },
+            "data": [{
+                "bids": [[(100 + seq).to_string(), "1", "0", "1"]],
+                "asks": [["200", "1", "0", "1"]],
+                "ts": (now_ms + seq).to_string(), "seqId": seq,
+                "prevSeqId": if snapshot { -1 } else { seq - 1 }
+            }]
+        })
+    };
+    let touch = |seq: i64| {
+        json!({
+            "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+            "data": [{
+                "bids": [[(100 + seq).to_string(), "1", "0", "1"]],
+                "asks": [["200", "1", "0", "1"]],
+                "ts": (now_ms + seq).to_string(), "seqId": seq
+            }]
+        })
+    };
+    let with = |url: &str, vars: &[(&str, Option<&str>)], body: &mut dyn FnMut(&std::path::Path)| {
+        with_okx_vars(&runtime, "okx_reconnect", &["BTC-USDT"], url, Some("spot"), vars, |root| {
+            body(root)
+        });
+    };
+    let sessions = vec![
+        LaneSession {
+            deep: frames([deep(10, true)]),
+            fast: frames([touch(11)]),
+            lose_deep: false,
+            hangup: Hangup::Away,
+        },
+        // The first follows on from the lost book, so only clearing it keeps
+        // the change out.
+        LaneSession {
+            deep: frames([deep(11, false), deep(20, true)]),
+            fast: frames([touch(21)]),
+            lose_deep: true,
+            hangup: Hangup::Drop,
+        },
+    ];
+    let socket = runtime.block_on(reconnecting_lanes(r#""books""#, None, sessions));
+    let (nats_url, payloads) = capturing_nats();
+    let vars = [
+        ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+        (RECONNECT_LIMIT_ENV, Some("3")),
+    ];
+    with(&socket.url, &vars, &mut |root| {
+        let before_ns = now_timestamp_ns().unwrap() - 60_000_000_000;
+        let error = run_until_done(&runtime, run_from_env).expect_err("gave up");
+        let after_ns = now_timestamp_ns().unwrap() + 60_000_000_000;
+        assert_eq!(error.to_string(), "gave up after 3 reconnects in a row", "{error:#}");
+        assert_eq!(socket.connections.load(Ordering::SeqCst), 4, "two lanes, twice");
+
+        let rows = reconnect_books(&root.join("market_data/okx/spot/events/BTC-USDT"));
+        assert_eq!(
+            rows,
+            [
+                "Snapshot [110.0]", "L2Update []", "Snapshot []",
+                "Snapshot [120.0]", "L2Update []", "Snapshot []",
+            ]
+        );
+        let instrument = monte_core::InstrumentId::from("OKX.BTCUSDT");
+        let live = captured_envelopes(&payloads, instrument.as_str(), rows.len());
+        let replay =
+            crate::replay::HistoricalMarketDataReader::new(Some(root.join("market_data")))
+                .unwrap()
+                .load_packets(&instrument, before_ns as u64, after_ns as u64)
+                .unwrap();
+        let signals = parity_signals(instrument.as_str());
+        assert_live_replay_equivalence(instrument, live, replay, &signals);
+    });
+
+    let healthy = (frames([deep(10, true)]), frames([touch(11)]));
+    assert_both_lanes_make_health(&runtime, r#""books""#, healthy, |url| {
+        let vars = [(RECONNECT_LIMIT_ENV, Some("1"))];
+        let mut ended = None;
+        with(url, &vars, &mut |_| ended = Some(run_until_done(&runtime, run_from_env)));
+        ended.unwrap()
+    });
+}
+
+/// A venue that hangs up during a login is a lost connection to retry; one
+/// that refuses the login is not.
+#[test]
+fn only_a_hangup_during_login_is_a_lost_connection() {
+    use crate::recorder_websocket::ConnectionLost;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let credentials = okx::OkxCredentials {
+        api_key: "key".into(),
+        secret_key: "secret".into(),
+        passphrase: "pass".into(),
+        simulated: false,
+    };
+    let refused = json!({"event": "error", "code": "60009", "msg": "Login failed."});
+    for (reply, lost) in [(vec![], true), (vec![refused], false)] {
+        let socket = runtime.block_on(scripted_socket(1, reply));
+        let error = runtime.block_on(async {
+            let (mut ws, _) = connect_websocket(&socket.url).await.unwrap();
+            authenticate_websocket(&mut ws, &credentials, "OKX").await.unwrap_err()
+        });
+        assert_eq!(error.chain().any(|cause| cause.is::<ConnectionLost>()), lost, "{error:#}");
+    }
 }

@@ -402,14 +402,36 @@ When an upstream Signal is a trigger rather than a passive value, still list
 it in `dependencies()` and check it explicitly in `on_signal_update`.
 
 - `EMA` depends on `input` (value averaged), `clock` (trigger), and `length`
-  (smoothing). On any dependency change it gets `on_signal_update`, then
-  samples `input` only if `clock` is valid and nonzero.
+  (smoothing). It samples `input` on a dependency change only while `clock` is
+  valid and nonzero.
 - `TimeClock`
   ([`time_clock.rs`](../../crates/signals/src/signals/time_clock.rs)) is the
   usual clock: `1.0` on each clock interval, `0.0` after time-clock cleanup.
 - Other triggers: a trade impulse (compute only on trade packets), an
   accumulator or end-of-packet Signal (packet-final computation), a hold
   trigger (copy another Signal only when active).
+
+If the Signal does nothing at all while its trigger is off, also return the
+trigger from `gating_clock()`:
+
+```rust
+fn gating_clock(&self) -> Option<&SignalId> {
+    Some(self.clock.id())
+}
+```
+
+The graph then skips the Signal until the trigger is on. This matters when many
+averages share one slow clock: with a one-second `TimeClock`, every book change
+between ticks would otherwise call each of them for nothing. Keep the check in
+the callbacks too, because the trigger can turn off after the graph has
+scheduled the Signal.
+
+Leave `gating_clock()` out if the Signal reacts to anything while the trigger is
+off. `BollingerBand` republishes when `num_std` changes between ticks, and
+`Aggregate` must see its `sample_signal` turn off to know when it next turns on.
+If you do return a trigger, add the Signal to the configurations in
+[`dependents/tests.rs`](../../crates/signals/src/dependents/tests.rs), which
+compare the graph's results with and without skipping.
 
 ### Packet-Final Signal
 
@@ -449,6 +471,13 @@ fn on_before_end_of_packet(&mut self, ctx: &SignalContext) -> SignalUpdate {
 - **Elapsed time, not callback counts.** A value that changes per
   `on_now_changed` call diverges between signal sampling and the strategy; see
   [Event Time](../concepts/signal-callbacks.md#event-time).
+- **Changes with no input behind them.** Strategies simulated in one batch
+  share a Signal unless `sees_every_event()` says a packet or clock tick can
+  change it without changing its inputs, as each new time does to `TimeLag`.
+  The default covers `now_subscribed()`, `before_end_of_packet_subscribed()`
+  and an `on_after_packet` that runs on every packet. Return `false` from it
+  only if that cleanup does nothing when it runs twice, as when it resets an
+  impulse to `0`.
 - **Platform `libm` transcendentals.** Calling `f64`/`f32` methods such as
   `exp`, `exp_m1`, `ln`, `powf`, or trig/hyperbolic functions delegates to the
   OS C `libm`, which can round differently between Linux and macOS and break

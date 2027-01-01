@@ -26,6 +26,7 @@ from monte.market_data.sync import (
     merge_manifest,
     read_remote_manifest,
 )
+from monte._recorder import recorder_command
 from monte._subprocess import run_checked as _run_checked
 
 JsonObject = dict[str, Any]
@@ -120,6 +121,18 @@ EXCHANGES: dict[str, ExchangeBackfillDefinition] = {
         writer_finalizes_segments=True,
         package=BACKFILL_PACKAGE,
     ),
+    # Bullet public archive (`https://data.bullet.xyz`, `v1/l2` + `v1/trades`),
+    # conflated onto Bullet's 100 ms `@depth100` schedule (max 100 levels/side)
+    # with a documented fixed synthetic receive delay.
+    "bullet": ExchangeBackfillDefinition(
+        exchange="bullet",
+        binary="bullet_backfill",
+        data_subdir="bullet",
+        extra_env={},
+        block_based=False,
+        writer_finalizes_segments=True,
+        package=BACKFILL_PACKAGE,
+    ),
     # Phoenix Eternal flat `history/v1/` Parquet exports
     # (`trades` + end-of-slot top-50 unified FIFO + Spline `l2_book` images).
     "phoenix": ExchangeBackfillDefinition(
@@ -151,6 +164,17 @@ EXCHANGES: dict[str, ExchangeBackfillDefinition] = {
         exchange="tardis",
         binary="tardis_backfill",
         data_subdir="tardis",
+        extra_env={},
+        block_based=False,
+        writer_finalizes_segments=True,
+        package=BACKFILL_PACKAGE,
+    ),
+    # CryptoHFTData historical hourly Parquet files (Aster USD-M perpetuals),
+    # written in Monte's Aster archive format under a separate colo (e.g. `chft`).
+    "cryptohftdata": ExchangeBackfillDefinition(
+        exchange="cryptohftdata",
+        binary="cryptohftdata_backfill",
+        data_subdir="aster",
         extra_env={},
         block_based=False,
         writer_finalizes_segments=True,
@@ -451,6 +475,11 @@ def build_backfill_plan(
         replay_start_block=replay_start_block,
         end_block=end_block,
     )
+    writer, *writer_args = (
+        recorder_command(definition.binary)
+        if definition.package == RECORDER_PACKAGE
+        else [definition.binary]
+    )
     return BackfillPlan(
         request=request,
         definition=definition,
@@ -460,10 +489,11 @@ def build_backfill_plan(
         replay_start_block=replay_start_block,
         end_block=end_block,
         writer_command=_rust_command(
-            binary=definition.binary,
+            binary=writer,
             package=definition.package,
             repo_root=repo_root,
             binary_dir=request.binary_dir,
+            args=writer_args,
         ),
         finalize_command=_rust_command(
             binary="finalize_market_data_files",

@@ -1,5 +1,7 @@
 mod levels;
 
+use std::ops::RangeInclusive;
+
 use monte_core::{ActorId, Side};
 
 use self::levels::side_orders;
@@ -9,7 +11,8 @@ use crate::helpers::{
 };
 use crate::{
     Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, ActorParams,
-    OrderIntent, RestingOrder, order_event_intents, preferred_resting_order,
+    HoldRange, OrderIntent, RestingOrder, SideFairValues, order_event_intents,
+    preferred_resting_order,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,21 +125,27 @@ impl Actor for Quoter {
         self.num_levels == 1 && self.price_change_mode == QuoterPriceChangeMode::SubmitThenCancel
     }
 
+    /// `Modify` decides whether to reprice just as `CancelAndSubmit` does. The
+    /// two differ only in the intents that reprice a side.
     fn hold_range(
         &self,
-        fair: f64,
+        fair: SideFairValues,
         position: f64,
         tick: f64,
         rules: crate::OrderSizeRules,
         orders: &[RestingOrder],
-    ) -> Option<std::ops::RangeInclusive<f64>> {
+    ) -> Option<HoldRange> {
         if self.num_levels != 1
-            || self.price_change_mode != QuoterPriceChangeMode::CancelAndSubmit
+            || !matches!(
+                self.price_change_mode,
+                QuoterPriceChangeMode::CancelAndSubmit | QuoterPriceChangeMode::Modify
+            )
             || self.params.global_skew.is_some()
-            || !(fair > 0.0 && fair.is_finite() && position.is_finite())
+            || !position.is_finite()
         {
             return None;
         }
+        let baseline = self.params.baseline_edge_bps?;
         let grid = self.level_spacing.unwrap_or(tick);
         if !(grid > 0.0 && grid.is_finite()) {
             return None;
@@ -155,66 +164,14 @@ impl Actor for Quoter {
                 return None;
             }
         }
-        let edges = skewed_edges(&self.params, position, None);
-        let sides = [
-            (Side::Buy, bid, edges.buy_edge_bps),
-            (Side::Sell, ask, edges.sell_edge_bps),
-        ];
-        for (side, price, edge) in sides {
-            if price.is_some()
-                != side_allowed(
-                    side,
-                    &self.params,
-                    crate::StrategyMode::Normal,
-                    position,
-                    None,
-                    0.0,
-                )
-                || !(edge.abs() < 10_000.0)
-            {
-                return None;
-            }
-        }
-
-        // Use the same floating point comparisons and rounding as sync_limit_side.
-        // For positive prices each side's hold region is an interval: desired
-        // price increases with fair value, and resting edge is monotone. A
-        // minimum notional only raises the lower bound. Stop before repricing,
-        // where post-only checks would depend on the book.
-        let holds = |value: f64| {
-            sides.iter().all(|&(side, resting, edge)| {
-                let Some(price) = resting else { return true };
-                let desired = match side {
-                    Side::Buy => round_down_to_tick(value * (1.0 - edge / 10_000.0), grid),
-                    Side::Sell => round_up_to_tick(value * (1.0 + edge / 10_000.0), grid),
-                };
-                let current = edge_bps(side, price, value);
-                let (outward, inward) = self.maintain_band_bps(edge);
-                self.can_rest_at(desired)
-                    && desired.is_finite()
-                    && tradable(self.params.quantity, desired, &rules) > 0.0
-                    && current >= outward
-                    && (current <= inward || !improves_quote(side, price, desired))
-            })
+        let edges = skewed_edges(&self.params, baseline, position, None);
+        let side_range = |side, fair, resting, edge| {
+            self.side_hold_range(side, fair, position, grid, &rules, resting, edge, baseline)
         };
-        if !holds(fair) {
-            return None;
-        }
-        // Only return tested interior endpoints. A truncated interval costs
-        // another evaluation but never suppresses a price change.
-        let boundary = |mut outside: f64| {
-            let mut inside = fair;
-            for _ in 0..14 {
-                let mid = inside + (outside - inside) * 0.5;
-                if holds(mid) {
-                    inside = mid;
-                } else {
-                    outside = mid;
-                }
-            }
-            inside
-        };
-        Some(boundary(fair * 0.99)..=boundary(fair * 1.01))
+        Some(HoldRange {
+            bid: side_range(Side::Buy, fair.bid, bid, edges.buy_edge_bps)?,
+            ask: side_range(Side::Sell, fair.ask, ask, edges.sell_edge_bps)?,
+        })
     }
 
     fn id(&self) -> &ActorId {
@@ -231,9 +188,17 @@ impl Actor for Quoter {
         }
 
         let mut intents = Vec::new();
-        let edges = skewed_edges(&self.params, ctx.instrument_position, ctx.global_position);
-        self.quote_side(ctx, Side::Buy, edges.buy_edge_bps, &mut intents);
-        self.quote_side(ctx, Side::Sell, edges.sell_edge_bps, &mut intents);
+        let Some(edge) = self.params.unskewed_edge_bps(ctx) else {
+            return self.cancel_all();
+        };
+        let edges = skewed_edges(
+            &self.params,
+            edge,
+            ctx.instrument_position,
+            ctx.global_position,
+        );
+        self.quote_side(ctx, Side::Buy, edges.buy_edge_bps, edge, &mut intents);
+        self.quote_side(ctx, Side::Sell, edges.sell_edge_bps, edge, &mut intents);
         intents
     }
 
@@ -309,6 +274,77 @@ impl Actor for Quoter {
 }
 
 impl Quoter {
+    /// The values around `fair` at which `side`, whose only order rests at
+    /// `resting`, needs no change.
+    #[allow(clippy::too_many_arguments)]
+    fn side_hold_range(
+        &self,
+        side: Side,
+        fair: f64,
+        position: f64,
+        grid: f64,
+        rules: &crate::OrderSizeRules,
+        resting: Option<f64>,
+        edge: f64,
+        baseline: f64,
+    ) -> Option<RangeInclusive<f64>> {
+        let allowed = side_allowed(
+            side,
+            &self.params,
+            crate::StrategyMode::Normal,
+            position,
+            None,
+            0.0,
+        );
+        if !(fair > 0.0 && fair.is_finite())
+            || resting.is_some() != allowed
+            || !(edge.abs() < 10_000.0)
+        {
+            return None;
+        }
+        let (lowest, highest) = (fair * 0.99, fair * 1.01);
+        // A side that may not trade and has no order does nothing at any value.
+        let Some(price) = resting else {
+            return Some(lowest..=highest);
+        };
+        let (outward, inward) = self.maintain_band_bps(edge, baseline);
+        // Use the same floating point comparisons and rounding as sync_limit_side.
+        // For positive prices the hold region is an interval: desired price
+        // increases with fair value, and resting edge is monotone. A minimum
+        // notional only raises the lower bound. Stop before repricing, where
+        // post-only checks would depend on the book.
+        let holds = |value: f64| {
+            let desired = match side {
+                Side::Buy => round_down_to_tick(value * (1.0 - edge / 10_000.0), grid),
+                Side::Sell => round_up_to_tick(value * (1.0 + edge / 10_000.0), grid),
+            };
+            let current = edge_bps(side, price, value);
+            self.can_rest_at(desired)
+                && desired.is_finite()
+                && tradable(self.params.quantity, desired, rules) > 0.0
+                && current >= outward
+                && (current <= inward || !improves_quote(side, price, desired))
+        };
+        if !holds(fair) {
+            return None;
+        }
+        // Only return tested interior endpoints. A truncated interval costs
+        // another evaluation but never suppresses a price change.
+        let boundary = |mut outside: f64| {
+            let mut inside = fair;
+            for _ in 0..14 {
+                let mid = inside + (outside - inside) * 0.5;
+                if holds(mid) {
+                    inside = mid;
+                } else {
+                    outside = mid;
+                }
+            }
+            inside
+        };
+        Some(boundary(lowest)..=boundary(highest))
+    }
+
     /// Quotes one side around its fair value: the side's own valuation
     /// where the Quoter has one, else the Actor's. A side whose valuation is
     /// invalid, or that may not trade, is canceled.
@@ -317,6 +353,7 @@ impl Quoter {
         ctx: &ActorContext,
         side: Side,
         edge_bps: f64,
+        unskewed_edge_bps: f64,
         intents: &mut Vec<OrderIntent>,
     ) {
         let fair_value = match ctx.side_fair_value_number(side) {
@@ -326,12 +363,13 @@ impl Quoter {
                 return;
             }
         };
+        let band = self.maintain_band_bps(edge_bps, unskewed_edge_bps);
         let raw_price = match side {
             Side::Buy => fair_value * (1.0 - edge_bps / 10_000.0),
             Side::Sell => fair_value * (1.0 + edge_bps / 10_000.0),
         };
         if self.num_levels > 1 {
-            self.sync_levels(ctx, side, raw_price, edge_bps, intents);
+            self.sync_levels(ctx, side, raw_price, band, intents);
             return;
         }
         let price = match side {
@@ -353,7 +391,7 @@ impl Quoter {
             price,
             &ctx.order_rules,
         );
-        self.sync_limit_side(ctx, side, price, quantity, edge_bps, intents);
+        self.sync_limit_side(ctx, side, price, quantity, band, intents);
     }
 
     fn cancel_all(&self) -> Vec<OrderIntent> {
@@ -369,7 +407,7 @@ impl Quoter {
         side: Side,
         desired_price: f64,
         desired_quantity: f64,
-        submit_edge_bps: f64,
+        band: (f64, f64),
         intents: &mut Vec<OrderIntent>,
     ) {
         if desired_quantity <= 0.0 {
@@ -429,8 +467,7 @@ impl Quoter {
         };
 
         let resting_edge_bps = edge_bps(side, resting.price, fair_value);
-        let (cancel_outward_edge_bps, cancel_inward_edge_bps) =
-            self.maintain_band_bps(submit_edge_bps);
+        let (cancel_outward_edge_bps, cancel_inward_edge_bps) = band;
         if resting_edge_bps < cancel_outward_edge_bps
             || (resting_edge_bps > cancel_inward_edge_bps
                 && improves_quote(side, resting.price, desired_price))
@@ -450,9 +487,13 @@ impl Quoter {
     /// `(cancel_outward_edge_bps, cancel_inward_edge_bps)` around
     /// `submit_edge_bps`. For positive edges, the band scales with
     /// `submit_edge_bps`; for zero, near-zero float residue, or negative edges
-    /// (aggressive exit skew), the band width scales with `baseline_edge_bps`
+    /// (aggressive exit skew), the band width scales with the current unskewed edge
     /// so it never inverts or collapses to zero.
-    pub(super) fn maintain_band_bps(&self, submit_edge_bps: f64) -> (f64, f64) {
+    pub(super) fn maintain_band_bps(
+        &self,
+        submit_edge_bps: f64,
+        unskewed_edge_bps: f64,
+    ) -> (f64, f64) {
         const ZERO_EDGE_EPSILON: f64 = 1e-9;
         if submit_edge_bps > ZERO_EDGE_EPSILON {
             (
@@ -460,7 +501,7 @@ impl Quoter {
                 submit_edge_bps * (1.0 + self.prop_improve),
             )
         } else {
-            let scale = self.params.baseline_edge_bps.abs();
+            let scale = unskewed_edge_bps.abs();
             (
                 submit_edge_bps - scale * self.prop_maintain,
                 submit_edge_bps + scale * self.prop_improve,

@@ -3,19 +3,28 @@ use crate::{
     SubmitRejectPolicyConfig,
 };
 use monte_actors::{
-    Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, InFlightIoc, ModifyGroup, OrderIntent,
-    OrderSizeRules, QuoterPriceChangeMode, RestingOrder, StrategyMode, preferred_resting_order,
+    Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, HoldRange,
+    InFlightIoc, ModifyGroup, OrderIntent, OrderSizeRules, QuoterPriceChangeMode, RestingOrder,
+    SideFairValues, StrategyMode, preferred_resting_order,
 };
 use monte_config::{
     ActorConfig, ActorFields, GlobalPositionProjectorConfig, IterationConfig, PnlMonitorParams,
     PriceChangeMode, PriceSignalConfig, QuoterConfig, StrategyConfig,
 };
+use monte_core::venue_capabilities::venue_capabilities_for_instrument;
 use monte_core::{ActorId, BookEvent, InstrumentId, Side, SignalId, StrategyId};
+use monte_engine::SourceExchange;
 use monte_execution::{CancelOrderIdentifier, OrderManager};
 use monte_signals::{SignalNotification, SignalSnapshot, SignalUpdate};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The least an IOC order is worth sending for, in quote, on a venue whose
+/// minimum order value covers only resting orders. Not a venue limit: it keeps
+/// the float residue of a closed position from being traded, and lets it count
+/// as flat, where the venue has no size grid.
+const MIN_IOC_NOTIONAL: f64 = 1e-6;
 
 pub struct ActorSlot {
     pub actor: Box<dyn Actor>,
@@ -24,10 +33,15 @@ pub struct ActorSlot {
     /// A Quoter's per-side valuations; see `ActorContext::bid_fair_value`.
     pub bid_valuation: Option<SignalId>,
     pub ask_valuation: Option<SignalId>,
+    /// Set when `baseline_edge_bps` is a Signal; see `ActorContext::edge_signal`.
+    pub edge_signal: Option<SignalId>,
     pub order_reference_price: Option<SignalId>,
     pub instrument: InstrumentId,
     pub tick_size: f64,
     pub order_rules: OrderSizeRules,
+    /// Aftermath values orders at its mark. Use the PnL mark as a proxy,
+    /// with zero until a valid mark arrives. Other venues use the order price.
+    pub(crate) minimum_mark: Option<f64>,
     pub resting_orders: Vec<RestingOrder>,
     pub in_flight_ioc: InFlightIoc,
     pub can_cancel_pending_submit: bool,
@@ -61,10 +75,12 @@ impl ActorSlot {
             valuation: valuation.into(),
             bid_valuation: None,
             ask_valuation: None,
+            edge_signal: None,
             order_reference_price: None,
             instrument: instrument.into(),
             tick_size,
             order_rules: OrderSizeRules::default(),
+            minimum_mark: None,
             resting_orders: Vec::new(),
             in_flight_ioc: InFlightIoc::default(),
             can_cancel_pending_submit: true,
@@ -100,16 +116,55 @@ impl ActorSlot {
         std::iter::once(&self.valuation).chain(self.additional_signals())
     }
 
+    /// The values the Actor prices each side against, or `None` unless it
+    /// could quote both sides. A side valuation missing from `snapshot_for`
+    /// counts as invalid, never as a request for `valuation`.
+    pub fn side_fair_values<'a>(
+        &self,
+        snapshot_for: impl Fn(&SignalId) -> Option<&'a SignalSnapshot>,
+    ) -> Option<SideFairValues> {
+        let side = |id: &Option<SignalId>| match id {
+            Some(id) => snapshot_for(id).map(Some),
+            None => Some(None),
+        };
+        SideFairValues::new(
+            snapshot_for(&self.valuation)?,
+            side(&self.bid_valuation)?,
+            side(&self.ask_valuation)?,
+        )
+    }
+
     fn additional_signals(&self) -> impl Iterator<Item = &SignalId> {
         self.bid_valuation
             .iter()
             .chain(self.ask_valuation.iter())
+            .chain(self.edge_signal.iter())
             .chain(self.order_reference_price.iter())
     }
 
     pub fn with_order_rules(mut self, order_rules: OrderSizeRules) -> Self {
+        self.minimum_mark = (order_rules.min_notional > 0.0
+            && matches!(
+                SourceExchange::from_instrument(&self.instrument),
+                SourceExchange::AftermathPerps
+            ))
+        .then_some(0.0);
         self.order_rules = order_rules;
         self
+    }
+
+    // Keep the original rules for flatness, notices and the next mark.
+    fn actor_order_rules(&self) -> OrderSizeRules {
+        let mut rules = self.order_rules;
+        if let Some(mark) = self.minimum_mark {
+            rules.min_quantity = if mark > 0.0 {
+                rules.min_quantity.max(rules.min_notional / mark)
+            } else {
+                f64::INFINITY
+            };
+            rules.min_notional = 0.0;
+        }
+        rules
     }
 
     pub fn with_resting_orders(mut self, resting_orders: Vec<RestingOrder>) -> Self {
@@ -203,7 +258,7 @@ pub struct StrategyRuntime {
     actors: Vec<ActorSlot>,
     order_reference_price: Option<PriceSignalConfig>,
     pub(crate) reference_wakeups: Vec<InstrumentId>,
-    quote_hold: Option<(f64, std::ops::RangeInclusive<f64>)>,
+    quote_hold: Option<(f64, HoldRange)>,
     positions_by_instrument: BTreeMap<InstrumentId, f64>,
     starting_positions_by_instrument: BTreeMap<InstrumentId, f64>,
     global_position_projectors: BTreeMap<String, GlobalPositionProjector>,
@@ -241,6 +296,10 @@ pub struct RuntimeBuildOptions {
     pub feeds_show_own_orders: bool,
     /// The exchange simulator fixes a modify's total quantity when it is sent.
     pub modify_total_fixed_at_intent: bool,
+    /// Whether the order manager drops filled orders after a while. Live it
+    /// keeps them, to recognize a fill the venue reports again; the exchange
+    /// simulator reports each once.
+    pub prunes_filled_orders: bool,
 }
 
 impl RuntimeBuildOptions {
@@ -257,14 +316,16 @@ impl RuntimeBuildOptions {
             starting_positions: BTreeMap::new(),
             feeds_show_own_orders: false,
             modify_total_fixed_at_intent: false,
+            prunes_filled_orders: false,
         }
     }
 
-    /// Both replay and live simulation use public books and fix a modify's
-    /// total quantity when the strategy sends it.
+    /// Both replay and live simulation use public books, fix a modify's total
+    /// quantity when the strategy sends it, and drop filled orders.
     pub fn with_simulated_execution(mut self) -> Self {
         self.feeds_show_own_orders = false;
         self.modify_total_fixed_at_intent = true;
+        self.prunes_filled_orders = true;
         self
     }
 
@@ -458,8 +519,56 @@ impl StrategyRuntime {
         wake
     }
 
+    /// Recheck instruments with an Actor using this edge on the next decision,
+    /// as `wake_order_reference` does. Any edge change can move a quote.
+    pub fn wake_edge(&mut self, id: &SignalId) -> bool {
+        let mut wake = false;
+        for slot in &self.actors {
+            if slot.edge_signal.as_ref() == Some(id) {
+                wake = true;
+                if !self.reference_wakeups.contains(&slot.instrument) {
+                    self.reference_wakeups.push(slot.instrument.clone());
+                }
+            }
+        }
+        wake
+    }
+
     pub fn actors(&self) -> &[ActorSlot] {
         &self.actors
+    }
+
+    pub(crate) fn update_minimum_marks(&mut self, marks: Option<&BTreeMap<InstrumentId, f64>>) {
+        for slot in &mut self.actors {
+            let Some(previous) = slot.minimum_mark else {
+                continue;
+            };
+            let mark = marks
+                .and_then(|m| m.get(&slot.instrument))
+                .copied()
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(0.0);
+            if previous == mark {
+                continue;
+            }
+            let was_allowed = slot
+                .actor_order_rules()
+                .meets_min_quantity(slot.order_quantity);
+            slot.minimum_mark = Some(mark);
+            // The mark can move independently of the Actor's valuation.
+            // A reducing order may also be clipped to the remaining position.
+            if self.state.mode == StrategyMode::ReducePosition
+                || was_allowed
+                    != slot
+                        .actor_order_rules()
+                        .meets_min_quantity(slot.order_quantity)
+            {
+                self.quote_hold = None;
+                if !self.reference_wakeups.contains(&slot.instrument) {
+                    self.reference_wakeups.push(slot.instrument.clone());
+                }
+            }
+        }
     }
 
     pub(crate) fn actors_mut(&mut self) -> &mut [ActorSlot] {
@@ -569,7 +678,7 @@ impl StrategyRuntime {
             .find(|slot| slot.actor.id() == actor_id && &slot.instrument == instrument)
     }
 
-    pub(crate) fn cached_hold_range(&self) -> Option<&std::ops::RangeInclusive<f64>> {
+    pub(crate) fn cached_hold_range(&self) -> Option<&HoldRange> {
         if self.is_held() {
             return None;
         }
@@ -588,24 +697,19 @@ impl StrategyRuntime {
             return false;
         };
         if self.effective_mode() != StrategyMode::Normal
-            || slot.bid_valuation.is_some()
-            || slot.ask_valuation.is_some()
+            || slot.edge_signal.is_some()
             || slot.order_reference_price.is_some()
             || slot.global_position_projector.is_some()
         {
             return false;
         }
-        let Some(fair) = fair_values
-            .get(&slot.valuation)
-            .filter(|snapshot| snapshot.is_valid)
-            .and_then(|snapshot| snapshot.value.as_f64())
-        else {
+        let Some(fair) = slot.side_fair_values(|id| fair_values.get(id)) else {
             return false;
         };
         let position = self.position_for_instrument(&slot.instrument);
         if let Some((prior, range)) = &self.quote_hold
             && position == *prior
-            && range.contains(&fair)
+            && range.contains(fair)
         {
             return true;
         }
@@ -615,7 +719,7 @@ impl StrategyRuntime {
                 fair,
                 position,
                 slot.tick_size,
-                slot.order_rules,
+                slot.actor_order_rules(),
                 &slot.resting_orders,
             )
             .map(|range| (position, range));
@@ -701,6 +805,7 @@ impl StrategyRuntime {
         };
         if slot.bid_valuation.is_some()
             || slot.ask_valuation.is_some()
+            || slot.edge_signal.is_some()
             || slot.order_reference_price.is_some()
         {
             return None;
@@ -727,7 +832,7 @@ impl StrategyRuntime {
             |slot, ctx, _| {
                 let update = single_update
                     .unwrap_or_else(|| valuation_update(signal_notifications, &slot.valuation));
-                let value_or_side_changed = force_all
+                let actor_input_changed = force_all
                     || instrument_wakeups.contains(&slot.instrument)
                     || update.value_dirty
                     || slot
@@ -738,7 +843,7 @@ impl StrategyRuntime {
                 // handled there too. When the main valuation transitions
                 // `invalid -> valid` without changing value, wake the Actor
                 // via `on_signal_update` so it resumes quoting or trading.
-                if value_or_side_changed || (update.validity_changed && ctx.fair_value.is_valid) {
+                if actor_input_changed || (update.validity_changed && ctx.fair_value.is_valid) {
                     let mut intents = slot.actor.on_signal_update(ctx);
                     if update.validity_changed {
                         intents.extend(slot.actor.on_signal_valid_update(ctx));
@@ -755,7 +860,8 @@ impl StrategyRuntime {
         intents
     }
 
-    pub(crate) fn actor_valuation_notifications_changed(
+    /// Whether any of `signal_notifications` changes a signal an Actor reads.
+    pub fn actor_valuation_notifications_changed(
         &self,
         signal_notifications: &[SignalNotification],
     ) -> bool {
@@ -788,7 +894,15 @@ impl StrategyRuntime {
             ActorPhase::Signals,
             |signal_id| fair_values.get(signal_id).cloned(),
             |slot, ctx, _| {
+                // The next packet starts from this edge and sees no change,
+                // so quotes at the old edge must be rechecked now.
                 if slot
+                    .edge_signal
+                    .as_ref()
+                    .is_some_and(|signal_id| signal_changed_for(signal_notifications, signal_id))
+                {
+                    slot.actor.on_signal_update(ctx)
+                } else if slot
                     .valuations()
                     .any(|signal_id| signal_changed_for(signal_notifications, signal_id))
                 {
@@ -836,9 +950,12 @@ impl StrategyRuntime {
         let mut intents = Vec::new();
         let held = held || self.is_held();
         let evaluate_all = mode_changed
-            || events
-                .iter()
-                .any(|event| matches!(event.event, ActorOrderEventKind::Filled { .. }));
+            || events.iter().any(|event| {
+                matches!(
+                    event.event,
+                    ActorOrderEventKind::Filled { .. } | ActorOrderEventKind::FillReversed { .. }
+                )
+            });
         let allows_only_cancels = self.effective_mode().allows_only_cancels();
 
         self.collect_actor_intents_phase(
@@ -864,25 +981,22 @@ impl StrategyRuntime {
                 // A delayed modify left an older quote resting. Recheck it
                 // against the current signal even if no new tick arrives.
                 let reevaluate = evaluate_all
-                    // The reference may have recovered while a cancel was
-                    // pending. Recheck both an absent quote and a surviving
+                    // The reference or edge may have recovered while a cancel
+                    // was pending. Recheck both an absent quote and a surviving
                     // one, including after a retry or a collar-blocked modify.
-                    || (slot.order_reference_price.is_some()
-                        && owned.iter().any(|event| {
-                            matches!(
-                                event.event,
-                                ActorOrderEventKind::CancelAccepted
-                                    | ActorOrderEventKind::CancelRejected { .. }
-                            )
-                        }))
+                    || ((slot.order_reference_price.is_some() || slot.edge_signal.is_some())
+                        && cancel_answer_needs_recheck(&owned, &slot.resting_orders))
                     || owned
                         .iter()
                         .any(|event| event.event == ActorOrderEventKind::ModifyOvertaken)
                     || owned.iter().any(|event| {
                         // A retry is a standalone cancel. Its refusal can
-                        // still leave a risk-increasing quote on the book.
+                        // still leave a risk-increasing quote on the book,
+                        // or one whose edge is unknown.
                         matches!(event.event, ActorOrderEventKind::CancelRejected { .. })
                             && (allows_only_cancels
+                                || (ctx.edge_signal.is_some()
+                                    && ctx.edge_signal_number().is_none())
                                 || (ctx.mode == StrategyMode::ReducePosition
                                     && !side_reduces_position(event.side, ctx.instrument_position)))
                     });
@@ -978,9 +1092,8 @@ impl StrategyRuntime {
                 },
                 None => continue,
             };
-            // A configured side valuation with no snapshot is invalid, so
-            // that side cancels rather than falling back to `valuation`.
-            let side_fair_value = |signal_id: &Option<SignalId>| {
+            // A missing configured input is invalid, never a request for the default.
+            let optional_snapshot = |signal_id: &Option<SignalId>| {
                 signal_id.as_ref().map(|signal_id| {
                     snapshot_for(signal_id).unwrap_or(SignalSnapshot {
                         value: monte_signals::SignalValue::Number(f64::NAN),
@@ -993,11 +1106,12 @@ impl StrategyRuntime {
                 global_position: self.global_position_for_slot(slot),
                 mode: self.effective_mode(),
                 fair_value,
-                bid_fair_value: side_fair_value(&slot.bid_valuation),
-                ask_fair_value: side_fair_value(&slot.ask_valuation),
+                bid_fair_value: optional_snapshot(&slot.bid_valuation),
+                ask_fair_value: optional_snapshot(&slot.ask_valuation),
+                edge_signal: optional_snapshot(&slot.edge_signal),
                 book,
                 tick_size: slot.tick_size,
-                order_rules: slot.order_rules,
+                order_rules: slot.actor_order_rules(),
                 can_cancel_pending_submit: slot.can_cancel_pending_submit,
                 resting_orders: Cow::Borrowed(&slot.resting_orders),
                 in_flight_ioc: slot.in_flight_ioc,
@@ -1365,6 +1479,25 @@ fn starting_positions(
     Ok(options.starting_positions.clone())
 }
 
+/// Whether a cancel answer leaves a side to decide again. A modify answers
+/// for its parent too, and rechecking after some of those would resend a
+/// refused modify at once, over and over, until the reject limit stops the
+/// strategy. So this leaves out a side whose modify was refused because its
+/// parent is not live, and a parent whose new order is still unanswered.
+fn cancel_answer_needs_recheck(events: &[&ActorOrderEvent], orders: &[RestingOrder]) -> bool {
+    events.iter().any(|answer| {
+        matches!(
+            answer.event,
+            ActorOrderEventKind::CancelAccepted | ActorOrderEventKind::CancelRejected { .. }
+        ) && !events.iter().any(|event| {
+            event.side == answer.side && event.event == ActorOrderEventKind::ModifyParentNotLive
+        }) && !orders.iter().any(|order| {
+            order.status == ActorOrderStatus::PendingSubmit
+                && order.parent_internal_order_id.as_ref() == Some(&answer.internal_order_id)
+        })
+    })
+}
+
 fn build_actor_slot(
     config: &ActorConfig,
     signal_ids: &BTreeSet<SignalId>,
@@ -1377,12 +1510,27 @@ fn build_actor_slot(
     if !signal_ids.contains(&valuation) {
         return Err(StrategyBuildError::UnknownValuationSignal { owner, valuation });
     }
+    if let Some(signal) = fields.baseline_edge_bps.signal()
+        && !signal_ids.contains(signal)
+    {
+        return Err(StrategyBuildError::InvalidField {
+            owner,
+            field: "baseline_edge_bps",
+            message: format!("unknown signal {signal}"),
+        });
+    }
     let (bid_valuation, ask_valuation) = side_valuations(config, signal_ids)?;
     let instrument = fields.instrument.clone();
     let global_projector_ref = optional_actor_global_projector_ref(&fields, global_projectors)?;
     let params = actor_params(&fields, config.as_quoter().is_some())?;
     let tick_size = options.tick_size_for(&instrument)?;
-    let order_rules = options.order_rules_for(&instrument);
+    let mut order_rules = options.order_rules_for(&instrument);
+    // An Aggressor sends only IOC orders.
+    if matches!(config, ActorConfig::Aggressor(_))
+        && !venue_capabilities_for_instrument(&instrument).min_notional_covers_ioc
+    {
+        order_rules.min_notional = order_rules.min_notional.min(MIN_IOC_NOTIONAL);
+    }
     // A configured size is sent as it is, so it must be one the venue takes.
     if !order_rules.meets_min_quantity(params.quantity) {
         return Err(StrategyBuildError::InvalidField {
@@ -1431,6 +1579,7 @@ fn build_actor_slot(
         .with_actor_type(config.type_name())
         .with_order_rules(order_rules)
         .with_order_quantity(order_quantity);
+    slot.edge_signal = fields.baseline_edge_bps.signal().cloned();
     slot.can_cancel_pending_submit = options
         .cancel_identifier_for(&slot.instrument)
         .can_cancel_pending_submit();
@@ -1469,7 +1618,11 @@ fn actor_params(
                 "iterations_max_with_inflights",
             ],
         )?,
-        finite(fields.baseline_edge_bps, &owner, "baseline_edge_bps")?,
+        fields
+            .baseline_edge_bps
+            .fixed()
+            .map(|bps| finite(bps, &owner, "baseline_edge_bps"))
+            .transpose()?,
         finite(fields.prop_skew_entry, &owner, "prop_skew_entry")?,
         finite(fields.prop_skew_exit, &owner, "prop_skew_exit")?,
     );

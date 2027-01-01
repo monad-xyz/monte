@@ -247,6 +247,13 @@ inputs to recover that number and preserve Actor callbacks. It also takes
 this path for zero results to preserve the sign of zero. End-of-packet
 callbacks and cleanup remain separate.
 
+Most consumers read only a few Signals' notifications, so they install a
+filter on the graph. Live trading and simulation keep only Actor valuations
+and PnL marks, the signal runner keeps only its outputs, and Signal sampling
+keeps only the Signals its samplers and lookaheads read. Every Signal is still
+computed. A Signal missing from the notifications may have changed: read its
+current value from the graph.
+
 After the packet's main updates the Strategy takes these steps.
 
 1. Snapshot signal values.
@@ -352,8 +359,10 @@ Consumers:
 
 - **Strategy**:
   `StrategyRuntime::collect_actor_intents_from_end_of_packet_updates`. Actors
-  whose valuation changed in this phase receive
-  `on_end_of_packet_signal_changed`. Returned intents go through the same
+  whose edge Signal changed in this phase receive `on_signal_update`, so
+  they reprice at the new edge. Other Actors whose valuation changed receive
+  `on_end_of_packet_signal_changed`, which the Quoter and Aggressor ignore.
+  Returned intents go through the same
   gating and `OrderManager` path as market-update intents.
 - **Signal sampling**:
   `SignalSamplingProcess::on_market_data_before_end_of_packet` records dirty

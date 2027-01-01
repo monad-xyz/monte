@@ -33,6 +33,7 @@ the [Quant Jargon Cheat Sheet](../trading-primer.md#7-quant-jargon-cheat-sheet).
   - [Fields](#fields)
   - [Order rules from the recording](#order-rules-from-the-recording)
   - [Gas](#gas)
+  - [Order quota](#order-quota)
   - [Simulator settings](#simulator-settings)
   - [Simulator Timing](#simulator-timing)
   - [Outputs](#outputs)
@@ -183,6 +184,7 @@ Each key is an instrument, which must be one of the Strategy's feeds:
 | --- | --- | --- |
 | `channel` | `default`, or `proposed` with `onchain_blocks` | Replaces the last part of the subject, such as `"bbo"`. Lowercase letters, digits and `_`, not starting or ending with `_`. |
 | `subject` | Built from the instrument | Replaces the whole subject. No spaces or wildcards. Can't be combined with `channel`. |
+| `direct_socket` | Read through NATS | Absolute path of a recorder's socket on this host, to read the feed straight from that recorder. Not supported by `--shadow-live`. See [Reading a Recorder Directly](../operations/live-strategies.md#reading-a-recorder-directly). |
 | `stale_age_seconds` | `30` | How old arriving data may be before the feed is marked stale. |
 | `max_feed_silence_seconds` | The strategy config's value, else see below | How long the feed may send nothing before it is marked stale. Takes precedence over [`feed_settings`](#feed-settings). |
 | `seeding_mode`, `trades_lead_the_book`, `caps_book_depth` | The strategy config's value | As in [`feed_settings`](#feed-settings), and takes precedence over it. `"seeding_mode": "default"` goes back to the venue's rule. |
@@ -259,6 +261,7 @@ lists the optional ones, their defaults, and the credentials to set.
 | `type` | Also required |
 | --- | --- |
 | [`AftermathPerps`](../venues/order-entry/aftermath-perps.md#configuration) | `grpc_url`, `market_id`, `account_id`, `capability_id` |
+| [`Arcus`](../venues/order-entry/arcus.md#config-fields) | `market`, `account_address` |
 | [`Atlas`](../venues/order-entry/atlas.md#config-fields) | `market_id`, `account` |
 | [`Based`](../venues/order-entry/based.md#configuration) | `symbol`; `leverage` for a perpetual |
 | [`Binance`](../venues/order-entry/binance.md#config-fields) | `symbol`; `leverage` for a perpetual |
@@ -437,13 +440,17 @@ mixed.
 | `tick_sizes` | no | Map of instrument to price step. Must be a positive whole multiple of every recorded tick in `[start_ns, end_ns]`; when omitted, uses the recorded tick if available, else `default_tick_size` with a warning. See [Tick sizes](#tick-sizes). |
 | `size_steps` | no | Map of instrument to quantity step. An Actor's orders that reduce a position are rounded to it. Default: [from the recording](#order-rules-from-the-recording). |
 | `min_order_notionals` | no | Map of instrument to the smallest order value allowed (`price × quantity`), in the quote currency. Default: [from the recording](#order-rules-from-the-recording). |
-| `fees_bps` | no | Map of instrument to fees in bps of the order's value, such as `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}`. `maker` applies when a resting order fills, `taker` when an order trades at once, and a negative fee is a rebate paid to you. Default: the venue's lowest-volume tier, in `crates/venues/src/fees.rs`. Leaving out one side keeps its default. An instrument with no default must give both, except `PENDLELOB`, which can give only `taker_per_year`: the market's annual taker fee, from 0 to 500 bps, the most Pendle sets. The simulator scales it by the time left (see [Pendle LOB](../venues/market-data/pendle-lob.md#simulation)). Each other fee must be under 100 bps, and name a simulated instrument. |
+| `fees_bps` | no | Map of instrument to fees in bps of the order's value, such as `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}`. `maker` applies when a resting order fills, `taker` when an order trades at once, and a negative fee is a rebate paid to you. Default: the venue's lowest-volume tier, in `crates/venues/src/fees.rs`, or for a Hyperliquid builder dex's perp, [what its recording says](../venues/market-data/hyperliquid.md#simulation). Leaving out one side keeps its default. An instrument with no default must give both, except `PENDLELOB`, which can give only `taker_per_year`: the market's annual taker fee, from 0 to 500 bps, the most Pendle sets. The simulator scales it by the time left (see [Pendle LOB](../venues/market-data/pendle-lob.md#simulation)). Each other fee must be under 100 bps, and name a simulated instrument. |
 | `gas` | no | Map of KURU2 instrument to transaction costs. See [Gas](#gas). Default: none. |
+| `order_quota` | no | Map of venue to what it charges for orders beyond the quota that trading earns. See [Order quota](#order-quota). Default: none. |
 | `include_funding` | no | Apply [funding](../operations/data-backfill/README.md#perpetual-funding), the periodic payments between long and short holders of a perpetual, and add `funding_quote` to the summary. Fails for a perpetual without funding support. Default `false`. |
 | `funding_root` | no | Where the funding history is. Default: `MONTE_FUNDING_ROOT`, or else the `univ` directory beside `market_data_root`. |
 | `include_yield` | no | Apply [Pendle interest and maturity](../venues/market-data/pendle.md#yield-and-maturity), and add `yield_quote` to the summary. Fails when the `pyIndex` history is missing. Default `false`. |
 | `yield_fee_rate` | no | The share of `YT` (Yield Token) interest Pendle keeps, from 0 to below 1. Default `0.05`. |
-| `include_markouts` | no | Add **markouts** to the summary: how far the price moved after each fill, a measure of fill quality. They use each traded instrument's PnL mark (`pnl_mark_signal` or its default), at `0`, `1`, `2`, `4`, `8` and `16` seconds after the fill is received. Default `false`. |
+| `maker_rewards` | no | Map of `PENDLELOB` instrument, one per market, to what Pendle pays its makers: `long_per_day` and `short_per_day` in quote (default 0), and `long_range` and `short_range` (default `0.035` and `0.07`). Adds `maker_rewards_quote` to the summary. Fails when the market's `PENDLE` pool was not recorded. See [Maker rewards](../venues/market-data/pendle-lob.md#maker-rewards). Default: none. |
+| `holder_rewards` | no | Map of Pendle `PT` or `YT` to the [rewards paid for holding it](../venues/market-data/pendle.md#rewards-for-holding-pt-or-yt), such as `{"PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8": [{"apr": 0.04}]}`. Each has an `apr` from 0 to 1 (`0.04` is 4% a year) and optional `start_ns` and `end_ns`. Adds `holder_rewards_quote` to the summary. Default: none. |
+| `include_markouts` | no | Add **markouts** to the summary: how far the price moved after each fill, a measure of fill quality. They use each traded instrument's PnL mark (`pnl_mark_signal` or its default), at `0`, `1`, `2`, `4`, `8`, `16`, `32`, `64`, `128` and `256` seconds after the fill is received. Default `false`. |
+| `pnl_period_s` | no | Add `pnl_periods` to the summary: how much PnL changed in each period of this many seconds, to assess its [statistical significance](../core-workflow/build-a-strategy.md#statistical-significance-of-pnl). The run must have at least two whole periods. Default: none. |
 | `ignore_drawdown_limits` | no | Turn `drawdown_reduce` and `drawdown_shutdown` off in every case, to [compare Strategies over the whole replay](../core-workflow/build-a-strategy.md#compare-strategies-without-drawdown-limits). The strategy files keep them, and the summary still reports `max_drawdown`. Default `false`. |
 
 `include_funding` and `include_yield` also cover instruments that only have a
@@ -456,9 +463,11 @@ steps. Most recordings store those rules, so the simulator applies the same ones
 as live trading without any config.
 
 - **Quantity step:** `size_steps`, or else the recording.
-- **Minimum order value:** `min_order_notionals`, or else the recording. On
-  Hyperliquid it is live trading's own minimum: 10 USDC on main-dex perpetuals
-  and 1 USDC on outcome markets.
+- **Minimum order value:** `min_order_notionals`, or else the recording. Where
+  recordings do not hold it, it is live trading's own minimum: 10 USDC on
+  Hyperliquid main-dex perpetuals and 1 USDC on its outcome markets, 5 USDC on
+  HelloTrade, and 1 USD on Aftermath. On Crystal, either value applies only to
+  resting orders: IOC orders can be worth less, as in live trading.
 - **Minimum quantity:** always the recording.
 
 A rule that is in neither isn't applied. Older recordings may lack some.
@@ -483,7 +492,7 @@ in between.
 
 Recorded ticks are read from:
 
-- `tick_size`: ATLAS, Aster (read from its definition, though unused for now because Aster cannot be simulated yet), Based, Binance, Bitget, Bullet (read from its definition, though unused for now because Bullet cannot be simulated yet), Bybit, EdgeX, Kraken, OKX, Ondo
+- `tick_size`: Arcus, ATLAS, Aster (read from its definition, though unused for now because Aster cannot be simulated yet), Based, Binance, Bitget, Bullet, Bybit, Crypto.com, EdgeX, Gate, Kraken, KuCoin, OKX, Ondo
 - `price_tick`: Extended, Phoenix, QFEX, Travix
 - `quote_increment`: Coinbase
 - `10^-price_decimals`: Lighter
@@ -492,11 +501,10 @@ Recorded ticks are read from:
 - `tick_size / 10^price_decimals`: Aftermath Perps
 
 Venues without a single fixed recorded tick here fall back to
-`default_tick_size` with a warning when `tick_sizes` is unset: Hyperliquid
-(price-level-dependent grid), Polymarket (tick can change mid-recording),
-Kalshi (multiple price-range steps), Uniswap and other AMMs, Crystal, Kuru v1
-(no fixed tick in recorded definitions), and Gate, Crypto.com, KuCoin, Upbit
-(not in the recorded-rules table).
+`default_tick_size` with a warning when `tick_sizes` is unset: Hyperliquid and
+Upbit (price-level-dependent grid), Polymarket (tick can change mid-recording),
+Kalshi (multiple price-range steps), and Uniswap, `PENDLE` and other AMMs,
+`PENDLELOB`, Crystal, Kuru v1 (no fixed tick in recorded definitions).
 
 ### Gas
 
@@ -518,6 +526,46 @@ transactions as in live trading.
 If the instrument's base asset isn't MON, set `mark_instrument` or `mon_price`,
 but not both.
 
+### Order quota
+
+Some venues let you send only as many orders as your trading earns, and sell you
+more. A strategy that reprices often can spend more on orders than it makes.
+Set `order_quota` to see what that would cost. For example, on Lighter
+trading earns 1 quota per 2 USDC by default, and 1 per USDC on DOGE:
+
+```json
+"order_quota": {
+  "LIGHTER": {
+    "earned_per_quote": 0.5,
+    "earned_per_quote_by_instrument": {"LIGHTER.DOGEUSDCP": 1},
+    "price_quote": 0.0005,
+    "free_every_s": 15
+  }
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `earned_per_quote` | required | Quota earned per unit of quote currency traded, as maker or taker. |
+| `earned_per_quote_by_instrument` | None | Map of instrument to the rate it earns at instead of `earned_per_quote`. Each must be a simulated instrument of the venue. |
+| `price_quote` | required | The price of one more unit of quota, in the quote currency. |
+| `starting` | `0` | The quota held when the run starts. Leave it at 0 to see what the strategy costs once the starting quota is gone. |
+| `free_every_s` | None | One request in every this many seconds needs no quota. |
+| `count_cancels` | `false` | Whether a cancel uses quota too. A new order or a modify always uses 1. |
+
+- **One quota per venue:** all of a venue's instruments share it, even if they earn
+  at different rates.
+- **Bought as needed:** when none is left as a request reaches the venue, its quota
+  is bought at once. Quota earned later doesn't pay for it.
+- **On the venue's clock:** a fill earns quota when it happens at the venue, even if
+  the Strategy hasn't heard of it yet.
+- **No quota on Lighter Standard:** instruments with `account_type` `"standard"` cost
+  nothing, so a batch can compare account types.
+- **Cost only:** it never refuses or delays an order.
+
+Each venue's rates are on its page: [Lighter](../venues/order-entry/lighter.md)
+and [Hyperliquid](../venues/order-entry/hyperliquid.md).
+
 ### Simulator settings
 
 Each simulator stands in for the venue of one instrument:
@@ -526,7 +574,8 @@ Each simulator stands in for the venue of one instrument:
 | --- | --- | --- |
 | `instrument` | required | The instrument whose orders it fills. |
 | `latency_model` | required | How long requests and responses take. See [Simulator Timing](#simulator-timing). |
-| `level_queue_model` | `{"type": "power"}` | Level venues only. Which orders are assumed to cancel when a price level shrinks without a trade: see below. |
+| `level_queue_model` | `{"type": "power"}` | Level venues only. How much of a price level is assumed to be ahead of your order: see below. |
+| `fill_on_book_cross` | `true` | Level venues only. Whether your resting order fills when the book shows the other side at or through its price, before any trade reaches it. See [Turning book cross fills off](../concepts/simulator-fill-model/level-venues.md#turning-book-cross-fills-off). |
 | `account_type` | `"premium"` | Lighter only: `"premium"`, `"standard"` or `"plus"`. Sets the default fees, not the latency. |
 | `order_entry_mode` | `"single_key"` | `"split_maker_taker"` simulates separate maker and taker keys, on Lighter Premium only. |
 
@@ -547,8 +596,13 @@ parameters:
   must be positive.
 - `"risk_averse"` assumes cancels come from behind you first, so you fill later.
   It has no parameters.
+- `"pendle_front"` is for `PENDLELOB` only. Your order joins ahead of the
+  quantity its level shows, so no cancel is ahead of it. The other two join
+  behind. Pendle publishes no rule for makers at one rate, so compare it with
+  `"power"` to see how much the result depends on that place. The two runs are
+  not strict bounds. It has no parameters.
 
-[Level Venues](../concepts/simulator-fill-model/level-venues.md) explains both.
+[Level Venues](../concepts/simulator-fill-model/level-venues.md) explains all three.
 
 **Not every venue can be simulated.** An instrument without a fill model is
 rejected. [Simulator Fill Model](../concepts/simulator-fill-model/README.md#scope)
@@ -629,10 +683,14 @@ has:
 | `pnl` | Profit or loss, with any open position valued at its ending mark. |
 | `closed_usd` | `pnl` without the value of open positions: the net cash from trading. |
 | `max_drawdown` | The largest drawdown during the run. |
+| `pnl_periods` | Only with `pnl_period_s`. The PnL `changes` in each whole period, in order, their standard deviation `std`, the PnL volatility over all of them `total_std`, and `t_stat`, their sum over `total_std`. |
 | `ignore_drawdown_limits` | `true` when the run turned the drawdown limits off; otherwise left out. |
 | `num_actions` | Requests sent, over all instruments. A modify counts once. |
 | `funding_quote`, `yield_quote` | Only with `include_funding` or `include_yield`. |
+| `maker_rewards_quote` | Only with `maker_rewards`. `pnl` itself doesn't include it. |
+| `holder_rewards_quote` | Only with `holder_rewards`. `pnl` itself doesn't include it. |
 | `gas_quote`, `pnl_after_gas` | Only with `gas`. `pnl` itself doesn't include gas. |
+| `order_quota_quote`, `order_quota` | Only with `order_quota`. The cost of the orders beyond the quota earned, and per venue the requests that `used` quota or were `free`, and the quota `earned` and `bought`. `pnl` itself doesn't include it. |
 | `instr_stats` | Results per traded instrument, as below. |
 
 Each instrument in `instr_stats` has:
@@ -641,7 +699,14 @@ Each instrument in `instr_stats` has:
   `ending_mark_price`. Positions are never added across instruments, which can
   trade in different units.
 - **Fills:** `num_fills`, and `volume` in base units, split into `pass_volume`
-  (as maker) and `aggr_volume` (as taker).
+  (as maker) and `aggr_volume` (as taker). `fills_by_category` splits the same
+  fills by how they came about, each with its `num_fills` and `volume`; see
+  [Fill categories](../core-workflow/build-a-strategy.md#fill-categories). On a
+  level venue,
+  `num_book_cross_fills` and `book_cross_volume` are the part that came from
+  [the book crossing an order](../concepts/simulator-fill-model/level-venues.md#turning-book-cross-fills-off)
+  before any trade reached it. Where the book leads its trades, they are an
+  upper bound on the fills no trade explains.
 - **Requests:** `num_submit_attempts`, `num_submit_successes` and
   `num_submit_rejects`, and the same three for cancels. A modify counts as one
   submit attempt and one cancel attempt.

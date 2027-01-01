@@ -724,6 +724,41 @@ fn classifies_local_and_venue_rejects_and_rate_limits() {
     ));
 }
 
+/// An IOC refused for lack of liquidity missed, so it expires. The same
+/// refusal of a resting order is a reject.
+#[test]
+fn an_ioc_refused_for_no_liquidity_expires() {
+    let fake = FakeCoinbase::start();
+    let mut venue = fake.connect().unwrap();
+    for code in ["INVALID_NO_LIQUIDITY", "PREVIEW_INVALID_NO_LIQUIDITY"] {
+        for (order_type, time_in_force) in [
+            (OrderType::Ioc, TimeInForce::Ioc),
+            (OrderType::Limit, TimeInForce::Ioc),
+            (OrderType::Limit, TimeInForce::Gtc),
+        ] {
+            fake.state.lock().unwrap().create_overrides.push_back((
+                200,
+                json!({"success": false, "error_response": {"new_order_failure_reason": code}}),
+            ));
+            let id = format!("{code}-{order_type:?}-{time_in_force:?}");
+            let mut order = submit_req(&id, Side::Buy, 0.025, 100.0, false);
+            order.order_type = order_type;
+            order.time_in_force = time_in_force;
+            venue.submit(order).unwrap();
+            let events = wait_events(&mut venue, 1);
+            let expected = if time_in_force == TimeInForce::Ioc {
+                matches!(events.as_slice(), [OrderEvent::Expired { .. }])
+            } else {
+                matches!(
+                    events.as_slice(),
+                    [OrderEvent::Rejected { reason: RejectReason::VenueError(_), .. }]
+                )
+            };
+            assert!(expected, "{id}: {events:?}");
+        }
+    }
+}
+
 #[test]
 fn recovers_after_websocket_disconnect_and_settles_open_orders() {
     let fake = FakeCoinbase::start();
@@ -826,6 +861,18 @@ fn balance_mismatch_on_recovery_is_fatal() {
     );
 }
 
+/// The HTTP client returns only with the response, so `send_done_ts` stays
+/// empty; the response still times the answer.
+#[test]
+fn a_rest_send_leaves_send_done_ts_empty() {
+    let fake = FakeCoinbase::start();
+    let mut venue = fake.connect().unwrap();
+    venue
+        .submit(submit_req("timed", Side::Buy, 0.025, 100.0, true))
+        .unwrap();
+    crate::worker::assert_sent_and_answered(&mut venue, "timed", crate::worker::WriteTime::Unmeasured);
+}
+
 #[test]
 fn every_request_is_timed_sent_or_not() {
     let fake = FakeCoinbase::start();
@@ -835,7 +882,7 @@ fn every_request_is_timed_sent_or_not() {
     venue
         .submit(submit_req("t-local", Side::Buy, 0.0251234, 100.0, true))
         .unwrap();
-    // 2. Sent & accepted submit (has send_start_ts <= send_done_ts).
+    // 2. Sent & accepted submit (has send_start_ts, no send_done_ts).
     venue
         .submit(submit_req("t-sent", Side::Buy, 0.025, 100.0, true))
         .unwrap();
@@ -869,8 +916,9 @@ fn every_request_is_timed_sent_or_not() {
         .expect("t-sent accepted");
     venue.cancel(cancel_req("t-sent", Some(venue_id))).unwrap();
 
-    crate::worker::assert_timings_unordered(
+    crate::worker::assert_send_timings_unordered(
         &mut venue,
+        crate::worker::WriteTime::Unmeasured,
         [
             ("t-local", false),
             ("t-sent", true),

@@ -1,4 +1,6 @@
 use super::*;
+use monte_engine::BookSnapshot;
+use monte_feed::FeedBookLevel;
 use serde_json::json;
 
 fn fixture_root() -> PathBuf {
@@ -6,6 +8,10 @@ fn fixture_root() -> PathBuf {
 }
 
 fn config(instruments: &[&str]) -> SignalSamplingConfig {
+    SignalSamplingConfig::from_json(&config_json(instruments).to_string()).unwrap()
+}
+
+fn config_json(instruments: &[&str]) -> serde_json::Value {
     let mut signals = Vec::new();
     let mut lookaheads = Vec::new();
     let mut samplers =
@@ -31,11 +37,11 @@ fn config(instruments: &[&str]) -> SignalSamplingConfig {
         lookaheads.push(json!({"id": format!("TradeCountLookahead:{i}"), "type": "TradeCountLookahead", "signal": format!("BookField:{i}_bid_price"), "instrument": instrument, "length": 2}));
     }
     let outputs: Vec<_> = signals.iter().map(|signal| signal["id"].clone()).collect();
-    SignalSamplingConfig::from_json(&json!({
+    json!({
         "signals": signals, "output_signals": outputs, "samplers": samplers, "lookaheads": lookaheads,
         "feeds": instruments.iter().map(|instrument| json!({"instrument": instrument})).collect::<Vec<_>>(),
         "start_ts": "2026-06-29T01:00:00Z", "end_ts": "2026-06-29T01:01:00Z"
-    }).to_string()).unwrap()
+    })
 }
 
 fn unchunked_csv(config: SignalSamplingConfig) -> String {
@@ -94,6 +100,70 @@ fn chunks_preserve_books_signals_clocks_and_lookaheads_across_feeds() {
 }
 
 #[test]
+fn only_signals_whose_notifications_are_read_notify_and_output_is_unchanged() {
+    let plain = config(&["KURU1.MONUSDC"]);
+    let mut run = HistoricalSignalSamplingRun::new(plain, Some(fixture_root())).unwrap();
+    assert_eq!(run.signal_sampling.notification_signals().count(), 0);
+    let seed = BookSnapshot::new(
+        1,
+        "KURU1.MONUSDC",
+        vec![FeedBookLevel::aggregate(1.0, 1.0)],
+        vec![FeedBookLevel::aggregate(2.0, 1.0)],
+    );
+    let cycle = run.market_data.on_book_snapshot(seed.clone());
+    assert!(cycle.signal_notifications().is_empty());
+
+    // Add both readers of notifications: a sampler that fires on one and a
+    // lookahead whose clock waits for one.
+    let with_readers = || {
+        let mut value = config_json(&["KURU1.MONUSDC"]);
+        value["samplers"].as_array_mut().unwrap().push(json!({
+            "id": "ImpulseSampler:trade", "type": "ImpulseSampler",
+            "input_signal": "TradeAttrImpulse:0",
+        }));
+        value["lookaheads"].as_array_mut().unwrap().push(json!({
+            "id": "SignalLookahead:bid", "type": "SignalLookahead",
+            "observation_signal": "BookField:0_ask_price",
+            "clock_signal": "BookField:0_bid_quantity",
+            "threshold_signal": "BookField:0_bid_price",
+        }));
+        let config = SignalSamplingConfig::from_json(&value.to_string()).unwrap();
+        HistoricalSignalSamplingRun::new(config, Some(fixture_root())).unwrap()
+    };
+    let cycle = with_readers().market_data.on_book_snapshot(seed);
+    let notified: Vec<_> = cycle
+        .signal_notifications()
+        .iter()
+        .map(|notification| notification.id.as_str())
+        .collect();
+    assert_eq!(notified, ["BookField:0_bid_quantity"]);
+
+    let sample = |mut run: HistoricalSignalSamplingRun| {
+        run.run_sampling_chunked(CONTINUOUS_REPLAY_WINDOW_NS, None)
+            .unwrap();
+        run.signal_sampling.to_csv()
+    };
+    let filtered = sample(with_readers());
+    let mut unfiltered = with_readers();
+    unfiltered
+        .market_data
+        .signal_graph
+        .swap_notification_filter(&mut None);
+    assert_eq!(filtered, sample(unfiltered));
+
+    let mut lines = filtered
+        .lines()
+        .map(|line| line.split(',').collect::<Vec<_>>());
+    let header = lines.next().unwrap();
+    let column = |name: &str| header.iter().position(|cell| *cell == name).unwrap();
+    let sampler = column("ImpulseSampler:trade");
+    let lookahead = column("SignalLookahead:bid");
+    let rows: Vec<_> = lines.collect();
+    assert!(rows.iter().any(|row| row[sampler] == "1"));
+    assert!(rows.iter().any(|row| !row[lookahead].is_empty()));
+}
+
+#[test]
 fn chunked_read_errors_propagate_even_after_streaming_output() {
     let mut run =
         HistoricalSignalSamplingRun::new(config(&["KURU1.MONUSDC"]), Some(fixture_root())).unwrap();
@@ -128,7 +198,57 @@ fn empty_chunks_preserve_clock_samples() {
     .unwrap();
     run.run_sampling_chunked(2_000_000_000, None).unwrap();
     assert_eq!(run.signal_sampling.to_csv(), expected);
-    assert_eq!(expected.lines().count(), 5);
+    assert_eq!(expected.lines().count(), 6);
+}
+
+/// Two runs that meet at a time sample the same clock rows as one run over
+/// both, the tick where they meet included.
+///
+/// Without a warmup the later run seeds from the snapshot stamped where they
+/// meet. That one holds every block stamped before then, even one received
+/// just after, so only the row there may differ.
+#[test]
+fn clock_samples_of_adjoining_runs_match_one_run() {
+    let run = |init_ts: &str, start_ts: &str, end_ts: &str| {
+        let mut signals = Vec::new();
+        for (side, field, level) in [
+            ("bid", "price", 0),
+            ("bid", "quantity", 0),
+            ("ask", "price", 0),
+            ("ask", "quantity", 0),
+            ("bid", "price", 9),
+            ("ask", "price", 9),
+        ] {
+            signals.push(json!({
+                "id": format!("BookField:{side}_{field}_{level}"), "type": "BookField",
+                "instrument": "KURU2.MONUSDC", "side": side, "field": field, "level": level
+            }));
+        }
+        let outputs: Vec<_> = signals.iter().map(|signal| signal["id"].clone()).collect();
+        let json = json!({
+            "signals": signals, "output_signals": outputs,
+            "samplers": [{"id": "ClockSampler:second", "type": "ClockSampler", "interval_ms": 1000}],
+            "feeds": [{"instrument": "KURU2.MONUSDC"}],
+            "init_ts": init_ts, "start_ts": start_ts, "end_ts": end_ts
+        })
+        .to_string();
+        let csv = unchunked_csv(SignalSamplingConfig::from_json(&json).unwrap());
+        csv.lines().skip(1).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let (init, start) = ("2026-12-04T14:58:00Z", "2026-12-04T14:59:00Z");
+    let (boundary, end) = ("2026-12-04T15:00:00Z", "2026-12-04T15:01:00Z");
+    let whole = run(init, start, end);
+    assert_eq!(whole.len(), 120);
+    assert!(whole.iter().all(|row| !row.contains(",,") && !row.ends_with(',')));
+
+    let earlier = run(init, start, boundary);
+    assert_eq!(earlier, whole[..60]);
+    assert_eq!(run("2026-12-04T14:59:50Z", boundary, end), whole[60..]);
+
+    let cold = run(boundary, boundary, end);
+    assert_eq!(cold.len(), 60);
+    assert!(cold[0].starts_with("1796396400000000000,"));
+    assert_eq!(cold[1..], whole[61..]);
 }
 
 #[test]
@@ -203,8 +323,8 @@ fn custom_signal_runs_through_signal_sampling_with_custom_registry() {
     let csv = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines[0], "timestamp,ClockSampler:1s,CustomFixed:0123456789abcdef");
-    assert_eq!(lines.len(), 2);
-    assert!(lines[1].ends_with(",7.5"));
+    assert_eq!(lines.len(), 3);
+    assert!(lines[1..].iter().all(|line| line.ends_with(",7.5")));
 }
 
 #[test]

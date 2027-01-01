@@ -6,7 +6,7 @@ Live-only full-snapshot level book and trade feed for HelloTrade perpetuals on M
 | --- | --- |
 | **Products & IDs** | Perpetuals only (`HELLOTRADE.BTCUSDCP`) |
 | **Book** | Full venue snapshots every message (subscribed 20 levels/side, 100 ms interval; ~10 levels seen on BTC) with order counts; not depth-capped |
-| **Trades vs. book** | **Trades lead** (~50 ms median) — the Engine applies each trade to the book on arrival |
+| **Trades vs. book** | **Trades lead** (~50 ms median) — the Engine applies each trade to the book on arrival. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **No** for book (`orderbook` sends 20-level snapshots on a 100 ms default interval); **Yes** for trades (`trades` emits one message per trade, plus negative-qty `TradeCorrection`s). |
 | **Same-event correlation** | **No** — neither book nor trade rows carry a venue sequence, trade ID, or order/match ID. |
 | **Venue time ⇒ distinct event** | **No** — `timestampNs` is local receive time (not venue time), and archived `sourceTimestampNs` reflects the 100 ms periodic book snapshot (~50 ms median behind trades), so a trade and the snapshot reflecting it have different timestamps. |
@@ -35,7 +35,7 @@ Live-only full-snapshot level book and trade feed for HelloTrade perpetuals on M
 
 ### Book
 
-- **Full venue snapshots:** every book message is a full snapshot of the top levels a side at the subscribed depth and interval (default 20 levels, 100 ms), recorded from HelloTrade's unauthenticated public websocket. In practice, about 10 levels a side and ~0.2 book messages/s are seen on BTC (2026-10-24), since HelloTrade trades rarely; see [Venue Book Messages](../../architecture/venue-book-messages.md).
+- **Full venue snapshots:** every book message is a full snapshot of the top levels a side at the subscribed depth and interval (default 20 levels, 100 ms), recorded from HelloTrade's unauthenticated public websocket. In practice, about 10 levels a side and ~0.2 book messages/s are seen on BTC (2026-10-24), since HelloTrade trades rarely.
 - **Order counts, no order-by-order depth:** levels carry order counts, with no order-by-order data. Because HelloTrade permits 8-decimal prices, almost every level holds just one order at an arbitrary sub-cent price — so an order of ours quoted on a coarser tick rarely collides with an existing resting order and sits alone at the front of its own level. This feed suits snapshot-based research, not exact order-level queue reconstruction.
 - **No seeding step:** every book message replays as a `BookSnapshot`, so a feed is complete from the first book packet; see [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds). A book checkpoint also seeds each new segment (checkpoint rows are marked).
 - **No depth cap:** unlike most level venues, the Engine does not cut HelloTrade's book to `max_book_depth_bps` from the midpoint, though it still waits for a book image and applies leading trades; see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).

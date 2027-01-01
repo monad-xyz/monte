@@ -8,6 +8,7 @@ enabling a new one; the model itself is in [Level Venues](level-venues.md).
 
 - [Summary](#summary)
 - [How trades were matched](#how-trades-were-matched)
+- [Queue position calibration](#queue-position-calibration)
 - [Per venue](#per-venue)
 - [Enabling another venue](#enabling-another-venue)
 
@@ -20,22 +21,24 @@ than deeper prices. See `QueueModel::for_instrument` in
 
 | Venue | Book messages | Order | Book lead |
 | --- | --- | --- | --- |
+| Arcus | Every change to the top 100 levels | Book usually first (72%) | 50 ms |
 | ATLAS (spot, perpetual) | Real-time BBO and 50 ms depth changes | Mixed | 15 ms |
-| Based | Changes or partial images | Unmeasured | none (provisional) |
+| Based | Changes or partial images | Trades usually first | none (provisional) |
 | CDC | Changes every 10 ms | Trades first | none |
 | KuCoin | BBO and 10 ms changes | Spot trades first, futures mixed | none on spot, 10 ms on futures |
 | Travix | Changes | Unmeasured | none (provisional) |
 | Upbit | Top 30 images every ~100 ms | Mixed | 60 ms |
 | HelloTrade | Image of visible levels, every message | Trades first | none |
-| Binance (spot, perpetual) | Real-time BBO and 100 ms changes (image of 20 levels before 2026-10-28) | Book usually first | 10 ms |
+| Binance (spot, perpetual) | Real-time BBO and 100 ms changes (image of 20 levels before 2026-10-28) | Book first on spot, by market on perpetuals | 10 ms |
 | Bitget (spot, perpetual) | Real-time BBO and 20 ms changes | Mixed | 10 ms |
+| Bullet | Changes every 100 ms + ~8 s full snapshots | Trades first | none |
 | Bybit (spot, perpetual) | Changes every 20 ms | Trades first | none |
-| Coinbase | Changes | Book usually first | 100 ms |
-| Extended (spot, perpetual) | Changes (100 ms full + 10 ms BBO) | Mixed (7/9 trades first, 2/9 book first up to 3.2 ms) | 5 ms |
+| Coinbase | Changes | Trades usually first (book first in older recordings) | 100 ms |
+| Extended (spot, perpetual) | Changes (100 ms full + 10 ms BBO) | Mixed (83% trades first) | 5 ms |
 | Gate (spot, perpetual) | Changes every 20 ms | Mixed; book leads in bursts | 200 ms |
 | Hyperliquid (spot, perpetual) | Per-block BBO changes and 20-level snapshots | BBO can arrive first | 5 ms |
 | Hyperliquid (HIP-4 outcomes) | 20-level snapshots only | No per-block BBO | none |
-| [Kalshi](../../venues/market-data/kalshi.md) (Event, Perp) | Changes | Unmeasured | 5 ms provisional |
+| [Kalshi](../../venues/market-data/kalshi.md) (Event, Perp) | Changes | Book usually first on Perp, Event unmeasured | 5 ms, provisional on Event |
 | Kraken (spot) | Changes | Trades first | none |
 | Kraken Futures | Changes | Mixed, book leads by up to 52.314 ms | 53 ms |
 | Lighter | Changes (50 ms full + per-nonce BBO) | Book usually first | 15 ms |
@@ -86,6 +89,106 @@ We tried windows from 0 to 300 ms in 5 ms steps, counting two cases equally:
 The second count estimates the risk of treating a cancel as a fill.
 These counts measure timing, not realized order fills or PnL.
 
+## Queue position calibration
+
+To measure how accurately Monte's level-venue cancellation models (`power`
+across exponents and `risk_averse`) track real queue position, run the
+calibration example on any order-by-order archive:
+
+```sh
+cargo run -p monte-market-data --example queue_calibration -- \
+    --market-data-root tests/fixtures/market_data \
+    --instrument KURU2.MONUSDC \
+    --start-ns 1796395500000000000 \
+    --end-ns 1796397300000000000
+```
+
+The tool places hypothetical orders, called probes, at the back of the best
+levels on both sides every `--every` seconds (default `2`). It follows each one
+in the real order-by-order book and through Monte's own `LevelQueueEstimate`,
+which sees only level totals and trades. Results come in three modes:
+
+- **Per packet** (`--batch-ms 0`): the models see each packet's final totals.
+- **Batched** (`--batch-ms`, default `0` and `100`): they see totals at most
+  that often, and a probe starts from the total last published, less the
+  trades since.
+- **`--per-event`**: they see every order event. No level feed gives this; it
+  shows how much error comes from changes that cancel out within a packet.
+
+**Queue error** is measured on **usable orders**: probes no trade has filled,
+that saw at least one cancel and still have real quantity both ahead and behind.
+It is a share of the quantity at the price when the probe joined.
+
+**Fill outcomes** cover all probes. A fill is `caught` when the model and the
+real queue agree, `false` when only the model fills, and `missed` when only the
+real queue does. Two cases are kept apart:
+
+- **Crossed by the book first.** An opposite order came to rest at or through
+  the probe's price. A real order there might have traded with it, or the
+  venue might have refused it as post-only. The probe counts as it stood then.
+- **Left out.** A trade hit an order missing from the recorded book, so nobody
+  can say whether it was ahead of the probe, and no later trade settled it. The
+  tool prints how many.
+
+The archive needs a book snapshot at or before the start; without one the tool
+stops with an error. It does not model KURU2
+[passive bands](../../venues/market-data/kuru2.md#book), and these fixtures
+contain none.
+
+### Reproducible KURU2 fixture results
+
+#### December 2026 (`2026-12-04`, 30.0 min)
+
+`4,252` packets, `60,896` order events, `82` trades and `30,399` cancels.
+
+**10 s hold (`5,370` probes, `86` filled by trades, `207` crossed first, `112`
+usable):**
+
+| Model | Per packet avg error (bias) | 100 ms batched avg error (bias) | Per packet fills (`caught / false / missed`) | Batched fills |
+| --- | ---: | ---: | ---: | ---: |
+| `power, exponent 1` | 9.2% (-9.2%) | 9.2% (-9.2%) | 85 / 0 / 1 | 85 / 3 / 1 |
+| `power, exponent 2` (default) | 0.9% (-0.9%) | 0.9% (-0.9%) | 85 / 0 / 1 | 85 / 3 / 1 |
+| `power, exponent 3` | 0.1% (-0.1%) | 0.1% (-0.1%) | 85 / 0 / 1 | 85 / 3 / 1 |
+| `risk_averse` | 0.0% (+0.0%) | 0.0% (+0.0%) | 85 / 0 / 1 | 85 / 3 / 1 |
+
+- The default's error exceeds that of `risk_averse` by `+0.5%` to `+1.3%` (90%
+  block bootstrap, block length `max(60 s, hold)`), but every model fills the
+  same probes.
+- With `--per-event`, every model's error is `0.1%` or less. Fills match the
+  per packet column.
+- No probe was usable at `60 s`. Trades filled `293` of `5,220`; per packet,
+  every model caught `292`, missed `1` and had no false fills.
+
+#### October 2026 (`2026-10-19`, 15.0 min)
+
+```sh
+cargo run -p monte-market-data --example queue_calibration -- \
+    --market-data-root tests/fixtures/market_data \
+    --instrument KURU2.MONUSDC \
+    --start-ns 1792421100000000000 \
+    --end-ns 1792422000000000000 \
+    --batch-ms 0 \
+    --per-event
+```
+
+Read this one as an illustration, not a measurement: its `44` usable orders
+overlap and span too few separate periods for a confidence interval.
+
+It shows what no level model can see. A cancel and a same-size requote inside
+one packet leave the level's total unchanged, though the queue moved. This
+fixture has whole-second timestamps, so `98` of its `485` packets hold two or
+three blocks and much of its activity cancels out this way.
+
+**10 s hold (`2,670` probes, `128` filled by trades, `164` crossed first, `44`
+usable):**
+
+| Model | Per packet avg error (bias) | Per packet fills (`caught / false / missed`) | Per-event avg error (bias) | Per-event fills |
+| --- | ---: | ---: | ---: | ---: |
+| `power, exponent 1` | 21.0% (+21.0%) | 104 / 0 / 24 | 0.7% (+0.3%) | 125 / 0 / 3 |
+| `power, exponent 2` (default) | 21.5% (+21.5%) | 104 / 0 / 24 | 0.8% (+0.7%) | 125 / 0 / 3 |
+| `power, exponent 3` | 21.6% (+21.6%) | 104 / 0 / 24 | 0.8% (+0.8%) | 125 / 0 / 3 |
+| `risk_averse` | 21.6% (+21.6%) | 104 / 0 / 24 | 0.8% (+0.8%) | 125 / 0 / 3 |
+
 ## Per venue
 
 ### ATLAS
@@ -102,8 +205,10 @@ a potential cancel match in that sample.
 
 ### Based
 
-The checked-in BTC perpetual recording contains no trades. The model assumes
-zero book lead pending measurement. Like Binance, Based starts in image mode
+In the Tokyo recordings of 2026-12-23 and 2026-12-26, 91% of 738 matched trades
+came first. Of the rest, 93% followed the book by under 5 ms and 99% by under
+10 ms. The model still assumes zero book lead, so it can count those late trades
+once as a cancel and again as a trade. Like Binance, Based starts in image mode
 for partial depth and switches to changes on the first diff.
 
 ### CDC
@@ -118,8 +223,10 @@ In the 2026-12-07 fixtures, matching each print to the nearest equal-sized
 drop at its passive price within 100 ms yielded 417 spot matches with no
 positive book lead. Of 145 futures matches, eight drops led by up to 5.4 ms.
 The 10 ms futures window allows for jitter. Matches are approximate because
-sizes can repeat. Replay includes RPI trades even though the book omits RPI
-liquidity, so simulated fills may overstate executable volume.
+sizes can repeat. Those fixtures predate KuCoin's Retail Price Improvement
+(RPI) flag. Without it, RPI trades replay as book trades, so simulated fills
+may overstate executable volume. Flagged RPI trades
+[fill only orders priced better than them](level-venues.md#off-book-trades).
 See [KuCoin trade ordering](../../venues/market-data/kucoin.md#trades-and-book-alignment).
 
 ### Travix
@@ -158,7 +265,11 @@ cancel risk came from the busiest hour, 14:00 UTC.
   `@bookTicker`. In one to four minutes of each of BTC, DOGE and LINK on
   2026-12-26, 1,445 of 1,629 matched perpetual trades and 88 of 120 spot trades
   came after the drop of their level, 99 in 100 of them within 4.3 ms.
-  The figures below predate it, when trades came first.
+  Larger recordings from 2026-12-23 and 2026-12-26 agree on spot and the BTC
+  perpetual, but trades came first on some other perpetuals, such as MON,
+  and on ETH on some days; see the
+  [December 2026 recheck](../../analysis/leading-trades.md#december-2026-recheck).
+  The figures below predate `@bookTicker`, when trades came first.
 - **Perpetual diff-depth: trades first.** A diff carries the exchange's
   transaction time, as trades do. In 7.8 hours of ETHUSDT perp on 2026-11-19
   from 13:30 UTC, no diff stamped after a trade arrived before it, out of
@@ -185,6 +296,63 @@ cancel risk came from the busiest hour, 14:00 UTC.
   12,644 in the perpetual fixture's minute. The simulator ignores them rather
   than read one as a print through everything better, which is a whole side
   of the book.
+
+### Arcus
+
+- **Either first, usually the book.** Over 40 minutes of BTC, ETH, SOL and HYPE
+  on 2026-12-28, the book update came first for 563 of 786 trade messages (72%),
+  by up to 20.5 ms (p99 of all messages 11.2 ms). Trades led the rest by up to
+  2.5 ms. See [Handling Leading Trades](../../analysis/leading-trades.md#arcus).
+- **Setting:** `levels(false, 50 ms)`. A trade and its update carry the same
+  engine time, and the simulator pairs them only on that exact time. A window
+  wider than the longest lead therefore can't match a trade to someone else's
+  cancel, unless both happened in the same microsecond.
+- **Zeros far from the best price** can mean that a level left the 100-level
+  window, not that its orders were canceled. This affects only simulated orders
+  resting about 100 levels deep.
+
+### Bullet
+
+- **Trades first.** Real-time `@aggTrade` prints arrive before the 100 ms
+  conflated `@depth100` updates. Across two public recordings on 2026-12-26:
+  - 35 minutes across BTC, ETH, SOL, ZEC, and HYPE (2,548 trades): 1,336
+    matched an exact level drop, of which **1,314 (98.4%)** arrived trade-first
+    (median 49 ms, p95 98 ms, p99 294 ms) and 22 (1.6%, spread from 0 to 263 ms)
+    looked book-first. Any positive book-lead allowance increases total errors
+    (0 ms: 22 late + 0 cancel = 22; 5 ms: 20 + 15 = 35; 20 ms: 18 + 49 = 67;
+    100 ms: 9 + 307 = 316).
+  - 31 minutes across BTC, SOL, and ZEC (1,475 trades): 874 matched an exact
+    drop, of which **863 (98.7%)** arrived trade-first (median 53.7 ms, p95
+    98.1 ms, p99 102.1 ms) and 11 (1.3%, 42.5–253.5 ms, with 0 trades stamped
+    at or before the preceding book `T`) looked book-first. Again 0 ms minimizes
+    mismatches (0 ms: 11; 5 ms: 21; 20 ms: 37; 100 ms: 159).
+- **Setting:** `levels(false, 0)` (incremental changes with ~8 s full snapshots
+  and zero book lead). Both book updates and trades carry microsecond chain time
+  `T`, so venue time (`ConstantVenue`) is supported.
+- **Updates include trades by chain time.** In 12 minutes across 31 markets on
+  2026-12-27, 1,256 trades hit a visible level. For 32 of them (2.5%), the first
+  update from after the trade did not name the level, because it had been
+  refilled. In 84 cases that update had the same `T` as the trade, and it named
+  the level every time. So an update whose `T` is at or after a trade's
+  [ends the trade's deduction](level-venues.md#trades-and-the-levels-they-took).
+- **Maker priority and same-price priority:** Bullet prioritizes maker cancels
+  and post-only orders ahead of taker orders without publishing the mechanism
+  or delay, and does not document its same-price queue priority rule. The
+  simulator assumes FIFO and does not model maker priority separately; see
+  [Bullet Market Data](../../venues/market-data/bullet.md#simulation).
+- **Most of a Quoter's fills are book crosses.** We quoted one level a side,
+  0.6 bps from the midpoint with 50 ms delays, on Bullet's public archive for
+  2026-12-15 and 2026-12-23. In BTC, ETH and SOL, 94–96% of the fills came from
+  [the book crossing a quote](level-venues.md#book-messages-that-cross-our-orders)
+  with no trade printed. On SOL on 2026-12-15 the Quoter filled $11.5M in a
+  market that traded $4.4M. With `fill_on_book_cross=False` it filled $0.36M.
+  - **What real orders did:** over the same days we took every level the other
+    side had reached or passed by the end of a 100 ms update. A trade had
+    printed at 1–4% of them. Their owners may have canceled in time where a
+    slower Quoter would not, so this does not say how often ours would fill.
+  - **Lighter's rule would not help much.** Sparing orders with a cancel in
+    flight removed 1–2% of the fills on 2026-12-15, because updates 100 ms
+    apart usually cross a quote before the strategy tries to move it.
 
 ### Bitget (spot and perpetual)
 
@@ -236,14 +404,22 @@ cancel risk came from the busiest hour, 14:00 UTC.
   2026-12-11: full book (`orderbooks/BTC-USD`, 100 ms) had lag p50 = 86 ms,
   p95 = 130 ms (1,461 bids / 4,512 asks); BBO (`orderbooks/BTC-USD?depth=1`,
   10 ms) had lag p50 = 76 ms, p95 = 76 ms.
-- **Trade-vs-book ordering (7-minute live `BTC-USD` recording, 9 seeded trades):**
-  7 of 9 matched trades arrived **before** the 10 ms BBO update that showed them
-  (+5.6 ms to +13.2 ms, median +8.9 ms), while 2 of 9 arrived **after** the
-  10 ms BBO update that already reflected them (-0.7 ms and -3.2 ms). Because
-  over 20% of trades arrive after the BBO tick, `trades_lead_the_book` is
-  `false` on the live Engine.
+- **Trade-vs-book ordering:** trades came first on 83% of 36,681 matched trades
+  in the Tokyo recordings of 2026-12-23 and 2026-12-26. `trades_lead_the_book`
+  is `false` on the live Engine, because subtracting trades barely improves the
+  book.
+- **The 5 ms lead is short.** It covers about 24% of the trades that came after
+  the book; 50 ms would cover 69% and 100 ms 86%. A longer lead also explains
+  more real cancels as trades, so it needs calibrating first. The 5 ms came from
+  nine trades on 2026-12-11.
 - **Book lead:** `5 ms` (`5_000_000` ns),
   [`crossing_spares_canceling`](level-venues.md#book-messages-that-cross-our-orders): `false`.
+
+### Kalshi
+
+In the Tokyo recordings of 2026-12-23 and 2026-12-26, the book showed about 75%
+of 43,195 matched BTC and ETH perpetual trades first, nearly always by under
+1 ms, so the **5 ms** lead covers them. Event markets have not been measured.
 
 ### Kraken (spot)
 
@@ -262,11 +438,17 @@ cancel risk came from the busiest hour, 14:00 UTC.
 
 ### Coinbase
 
-- **Book usually first.** 436 of 598 matched BTC-USD trades came after the
-  change that showed them: by 14 ms at the median, and under 90 ms for 99 in
-  100. In the older fixtures, 29% and 40% did in 70 seconds of BTC-USD and
-  ETH-USD.
-- **The other 162 trades** came first, their changes up to 600 ms after.
+- **Trades usually first** since the recorder took trades from Exchange
+  `matches`. In 16 Tokyo recordings per market from 2026-12-23 and 2026-12-26,
+  95% of matched BTC trades came first, 94% on ETH, 97% on SOL and 82% on MON.
+- **The 100 ms lead covers most late trades.** After allowing for chance matches,
+  about 4% of trades arrive after the book, within 200 ms. A 100 ms lead covers
+  74% of those and 150 ms 92%. In `fal` on 2026-12-15 and 12-17 it was 2–8%,
+  by market and day.
+- **Book usually first before that,** on Advanced Trade `market_trades`. 436 of
+  598 matched BTC-USD trades came after the change that showed them: by 14 ms at
+  the median, and under 90 ms for 99 in 100. The other 162 came first, their
+  changes up to 600 ms after.
 - **Book lead:** 100 ms.
 
 ### Gate (spot and perpetual)
@@ -311,6 +493,15 @@ without the per-block BBO updates.
 Pendle's Socket.IO stream pushes full pure limit-order snapshots (`includeAmm = false`) every ~5 s, while limit-order fills settle on chain through `PendleLimitRouter.OrderFilledV2` and are observed over RPC (`PENDLE_LOB_FILLS_POLL_MS`, default 1 s). Across the checked-in 5-minute Monad recording (`2026-12-16`, `sUSDe` 18 decimals and `USDat` 6 decimals) and a 6-minute multi-chain live capture across 11 Ethereum markets plus Monad `sUSDe` (`2026-12-21`, 3,400 snapshots across 24 instruments, 0 on-chain fills in the 6-minute window; 23 fills observed over the preceding 8 hours on Ethereum), Pendle's Socket.IO server refreshes its cached clock roughly every 3 minutes, shifting every `PT` level upward and every `YT` level downward at fixed implied APY.
 
 The simulator uses `QueueModel::PendleLob` (full images keyed by `0.001%` quantized implied-APY buckets) with `book_lead_ns = 0` (provisional) and `trades_lead_the_book = false` pending a longer multi-hour live capture with matched on-chain fills and Socket.IO depth drops.
+
+We also replayed real limit orders created between June and December 2026 on Ethereum, Monad and Arbitrum One, against books rebuilt from Pendle's order history and the on-chain fills. The simulator predicted the exact filled quantity for most of them, wherever it placed the order [among those at its rate](level-venues.md#pendle-lob-apy-keyed-levels):
+
+| `level_queue_model` | Place at one rate | Filled orders with the exact quantity | Never-filled orders wrongly filled |
+| --- | --- | --- | --- |
+| `PowerQueue` (default) | Behind | 545 of 580 (94%) | 24 of 2,642 (0.9%) |
+| `PendleFrontQueue` | In front | 555 of 580 (96%) | 29 of 2,642 (1.1%) |
+
+Part of the remaining gap comes from how takers pick makers, which [the book does not show](../../venues/market-data/pendle-lob.md#what-the-book-does-not-show), and part from gaps in the rebuilt books.
 
 ### Polymarket
 
