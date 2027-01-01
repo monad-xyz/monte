@@ -97,7 +97,8 @@ fn main() -> Result<()> {
         println!("{}", usage());
         return Ok(());
     }
-    eprintln!(
+    monte_core::logging::init_for_venue(venue);
+    tracing::info!(
         "{}",
         monte_core::build_info::startup_line(
             &format!("recorder {venue}"),
