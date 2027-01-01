@@ -137,8 +137,9 @@ Each response row includes:
   response and the new order's accept or reject.
 - `response_detail` reason for rejects, when available.
 - Strategy, Actor, internal order, venue order, and transaction identifiers.
-- Instrument, side, price, quantity, and remaining quantity, when known from
-  the originating action or fill.
+- Instrument, side, price, quantity, remaining quantity, `time_in_force`, and
+  `post_only`, when known from the originating action or fill.
+- `liquidity` and `while_canceling`, which only [fills](#fill-data) have.
 - Fair value and best bid/offer at response time, when available.
 - Live only: when the venue's answer was observed and applied; see
   [Latency Timestamps](#latency-timestamps).
@@ -162,7 +163,13 @@ and post-trade edge. Each fill record includes:
 
 - Timestamp, Strategy ID, Actor ID and type of the Actor that owned the order.
 - Order identifier, and the fill's transaction hash on on-chain venues.
+- `venue_order_id`: the venue's ID for the order, if it had given one by then.
 - Fill side, price, and quantity; remaining order quantity, if applicable.
+- `liquidity`: `passive` if our order was resting (maker), `aggressive` if it
+  took on arrival (taker), or `unknown` if the venue did not say.
+- `while_canceling`: `true` if the fill reached the Strategy after it had sent
+  a cancel, or a modify, for the order.
+- `time_in_force` (`gtc` or `ioc`) and `post_only` of the order.
 - Fee amount.
 - Instrument position after the fill (`position_instr_after_fill`).
 - That Actor's fair value and its `is_valid` at fill time.
@@ -176,6 +183,27 @@ Fill edge uses the same sign convention as
 buy_fill_edge_bps  = (fair_value_at_fill / fill_price - 1) * 10,000
 sell_fill_edge_bps = (fill_price / fair_value_at_fill - 1) * 10,000
 ```
+
+### Why did this fill happen?
+
+A Quoter means to rest and be filled there, so its fills can go wrong in two
+ways: the cancel arrives too late, or the order itself does. For example, a GTC
+bid at 100 sent when the best ask was 101 takes if the ask has dropped to 99 by
+the time it arrives. These columns of `fills.csv` tell the cases apart:
+
+| Fill | `liquidity` | `time_in_force` | `while_canceling` | Category |
+| --- | --- | --- | --- | --- |
+| Rested, and still wanted | `passive` | `gtc` | `false` | `passive_not_canceling` |
+| Rested, but the cancel was too late | `passive` | `gtc` | `true` | `passive_canceling` |
+| Crossed on arrival, because it was late or priced through the book | `aggressive` | `gtc` | either | `aggressive_gtc` |
+| Took on purpose, as an Aggressor does | any | `ioc` | either | `aggressive_ioc` |
+
+The last column is the fill's [category](build-a-strategy.md#fill-categories) in
+a simulation's summary. A GTC fill whose `liquidity` is `unknown` is in the
+`unknown` category, since it may have taken.
+
+An order with `post_only` set is never meant to take, so it should have no
+`aggressive` fills. Files from older builds do not have these columns.
 
 ### Fill Edge vs. Markouts
 
@@ -228,8 +256,8 @@ epoch, and live and shadow-live runs fill them; simulation leaves them empty.
 | 4 | Strategy reads the envelope; also the strategy's time for everything the packet sets off | `packet_receive_ts` | Strategy |
 | 5 | Strategy decides, and then puts the orders on the venue worker's queue; shared by every action of one cycle | `decision_ts` | Strategy |
 | 6 | The venue client's worker takes the order off that queue, before signing or batching it; empty for a request nothing was sent for. Older files have `action_enqueue_ts` here instead, taken right after #5 | `worker_receive_ts` | Venue worker |
-| 7 | The send to the venue starts | `send_start_ts` | Venue sender |
-| 8 | The send returns | `send_done_ts` | Venue sender |
+| 7 | The send to the venue starts, after signing. Set whenever something was sent | `send_start_ts` | Venue sender |
+| 8 | We finish writing the request. Empty where nothing measures that, as on every REST and RPC send. [Older files differ](#older-files) | `send_done_ts` | Venue sender |
 | 9 | Receipt polling starts | `receipt_poll_start_ts` | Venue receipt poller |
 | 10 | The venue's answer is observed | `answer_observed_ts` in `responses.csv` and `fills.csv` | Venue client or worker |
 | 11 | The venue's own time for the answer: the time in its message off chain, the block's on chain (whole seconds); empty where it gave none | `venue_ts` in `responses.csv` and `fills.csv` | Venue or chain |
@@ -255,8 +283,8 @@ The rest mean the same everywhere:
 | Column | Websocket, such as Binance | REST API, such as Coinbase | On-chain transactions, such as Crystal |
 | --- | --- | --- | --- |
 | `send_start_ts` | Just before writing the message | Just before the request | Just before sending the transaction |
-| `send_done_ts` | The write returned. This is not the venue's answer | The response arrived | The call returned with the transaction's result |
-| `answer_observed_ts` | The worker has the reply or order update | The worker has the response, or a later order update | The worker has that result, or found a fill on the chain |
+| `send_done_ts` | The write returned. This is not the venue's answer | Empty: the HTTP client returns only with the response | Empty: the call returns only with the transaction's result |
+| `answer_observed_ts` | The worker has the reply or order update | The worker has the response, or a later order update | The receipt arrived, or the worker found another user's trade against our order on the chain |
 | `venue_ts` | The time in that message | The time in that update. The response itself often has none | The block's time |
 
 For example, suppose a venue takes 5 ms to reply:
@@ -264,18 +292,20 @@ For example, suppose a venue takes 5 ms to reply:
 | Column | Over a websocket | Over REST |
 | --- | --- | --- |
 | `send_start_ts` | 0 ms | 0 ms |
-| `send_done_ts` | About 0 ms, when the write returns | About 5 ms, when the response arrives |
+| `send_done_ts` | About 0 ms, when the write returns | Empty |
 | `answer_observed_ts` | About 5 ms | About 5 ms |
 
-So `send_done_ts - send_start_ts` measures the venue's reply time over REST, but
-not over a websocket. To compare the two, use
+So `send_done_ts - send_start_ts` is our own cost of sending, and
+`answer_observed_ts - send_done_ts` is the network plus the venue. Over REST and
+RPC the two can't be separated. To measure those, or to compare venues, use
 `answer_observed_ts - send_start_ts`.
 
 - `send_start_ts` comes after signing, so signing time falls between
   `worker_receive_ts` and `send_start_ts`.
 - A modify is timed under its new order.
 - A request nothing was sent for, such as one refused locally, has no
-  `send_start_ts` or `send_done_ts`.
+  `send_start_ts` or `send_done_ts`. To tell whether a request was sent, check
+  `send_start_ts`: an empty `send_done_ts` alone does not mean it wasn't.
 - `venue_ts` is empty for a local refusal, and wherever the venue gave no time.
 
 These venues differ. On KURU2 and Phoenix, the worker polls the chain until a
@@ -284,18 +314,34 @@ on every other venue:
 
 | Venue | Difference |
 | --- | --- |
-| [KURU2](../venues/order-entry/kuru2.md#timestamps) | By default, orders go through [Kuru Relay](../glossary.md#venues-and-instruments), a service that sends the transaction for us. `send_done_ts` is Relay's answer, before the transaction lands, and every receipt is polled for. Direct sends are polled only when they return no receipt |
-| [Phoenix](../venues/order-entry/phoenix.md#timestamps) | `send_done_ts` is the node's reply, before the transaction lands. The transaction's status is then polled for |
-| [Ondo Perps](../venues/order-entry/ondo.md#timestamps) | `send_done_ts` is always empty |
+| [KURU2](../venues/order-entry/kuru2.md#timestamps) | By default, orders go through [Kuru Relay](../glossary.md#venues-and-instruments), a service that sends the transaction for us. They are written to a websocket, so `send_done_ts` is set, and every receipt is polled for. Direct sends are polled only when they return no receipt |
+| [Phoenix](../venues/order-entry/phoenix.md#timestamps) | The node replies before the transaction lands. The transaction's status is then polled for |
 
 Each [order entry page](../venues/order-entry/README.md) names the exact messages
 and fields under **Timestamps**.
+
+**When the response is not the answer:** on some REST and RPC venues,
+`answer_observed_ts` comes later than the response to the request, from a
+websocket or from polling. The response time is then not recorded:
+
+- **Every request:** KURU2 through Relay, and Phoenix unless the node refuses
+  the transaction.
+- **On an RPC without `eth_sendRawTransactionSync`, or when that call returns
+  no receipt:** KURU2 direct, Crystal, UNIV3, and UNIV4.
+- **Accepted requests:** every request on Extended, and cancels on Coinbase,
+  EdgeX, and Travix. A refusal in the response is the answer.
+- **Successful cancel-alls:** Based, Binance USD-M, and Bybit.
+
+On any venue, a websocket message that beats the response is the answer, and
+the response is not recorded.
 
 **From `answer_observed_ts` to `response_apply_ts`** is the wait for the strategy
 to take the answer. Venue threads wake the live loop as they queue an answer (see
 [Live Data Path](../architecture/prod-strategy-architecture.md#live-data-path)), so it is the time
 to hand it over plus any strategy work already running, not a wait for the
-next market data message.
+next market data message. On Crystal, UNIV3, and UNIV4 it also includes reading
+the transaction's block and logs from the chain, which the worker does before it
+passes on the result.
 
 **Differences across hosts:** each time is the wall clock of the host that
 took it. A difference between a recorder's time (#2, #3) and the strategy's
@@ -306,3 +352,25 @@ synchronized.
 envelope takes, the stretches between NATS reads, and delivery from publish
 to read; see
 [Envelope Timing](../architecture/prod-strategy-architecture.md#envelope-timing).
+
+### Older Files
+
+On REST and RPC venues, `send_done_ts` used to be when the response or receipt
+arrived, so `send_done_ts - send_start_ts` was the whole round trip. A file from
+one of these venues with any `send_done_ts` filled in is an older one: newer files
+always leave it empty. A single empty value does not show that a file is new,
+since a failed send could leave one before too.
+
+KURU2 through Relay fills it in both. In older files it is when Relay's response
+arrived, and in newer ones when the write finished. The columns don't say which,
+so don't compare it across old and new files.
+
+On Crystal, UNIV3, and UNIV4, `answer_observed_ts` for our own transactions
+changed too. In older files it is when the worker had read the transaction's
+block and logs, after the receipt arrived. There, `send_done_ts` is normally
+the receipt's arrival, since the send usually returns with it.
+
+Everywhere else, `answer_observed_ts - send_start_ts` means the same in old and
+new files. `send_done_ts` never changed for orders sent over a websocket on other venues.
+
+Reading or syncing an old file does not convert it.
