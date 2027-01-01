@@ -5,9 +5,10 @@ use super::super::orders::{
 };
 use super::super::signing::CoinbaseSigner;
 use super::super::units::BrokerageProduct;
+use crate::order_sender::{OrderRequest, OrderSender, OrderSenderConfig};
 use crate::worker::now_timestamp_ns;
 use monte_core::Timestamp;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -15,55 +16,79 @@ use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PAGES: usize = 20;
+/// Enough for a cancel and a few submits at once.
+const ORDER_CONNECTIONS: usize = 4;
+/// Coinbase closes a connection idle for 400 seconds (measured 2026-12-31).
+const ORDER_IDLE_LIMIT: Duration = Duration::from_secs(300);
+/// Coinbase closes a connection that has carried no request after 15 seconds,
+/// so send one. This endpoint is public.
+const WARM_UP_PATH: &str = "/api/v3/brokerage/time";
 
 #[derive(Clone)]
 pub(crate) struct Rest {
+    /// Every read. Submits and cancels go through `orders`.
     client: reqwest::Client,
+    orders: OrderSender,
     base_url: String,
     host: String,
     signer: CoinbaseSigner,
 }
 
+/// When a submit or cancel was sent.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SendTimes {
+    pub send_start_ts: Timestamp,
+    /// Empty if the write did not finish.
+    pub send_done_ts: Option<Timestamp>,
+}
+
 pub(crate) struct RestCreateOutcome {
     pub reply: CreateOrderReply,
-    pub send_start_ts: Timestamp,
+    pub sent: SendTimes,
 }
 
 pub(crate) struct RestCancelOutcome {
     pub results: Vec<CancelOrderResult>,
-    pub send_start_ts: Timestamp,
+    pub sent: SendTimes,
 }
 
 #[derive(Debug)]
 pub(crate) enum RestError {
-    /// HTTP 401/403 or JWT signing failure (fatal). `send_start_ts` is `None`
-    /// when signing failed before any network send.
+    /// HTTP 401/403 or JWT signing failure (fatal). `sent` is `None` when
+    /// signing failed before any network send.
     Auth {
         message: String,
-        send_start_ts: Option<Timestamp>,
+        sent: Option<SendTimes>,
     },
     /// HTTP 429: rate-limited (rejects order(s) as `RateLimited`).
-    RateLimited {
-        message: String,
-        send_start_ts: Timestamp,
-    },
+    RateLimited { message: String, sent: SendTimes },
     /// Network error, timeout, or 5xx: outcome unknown (triggers recovery).
-    Transport {
-        message: String,
-        send_start_ts: Timestamp,
-    },
+    Transport { message: String, sent: SendTimes },
 }
 
 impl Rest {
-    pub(crate) fn new(base_url: &str, signer: CoinbaseSigner) -> Result<Self, String> {
+    /// Opens the connections orders will use, so call it on the runtime that
+    /// sends them.
+    pub(crate) async fn connect(base_url: &str, signer: CoinbaseSigner) -> Result<Self, String> {
         let base_url = base_url.trim_end_matches('/').to_owned();
         let host = extract_host(&base_url)?;
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| format!("cannot build Coinbase HTTP client: {e}"))?;
+        let orders = OrderSender::connect(OrderSenderConfig {
+            venue: "Coinbase",
+            base_url: base_url.clone(),
+            headers: vec![("content-type", "application/json".to_owned())],
+            timeout: REQUEST_TIMEOUT,
+            connections: ORDER_CONNECTIONS,
+            idle_limit: ORDER_IDLE_LIMIT,
+            warm_up_path: Some(WARM_UP_PATH),
+        })
+        .await?;
         Ok(Self {
             client,
+            orders,
             base_url,
             host,
             signer,
@@ -228,7 +253,7 @@ impl Rest {
         payload: &Value,
     ) -> Result<RestCreateOutcome, RestError> {
         let path = "/api/v3/brokerage/orders";
-        let (status, text, send_start_ts) = self
+        let (status, text, sent) = self
             .post_timed(path, "create_order", payload.to_string())
             .await?;
 
@@ -236,14 +261,14 @@ impl Rest {
             let reason = parse_http_error_reason(&text);
             return Ok(RestCreateOutcome {
                 reply: CreateOrderReply::Rejected { reason },
-                send_start_ts,
+                sent,
             });
         }
 
         let parsed: CreateOrderWire =
             serde_json::from_str(&text).map_err(|e| RestError::Transport {
                 message: format!("Coinbase create_order invalid JSON ({e}): {text}"),
-                send_start_ts,
+                sent,
             })?;
         let reply = if parsed.success {
             let order_id = parsed
@@ -252,7 +277,7 @@ impl Rest {
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| RestError::Transport {
                     message: format!("Coinbase create_order succeeded without order_id: {text}"),
-                    send_start_ts,
+                    sent,
                 })?;
             CreateOrderReply::Accepted { order_id }
         } else {
@@ -267,10 +292,7 @@ impl Rest {
                 reason: classify_create_failure(code, msg),
             }
         };
-        Ok(RestCreateOutcome {
-            reply,
-            send_start_ts,
-        })
+        Ok(RestCreateOutcome { reply, sent })
     }
 
     /// Cancel one or more orders via `POST /api/v3/brokerage/orders/batch_cancel`.
@@ -280,7 +302,7 @@ impl Rest {
     ) -> Result<RestCancelOutcome, RestError> {
         let path = "/api/v3/brokerage/orders/batch_cancel";
         let body = json!({ "order_ids": order_ids }).to_string();
-        let (status, text, send_start_ts) = self.post_timed(path, "batch_cancel", body).await?;
+        let (status, text, sent) = self.post_timed(path, "batch_cancel", body).await?;
 
         // Non-5xx 4xx (other than 401/403/429 handled by post_timed) is a
         // client/order refusal, not a transport outage: reject each cancel in
@@ -295,80 +317,84 @@ impl Rest {
                     order_id: id.clone(),
                 })
                 .collect();
-            return Ok(RestCancelOutcome {
-                results,
-                send_start_ts,
-            });
+            return Ok(RestCancelOutcome { results, sent });
         }
 
         let parsed: BatchCancelWire =
             serde_json::from_str(&text).map_err(|e| RestError::Transport {
                 message: format!("Coinbase batch_cancel invalid JSON ({e}): {text}"),
-                send_start_ts,
+                sent,
             })?;
         Ok(RestCancelOutcome {
             results: parsed.results,
-            send_start_ts,
+            sent,
         })
     }
 
     /// Shared timed POST for `create_order` and `batch_cancel`: signs JWT,
     /// takes `send_start_ts` just before the HTTP send, and maps 401/403, 429,
-    /// 5xx, and transport errors uniformly. The send returns only with the
-    /// response, so nothing measures `send_done_ts`.
+    /// 5xx, and transport errors uniformly.
     async fn post_timed(
         &self,
         path: &str,
         what: &str,
         body: String,
-    ) -> Result<(StatusCode, String, Timestamp), RestError> {
+    ) -> Result<(StatusCode, String, SendTimes), RestError> {
         let token = self
             .signer
             .build_rest_jwt("POST", &self.host, path)
             .map_err(|message| RestError::Auth {
                 message,
-                send_start_ts: None,
+                sent: None,
             })?;
-        let url = format!("{}{path}", self.base_url);
         let send_start_ts = now_timestamp_ns();
-        let response = self
-            .client
-            .post(&url)
-            .bearer_auth(&token)
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
+        let result = self
+            .orders
+            .send(&OrderRequest {
+                method: Method::POST,
+                path,
+                headers: &[("authorization", &["Bearer ", &token])],
+                body: body.as_bytes(),
+            })
             .await;
-
-        let response = response.map_err(|e| RestError::Transport {
-            message: format!("Coinbase {what}: {}", e.without_url()),
+        let sent = SendTimes {
             send_start_ts,
+            send_done_ts: match &result {
+                Ok(reply) => reply.timing.send_done_ts,
+                Err(failure) => failure.timing.send_done_ts,
+            },
+        };
+        // Recovery follows even when nothing was sent: it costs little, and
+        // means Coinbase cannot be reached.
+        let reply = result.map_err(|failure| RestError::Transport {
+            message: format!("Coinbase {what} ({}): {}", failure.sent, failure.message),
+            sent,
         })?;
-        let status = response.status();
-        let text = response.text().await.map_err(|e| RestError::Transport {
-            message: format!("Coinbase {what} body: {e}"),
-            send_start_ts,
+        let status = StatusCode::from_u16(reply.status).map_err(|e| RestError::Transport {
+            message: format!("Coinbase {what}: {e}"),
+            sent,
         })?;
+        let text = String::from_utf8_lossy(&reply.body).into_owned();
 
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             return Err(RestError::Auth {
                 message: format!("Coinbase {what} auth refused ({status}): {text}"),
-                send_start_ts: Some(send_start_ts),
+                sent: Some(sent),
             });
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(RestError::RateLimited {
                 message: format!("Coinbase {what} rate limited (429): {text}"),
-                send_start_ts,
+                sent,
             });
         }
         if status.is_server_error() {
             return Err(RestError::Transport {
                 message: format!("Coinbase {what} server error ({status}): {text}"),
-                send_start_ts,
+                sent,
             });
         }
-        Ok((status, text, send_start_ts))
+        Ok((status, text, sent))
     }
 
     async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<Value, String> {

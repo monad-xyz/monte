@@ -111,7 +111,7 @@ fn start(
     commands: mpsc::Receiver<WorkerCommand>,
     output: WorkerOutput,
 ) -> Result<Session, String> {
-    let rest = Rest::new(&config.rest_url, signer.clone())?;
+    let rest = runtime.block_on(Rest::connect(&config.rest_url, signer.clone()))?;
     let units = runtime.block_on(async {
         let product = rest.get_product(&config.product_id).await?;
         let (definition, units) = product.into_spot_definition()?;
@@ -569,8 +569,8 @@ impl Session {
                     untimed.sent(
                         &self.output,
                         [&internal_order_id],
-                        outcome.send_start_ts,
-                        None,
+                        outcome.sent.send_start_ts,
+                        outcome.sent.send_done_ts,
                     );
                     let events =
                         self.orders
@@ -580,11 +580,13 @@ impl Session {
                         .err()
                         .map(fatal)
                 }
-                Err(RestError::RateLimited {
-                    message,
-                    send_start_ts,
-                }) => {
-                    untimed.sent(&self.output, [&internal_order_id], send_start_ts, None);
+                Err(RestError::RateLimited { message, sent }) => {
+                    untimed.sent(
+                        &self.output,
+                        [&internal_order_id],
+                        sent.send_start_ts,
+                        sent.send_done_ts,
+                    );
                     let events = self.orders.apply_create_reply(
                         &internal_order_id,
                         CreateOrderReply::Rejected {
@@ -597,22 +599,26 @@ impl Session {
                         .err()
                         .map(fatal)
                 }
-                Err(RestError::Auth {
-                    message,
-                    send_start_ts,
-                }) => {
-                    if let Some(start) = send_start_ts {
-                        untimed.sent(&self.output, [&internal_order_id], start, None);
+                Err(RestError::Auth { message, sent }) => {
+                    if let Some(sent) = sent {
+                        untimed.sent(
+                            &self.output,
+                            [&internal_order_id],
+                            sent.send_start_ts,
+                            sent.send_done_ts,
+                        );
                     } else {
                         untimed.not_sent(&self.output, &internal_order_id);
                     }
                     Some(fatal(ExecutionError::new(message)))
                 }
-                Err(RestError::Transport {
-                    message,
-                    send_start_ts,
-                }) => {
-                    untimed.sent(&self.output, [&internal_order_id], send_start_ts, None);
+                Err(RestError::Transport { message, sent }) => {
+                    untimed.sent(
+                        &self.output,
+                        [&internal_order_id],
+                        sent.send_start_ts,
+                        sent.send_done_ts,
+                    );
                     Some(disconnected(message))
                 }
             },
@@ -621,7 +627,12 @@ impl Session {
                     cancels.iter().map(|c| &c.internal_order_id).collect();
                 match result {
                     Ok(outcome) => {
-                        untimed.sent(&self.output, ids, outcome.send_start_ts, None);
+                        untimed.sent(
+                            &self.output,
+                            ids,
+                            outcome.sent.send_start_ts,
+                            outcome.sent.send_done_ts,
+                        );
                         let mut seen =
                             std::collections::HashSet::with_capacity(outcome.results.len());
                         for item in &outcome.results {
@@ -645,11 +656,8 @@ impl Session {
                         }
                         None
                     }
-                    Err(RestError::RateLimited {
-                        message,
-                        send_start_ts,
-                    }) => {
-                        untimed.sent(&self.output, ids, send_start_ts, None);
+                    Err(RestError::RateLimited { message, sent }) => {
+                        untimed.sent(&self.output, ids, sent.send_start_ts, sent.send_done_ts);
                         let events = self.orders.reject_cancels(
                             &cancels,
                             RejectReason::RateLimited(message),
@@ -658,12 +666,9 @@ impl Session {
                         self.output.emit_all(events);
                         None
                     }
-                    Err(RestError::Auth {
-                        message,
-                        send_start_ts,
-                    }) => {
-                        if let Some(start) = send_start_ts {
-                            untimed.sent(&self.output, ids, start, None);
+                    Err(RestError::Auth { message, sent }) => {
+                        if let Some(sent) = sent {
+                            untimed.sent(&self.output, ids, sent.send_start_ts, sent.send_done_ts);
                         } else {
                             for id in ids {
                                 untimed.not_sent(&self.output, id);
@@ -671,11 +676,8 @@ impl Session {
                         }
                         Some(fatal(ExecutionError::new(message)))
                     }
-                    Err(RestError::Transport {
-                        message,
-                        send_start_ts,
-                    }) => {
-                        untimed.sent(&self.output, ids, send_start_ts, None);
+                    Err(RestError::Transport { message, sent }) => {
+                        untimed.sent(&self.output, ids, sent.send_start_ts, sent.send_done_ts);
                         Some(disconnected(message))
                     }
                 }

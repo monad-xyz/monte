@@ -83,6 +83,10 @@ pub(crate) struct OrderSenderConfig {
     /// venue's idle timeout. An order written just as the venue closes the connection
     /// may or may not have arrived.
     pub idle_limit: Duration,
+    /// Path to `GET` once on each connection opened ahead of an order, for a
+    /// venue that soon closes one that has carried no request. Choose a public
+    /// endpoint that does not count toward the order rate limit.
+    pub warm_up_path: Option<&'static str>,
 }
 
 pub(crate) struct OrderRequest<'a> {
@@ -228,9 +232,21 @@ impl OrderSender {
             }
             other => return Err(invalid(format!("cannot use a {other:?} URL"))),
         };
-        let dialer = Arc::new(Dialer { host, port, tls });
+        let prefix = url.path().trim_end_matches('/').to_owned();
+        let warm_up = config.warm_up_path.map(|path| {
+            let mut request = format!("GET {prefix}{path} HTTP/1.1\r\n").into_bytes();
+            request.extend_from_slice(&fixed_headers);
+            request.extend_from_slice(b"\r\n");
+            request
+        });
+        let dialer = Arc::new(Dialer {
+            host,
+            port,
+            tls,
+            warm_up,
+        });
 
-        let opened = join_all((0..config.connections).map(|_| dialer.open())).await;
+        let opened = join_all((0..config.connections).map(|_| dialer.open_ahead())).await;
         let pool = Arc::new(Pool::default());
         let mut failure = String::new();
         for connection in opened {
@@ -253,7 +269,7 @@ impl OrderSender {
         Ok(Self {
             inner: Arc::new(Inner {
                 venue,
-                prefix: url.path().trim_end_matches('/').to_owned(),
+                prefix,
                 fixed_headers,
                 timeout: config.timeout,
                 dialer,
@@ -488,6 +504,20 @@ impl Connection {
         }
     }
 
+    /// Send `request` and read its reply, whatever its status.
+    async fn warm_up(&mut self, request: &[u8]) -> Result<(), String> {
+        write_request(&mut self.io, request)
+            .await
+            .map_err(|e| e.to_string())?;
+        let head = read_head(&mut self.io, &mut self.reply).await?;
+        let (_, complete) = read_body(&mut self.io, &mut self.reply, &head).await?;
+        if complete && head.keep_alive {
+            Ok(())
+        } else {
+            Err("the venue closed it".to_owned())
+        }
+    }
+
     /// Ready once an idle connection is no use: the venue closed it, or sent
     /// something that would be taken for the next order's reply.
     fn poll_unusable(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -513,9 +543,23 @@ pub(crate) struct Dialer {
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) tls: Option<(TlsConnector, ServerName<'static>)>,
+    /// The request to send on each connection opened ahead of an order.
+    pub(crate) warm_up: Option<Vec<u8>>,
 }
 
 impl Dialer {
+    /// Open a connection for later. It is ready only once warmed up.
+    async fn open_ahead(&self) -> Result<Connection, String> {
+        let mut connection = self.open().await?;
+        if let Some(request) = &self.warm_up {
+            match timeout(CONNECT_LIMIT, connection.warm_up(request)).await {
+                Ok(result) => result.map_err(|e| format!("warming up a connection: {e}"))?,
+                Err(_) => return Err(format!("warming up timed out after {CONNECT_LIMIT:?}")),
+            }
+        }
+        Ok(connection)
+    }
+
     async fn open(&self) -> Result<Connection, String> {
         let at = format!("connecting to {}:{}", self.host, self.port);
         let opening = async { self.open_any(self.addresses().await?).await };
@@ -732,7 +776,7 @@ async fn maintain(
         if retry_later.is_none() {
             for _ in 0..missing {
                 let dialer = dialer.clone();
-                opening.spawn(async move { dialer.open().await });
+                opening.spawn(async move { dialer.open_ahead().await });
             }
         }
         let wake_at = [next_expiry, retry_later].into_iter().flatten().min();

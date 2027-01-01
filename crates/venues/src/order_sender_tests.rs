@@ -217,6 +217,7 @@ impl Venue {
             timeout,
             connections,
             idle_limit: PATIENT,
+            warm_up_path: None,
         }
     }
 
@@ -861,6 +862,29 @@ async fn a_connection_closed_while_idle_is_replaced_before_the_next_order() {
 }
 
 #[tokio::test]
+async fn a_warmed_up_connection_outlives_one_the_venue_drops_unused() {
+    // As Coinbase does, though it waits 15 seconds.
+    let venue = Venue::new(|mut peer| async move {
+        if let Ok(Some(_)) = tokio::time::timeout(SHORT, peer.request()).await {
+            peer.reply(OK).await;
+            peer.answer_all().await;
+        }
+    })
+    .await;
+    let mut config = venue.config(2, PATIENT);
+    config.warm_up_path = Some("/time");
+    let sender = venue.connect(config).await.unwrap();
+    assert_eq!(venue.received(), 2);
+    sleep(SHORT * 3).await;
+    assert_eq!((venue.connections(), venue.received()), (2, 2));
+    let reply = post(&sender, "/", b"{}").await.unwrap();
+    assert_eq!(reply.timing.connection_wait, None);
+    let requests = venue.seen.requests.lock().unwrap();
+    assert!(requests[0].starts_with("GET /time HTTP/1.1\r\nhost: localhost:"));
+    assert!(requests[2].starts_with("POST / "));
+}
+
+#[tokio::test]
 async fn a_venue_that_closes_every_new_connection_is_not_flooded() {
     let venue = Venue::new(|peer| async move { drop(peer) }).await;
     let _sender = venue.sender(2, PATIENT).await;
@@ -983,6 +1007,7 @@ async fn an_address_that_fails_tls_does_not_hide_one_that_works() {
             client_tls(venue.roots.clone()),
             "localhost".try_into().unwrap(),
         )),
+        warm_up: None,
     };
     assert!(dialer.open_any(vec![broken_address]).await.is_err());
     let addresses = vec![broken_address, ([127, 0, 0, 1], port).into()];
@@ -1022,6 +1047,7 @@ async fn plain_http_works_for_venue_tests() {
         timeout: PATIENT,
         connections: 1,
         idle_limit: PATIENT,
+        warm_up_path: None,
     })
     .await
     .unwrap();

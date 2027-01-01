@@ -96,6 +96,7 @@ impl RestClient {
             // One for every request that can be in flight, so none waits.
             connections: MAX_IN_FLIGHT,
             idle_limit: ORDER_IDLE_LIMIT,
+            warm_up_path: None,
         })
         .await?;
         Ok(Self {

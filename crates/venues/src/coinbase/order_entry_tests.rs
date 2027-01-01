@@ -42,6 +42,10 @@ struct FakeState {
     next_order_seq: u64,
     create_overrides: VecDeque<(u16, Value)>,
     cancel_overrides: VecDeque<(u16, Value)>,
+    /// How long to hold each reply to a submit.
+    create_reply_delay: Duration,
+    /// Accept this many submits, but close the connection instead of replying.
+    lost_create_replies: usize,
     cancel_calls: Vec<Vec<String>>,
     ws_txs: Vec<mpsc::UnboundedSender<WsCommand>>,
     ws_connections: usize,
@@ -201,11 +205,16 @@ impl FakeCoinbase {
     }
 }
 
+/// Answer requests until the client closes the connection.
 async fn handle_http(mut stream: tokio::net::TcpStream, state: Arc<Mutex<FakeState>>) {
+    while handle_request(&mut stream, &state).await {}
+}
+
+async fn handle_request(stream: &mut tokio::net::TcpStream, state: &Arc<Mutex<FakeState>>) -> bool {
     let mut buf = vec![0u8; 65536];
     let n = match stream.read(&mut buf).await {
         Ok(n) if n > 0 => n,
-        _ => return,
+        _ => return false,
     };
     let req = String::from_utf8_lossy(&buf[..n]);
     let mut lines = req.lines();
@@ -226,6 +235,7 @@ async fn handle_http(mut stream: tokio::net::TcpStream, state: Arc<Mutex<FakeSta
                 None => (404, json!({"error": "NOT_FOUND"})),
             }
         }
+        ("GET", "/api/v3/brokerage/time") => (200, json!({"iso": "2026-12-31T00:00:00Z"})),
         ("GET", "/api/v3/brokerage/accounts") => {
             let s = state.lock().unwrap();
             (200, json!({"accounts": s.accounts, "has_next": false}))
@@ -384,6 +394,18 @@ async fn handle_http(mut stream: tokio::net::TcpStream, state: Arc<Mutex<FakeSta
         _ => (404, json!({"error": "UNKNOWN_ENDPOINT"})),
     };
 
+    if (method, path) == ("POST", "/api/v3/brokerage/orders") {
+        let delay = {
+            let mut s = state.lock().unwrap();
+            if s.lost_create_replies > 0 {
+                s.lost_create_replies -= 1;
+                return false;
+            }
+            s.create_reply_delay
+        };
+        tokio::time::sleep(delay).await;
+    }
+
     let body = resp_json.to_string();
     let status_text = match status {
         200 => "OK",
@@ -395,10 +417,10 @@ async fn handle_http(mut stream: tokio::net::TcpStream, state: Arc<Mutex<FakeSta
         _ => "Error",
     };
     let response = format!(
-        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(response.as_bytes()).await;
+    stream.write_all(response.as_bytes()).await.is_ok()
 }
 
 async fn handle_ws(stream: tokio::net::TcpStream, state: Arc<Mutex<FakeState>>) {
@@ -875,19 +897,66 @@ fn balance_mismatch_on_recovery_is_fatal() {
     );
 }
 
-/// The HTTP client returns only with the response, so `send_done_ts` stays
-/// empty; the response still times the answer.
+/// `send_done_ts` is when the request was written. The answer is still timed
+/// when the reply arrives.
 #[test]
-fn a_rest_send_leaves_send_done_ts_empty() {
+fn a_slow_reply_delays_the_answer_and_not_send_done_ts() {
     let fake = FakeCoinbase::start();
     let mut venue = fake.connect().unwrap();
+    let delay = Duration::from_millis(400);
+    fake.state.lock().unwrap().create_reply_delay = delay;
     venue
-        .submit(submit_req("timed", Side::Buy, 0.025, 100.0, true))
+        .submit(submit_req("slow", Side::Buy, 0.025, 100.0, true))
         .unwrap();
-    crate::worker::assert_sent_and_answered(
+    let (sent, answered) = crate::worker::assert_sent_and_answered(
         &mut venue,
-        "timed",
-        crate::worker::WriteTime::Unmeasured,
+        "slow",
+        crate::worker::WriteTime::Measured,
+    );
+    let start = sent.send_start_ts.unwrap();
+    let done = sent.send_done_ts.unwrap();
+    assert!(Duration::from_nanos(done - start) < delay / 2);
+    assert!(Duration::from_nanos(answered - start) >= delay);
+}
+
+/// Coinbase took the order, but its reply was lost. Recovery finds out what
+/// happened, and the order is never sent again.
+#[test]
+fn a_lost_submit_reply_recovers_without_sending_the_order_twice() {
+    let fake = FakeCoinbase::start();
+    let mut venue = fake.connect().unwrap();
+    fake.state.lock().unwrap().lost_create_replies = 1;
+    venue
+        .submit(submit_req("lost", Side::Buy, 0.025, 100.0, true))
+        .unwrap();
+    let events = crate::worker::wait_for_events(&mut venue, |events| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                OrderEvent::Expired { .. } | OrderEvent::CancelAccepted { .. }
+            )
+        })
+    });
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Rejected { .. })),
+        "{events:?}"
+    );
+    crate::worker::assert_send_timings_unordered(
+        &mut venue,
+        crate::worker::WriteTime::Measured,
+        [("lost", true)],
+    );
+    fake.wait_for_pong();
+    assert!(venue.check_health().is_ok());
+    let state = fake.state.lock().unwrap();
+    assert_eq!(state.next_order_seq, 1);
+    assert!(
+        state
+            .orders
+            .values()
+            .all(|order| order.status == "CANCELLED")
     );
 }
 
@@ -900,7 +969,7 @@ fn every_request_is_timed_sent_or_not() {
     venue
         .submit(submit_req("t-local", Side::Buy, 0.0251234, 100.0, true))
         .unwrap();
-    // 2. Sent & accepted submit (has send_start_ts, no send_done_ts).
+    // 2. Sent & accepted submit (has send_start_ts and send_done_ts).
     venue
         .submit(submit_req("t-sent", Side::Buy, 0.025, 100.0, true))
         .unwrap();
@@ -936,7 +1005,7 @@ fn every_request_is_timed_sent_or_not() {
 
     crate::worker::assert_send_timings_unordered(
         &mut venue,
-        crate::worker::WriteTime::Unmeasured,
+        crate::worker::WriteTime::Measured,
         [
             ("t-local", false),
             ("t-sent", true),
