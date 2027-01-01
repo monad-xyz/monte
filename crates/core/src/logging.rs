@@ -70,14 +70,19 @@ pub fn init_for_venue(venue: &str) {
     install(Some(venue.to_owned()));
 }
 
+/// Unlike `eprintln!`, does not panic if stderr is a pipe nobody reads any more:
+/// that must not stop a live process.
+fn write_stderr(line: &str) {
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
 fn install(venue: Option<String>) {
     let requested = std::env::var_os(LOG_FORMAT_ENV).unwrap_or_default();
     let format = requested.to_str().and_then(Format::parse);
     let lines = Lines {
         format: format.unwrap_or(Format::Text),
         venue,
-        // Unlike `eprintln!`, a closed stderr must not stop a live process.
-        write: |line: &str| drop(std::io::stderr().write_all(line.as_bytes())),
+        write: write_stderr,
     };
     if tracing::subscriber::set_global_default(subscriber(lines)).is_ok() && format.is_none() {
         // Not an error: a typo here should not keep a recorder or bot down.
@@ -92,9 +97,9 @@ pub fn warn_if_discarded() {
     static WARNED: Once = Once::new();
     if tracing::dispatcher::get_default(|current| current.is::<NoSubscriber>()) {
         WARNED.call_once(|| {
-            eprintln!(
+            write_stderr(
                 "no tracing subscriber is installed, so Monte's log lines are discarded; call \
-                 monte_core::logging::init() at startup or install your own"
+                 monte_core::logging::init() at startup or install your own\n",
             );
         });
     }

@@ -437,9 +437,9 @@ becomes one JSON object:
 {"level":"INFO","message":"recorder okx git_commit=0123456789ab exe=/opt/monte/recorder","target":"recorder","timestamp":"2027-01-01T00:00:00.000000Z","venue":"okx"}
 ```
 
-- **Every JSON line** has `timestamp`, `level`, `message` and `target`, the code
-  module that logged it. A recorder's lines also have `venue`, the name it was
-  started with. Some lines add fields of their own.
+- **Every JSON line** has `timestamp`, `level` and `target`, the code module that
+  logged it, and nearly all have `message`. A recorder's lines also have `venue`,
+  the name it was started with. Some lines add fields of their own.
 - **Most lines are still plain text**, even with `json`. So far only the startup
   line, the error a recorder exits with, and warnings from some libraries it uses
   go through `tracing`; the rest are being moved over. Until then, a log reader
