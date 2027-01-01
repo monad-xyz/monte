@@ -17,7 +17,7 @@ recorder.
 | [Aero Slipstream](slipstream.md) | Base, Elysium | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Signals only | No |
 | [Aftermath Perps](aftermath-perps.md) | Sui | N/A | Order by order | Atomic | Yes (gRPC / GraphQL) | Yes (OrderByOrder) | [Yes](../order-entry/aftermath-perps.md) |
 | [Arcus](arcus.md) | Off-chain | Unknown | Levels (top 100 diffs) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/arcus.md) |
-| [Aster](aster.md) | Off-chain | Unknown | Levels (diffs) | No local cleaning | Yes ([CryptoHFTData](cryptohftdata.md)) | Signals only | No |
+| [Aster](aster.md) | Off-chain | Unknown | Levels (diffs) | No local cleaning | Yes ([CryptoHFTData](cryptohftdata.md)) | Yes (Levels) | No |
 | [ATLAS](atlas.md) | Off-chain (Zero) | Tokyo | Levels (diffs + BBO) | Sequence-gated | Live-only | Yes (Levels) | [Yes](../order-entry/atlas.md) |
 | [Based (Atlas)](based.md) | Off-chain (Zero) | Tokyo | Levels (diffs) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/based.md) |
 | [Binance](binance.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/binance.md) |
