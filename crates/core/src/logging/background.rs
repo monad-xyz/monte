@@ -91,14 +91,19 @@ fn write_lines(
     report_dropped: impl Fn(u64),
 ) {
     for message in waiting {
+        let mut flushed = None;
         match message {
             Message::Line(line) => write(line),
             Message::Run(f) => f(),
-            Message::Flush(done) => drop(done.send(())),
+            Message::Flush(done) => flushed = Some(done),
         }
         let count = dropped.swap(0, Ordering::Relaxed);
         if count > 0 {
             report_dropped(count);
+        }
+        // Last, as the process may exit on the answer.
+        if let Some(done) = flushed {
+            let _ = done.send(());
         }
     }
 }
@@ -182,6 +187,21 @@ mod tests {
             *written.lock().unwrap(),
             ["first", "dropped 3", "second", "third"]
         );
+    }
+
+    /// The process may exit as soon as a flush returns.
+    #[test]
+    fn a_flush_waits_for_the_last_report_of_dropped_lines() {
+        let (slow, reported) = (Duration::from_millis(50), Written::default());
+        let reports = Arc::clone(&reported);
+        let report = move |count| {
+            thread::sleep(slow);
+            reports.lock().unwrap().push(format!("dropped {count}"));
+        };
+        let queue = Queue::with_capacity(1, |_| (), report).unwrap();
+        queue.dropped.fetch_add(2, Ordering::Relaxed);
+        queue.flush(Duration::from_secs(10));
+        assert_eq!(*reported.lock().unwrap(), ["dropped 2"]);
     }
 
     #[test]
