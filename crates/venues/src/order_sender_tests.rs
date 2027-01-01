@@ -568,7 +568,50 @@ async fn headers_have_a_limit_even_if_one_read_brings_them_all() {
     assert_eq!(failure.sent, Sent::Maybe);
 }
 
+#[tokio::test]
+async fn rejects_a_zero_idle_limit_before_connecting() {
+    let venue = Venue::new(Peer::answer_all).await;
+    let mut config = venue.config(1, PATIENT);
+    config.idle_limit = Duration::ZERO;
+    assert!(
+        venue
+            .connect(config)
+            .await
+            .is_err_and(|e| e.contains("idle_limit"))
+    );
+    assert_eq!(venue.connections(), 0);
+}
+
 // Failures, in the order a send goes.
+
+#[tokio::test]
+async fn an_order_that_resumes_after_its_deadline_stays_unsent() {
+    // Only the first connection completes its handshake.
+    let venue = Venue::start(1, Peer::answer_all).await;
+    let mut config = venue.config(1, PATIENT);
+    config.idle_limit = PATIENT * 2;
+    let sender = venue.connect(config).await.unwrap();
+    let mut first = std::pin::pin!(post(&sender, "/first", b"{}"));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    let mut waiting = std::pin::pin!(post(&sender, "/waiting", b"{}"));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+
+    // Both the connection and the timer are ready on the next poll.
+    first.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(PATIENT + SETTLE).await;
+    let failure = waiting.await.unwrap_err();
+    assert_eq!(failure.sent, Sent::No);
+    assert!(failure.message.contains("timed out"));
+    assert_eq!(failure.timing.send_done_ts, None);
+    assert!(failure.timing.connection_wait.unwrap() >= PATIENT);
+    assert_eq!(venue.received(), 1);
+
+    tokio::time::resume();
+    let next = post(&sender, "/next", b"{}").await.unwrap();
+    assert_eq!(next.timing.connection_wait, None);
+    assert_eq!(venue.received(), 2);
+}
 
 #[tokio::test]
 async fn an_order_with_no_connection_to_go_on_was_not_sent() {
