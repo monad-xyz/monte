@@ -61,6 +61,8 @@ scripts/test_rust.sh
 scripts/test_python.sh
 ```
 
+The Rust script is much faster with [cargo-nextest](https://nexte.st), which CI also uses. Install it once with `cargo install cargo-nextest --locked`.
+
 Why both? The Python signal sampling and strategy simulation tests compile and run the Rust `recorder` and `signal_sampling` binaries, so a Rust-only change can break Python fixture tests.
 
 - Keep `MONTE_CARGO_PROFILE` unset (`dev`) when running tests so overflow checks and `debug_assert!`s stay active.
@@ -68,7 +70,7 @@ Why both? The Python signal sampling and strategy simulation tests compile and r
 - Changes that touch only Markdown (`*.md`) or non-doctest comments can skip running the suites locally (CI still runs them).
 - Run `cargo fmt --all` before committing Rust changes; CI fails on unformatted code.
 - To skip formatting-only commits in `git blame`, run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once. GitHub does this automatically.
-- CI runs `cargo fmt --all -- --check`, `cargo nextest run --workspace --locked`, doctests, `--features profiling` checks, deterministic live-bot `simulation_test`, the full Python and JS suites, docs link checks, and `cargo deny check advisories bans sources` on every pull request (see [.github/workflows/tests.yml](.github/workflows/tests.yml) and [.github/workflows/advisories.yml](.github/workflows/advisories.yml)).
+- CI runs `cargo fmt --all -- --check`, `cargo nextest run --workspace --locked -j 16`, doctests, `--features profiling` checks, deterministic live-bot `simulation_test`, the full Python and JS suites, docs link checks, and `cargo deny check advisories bans sources` on every pull request (see [.github/workflows/tests.yml](.github/workflows/tests.yml) and [.github/workflows/advisories.yml](.github/workflows/advisories.yml)).
 
 ---
 
