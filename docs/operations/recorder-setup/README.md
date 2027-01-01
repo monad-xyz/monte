@@ -30,6 +30,8 @@ Related docs:
 - [Recording Contract](#recording-contract)
 - [Busy Polling And CPU Pinning](#busy-polling-and-cpu-pinning)
 - [Direct Socket](#direct-socket)
+  - [Direct Ring Size](#direct-ring-size)
+  - [Direct Waker](#direct-waker)
 - [Supervision Checklist](#supervision-checklist)
 - [Replay Readiness](#replay-readiness)
 
@@ -280,8 +282,9 @@ for systemd slice setup and core selection).
 
 ## Direct Socket
 
-Off by default, and **no strategy can read it yet**: `monte_bot` still reads
-the live stream only from NATS.
+Off by default. It takes a setting on the recorder, below, and one on each
+strategy that should read it:
+[Reading a Recorder Directly](../live-strategies.md#reading-a-recorder-directly).
 
 A recorder's messages normally reach a strategy through the NATS server, a
 separate process that adds a hop and copies each message to every subscriber.
@@ -305,25 +308,121 @@ instead.
   every strategy that reads it. Direct readers get theirs first.
 - **Access:** only the user the recorder runs as (`monte`) can open the socket
   and the shared memory. There are no passwords, so NATS permissions don't
-  apply.
+  apply. If you choose the path yourself, use a directory only the recorder's
+  user can write to, not `/tmp`: anyone who can put a socket there first can
+  send a strategy false prices.
 - **Subscribing:** a reader names each subject it wants, such as
   `md.binance.btcusdtp.default`. Wildcards are refused.
 - **Memory:** each subject someone reads takes 16 MiB under `/run`, however
-  many read it, until its last reader leaves. `/run` is in memory, and other
+  many read it, until its last reader leaves. Set
+  [`direct_ring_mib`](#direct-ring-size) to change it. `/run` is in memory, and other
   services on the host need it too. So a subscription is refused if its ring
   would leave less than a quarter of `/run` free, or less than 1 GiB on a host
   where a quarter is more than that. Names aren't checked: a misspelled subject
-  takes 16 MiB as well, and never delivers anything.
+  takes as much, and never delivers anything.
 - **A slow reader** never holds up recording, NATS, or other readers. Once it is
-  16 MiB behind on a subject, it is told that it lost messages and continues
-  from the newest.
-- **A recorder restart** disconnects its readers, which have to connect again.
+  a whole buffer (16 MiB by default) behind on a subject, it is told that it
+  lost messages. A strategy then cancels its orders and shuts down.
+- **A recorder restart** disconnects its readers. A strategy cancels its open
+  orders, reconnects by itself, and quotes again once it has a new book.
 - **Upgrades:** the recorder and its readers must come from builds with the
   same protocol version. A mismatch is refused when the reader connects.
 - **Verification:** the recorder logs `serving direct market data at <path>` at
   startup, and `direct reader "<name>" reads <subject>` for each
   subscription. If it can't open the socket, it logs `direct market data
   disabled` with the reason, and keeps recording and publishing to NATS.
+
+### Direct Ring Size
+
+A host whose strategies read many markets can run out of room in `/run`. At
+16 MiB each, 300 subjects need 4.7 GiB; at 4 MiB, 1.2 GiB. To change the size
+for one recorder, add `direct_ring_mib`:
+
+```json
+{"name": "binance-perp", "direct_socket": true, "direct_ring_mib": 4}
+```
+
+A busy instrument fills its buffer much faster than a quiet one. Give it a
+larger one with `direct_ring_mib_overrides`, and the rest keep the recorder's
+size:
+
+```json
+{
+  "name": "binance-perp",
+  "direct_socket": true,
+  "direct_ring_mib": 4,
+  "direct_ring_mib_overrides": {"BINANCE.BTCUSDTP": 16, "BINANCE.ETHUSDTP": 16}
+}
+```
+
+- **Names:** the overrides use the instrument IDs a strategy config does. A
+  deploy refuses another venue's. A misspelled one has no effect, so check the
+  size the recorder logs for each subscription: `direct reader "<name>" reads
+  md.binance.btcusdtp.default from a 16 MiB ring`.
+- **Values:** a whole number of MiB from 4 to 256, from the recorder's next
+  restart. Strategies need no change: they
+  read the size from the buffer itself.
+- **The cost of a smaller one:** a strategy that stalls loses messages sooner,
+  and then cancels its orders and shuts down. A message over half the
+  buffer never reaches direct readers. The recorder logs it as `too long for
+  direct readers`, so check that log after lowering it. Whole-book messages are
+  the largest: up to about 1 MB on most venues, but about 2 MB for Coinbase's
+  BTC book, which barely fits at 4 MiB. Use at least 8 MiB for
+  that book.
+- **By hand:** set `MARKET_DATA_DIRECT_RING_MIB` for a recorder run without a
+  unit, and `MARKET_DATA_DIRECT_RING_MIB_OVERRIDES` to a list such as
+  `BINANCE.BTCUSDTP=16,BINANCE.ETHUSDTP=16`. An invalid value turns its direct socket off, with the reason logged;
+  recording and NATS continue.
+
+### Direct Waker
+
+A strategy sleeps until there is something to read, and waking it takes most of
+the time a direct message spends on its way. By default the recorder's feed
+thread wakes a second thread, which wakes the strategy: two wakeups in a row,
+and a system call on the feed thread for every message.
+
+The direct waker is one process per host, `monte-direct-waker`, that does the
+waking for every recorder with a `direct_socket`. It never sleeps: it keeps
+checking whether anything new is in shared memory, and wakes the strategies that
+subscribed to it. That leaves one wakeup, and none of the work on the recorder,
+however many strategies read it. It takes a whole CPU core, one for the host
+rather than one per strategy.
+
+Give it an [isolated core](../host-tuning.md#cpu-isolation) at the top level of
+`production-services.json` (other keys omitted):
+
+```json
+{
+  "cpu_isolation": {"cpu_count": 8, "isolated_cpus": [7]},
+  "direct_waker": {"cpu": 7}
+}
+```
+
+- **Before turning it on**, deploy a Monte version that has the direct waker and
+  restart every strategy that reads a recorder directly. An older strategy can
+  miss that its recorder was killed while the waker hangs, and leave its orders
+  resting until the waker is restarted.
+- **Strategies need no config change**, and don't know whether there is a waker.
+  Deploying this restarts the recorders, as any deploy does.
+- **If it stops or hangs**, each recorder wakes its own readers again, within
+  about a quarter of a second, and tries the waker again every second. Nothing
+  is lost, and strategies stay connected. systemd restarts a waker that stops
+  after a second, and one that hangs after about five. A strategy still notices
+  if its recorder is killed while the waker hangs, because it also watches the
+  recorder's process. That needs Linux 5.3 or newer. A strategy that can't watch
+  it doesn't read from that recorder, with or without a waker. It logs
+  `can't watch the process of the recorder` and keeps trying.
+- **Many strategies on one feed** are woken one after another, a few
+  microseconds each, so the last waits for those before it.
+- **With `--busy-poll`**, a strategy never sleeps, so the waker doesn't make
+  its messages arrive sooner. It still saves the recorder's work.
+- **Verification:** each recorder logs `direct readers' waker found at
+  /run/monte-direct-waker/waker.sock`, or `no waker at <path>` with the reason.
+  Compare `direct_delivery_p50_us` in a strategy's status line before and after.
+- **To turn it off,** remove `direct_waker` and deploy, which stops the process.
+- **By hand:** run `direct_waker` with `MARKET_DATA_DIRECT_WAKER` set to a socket
+  path, and set the same variable on each recorder. `DIRECT_WAKER_CPU` picks its
+  core.
 
 ## Supervision Checklist
 
