@@ -3,6 +3,7 @@
 //! per strategy and notes session restarts and dropped batches inline.
 
 use monte_core::strategy_telemetry::{FeedStatusChange, StrategyModeChange};
+use monte_execution::RejectTier;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -34,6 +35,9 @@ pub(crate) struct StrategyLogEntry {
     /// The order a modify replaces; older bots send none.
     #[serde(default)]
     pub(crate) replaces_order_id: Option<String>,
+    /// On an `expired`; older bots send none.
+    #[serde(default)]
+    pub(crate) time_in_force: Option<String>,
     /// The fill a `fill` reports or a `warn` takes back; older bots send none.
     #[serde(default)]
     pub(crate) fill_id: Option<String>,
@@ -63,9 +67,10 @@ pub(crate) struct ViewerLogLine {
     pub(crate) message: Option<String>,
     pub(crate) internal_order_id: Option<String>,
     pub(crate) transaction_hash: Option<String>,
-    /// Carried through so the client can leave a cancel or modify refused
-    /// because the order had filled out of its error count.
     pub(crate) reject_reason: Option<String>,
+    /// How much attention a reject or an IOC order's miss deserves, which the
+    /// client counts errors by. Absent from every other line.
+    pub(crate) tier: Option<RejectTier>,
     /// Carried through so the client can follow an order through its modifies.
     pub(crate) replaces_order_id: Option<String>,
     /// Carried through so the client can match a cancelled fill to its fill.
@@ -127,6 +132,7 @@ impl StrategyLogs {
                 internal_order_id: None,
                 transaction_hash: None,
                 reject_reason: None,
+                tier: None,
                 replaces_order_id: None,
                 fill_id: None,
                 mode_change: None,
@@ -138,6 +144,7 @@ impl StrategyLogs {
                 id: self.next_line_id(),
                 timestamp_ns: entry.timestamp_ns,
                 level: entry_level(&entry),
+                tier: entry_tier(&entry),
                 text: entry_text(&entry),
                 session_id: None,
                 kind: entry.kind,
@@ -197,6 +204,22 @@ fn entry_level(entry: &StrategyLogEntry) -> &'static str {
     }
 }
 
+/// A reject from a bot too old to give its reason is an error, as one whose
+/// reason is unknown. An expiry has a tier only if it is known to be an IOC
+/// order's: a venue that drops a resting order is worth seeing.
+fn entry_tier(entry: &StrategyLogEntry) -> Option<RejectTier> {
+    match entry.kind.as_str() {
+        "reject" | "cancel_reject" | "modify_reject" => Some(
+            entry
+                .reject_reason
+                .as_deref()
+                .map_or(RejectTier::Error, RejectTier::of_code),
+        ),
+        "expired" if entry.time_in_force.as_deref() == Some("ioc") => Some(RejectTier::Routine),
+        _ => None,
+    }
+}
+
 /// `WARN feed ... removed 1 stale bid`. Blank for an order's line, which the
 /// client words from its fields.
 fn entry_text(entry: &StrategyLogEntry) -> String {
@@ -242,6 +265,7 @@ mod tests {
             transaction_hash: None,
             reject_reason: None,
             replaces_order_id: None,
+            time_in_force: None,
             fill_id: None,
             mode_change: None,
             feed_status: None,
@@ -395,6 +419,33 @@ mod tests {
             "order_already_filled"
         );
         assert_eq!(lines[1].reject_reason, None);
+    }
+
+    /// The client counts errors, and hides lines, by these names.
+    #[test]
+    fn rejects_and_missed_iocs_carry_their_tier() {
+        let tier = |kind: &str, reason: Option<&str>, tif: Option<&str>| {
+            let mut entry = entry(kind, "buy", 1.0, 1.0);
+            entry.reject_reason = reason.map(str::to_owned);
+            entry.time_in_force = tif.map(str::to_owned);
+            let lines = StrategyLogs::default().apply(batch("s1", 1, vec![entry]));
+            serde_json::to_value(&lines[0]).unwrap()["tier"].clone()
+        };
+        assert_eq!(
+            tier("cancel_reject", Some("order_already_filled"), None),
+            "routine"
+        );
+        assert_eq!(tier("reject", Some("post_only_would_cross"), None), "watch");
+        assert_eq!(tier("reject", Some("post_only_mode"), None), "error");
+        assert_eq!(
+            tier("cancel_reject", Some("batch_rolled_back"), None),
+            "cause"
+        );
+        assert_eq!(tier("reject", None, None), "error");
+        assert_eq!(tier("expired", None, Some("ioc")), "routine");
+        assert!(tier("expired", None, Some("gtc")).is_null());
+        assert!(tier("expired", None, None).is_null());
+        assert!(tier("fill", None, None).is_null());
     }
 
     /// The client draws an order's history from these; a bot that publishes

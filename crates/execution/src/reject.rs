@@ -88,6 +88,45 @@ pub enum RejectKind {
     UnknownOutcome,
 }
 
+/// How much of an operator's attention one reject deserves. Display only:
+/// [`RejectKind`] decides when rejects stop a strategy, and the two differ on
+/// purpose. A venue in post-only mode is worth seeing at once, for example,
+/// but is no reason to stop sooner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectTier {
+    /// A race every quoting strategy loses now and then, with nothing to do.
+    Routine,
+    /// Not an error, but a problem if it persists.
+    Watch,
+    /// Worth seeing the first time.
+    Error,
+    /// Refused only because of another request, whose reject has the tier.
+    Cause,
+}
+
+impl RejectTier {
+    /// The tier of a [`RejectReason::code`], for readers of a log. A code
+    /// this version does not know is an error.
+    pub fn of_code(code: &str) -> Self {
+        match code {
+            "order_already_filled"
+            | "modify_fill_pending"
+            | "replaced_order_gone"
+            | "modify_overtaken" => Self::Routine,
+            "post_only_would_cross"
+            | "order_not_live"
+            | "no_free_slot"
+            | "rate_limited"
+            | "reconnecting"
+            | "not_sent" => Self::Watch,
+            "batch_rolled_back" => Self::Cause,
+            // `post_only_mode`, the local checks, `venue_error`, `reverted`.
+            _ => Self::Error,
+        }
+    }
+}
+
 impl RejectReason {
     pub fn kind(&self) -> RejectKind {
         match self {
@@ -248,6 +287,35 @@ mod tests {
         ] {
             assert_eq!(reason.kind(), kind, "{reason:?}");
         }
+    }
+
+    /// Goes through `code`, so a renamed code cannot silently become an error.
+    #[test]
+    fn reasons_sort_into_their_tiers() {
+        let text = || "x".to_owned();
+        for (reason, tier) in [
+            (RejectReason::OrderAlreadyFilled, RejectTier::Routine),
+            (RejectReason::ModifyFillPending, RejectTier::Routine),
+            (RejectReason::ReplacedOrderGone, RejectTier::Routine),
+            (RejectReason::ModifyOvertaken, RejectTier::Routine),
+            (RejectReason::PostOnlyWouldCross(text()), RejectTier::Watch),
+            (RejectReason::OrderNotLive(text()), RejectTier::Watch),
+            (RejectReason::NoFreeSlot(text()), RejectTier::Watch),
+            (RejectReason::RateLimited(text()), RejectTier::Watch),
+            (RejectReason::Reconnecting(text()), RejectTier::Watch),
+            (RejectReason::NotSent(text()), RejectTier::Watch),
+            (RejectReason::PostOnlyMode(text()), RejectTier::Error),
+            (RejectReason::InvalidPrice(text()), RejectTier::Error),
+            (RejectReason::InvalidSize(text()), RejectTier::Error),
+            (RejectReason::BelowMinimumValue(text()), RejectTier::Error),
+            (RejectReason::InvalidOrder(text()), RejectTier::Error),
+            (RejectReason::VenueError(text()), RejectTier::Error),
+            (RejectReason::Reverted(text()), RejectTier::Error),
+            (RejectReason::BatchRolledBack, RejectTier::Cause),
+        ] {
+            assert_eq!(RejectTier::of_code(reason.code()), tier, "{reason:?}");
+        }
+        assert_eq!(RejectTier::of_code("from_a_newer_bot"), RejectTier::Error);
     }
 
     /// Codes are a log contract: the live viewer, for one, filters on them.

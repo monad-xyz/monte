@@ -144,6 +144,10 @@ export interface LogLine {
   internal_order_id?: string | null;
   /** The order a modified one took the place of. */
   replaces_order_id?: string | null;
+  /** How much attention a refusal deserves, by the backend; "cause" is that of the reject it came with. */
+  tier?: "routine" | "watch" | "error" | "cause" | null;
+  /** The tier of that other reject, once the console has seen it (health.ts). */
+  cause_tier?: "routine" | "watch" | "error";
   /** On a change of mode: the modes, and why as a stable code; `message` says more. */
   mode_change?: { from: string; to: string; reason: string } | null;
   /** Whether a feed can be priced against from here on, and every reason why not. */

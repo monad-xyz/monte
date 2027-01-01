@@ -12,7 +12,8 @@ import { resolveMode, type ThemeMode } from "./appearance.ts";
 import { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, PREFS_KEY, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS, loadPrefs, validPrefs, type MarketView, type Prefs, type StrategyTab, type StrategyView, type TableView } from "./prefs.ts";
 import { BACKEND_KEY, recordHealth } from "./healthHistory.ts";
 import { useSyncExternalStore } from "react";
-import { AlertClock, ackId, unjudgedAlerts, countsAsError, emaStep, gasBalance, gasRunwayMs, modeChangeOf, strategyAlerts, telemetry, worstSeverity, type ModeChange, SEVERITY_RANK, ERROR_WINDOW_MS, MID_OFFSET_HALF_LIFE_MS, netMarkouts, sameMode } from "./health.ts";
+import { AlertClock, ackId, unjudgedAlerts, countsAsError, resolveCauses, emaStep, gasBalance, gasRunwayMs, modeChangeOf, strategyAlerts, telemetry, worstSeverity, type ModeChange, SEVERITY_RANK, ERROR_WINDOW_MS, MID_OFFSET_HALF_LIFE_MS, netMarkouts, sameMode } from "./health.ts";
+import { logRefusals, missingFills, type Refusal } from "./refusals.ts";
 import * as f from "./format.ts";
 import type { Alert, Book, ControlPayload, ControlRefusal, Feed, History, HistoryPoint, LogLine, Order, Severity, Snapshot, Strategy } from "./types.ts";
 import { MarketHistory } from "./marketHistory.ts";
@@ -640,8 +641,34 @@ export function applyLog(update: { strategy_id: string; lines?: LogLine[] }) {
   const existing = sameRun(state.logs.get(id) ?? [], lines);
   const lastId = existing.length ? existing[existing.length - 1].id ?? -Infinity : -Infinity;
   const fresh = lines.filter(line => line.id == null || line.id > lastId);
-  state.logs.set(id, existing.concat(fresh).slice(-LOG_LIMIT));
-  countLines(id, fresh);
+  const { lines: merged, resolved } = resolveCauses(existing.concat(fresh));
+  state.logs.set(id, merged.slice(-LOG_LIMIT));
+  uncountErrors(id, resolved.filter(line => existing.includes(line) && !countsAsError(merged.find(now => now.id === line.id))).length);
+  countLines(id, merged.slice(existing.length));
+}
+
+/** Per strategy and venue: when it was last refused for the venue's post-only mode, on the strategy's clock. */
+const postOnlyMode = new Map<string, number>();
+
+/** Every order sent while a venue takes only post-only ones is refused alike: one error, not one each. */
+function isNews(id: string, line: LogLine): boolean {
+  if (line.reject_reason !== "post_only_mode") return true;
+  const key = `${id}|${line.instrument?.split(".")[0]}`;
+  const at = Number(line.timestamp_ns) / 1e6;
+  const before = postOnlyMode.get(key);
+  postOnlyMode.set(key, at);
+  return before == null || Math.abs(at - before) > ERROR_WINDOW_MS;
+}
+
+/** Takes back errors counted before the line that explains them arrived. */
+function uncountErrors(id: string, count: number) {
+  if (!count) return;
+  state.errorTimes.set(id, (state.errorTimes.get(id) ?? []).slice(0, -count));
+  const unread = (state.unreadErrors.get(id) ?? 0) - count;
+  if (unread > 0) state.unreadErrors.set(id, unread);
+  else state.unreadErrors.delete(id);
+  recomputeAlerts();
+  invalidate("alerts", "strategies");
 }
 
 /** Resolve the latest mode in this session, counting errors only in new lines. */
@@ -660,7 +687,7 @@ function countLines(id: string, fresh: LogLine[], modes = fresh) {
       break;
     }
   }
-  const errorCount = fresh.filter(countsAsError).length;
+  const errorCount = fresh.filter(line => countsAsError(line) && isNews(id, line)).length;
   if (errorCount) {
     const times = state.errorTimes.get(id) ?? [];
     const t = now();
@@ -692,9 +719,10 @@ export function replaceLog(strategyId: string, sent: LogLine[]) {
     const key = String(line.id ?? JSON.stringify([line.timestamp_ns, line.text]));
     byId.set(key, line);
   }
-  const merged = [...byId.values()].sort((a, b) => a.id != null && b.id != null
-    ? a.id - b.id : Number(a.timestamp_ns ?? 0) - Number(b.timestamp_ns ?? 0)).slice(-LOG_LIMIT);
+  const { lines: merged, resolved } = resolveCauses([...byId.values()].sort((a, b) => a.id != null && b.id != null
+    ? a.id - b.id : Number(a.timestamp_ns ?? 0) - Number(b.timestamp_ns ?? 0)).slice(-LOG_LIMIT));
   state.logs.set(strategyId, merged);
+  uncountErrors(strategyId, resolved.filter(line => streamed.includes(line) && !countsAsError(merged.find(now => now.id === line.id))).length);
 
   // Earlier history explains the mode, but only gaps in this session can add unread errors.
   const start = merged.findLastIndex(line => line.new_session);
@@ -850,6 +878,22 @@ export function alertIdentity(alert: Alert) {
   return JSON.stringify([state.sessions.get(alert.strategyId) ?? "", ackId(alert)]);
 }
 
+/** Read once a second: a log is long and statuses are many. */
+const refusalsRead = new Map<string, { second: number; found: Refusal[] }>();
+
+function refusalsOf(strategy: Strategy, t: number): Refusal[] {
+  const id = strategy.strategy_id;
+  // The log's times are on the strategy's clock, `t` is on the backend's.
+  const ahead = (botTimeMs(strategy, strategy.timestamp_ns) ?? 0) - (Number(strategy.timestamp_ns) / 1e6 || 0);
+  const second = Math.floor(t / 1000);
+  let read = refusalsRead.get(id);
+  if (!read || read.second !== second) {
+    read = { second, found: logRefusals(state.logs.get(id) ?? [], t - ahead) };
+    refusalsRead.set(id, read);
+  }
+  return [...read.found, ...missingFills(strategy, t - ahead)].map(refusal => ({ ...refusal, since: refusal.since + ahead }));
+}
+
 function recomputeAlerts() {
   const t = dataNow();
   const all: Alert[] = [];
@@ -870,6 +914,7 @@ function recomputeAlerts() {
       gasRunwayMs: gasRunwayMs(gas, rate),
       modeChange: change ? { ...change, at: change.at == null ? null : botTimeMs(strategy, change.at * 1e6) } : null,
       restartedAt: state.restarts.get(id) ?? null,
+      refusals: refusalsOf(strategy, t),
     });
     for (const alert of alerts) alert.acked = state.acks.has(alertIdentity(alert));
     state.alertsByStrategy.set(id, alerts);

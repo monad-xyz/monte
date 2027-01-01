@@ -1,6 +1,7 @@
 // The fills and orders in a strategy's log, to be listed: what happened, on
 // which side, how much, where.
 
+import { isRoutine } from "./health.ts";
 import type { LogLine } from "./types.ts";
 
 export interface OrderEvent {
@@ -33,11 +34,11 @@ export function orderEvent(line: LogLine): OrderEvent | null {
   };
 }
 
-/** The latest `count` fills, or everything else that happened to orders, newest first. */
+/** The latest `count` fills, or everything else that happened to orders but the routine, newest first. */
 export function latest(lines: readonly LogLine[], what: "fills" | "orders", count: number): OrderEvent[] {
   const events: OrderEvent[] = [];
   for (let i = lines.length - 1; i >= 0 && events.length < count; i--) {
-    if ((lines[i].kind === "fill") !== (what === "fills")) continue;
+    if ((lines[i].kind === "fill") !== (what === "fills") || isRoutine(lines[i])) continue;
     const event = orderEvent(lines[i]);
     if (event) events.push(event);
   }

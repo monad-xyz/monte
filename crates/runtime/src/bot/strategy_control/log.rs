@@ -64,6 +64,10 @@ pub(crate) struct StrategyLogEntry {
     /// reader can follow an order through its modifies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) replaces_order_id: Option<String>,
+    /// On an `expired`, the order's time in force: an IOC order that missed
+    /// is routine, a resting order the venue dropped is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) time_in_force: Option<&'static str>,
     /// On a fill, and on the warning that the venue cancelled that fill.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) fill_id: Option<String>,
@@ -170,6 +174,7 @@ impl StrategyLogEntry {
             transaction_hash: None,
             reject_reason: None,
             replaces_order_id: None,
+            time_in_force: None,
             fill_id: None,
             mode_change: None,
             feed_status: None,
@@ -268,6 +273,7 @@ pub(crate) fn order_event_entry(
                 transaction_hash: transaction_hash.clone(),
                 reject_reason: None,
                 replaces_order_id: None,
+                time_in_force: None,
                 fill_id: Some(fill_id.clone()),
                 mode_change: None,
                 feed_status: None,
@@ -294,6 +300,7 @@ pub(crate) fn order_event_entry(
                 transaction_hash: None,
                 reject_reason: None,
                 replaces_order_id: None,
+                time_in_force: None,
                 fill_id: Some(fill_id.clone()),
                 mode_change: None,
                 feed_status: None,
@@ -329,6 +336,9 @@ pub(crate) fn order_event_entry(
         transaction_hash: transaction_hash.clone(),
         reject_reason,
         replaces_order_id,
+        time_in_force: order
+            .filter(|_| kind == StrategyLogKind::Expired)
+            .map(|order| order.time_in_force.as_str()),
         fill_id: None,
         mode_change: None,
         feed_status: None,
@@ -411,6 +421,7 @@ mod tests {
                 transaction_hash: Some("0xabc".to_owned()),
                 reject_reason: Some("reverted"),
                 replaces_order_id: None,
+                time_in_force: None,
                 fill_id: None,
                 mode_change: None,
                 feed_status: None,
@@ -439,6 +450,7 @@ mod tests {
                 transaction_hash: None,
                 reject_reason: Some("order_already_filled"),
                 replaces_order_id: None,
+                time_in_force: None,
                 fill_id: None,
                 mode_change: None,
                 feed_status: None,
@@ -584,6 +596,7 @@ mod tests {
                 transaction_hash: Some("0xsubmit".to_owned()),
                 reject_reason: None,
                 replaces_order_id: None,
+                time_in_force: None,
                 fill_id: None,
                 mode_change: None,
                 feed_status: None,
@@ -665,6 +678,7 @@ mod tests {
                 transaction_hash: Some("0xmodify".to_owned()),
                 reject_reason: None,
                 replaces_order_id: Some(BID.to_owned()),
+                time_in_force: None,
                 fill_id: None,
                 mode_change: None,
                 feed_status: None,
@@ -749,6 +763,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(entry.kind, StrategyLogKind::Expired);
+        assert_eq!(entry.time_in_force, Some("gtc"));
         assert_eq!(entry.internal_order_id.as_deref(), Some(BID));
         assert_eq!(entry.quantity, Some(100.0));
         assert_eq!(entry.transaction_hash.as_deref(), Some("0xexpire"));

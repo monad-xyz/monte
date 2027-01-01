@@ -20,8 +20,7 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
 - **Alert rules.** Telemetry lost or delayed, an invalid feed (crossed,
   gapped, stale), drawdown near the reduce or shutdown limit, Reduce or
   Stopped mode, an invalid PnL mark, a burst of log errors (five in a
-  minute; single rejects are routine for a quoting strategy and only count
-  in the table and the log), and gas running low (under two hours at the
+  minute), refusals that persist (below), and gas running low (under two hours at the
   current rate of spend, critical under thirty minutes or when empty). They
   are in `src/lib/health.ts`.
 - **Acknowledging** an alert (the check beside it) stops it counting toward
@@ -99,7 +98,18 @@ in the LiveViewer's families, Inter and Roboto Mono, bundled in
 - **Orders** lists the open orders, the fills this console saw (partial ones
   included), the actors and the funds. **Log** keeps milliseconds, colours
   order actions by side, links transactions to the explorer, and its
-  Problems filter shows errors and warnings.
+  Problems filter shows errors, warnings and refusals.
+- **Refusals** have a
+  [tier](../../docs/concepts/order-management.md#rejects). Routine ones, such as a
+  cancel that lost to the order's own fill, and IOC orders that found nothing
+  to trade with are left out of the log and the order list; the strategy's own
+  log file has them. Older strategies do not say which expired orders were IOC,
+  so theirs still show. Ones to watch, such as a post-only order that would
+  have crossed, are in the log but not counted as errors. An alert says when
+  refusals persist, before the strategy acts by itself: 10 in a row on a side,
+  3 in a row not sent, a second refused cancel of one order, 3 rate-limit
+  waits in a minute, 20 s of reconnecting, a fill 30 s late, or over 20% of
+  at least 20 submits in 5 minutes. They are in `src/lib/refusals.ts`.
 - **Instruments workspace.** Ladders chosen from a catalog, reordered by
   dragging their header (or from the keyboard: focus the grip, `Space`,
   arrows, `Space` to drop, `Esc` to undo; the figures under the title can

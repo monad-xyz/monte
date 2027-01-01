@@ -52,7 +52,7 @@ export function logBins(lines: readonly LogLine[], count: number): ActivityBin[]
   return bins;
 }
 
-/** Fill races are not errors, as everywhere else. */
+/** Only what counts as an error everywhere else. */
 function add(to: Tally, line: LogLine) {
   to.lines += 1;
   if (countsAsError(line)) to.errors += 1;

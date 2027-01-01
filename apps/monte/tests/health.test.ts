@@ -103,6 +103,13 @@ test("a cancel that lost the race with its fill is not an error", () => {
   assert.equal(countsAsError({ level: "info", kind: "submit" }), false);
 });
 
+test("the backend's tier decides what counts as an error", () => {
+  const reject = { level: "error", kind: "reject", reject_reason: "x" };
+  assert.deepEqual((["routine", "watch", "error", "cause"] as const).map(tier => countsAsError({ ...reject, tier })), [false, false, true, true]);
+  assert.equal(countsAsError({ ...reject, tier: "cause", cause_tier: "watch" }), false);
+  assert.equal(countsAsError({ level: "error", kind: "error" }), true);
+});
+
 test("alert clock keeps the first time an alert fired until it clears", () => {
   const clock = new AlertClock();
   const alert = (): Alert[] => [{ key: "a|x", strategyId: "a", severity: "warning", title: "t", detail: "d" }];

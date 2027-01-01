@@ -29,7 +29,7 @@ function read(line: LogLine): { title: string; action: string } {
 /** The same problem with other numbers in it is the same problem. */
 const shape = (title: string) => title.replace(/0x[0-9a-f]+/gi, "#").replace(/\d[\d.,]*/g, "#");
 
-/** Errors and warnings between two moments, one entry per cause, the latest first. Fill races are not problems. */
+/** Errors and warnings between two moments, one entry per cause, the latest first. A reject that is a problem only if it persists is left to its alert. */
 export function groupProblems(lines: readonly LogLine[], sinceMs = -Infinity, untilMs = Infinity): Problem[] {
   const groups = new Map<string, Problem>();
   for (const line of lines) {
