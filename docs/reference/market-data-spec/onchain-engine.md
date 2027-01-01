@@ -165,8 +165,8 @@ How each venue rebuilds its book:
 | Venue | Reads from | As of |
 | --- | --- | --- |
 | Kuru, KURU2 | Its own files only | The newest snapshot. KURU2's first run must therefore start at the block where the market was deployed. |
-| Crystal | The chain | Each market's newest snapshot block. For a backfill, the block before `START_BLOCK`. |
-| PENDLE | The chain: `market.readState(router)` and `yt.pyIndexCurrent()`, once per pool even though each pool has a `PT` and a `YT` instrument | Each pool's newest snapshot block. For a backfill, `START_BLOCK - 1`. With nothing recorded, the finalized head. |
+| Crystal | The chain | Each market's newest snapshot block in follow mode. For a backfill, the block before `START_BLOCK` — or the last block before the window start when `START_BLOCK` falls inside the open window immediately after the archive's published frontier, so an unfinished window is recorded whole. |
+| PENDLE | The chain: `market.readState(router)` and `yt.pyIndexCurrent()`, once per pool even though each pool has a `PT` and a `YT` instrument | Each pool's newest snapshot block in follow mode. For a backfill, `START_BLOCK - 1` (or the last block before the window start when continuing mid-window after the archive's published frontier). With nothing recorded, the finalized head. |
 | UNIV3 | The chain: each pool's storage | As PENDLE |
 | UNIV4 | The chain: the pool manager's storage | As PENDLE |
 | SLIPSTREAM | The chain: each pool's storage, whose layout differs by chain (slots 6, 16, 17, 18 on Base; 6, 13, 14, 15 on Elysium), plus its current `fee()` and `unstakedFee()` | As UNIV3 |
@@ -175,7 +175,11 @@ How each venue rebuilds its book:
 market that is already ahead is **held**: its events are skipped until recording
 reaches its block. That is safe only because its files for those blocks already
 exist in both streams. If they don't, which only happens when files were edited by
-hand, the recorder refuses to start.
+hand, the recorder refuses to start. The one exception is a bounded backfill
+stepping back to an unfinished window boundary: any newly added (unarchived)
+market on a chain-seeded venue still seeds at `START_BLOCK - 1` (so a pool
+deployed mid-window is read only after deployment), is held until `START_BLOCK`,
+and opens a partial first segment there.
 
 **A market with no snapshot** is treated as new, and starts empty at the block
 where recording resumes.
