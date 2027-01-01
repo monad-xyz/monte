@@ -4,7 +4,8 @@
 //! process has a `tracing` subscriber. Each Monte binary installs one by
 //! calling [`init`] first, which prints the lines to stderr:
 //!
-//! - **As text**, the default: only the message, like `eprintln!`.
+//! - **As text**, the default: the message, like `eprintln!`, then any fields
+//!   as `name=value`.
 //! - **As JSON**, with `MONTE_LOG_FORMAT=json`: one object per line, holding
 //!   the message, its fields, `timestamp`, `level`, and `target`, the module
 //!   that logged it. Those names are taken: a field that uses one is replaced.
@@ -29,11 +30,14 @@ pub const LOG_FORMAT_ENV: &str = "MONTE_LOG_FORMAT";
 
 /// Dependencies that log through `tracing` themselves, and the least severe
 /// line kept from each. Any other crate logs at `INFO`, so an extension repo's
-/// lines appear too.
-const DEPENDENCIES: [(&str, LevelFilter); 6] = [
-    // Prints a malformed API key. Its live client, below, does not.
+/// lines appear too. Each name matches every target it is a prefix of, and the
+/// longest match wins.
+const DEPENDENCIES: [(&str, LevelFilter); 7] = [
+    // The crate root prints a malformed API key. Its modules do not.
     ("databento", LevelFilter::OFF),
-    ("databento::live", LevelFilter::WARN),
+    ("databento::", LevelFilter::WARN),
+    // Not that crate, but ones named after it, such as `databento_backfill`.
+    ("databento_", LevelFilter::INFO),
     ("h2", LevelFilter::WARN),
     ("hyper_util", LevelFilter::WARN),
     ("tonic", LevelFilter::WARN),
@@ -163,12 +167,14 @@ impl Fields {
         self.0.insert(field.name().to_owned(), value.into());
     }
 
-    /// The message, or the fields of an event without one.
-    fn text(self) -> String {
-        if let Some(Value::String(message)) = self.0.get("message") {
-            return message.clone();
-        }
-        let mut text = String::new();
+    /// The message, if there is one, then the other fields: a line may give its
+    /// cause only there.
+    fn text(mut self) -> String {
+        let mut text = match self.0.remove("message") {
+            Some(Value::String(message)) => message,
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
         for (name, value) in &self.0 {
             let space = if text.is_empty() { "" } else { " " };
             let _ = write!(text, "{space}{name}={value}");
@@ -239,12 +245,15 @@ mod tests {
     }
 
     #[test]
-    fn text_is_only_the_message() {
+    fn text_is_the_message_then_the_fields() {
         let text = written(Format::Text, Some("okx"), || {
             tracing::warn!(symbol = "BTC-USDT", expected = 7, "book gap");
             tracing::info!("added {}", "ETH-USDT");
         });
-        assert_eq!(text, "book gap\nadded ETH-USDT\n");
+        assert_eq!(
+            text,
+            "book gap expected=7 symbol=\"BTC-USDT\"\nadded ETH-USDT\n"
+        );
     }
 
     #[test]
@@ -302,9 +311,14 @@ mod tests {
             tracing::error!(target: "databento", "API key");
             tracing::info!(target: "databento::live::client", "dependency info");
             tracing::warn!(target: "databento::live::client", "dependency warning");
+            tracing::warn!(target: "databento::historical::client", "historical warning");
+            tracing::info!(target: "databento_backfill", "not the dependency");
             tracing::info!(target: "my_signals", "extension");
         });
-        assert_eq!(text, "dependency warning\nextension\n");
+        assert_eq!(
+            text,
+            "dependency warning\nhistorical warning\nnot the dependency\nextension\n"
+        );
     }
 
     #[test]

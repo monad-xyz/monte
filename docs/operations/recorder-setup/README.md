@@ -428,7 +428,8 @@ Give it an [isolated core](../host-tuning.md#cpu-isolation) at the top level of
 
 ## Log Format
 
-Recorders log to stderr as plain text. To search logs or alert on them by field,
+Recorders log to stderr as plain text: a message, sometimes followed by fields
+such as `symbol="BTC-USDT"`. To search logs or alert on them by field,
 set `MONTE_LOG_FORMAT=json` in the recorder's environment. A line logged through
 [`tracing`](https://docs.rs/tracing), Rust's structured logging library, then
 becomes one JSON object:
