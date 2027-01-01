@@ -344,7 +344,9 @@ but still report their trades, so an RPI trade must not change the visible book.
 - Wire the recorder into deployment and UI lists:
   `src/monte/deployment/recorded_instruments.py`,
   `src/monte/deployment/services.py`, `src/monte/deployment/cpu_isolation.py`,
-  and `supportedExchanges` in `data-dashboard/index.html`.
+  and `supportedExchanges` in `data-dashboard/coverage.html`. If its book or trades
+  are in a stream named like one of `SIDE_STREAMS` in
+  `data-dashboard/lib/instruments-core.js`, change that list too.
 
 ## Validation on recorded data
 
@@ -497,8 +499,8 @@ clock samples. Exclude warm-up and check counter baselines at hour boundaries.
 Run parser and replay tests, all signal sampling tests and, when changing
 hourly integration or aggregation, the hourly stats tests. Follow the
 [testing workflow](../core-workflow/testing.md#suites) for simulation
-fixtures and full suites. Before opening a PR run `cargo test --workspace`
-first, then `PYTHONPATH=src python3 -m unittest discover -s tests`.
+fixtures and full suites. Before opening a PR run `scripts/test_rust.sh`
+first, then `scripts/test_python.sh`.
 
 Report supported versions, recording and fixture locations, reproduction
 commands and a few packets of `feed_replay` output. Include snapshot comparisons,
@@ -534,7 +536,7 @@ the venue pages, and both shared lists were missing venues.
 | What you are documenting | Where it goes |
 | --- | --- |
 | Feed quirks, precision, limits, recorder entries, environment variables | The venue's market data page |
-| Order types, signing, fees, rejects, `runtime.json` fields | The venue's order entry page |
+| Order types, signing, credentials, fees, rejects, startup and shutdown, wallet locks, latency timestamps, `runtime.json` fields | The venue's order entry page, in the section the [page standard](order-entry-page-standard.md) gives |
 | A rule or concept that applies to many venues | The shared page, without a paragraph per venue |
 | A venue that breaks the shared rule | A row in a small table beside that rule: the venue, a few words, and a link to its page |
 | A comparison across venues, such as simulator measurements | The shared page, since the comparison is the point |

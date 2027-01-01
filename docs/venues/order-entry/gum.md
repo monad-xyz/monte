@@ -136,7 +136,8 @@ For example, suppose an order for 1.5 SOL was sent just before the socket droppe
 
 ## Timestamps
 
-- `send_start_ts` and `send_done_ts` surround the write to the WebSocket, after signing. A request that is never sent has neither. See [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps).
+- `send_start_ts` and `send_done_ts` surround the write to the WebSocket, after signing. A cancel waiting for its order's acknowledgement starts when it goes out. A request that is never sent has neither. See [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps).
+- `answer_observed_ts` is when the worker had the account event, or the refusal in the reply.
 - `venue_ts` is the time Gum sent the event, in milliseconds. The chain's own time has only whole seconds. On 85,000 live events the message left Gum 0.2–1.4 s after the start of that second.
 - An event sent more than 3 s after its chain time is a late delivery, so it keeps the chain time. So do the fills recovered from order history.
 - Refusals in a WebSocket reply carry no venue time.

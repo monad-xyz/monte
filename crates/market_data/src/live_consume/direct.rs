@@ -1,15 +1,22 @@
 //! Reading the live stream from a recorder on the same host, through shared
 //! memory instead of NATS. The recorder's side, and the protocol, are in
 //! `live_publish/direct.rs`.
-use super::{NatsMessage, validate_nats_publish_subject};
+use super::{NatsMessage, validate_nats_publish_subject, wait_readable};
 use crate::live_publish::DIRECT_PROTOCOL_VERSION;
 use crate::live_ring::{RingRead, RingReader};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+mod peer_process;
+
+/// How often to look whether the recorder's process has ended, while nothing
+/// arrives. A strategy that spins looks for wakes all the time, and this would
+/// double its system calls.
+const PROCESS_CHECK_EVERY: Duration = Duration::from_millis(10);
 
 /// What reading a recorder directly came to.
 #[derive(Debug, PartialEq, Eq)]
@@ -22,14 +29,33 @@ pub enum DirectRead {
     },
 }
 
+/// Why [`DirectClient::connect`] failed when nothing serves the socket, as while
+/// a recorder restarts. Any other failure is one a recorder did work for, or a
+/// setup mistake.
+#[derive(Debug)]
+pub struct NotListening(PathBuf);
+
+impl std::fmt::Display for NotListening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "nothing is listening at {}", self.0.display())
+    }
+}
+
 /// A connection to one recorder, subscribed to some of its subjects.
 ///
 /// To wait on it beside other sources: call [`Self::clear_wakes`], then
-/// [`Self::try_next`] until it finds nothing, then sleep until
-/// [`Self::as_raw_fd`] is readable. In that order nothing published in
+/// [`Self::try_next`] until it finds nothing, then sleep until one of
+/// [`Self::fds`] is readable. In that order nothing published in
 /// between is slept through.
 pub struct DirectClient {
     stream: UnixStream,
+    /// The recorder's process, readable once it has ended. The connection alone
+    /// does not show that: the host's waker may hold a copy of the recorder's
+    /// end, and keep it open if it hangs. `None` only off Linux, where there is
+    /// no waker.
+    process: Option<OwnedFd>,
+    /// When to look at `process` next.
+    check_process_at: Instant,
     subscriptions: Vec<Subscription>,
 }
 
@@ -42,7 +68,7 @@ impl DirectClient {
     /// Connect to the recorder whose socket is at `path` and subscribe to
     /// `subjects`, each a market's exact subject. Everything published on
     /// them once this returns is delivered. `timeout` bounds each wait for the
-    /// recorder's answer.
+    /// recorder's answer. The error is [`NotListening`] if there is no recorder.
     pub fn connect(
         path: &Path,
         client_name: &str,
@@ -58,8 +84,21 @@ impl DirectClient {
             validate_nats_publish_subject(subject, "subject")?;
             request.push_str(&format!("SUB {subject}\n"));
         }
-        let mut stream = UnixStream::connect(path)
-            .with_context(|| format!("failed to connect {}", path.display()))?;
+        let mut stream = UnixStream::connect(path).map_err(|error| match error.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+                anyhow!(error).context(NotListening(path.to_owned()))
+            }
+            _ => anyhow!(error).context(format!("failed to connect {}", path.display())),
+        })?;
+        // Before the recorder's answers, which show it had not ended by now, so
+        // this is its process and not a later one with the same number. Without
+        // it a strategy could keep quoting after the recorder was killed.
+        let process = peer_process::open(&stream).with_context(|| {
+            format!(
+                "can't watch the process of the recorder at {}",
+                path.display()
+            )
+        })?;
         stream.set_write_timeout(Some(timeout))?;
         // A recorder that refuses may hang up first; its answer says why.
         let sent = stream.write_all(request.as_bytes());
@@ -109,9 +148,17 @@ impl DirectClient {
                     ring: RingReader::open(ring)?,
                 })
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<_>>()
+            .with_context(|| {
+                format!(
+                    "can't read the shared memory of the recorder at {}",
+                    path.display()
+                )
+            })?;
         Ok(Self {
             stream,
+            process,
+            check_process_at: Instant::now(),
             subscriptions,
         })
     }
@@ -152,6 +199,14 @@ impl DirectClient {
         }
     }
 
+    /// Whether [`Self::try_next`] has something to return. Moves no reader:
+    /// a ring says only once that it lapped one, and that is for `try_next`.
+    pub fn has_pending(&self) -> bool {
+        self.subscriptions
+            .iter()
+            .any(|subscription| !subscription.ring.is_empty())
+    }
+
     /// Take the wakes the recorder has sent, without blocking. An error means
     /// the recorder is gone and [`Self::try_next`] has nothing left.
     pub fn clear_wakes(&mut self) -> Result<()> {
@@ -161,7 +216,12 @@ impl DirectClient {
                 Ok(0) => break anyhow!("the recorder closed the direct connection"),
                 Ok(count) if count < bytes.len() => return Ok(()),
                 Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if !self.process_ended()? {
+                        return Ok(());
+                    }
+                    break anyhow!("the recorder's process ended");
+                }
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) => break anyhow!(error).context("the direct connection failed"),
             }
@@ -172,6 +232,26 @@ impl DirectClient {
             true => Err(lost),
             false => Ok(()),
         }
+    }
+
+    /// Whether the recorder's process has ended, if it is time to look.
+    fn process_ended(&mut self) -> Result<bool> {
+        let Some(process) = &self.process else {
+            return Ok(false);
+        };
+        let now = Instant::now();
+        if now < self.check_process_at {
+            return Ok(false);
+        }
+        self.check_process_at = now + PROCESS_CHECK_EVERY;
+        wait_readable(&[process.as_raw_fd()], Duration::ZERO)
+    }
+
+    /// What to sleep on: one is readable when there is a wake to clear, or the
+    /// recorder is gone.
+    pub fn fds(&self) -> impl Iterator<Item = RawFd> {
+        let process = self.process.as_ref().map(AsRawFd::as_raw_fd);
+        std::iter::once(self.stream.as_raw_fd()).chain(process)
     }
 
     /// Wait up to `timeout` for the next message.
@@ -189,26 +269,8 @@ impl DirectClient {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let mut fd = libc::pollfd {
-                fd: self.stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let millis = remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
-            // SAFETY: `fd` is one live pollfd for the call.
-            if unsafe { libc::poll(&raw mut fd, 1, millis) } < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != ErrorKind::Interrupted {
-                    return Err(error).context("failed to wait on the direct connection");
-                }
-            }
+            wait_readable(&self.fds().collect::<Vec<_>>(), remaining)?;
         }
-    }
-}
-
-impl AsRawFd for DirectClient {
-    fn as_raw_fd(&self) -> RawFd {
-        self.stream.as_raw_fd()
     }
 }
 
