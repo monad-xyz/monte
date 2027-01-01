@@ -38,6 +38,7 @@ use monte_engine::{
 };
 use monte_execution::{
     ExecutionError, FillLiquidity, GenericCancel, GenericOrder, GenericReplace, OrderEvent,
+    Replacement,
 };
 use monte_feed::{
     BookOrder, FeedBookLevel, OrderBookUpdate, TradeUpdate, remove_orders_crossed_by,
@@ -244,6 +245,9 @@ pub struct OrderBookExchangeSimulator {
     /// `None` unless asked for.
     activity: Option<activity::ActivityLog>,
     submitted_order_count: usize,
+    /// Whether requests sent now are over the venue's request limit.
+    rate_limited: bool,
+    rate_limited_requests: usize,
     fill_count: usize,
     book_cross_fills: BookCrossFills,
     order_log: Vec<SimulatedOrderLogRecord>,
@@ -326,6 +330,8 @@ impl OrderBookExchangeSimulator {
             retain_logs: true,
             activity: None,
             submitted_order_count: 0,
+            rate_limited: false,
+            rate_limited_requests: 0,
             fill_count: 0,
             book_cross_fills: BookCrossFills::default(),
             order_log: Vec::new(),
@@ -422,6 +428,46 @@ impl OrderBookExchangeSimulator {
         })
     }
 
+    /// Run `send` with the venue refusing what it sends as rate limited, if
+    /// `rate_limited`. Each refusal arrives when the request would have.
+    pub(crate) fn send_rate_limited(
+        &mut self,
+        rate_limited: bool,
+        send: impl FnOnce(&mut Self) -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        self.rate_limited = rate_limited;
+        let sent = send(self);
+        self.rate_limited = false;
+        sent
+    }
+
+    /// Refuse one request as rate limited. The answer is fixed now and arrives
+    /// when the request would have, so nothing on the way can change it: the
+    /// order can fill or another cancel can overtake the request.
+    fn refuse_over_limit(&mut self, events: impl IntoIterator<Item = (OrderEvent, Option<bool>)>) {
+        self.rate_limited_requests += 1;
+        for (event, terminal_post_only) in events {
+            let sequence = self.next_sequence();
+            self.pending_order_events.push(PendingOrderEvent {
+                visible_timestamp: event.timestamp(),
+                sequence,
+                queued: QueuedOrderEvent {
+                    event,
+                    terminal_post_only,
+                    book_cross: false,
+                },
+            });
+        }
+    }
+
+    /// The requests refused for being over the request limit, or `None`
+    /// without one.
+    pub fn rate_limited_requests(&self) -> Option<usize> {
+        self.config
+            .request_limit
+            .map(|_| self.rate_limited_requests)
+    }
+
     pub fn submit_generic(
         &mut self,
         timestamp: Timestamp,
@@ -516,6 +562,23 @@ impl OrderBookExchangeSimulator {
                     &order,
                 ));
         }
+        if self.rate_limited {
+            if self.retain_logs {
+                self.order_log.push(SimulatedOrderLogRecord::rejected(
+                    visible_timestamp,
+                    &order,
+                    RejectReason::RateLimited,
+                ));
+            }
+            let refusal = OrderEvent::Rejected {
+                timestamp: visible_timestamp,
+                internal_order_id: order.local_order_id,
+                reason: RejectReason::RateLimited.execution_reason(),
+                transaction_hash: None,
+            };
+            self.refuse_over_limit([(refusal, Some(post_only))]);
+            return Ok(exchange_order);
+        }
         let sequence = self.next_sequence();
         self.pending_submissions.push(PendingSubmission {
             held: false,
@@ -562,7 +625,24 @@ impl OrderBookExchangeSimulator {
                     &cancel,
                 ));
         }
-        if reaches_venue {
+        if reaches_venue && self.rate_limited {
+            if self.retain_logs {
+                self.order_log
+                    .push(SimulatedOrderLogRecord::cancel_rejected(
+                        visible_timestamp,
+                        cancel.local_order_id.clone(),
+                        cancel.exchange_order_id,
+                        RejectReason::RateLimited,
+                    ));
+            }
+            let refusal = OrderEvent::CancelRejected {
+                timestamp: visible_timestamp,
+                internal_order_id: cancel.local_order_id,
+                reason: RejectReason::RateLimited.execution_reason(),
+                transaction_hash: None,
+            };
+            self.refuse_over_limit([(refusal, None)]);
+        } else if reaches_venue {
             let sequence = self.next_sequence();
             let child_refused = refused_parent.is_some();
             let mut cancel = cancel;
@@ -664,7 +744,25 @@ impl OrderBookExchangeSimulator {
                     &replace,
                 ));
         }
-        if can_replace {
+        if can_replace && self.rate_limited {
+            if self.retain_logs {
+                self.order_log
+                    .push(SimulatedOrderLogRecord::replace_rejected(
+                        visible_timestamp,
+                        &replace,
+                        RejectReason::RateLimited,
+                    ));
+            }
+            // The old order rests as before, whatever the venue does with it
+            // when it refuses a modify for another reason.
+            let replacement = replace.replacement();
+            let reason = RejectReason::RateLimited.execution_reason();
+            let [parent, child] = replacement.rejected(visible_timestamp, reason, None);
+            self.refuse_over_limit([(parent, None), (child, Some(post_only))]);
+            if self.child_cancel_reaches_parent {
+                self.remember_refusal(&replacement);
+            }
+        } else if can_replace {
             let sequence = self.next_sequence();
             let remaining_of_total = self
                 .live_orders
@@ -2526,10 +2624,7 @@ impl OrderBookExchangeSimulator {
                             pending.child_refused = true;
                         }
                     }
-                    let mut refusals = std::mem::take(&mut self.unreported_refusals);
-                    refusals.retain(|(child, _)| self.unreported_order_event(child).is_some());
-                    refusals.push((replacement.child.clone(), replacement.parent.clone()));
-                    self.unreported_refusals = refusals;
+                    self.remember_refusal(&replacement);
                 } else {
                     self.remove_pending_cancels_for(&replacement.child);
                 }
@@ -2735,6 +2830,14 @@ impl OrderBookExchangeSimulator {
                 queued.event.internal_order_id() == id
                     && (!self.is_lighter || queued.terminal_post_only.is_some())
             })
+    }
+
+    /// Remember a refused modify until the strategy receives the refusal.
+    fn remember_refusal(&mut self, replacement: &Replacement) {
+        let mut refusals = std::mem::take(&mut self.unreported_refusals);
+        refusals.retain(|(child, _)| self.unreported_order_event(child).is_some());
+        refusals.push((replacement.child.clone(), replacement.parent.clone()));
+        self.unreported_refusals = refusals;
     }
 
     /// The old order of a refused modify, while the strategy has yet to

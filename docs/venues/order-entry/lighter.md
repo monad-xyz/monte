@@ -107,8 +107,10 @@ modify also waits as long as a cancel.
 - **Fees** are computed from each trade: its maker or taker rate (in millionths) × notional. `maker_fee_bps` and `taker_fee_bps` are refused.
 - **Simulation tiers (`account_type`):**
 
-  `account_type` sets the simulated fees. Monte does not add the tier's speed
-  bump, so include it in the
+  `account_type` sets the simulated fees. It does not set the rate limit: for
+  Standard's, add `request_limit=RequestLimit(40, 60)`
+  ([Request limits](../../concepts/execution-and-simulator-semantics.md#request-limits)).
+  Monte does not add the tier's speed bump, so include it in the
   [latency model](../../concepts/execution-and-simulator-semantics.md#latency-parameters).
 
   | `account_type` | Maker / Taker bps | Speed bump |
