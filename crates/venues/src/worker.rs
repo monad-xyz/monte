@@ -782,7 +782,7 @@ pub(crate) fn wait_for_events(
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteTime {
-    /// A websocket write returns once it is done.
+    /// A websocket write returns once it is done, and `order_sender` says when.
     Measured,
     /// An HTTP or gRPC client returns only with the response.
     Unmeasured,
@@ -844,14 +844,15 @@ pub(crate) fn wait_for_send_timings(
 /// Wait until `venue` has sent a request for `id` and had its answer. The
 /// answer must be seen after the send started, and after the write where that
 /// is measured. An answer the venue gave no time for must be stamped between
-/// the two, never with zero.
+/// the two, never with zero. Returns the send's times and when the answer was
+/// observed.
 #[cfg(test)]
 #[track_caller]
 pub(crate) fn assert_sent_and_answered(
     venue: &mut impl ExecutionVenue,
     id: &str,
     write: WriteTime,
-) {
+) -> (ActionLifecycleTimestamps, Timestamp) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let (mut sent, mut answer) = (None, None);
     let (sent, answer) = loop {
@@ -897,6 +898,7 @@ pub(crate) fn assert_sent_and_answered(
             "{sent:?} {answer:?}"
         );
     }
+    (sent, observed)
 }
 
 /// Each request produces one timing, including locally rejected requests.

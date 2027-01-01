@@ -29,7 +29,7 @@ use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
 use futures_util::{SinkExt, StreamExt};
-use monte_core::{InstrumentId, InternalOrderId, Side, TimeInForce, Timestamp};
+use monte_core::{InstrumentId, InternalOrderId, Side, TimeInForce};
 use monte_execution::{
     ExecutionError, OrderEvent, RejectReason, ReplaceOrderRequest, SubmitOrderRequest,
 };
@@ -100,7 +100,7 @@ pub struct ExtendedStartupInfo {
 }
 
 use super::rest::{
-    ApiEnvelope, PlaceOrderData, RestClient, parse_rest_reject, select_max_fee_rate,
+    ApiEnvelope, OrderReply, PlaceOrderData, RestClient, parse_rest_reject, select_max_fee_rate,
 };
 
 struct StartupRest<'a> {
@@ -197,7 +197,7 @@ pub(super) fn connect_with_limits(
         STARTUP_LIMIT,
         move |rt, output| {
             let signer = StarkSigner::from_hex(&config.stark_private_key)?;
-            let rest = RestClient::new(
+            let rest = rt.block_on(RestClient::connect(
                 config.rest_url(),
                 &config.api_key,
                 RequestBudget::new(
@@ -205,7 +205,7 @@ pub(super) fn connect_with_limits(
                         .max_requests_per_minute
                         .unwrap_or(DEFAULT_REQUESTS_PER_MINUTE),
                 ),
-            )?;
+            ))?;
 
             // 1. Verify market exists, is non-RFQ, ACTIVE, and matches configured tick & instrument.
             let market_info = rt.block_on(rest.fetch_market(&config.market_name))?;
@@ -367,8 +367,7 @@ struct HeldTrade {
 
 struct RestReply {
     request: u64,
-    started: Timestamp,
-    result: Result<(u16, String), String>,
+    reply: OrderReply,
 }
 
 struct SessionState {
@@ -422,14 +421,14 @@ impl SessionState {
                 let Some(payload) = self.prepare_submit(req, None, output)? else {
                     return Ok(());
                 };
-                let reply = self.rest.post_raw("/api/v1/user/order", &payload);
+                let reply = self.rest.post_order("/api/v1/user/order", &payload);
                 self.send(command, reply);
             }
             WorkerCommand::Replace(req) => {
                 let Some(payload) = self.prepare_replace(req, output)? else {
                     return Ok(());
                 };
-                let reply = self.rest.post_raw("/api/v1/user/order", &payload);
+                let reply = self.rest.post_order("/api/v1/user/order", &payload);
                 self.send(command, reply);
             }
             WorkerCommand::Cancel(req) => {
@@ -445,13 +444,13 @@ impl SessionState {
                     return Ok(());
                 };
                 let path = format!("/api/v1/user/order?externalId={ext_id}");
-                let reply = self.rest.delete_raw(&path);
+                let reply = self.rest.delete_order(&path);
                 self.send(command, reply);
             }
             // A mass cancel can also close a parent whose replace just
             // failed. Only the requested orders expect CancelAccepted.
             WorkerCommand::CancelAll(_) => {
-                let reply = self.rest.post_raw(
+                let reply = self.rest.post_order(
                     "/api/v1/user/order/massCancel",
                     &json!({ "markets": [&self.config.market_name] }),
                 );
@@ -465,7 +464,7 @@ impl SessionState {
     fn send(
         &mut self,
         command: WorkerCommand,
-        reply: impl Future<Output = Result<(u16, String), String>> + Send + 'static,
+        reply: impl Future<Output = OrderReply> + Send + 'static,
     ) {
         let targets = match &command {
             WorkerCommand::Submit(_) => vec![],
@@ -490,23 +489,21 @@ impl SessionState {
             cancelling,
         });
         self.replies.spawn(async move {
-            let started = now_timestamp_ns();
-            let result = reply.await;
             RestReply {
                 request,
-                started,
-                result,
+                reply: reply.await,
             }
         });
     }
 
     /// Settle an answered request. An account event may have settled it
     /// already, in which case the reply adds nothing.
-    fn finish(&mut self, reply: RestReply, output: &WorkerOutput) -> Result<(), SessionEnd> {
+    fn finish(&mut self, answered: RestReply, output: &WorkerOutput) -> Result<(), SessionEnd> {
+        let RestReply { request, reply } = answered;
         let at = self
             .in_flight
             .iter()
-            .position(|sent| sent.request == reply.request)
+            .position(|sent| sent.request == request)
             .expect("a reply to a request in flight");
         let sent = self.in_flight.remove(at);
         if places_order(&sent.command) {
@@ -515,10 +512,8 @@ impl SessionState {
         self.untimed.sent(
             output,
             sent.command.internal_order_ids(),
-            reply.started,
-            // The HTTP client returns only with the response, so nothing
-            // measures when the request was written.
-            None,
+            reply.send_start_ts,
+            reply.send_done_ts,
         );
         match &sent.command {
             WorkerCommand::Submit(req) => {

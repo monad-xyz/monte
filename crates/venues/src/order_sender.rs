@@ -124,11 +124,22 @@ pub(crate) enum Sent {
     Maybe,
 }
 
+impl std::fmt::Display for Sent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::No => "not sent",
+            Self::Maybe => "may have been sent",
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SendFailure {
     pub sent: Sent,
     pub message: String,
     /// The reply's status, if the failure came while reading its body.
+    // For venues, such as Polymarket, that treat a failure with one differently.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub status: Option<u16>,
     pub timing: SendTiming,
 }
