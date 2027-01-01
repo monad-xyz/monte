@@ -98,7 +98,7 @@ fn main() -> Result<ExitCode> {
         println!("{}", usage());
         return Ok(ExitCode::SUCCESS);
     }
-    monte_core::logging::init_for_venue(venue);
+    let _flush = monte_core::logging::init_for_venue(venue);
     tracing::info!(
         "{}",
         monte_core::build_info::startup_line(
