@@ -31,11 +31,17 @@ pub fn read_bounded_protocol_line(
         .saturating_add(1)
         .saturating_sub(line.len());
     if remaining == 0 {
-        return Err(Error::new(ErrorKind::InvalidData, "NATS protocol line too long"));
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "NATS protocol line too long",
+        ));
     }
     let read = reader.take(remaining as u64).read_line(line)?;
     if line.len() > MAX_NATS_PROTOCOL_LINE_BYTES {
-        return Err(Error::new(ErrorKind::InvalidData, "NATS protocol line too long"));
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "NATS protocol line too long",
+        ));
     }
     if read > 0 && !line.ends_with('\n') {
         return Err(Error::new(
