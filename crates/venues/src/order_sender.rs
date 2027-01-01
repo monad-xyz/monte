@@ -37,7 +37,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -79,8 +79,8 @@ pub(crate) struct OrderSenderConfig {
     pub timeout: Duration,
     /// How many connections to keep open. More are opened while all are busy.
     pub connections: usize,
-    /// Replace a connection idle for this long. Set it below the venue's own
-    /// idle timeout: an order written just as the venue closes the connection
+    /// Replace a connection idle for this long. Set it above zero and below the
+    /// venue's idle timeout. An order written just as the venue closes the connection
     /// may or may not have arrived.
     pub idle_limit: Duration,
     /// Path to `GET` once on each connection opened ahead of an order, for a
@@ -202,6 +202,9 @@ impl OrderSender {
         if config.connections == 0 {
             return Err(invalid("needs at least one connection".to_owned()));
         }
+        if config.idle_limit.is_zero() {
+            return Err(invalid("idle_limit must be positive".to_owned()));
+        }
         let url = Url::parse(&config.base_url)
             .map_err(|e| invalid(format!("base URL {:?}: {e}", config.base_url)))?;
         let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
@@ -283,11 +286,12 @@ impl OrderSender {
     /// connection; the venue may still have the order.
     pub(crate) async fn send(&self, request: &OrderRequest<'_>) -> Result<OrderReply, SendFailure> {
         let mut progress = Progress::default();
-        let limit = self.inner.timeout;
-        let result = match timeout(limit, self.attempt(request, &mut progress)).await {
-            Ok(result) => result,
-            Err(_) => Err(format!("timed out after {limit:?}")),
-        };
+        let deadline = Instant::now() + self.inner.timeout;
+        let result =
+            match timeout_at(deadline, self.attempt(request, &mut progress, deadline)).await {
+                Ok(result) => result,
+                Err(_) => Err(self.timeout_message()),
+            };
         if let Some(since) = progress.waiting_since {
             // Timed out while waiting.
             progress.timing.connection_wait = Some(since.elapsed());
@@ -313,6 +317,10 @@ impl OrderSender {
         }
     }
 
+    fn timeout_message(&self) -> String {
+        format!("timed out after {:?}", self.inner.timeout)
+    }
+
     fn count(&self, timing: &SendTiming) {
         let requests = self.inner.requests.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(wait) = timing.connection_wait {
@@ -328,6 +336,7 @@ impl OrderSender {
         &self,
         request: &OrderRequest<'_>,
         progress: &mut Progress,
+        deadline: Instant,
     ) -> Result<(u16, Vec<u8>), String> {
         let mut lease = match self.inner.pool.take() {
             Some(lease) => lease,
@@ -337,6 +346,12 @@ impl OrderSender {
         if let Err(error) = self.encode(request, &mut lease.connection().request) {
             lease.finish();
             return Err(error);
+        }
+        // Tokio polls the attempt before its timer. A connection can become
+        // available while this task is asleep past the deadline.
+        if Instant::now() >= deadline {
+            lease.finish();
+            return Err(self.timeout_message());
         }
         let connection = lease.connection();
 
