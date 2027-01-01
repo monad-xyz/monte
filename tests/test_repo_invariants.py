@@ -63,6 +63,7 @@ class RepoInvariantsTests(unittest.TestCase):
             "src/main.rs": init,
             "src/bin/venue.rs": init.replace("init()", "init_for_venue(venue)"),
             "src/bin/wrapper.rs": "fn main() {\n    demo::run_cli(args)\n}\n",
+            "src/bin/disabled.rs": "fn main() {\n    // demo::run_cli(args)\n}\n",
             "src/bin/silent.rs": "fn main() {\n    // monte_core::logging::init();\n}\n",
             "src/bin/nested/main.rs": "fn main() {}\n",
             "src/lib.rs": "pub fn run_cli() {}\n",
@@ -76,7 +77,10 @@ class RepoInvariantsTests(unittest.TestCase):
             errors = inv.check_binaries_init_logging(root)
         self.assertEqual(
             [error.split(":")[0] for error in errors],
-            [f"crates/demo/src/{name}" for name in ("bin/nested/main.rs", "bin/silent.rs", "lib.rs")],
+            [
+                f"crates/demo/src/{name}"
+                for name in ("bin/disabled.rs", "bin/nested/main.rs", "bin/silent.rs", "lib.rs")
+            ],
         )
 
     def _recorder_table_errors(self, *rows: str) -> list[str]:

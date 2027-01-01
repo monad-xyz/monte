@@ -94,9 +94,10 @@ fn install(venue: Option<String>) {
     }
 }
 
-/// Say so on stderr, once per process, if this thread has no subscriber. Every
-/// recorder calls this as it starts, for a program that embeds one: it would
-/// otherwise never learn that it is missing warnings.
+/// Say so on stderr, once per process, if this thread has no subscriber, for a
+/// program that embeds a recorder: it would otherwise never learn that it is
+/// missing warnings. Recorders call this as they start. For the websocket ones
+/// `feed_thread::run` does, so awaiting their `run_from_env` directly skips it.
 pub fn warn_if_discarded() {
     static WARNED: Once = Once::new();
     if tracing::dispatcher::get_default(|current| current.is::<NoSubscriber>()) {

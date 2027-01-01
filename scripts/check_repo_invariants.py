@@ -42,6 +42,8 @@ SECRET_FIELD_RE = re.compile(
 )
 
 LOGGING_INIT_RE = re.compile(r"^\s*monte_core::logging::init(?:_for_venue)?\(", re.MULTILINE)
+# A call to a library's `run_cli`, not one in a `//` comment.
+RUN_CLI_RE = re.compile(r"^(?:(?!//).)*::run_cli\(", re.MULTILINE)
 
 
 def check_market_data_config_dir(repo: Path) -> list[str]:
@@ -265,7 +267,7 @@ def check_binaries_init_logging(repo: Path) -> list[str]:
     errors = [] if binaries else ["found no Rust binaries under crates/"]
     for path in binaries:
         text = path.read_text(encoding="utf-8")
-        if not LOGGING_INIT_RE.search(text) and "::run_cli(" not in text:
+        if not LOGGING_INIT_RE.search(text) and not RUN_CLI_RE.search(text):
             errors.append(
                 f"{path.relative_to(repo)}: call `monte_core::logging::init()` first in `main`, "
                 "or its `tracing` lines are dropped"
