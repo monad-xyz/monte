@@ -165,6 +165,7 @@ Hyperliquid can refuse to start the switch. The policy decides what happens then
 | --- | --- | --- |
 | **Rate limits** (request budget or L1 congestion) | Backoff | Recognized by their text (`is_rate_limited`) and reported as `rate_limited`. Other refusals become `venue_error` |
 | **Missing post reply** | Recoverable | After 15 seconds, reconnects and settles outstanding orders, even if other WebSocket traffic continues |
+| **Unclear post reply** (unreadable, an unknown status, or a 5xx error) | Recoverable | The action may have run, so its order is not reported as rejected. Reconnects at once and settles outstanding orders |
 | **Ambiguous modify history** | Conditional | Several identical modifies went unanswered. Recovers them [as a group](#identical-unanswered-modifies), and stops on conflicting evidence or timeout |
 | **Lost or silent WebSocket** | Recoverable | Routine: Hyperliquid drops sockets without notice. Rejects new orders meanwhile, and [recovers](#reconnect-and-restart) |
 | **Failed `scheduleCancel` refresh** | Recoverable | Treated as a lost connection and recovers. Fatal if the switch cannot be restarted |
@@ -306,7 +307,8 @@ update or fill that is not yet matched to a request blocks this step.
   blocking invalidation. Monte still waits for account confirmation before booking the
   group's trades.
 - A confirmed invalidation produces `Reconnecting` rejections. They apply retry
-  cooldowns without counting toward a strategy stop.
+  cooldowns without counting toward a strategy stop. After an unclear post reply, the
+  rejection is a `VenueError` with that reply instead, and does count.
 - A missing or ambiguous reply, including a duplicate nonce error, leaves the normal
   settlement rules in force.
 - Cancels stay on their usual path. Trading still requires a matching position and a

@@ -7497,6 +7497,169 @@ fn repeated_terminal_reports_cannot_lower_the_execution_total() {
     assert!(orders.has_open_orders());
 }
 
+/// Replies that do not say whether the venue ran the action.
+fn unclear_replies() -> Vec<Value> {
+    vec![
+        json!({"type": "action"}),
+        json!({"type": "action", "payload": "oops"}),
+        json!({"type": "action", "payload": {"status": 5}}),
+        json!({"type": "action", "payload": {"response": {"type": "order"}}}),
+        json!({"type": "action", "payload": {"status": "pending", "response": {"x": 1}}}),
+        json!({"type": "error"}),
+        json!({"type": "error", "payload": "502 Bad Gateway"}),
+        json!({"type": "error", "payload": "504 Gateway Timeout"}),
+    ]
+}
+
+fn post_reply(post: &Value, response: &Value) -> Value {
+    json!({"channel": "post", "data": {"id": post["id"], "response": response}})
+}
+
+/// An unclear reply decides nothing about a placement, a modify, or a cancel:
+/// the strategy is told nothing, and the post stays unanswered until the
+/// session has settled it. It stays so if the order's `open` update came first.
+#[test]
+fn an_unclear_reply_leaves_its_post_unanswered() {
+    for response in unclear_replies() {
+        for case in ["place", "open first", "modify", "cancel"] {
+            let mut orders = orders();
+            if matches!(case, "modify" | "cancel") {
+                resting(&mut orders, "o1", 0.003, 77);
+            }
+            match case {
+                "modify" => orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap(),
+                "cancel" => {
+                    orders.cancel(&cancel("o1", Side::Buy));
+                }
+                _ => orders
+                    .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
+                    .unwrap(),
+            }
+            let post = posts(&mut orders).remove(0);
+            if case == "open first" {
+                events(&mut orders, update(cloid(1), 77, "open", "0.003", "0.003"));
+            }
+            let open = orders.open_orders().len();
+
+            let told = events(&mut orders, post_reply(&post, &response));
+
+            assert!(told.is_empty(), "{case} {response}: {told:?}");
+            assert_eq!(orders.open_orders().len(), open, "{case} {response}");
+            assert_eq!(orders.oldest_post_sent(), Some(NOW), "{case} {response}");
+            assert!(orders.take_unclear_reply().is_some(), "{case} {response}");
+        }
+    }
+}
+
+/// An error that says the request was refused still rejects the order at once.
+#[test]
+fn a_clear_refusal_still_rejects_the_order() {
+    for (response, reason) in [
+        (
+            json!({"type": "action", "payload": {"status": "err", "response": "Insufficient margin"}}),
+            "Insufficient margin",
+        ),
+        (
+            json!({"type": "error", "payload": "422 Unprocessable Entity"}),
+            "422 Unprocessable Entity",
+        ),
+        (
+            json!({"type": "error", "payload": "5 orders refused"}),
+            "5 orders refused",
+        ),
+    ] {
+        let mut orders = orders();
+        orders
+            .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
+            .unwrap();
+        let post = posts(&mut orders).remove(0);
+        let told = events(&mut orders, post_reply(&post, &response));
+        let expected = RejectReason::VenueError(format!("Hyperliquid: {reason}"));
+        assert_eq!(told, [rejected("o1", expected)]);
+        assert_eq!(orders.oldest_post_sent(), None);
+        assert!(orders.take_unclear_reply().is_none());
+    }
+}
+
+/// After an unclear reply the session reconnects at once and settles the
+/// placement. If it ran, the strategy gets its fill rather than a rejection.
+/// If not, the rejection comes once the venue can no longer run it, as a venue
+/// error, so that a run of them stops the strategy. Either way the venue goes
+/// on trading.
+#[test]
+fn an_unclear_reply_reconnects_and_settles_the_placement() {
+    for response in unclear_replies() {
+        for ran in [true, false] {
+            let socket = if ran {
+                MockSocket::start()
+            } else {
+                MockSocket::missing_order()
+            };
+            let api = MockApi::start();
+            let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(3)).unwrap();
+            venue
+                .submit(submit("o1", Side::Buy, 60_000.0, 0.003))
+                .unwrap();
+            let post = socket.expect("order");
+            let wire = action(&post)["orders"][0]["c"].as_str().unwrap().to_owned();
+            let key = Cloid::from_str_radix(&wire[2..], 16).unwrap();
+            if ran {
+                let status = update(key, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+                api.reply("orderStatus", json!({"status": "order", "order": status}));
+                api.reply(
+                    "userFillsByTime",
+                    json!([fill_json(77, 1, "B", "0.001", false)]),
+                );
+                api.reply(
+                    "clearinghouseState",
+                    json!({"assetPositions": [{"type": "oneWay", "position": {"coin": "BTC", "szi": "0.001"}}]}),
+                );
+            } else {
+                api.reply(
+                    "exchange:noop",
+                    json!({"status": "ok", "response": {"type": "default"}}),
+                );
+            }
+
+            socket.send(post_reply(&post, &response));
+
+            let cancel = socket.expect("cancelByCloid");
+            assert_eq!(action(&cancel)["cancels"][0]["cloid"], wire);
+            let told = wait_for_events(&mut venue, |events| {
+                events.iter().any(|event| {
+                    matches!(
+                        event,
+                        OrderEvent::Rejected { .. } | OrderEvent::Expired { .. }
+                    )
+                })
+            });
+            let filled: f64 = told
+                .iter()
+                .filter_map(|event| match event {
+                    OrderEvent::Filled { quantity, .. } => Some(quantity),
+                    _ => None,
+                })
+                .sum();
+            let refused = told.iter().any(|event| {
+                matches!(
+                    event,
+                    OrderEvent::Rejected {
+                        reason: RejectReason::VenueError(_),
+                        ..
+                    }
+                )
+            });
+            assert_eq!(
+                filled,
+                if ran { 0.001 } else { 0.0 },
+                "{response}: {told:?}"
+            );
+            assert_eq!(refused, !ran, "{response}: {told:?}");
+            venue.check_health().unwrap();
+        }
+    }
+}
+
 // --- Live funding ---
 
 fn funding_row(time: u64, coin: &str, usdc: &str) -> Value {

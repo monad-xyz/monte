@@ -2,8 +2,6 @@
 //! and cancel's status, or one error for the whole post.
 
 use super::modify::GroupCancel;
-#[cfg(test)]
-use super::text;
 use super::{
     Batch, CancelState, Cloid, HyperliquidOrders, IOC_MISSED, ORDER_GONE, fatal, is_rate_limited,
     raw_text,
@@ -28,8 +26,6 @@ pub(super) enum StatusView<'a> {
         raw: &'a str,
     },
     OtherRaw(&'a RawValue),
-    #[cfg(test)]
-    OtherValue(&'a Value),
 }
 
 #[derive(Deserialize)]
@@ -118,26 +114,15 @@ fn parse_raw_status<'a>(raw: &'a RawValue) -> StatusView<'a> {
     StatusView::OtherRaw(raw)
 }
 
-#[cfg(test)]
-fn status_from_value<'a>(status: &'a Value) -> StatusView<'a> {
-    if let Some(error) = status.get("error") {
-        return StatusView::Error(Cow::Owned(text(error)));
-    }
-    if let Some(resting) = status.get("resting")
-        && let Some(oid) = resting["oid"].as_u64()
-    {
-        return StatusView::Resting { oid };
-    }
-    if let Some(filled) = status.get("filled")
-        && let Some(oid) = filled["oid"].as_u64()
-    {
-        return StatusView::Filled {
-            oid,
-            total_sz: filled["totalSz"].as_str().map(Cow::Borrowed),
-            raw: "",
-        };
-    }
-    StatusView::OtherValue(status)
+/// Whether a post's error may come from in front of the exchange, such as
+/// "502 Bad Gateway". Errors mirror the HTTP status and its description, and
+/// after a 5xx the action may have run all the same.
+fn is_server_error(reason: &str) -> bool {
+    reason
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|status| status.parse::<u16>().ok())
+        .is_some_and(|status| (500..600).contains(&status))
 }
 
 impl HyperliquidOrders {
@@ -152,7 +137,9 @@ impl HyperliquidOrders {
                 "Hyperliquid post reply not understood ({error}): {data}"
             ))
         })?;
-        let Some(super::InFlight { batch, .. }) = post.id.and_then(|id| self.in_flight.remove(&id))
+        let Some((id, in_flight)) = post
+            .id
+            .and_then(|id| Some((id, self.in_flight.remove(&id)?)))
         else {
             // A reply to a post this state no longer tracks, such as one
             // sent before a lost connection.
@@ -166,6 +153,8 @@ impl HyperliquidOrders {
         enum Outcome<'a> {
             Statuses(Vec<&'a RawValue>),
             Error(Cow<'a, str>),
+            /// The reply does not say whether the venue ran the action.
+            Unknown,
         }
         let outcome = match response.kind.as_deref() {
             Some("action") => {
@@ -186,32 +175,48 @@ impl HyperliquidOrders {
                             })?;
                         Outcome::Statuses(statuses)
                     }
-                    Some(payload) => {
+                    Some(payload) if payload.status.as_deref() == Some("err") => {
                         let reason = payload
                             .response
                             .map(raw_text)
                             .unwrap_or(Cow::Borrowed("null"));
                         Outcome::Error(reason)
                     }
-                    None => Outcome::Error(Cow::Borrowed("null")),
+                    _ => Outcome::Unknown,
                 }
             }
-            Some("error") => {
-                let reason = response
-                    .payload
-                    .map(raw_text)
-                    .unwrap_or(Cow::Borrowed("null"));
-                Outcome::Error(reason)
-            }
+            Some("error") => match response.payload.map(raw_text) {
+                Some(reason) if !is_server_error(&reason) => Outcome::Error(reason),
+                _ => Outcome::Unknown,
+            },
             _ => {
                 return Err(fatal(format!(
                     "Hyperliquid post reply not understood: {data}"
                 )));
             }
         };
-        let requests = batch.len();
+        let requests = in_flight.batch.len();
         match outcome {
+            // Neither placed nor refused: the post stays unanswered, and the
+            // session settles it as it does one whose reply never came.
+            Outcome::Unknown => {
+                let placements: Vec<Cloid> = match &in_flight.batch {
+                    Batch::Place(keys) => keys.clone(),
+                    Batch::Modify(pairs) => pairs.iter().map(|(_, child)| *child).collect(),
+                    Batch::Cancel(_) => Vec::new(),
+                };
+                for key in placements {
+                    if let Some(order) = self.orders.get_mut(&key) {
+                        order.unclear_reply = Some(data.to_string());
+                    }
+                }
+                self.in_flight.insert(id, in_flight);
+                self.unclear_reply
+                    .get_or_insert_with(|| format!("Hyperliquid post reply unclear: {data}"));
+                Ok(())
+            }
             Outcome::Statuses(statuses) => {
+                let batch = in_flight.batch;
                 if statuses.len() == 1 && requests > 1 {
                     let single = statuses[0];
                     self.apply_batch_statuses(&batch, now, events, |_| parse_raw_status(single))
@@ -227,9 +232,11 @@ impl HyperliquidOrders {
                     )))
                 }
             }
-            Outcome::Error(reason) => self.apply_batch_statuses(&batch, now, events, |_| {
-                StatusView::Error(Cow::Borrowed(&reason))
-            }),
+            Outcome::Error(reason) => {
+                self.apply_batch_statuses(&in_flight.batch, now, events, |_| {
+                    StatusView::Error(Cow::Borrowed(&reason))
+                })
+            }
         }
     }
 
@@ -240,53 +247,8 @@ impl HyperliquidOrders {
         now: Timestamp,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), ExecutionError> {
-        let Some(super::InFlight { batch, .. }) = data["id"]
-            .as_u64()
-            .and_then(|id| self.in_flight.remove(&id))
-        else {
-            // A reply to a post this state no longer tracks, such as one
-            // sent before a lost connection.
-            return Ok(());
-        };
-        let response = &data["response"];
-        let outcome = match response["type"].as_str() {
-            Some("action") if response["payload"]["status"] == "ok" => {
-                Ok(&response["payload"]["response"]["data"]["statuses"])
-            }
-            Some("action") => Err(text(&response["payload"]["response"])),
-            Some("error") => Err(text(&response["payload"])),
-            _ => {
-                return Err(fatal(format!(
-                    "Hyperliquid post reply not understood: {data}"
-                )));
-            }
-        };
-        let requests = batch.len();
-        match outcome {
-            Ok(statuses) => {
-                let statuses = statuses.as_array().ok_or_else(|| {
-                    fatal(format!("Hyperliquid post reply without statuses: {data}"))
-                })?;
-                // An error found before the batch ran comes once for all.
-                if statuses.len() == 1 && requests > 1 {
-                    let single = &statuses[0];
-                    self.apply_batch_statuses(&batch, now, events, |_| status_from_value(single))
-                } else if statuses.len() == requests {
-                    self.apply_batch_statuses(&batch, now, events, |i| {
-                        status_from_value(&statuses[i])
-                    })
-                } else {
-                    Err(fatal(format!(
-                        "Hyperliquid replied with {} statuses for {} requests: {data}",
-                        statuses.len(),
-                        requests
-                    )))
-                }
-            }
-            Err(reason) => self.apply_batch_statuses(&batch, now, events, |_| {
-                StatusView::Error(Cow::Borrowed(&reason))
-            }),
-        }
+        let raw = RawValue::from_string(data.to_string()).unwrap();
+        self.on_post_raw(&raw, now, events)
     }
 
     fn apply_batch_statuses<'a>(
@@ -345,12 +307,6 @@ impl HyperliquidOrders {
             StatusView::OtherRaw(raw) => {
                 return Err(fatal(format!(
                     "Hyperliquid placement status not understood: {raw}"
-                )));
-            }
-            #[cfg(test)]
-            StatusView::OtherValue(value) => {
-                return Err(fatal(format!(
-                    "Hyperliquid placement status not understood: {value}"
                 )));
             }
         };

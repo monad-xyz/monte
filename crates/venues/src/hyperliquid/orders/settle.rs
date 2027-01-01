@@ -112,6 +112,7 @@ impl HyperliquidOrders {
     pub(crate) fn lose_connection(&mut self, now: Timestamp) -> Vec<OrderEvent> {
         self.recovery_book
             .begin(self.oldest_open_ms().unwrap_or(now / 1_000_000));
+        self.unclear_reply = None;
         self.capture_lost_requests();
         for order in self.orders.values_mut() {
             // Recovery cancels the whole group. Never restore a survivor.
