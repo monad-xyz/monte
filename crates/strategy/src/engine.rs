@@ -1399,6 +1399,31 @@ impl StrategyEngine {
         })
     }
 
+    /// Mark PnL and set the mode the marks call for, before any Actor runs.
+    /// `cached` is the result of the same marks from an earlier cycle.
+    fn apply_pnl_marks(
+        &mut self,
+        marks: Option<&BTreeMap<InstrumentId, f64>>,
+        cached: Option<&StrategyMetrics>,
+        timestamp: Timestamp,
+    ) -> Option<StrategyMetrics> {
+        let metrics = cached
+            .copied()
+            .or_else(|| self.mark_to_pnl_mark_values(marks, timestamp));
+        // After the marks, whose pause and resume it overrides, and before the
+        // Actors, so they see the mode it sets. Not on an order event: its
+        // cycle is for that order, and a boundary is not one of its events.
+        self.strategy.state.apply_trading_hours(timestamp);
+        self.strategy.update_minimum_marks(marks);
+        // After the marks too, which may have just entered `ReducePosition`.
+        self.strategy
+            .stop_reduce_position_when_flat(self.order_manager.has_open_orders(), marks);
+        metrics.map(|metrics| StrategyMetrics {
+            mode: self.strategy.effective_mode(),
+            ..metrics
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn collect_cycle_from(
         &mut self,
@@ -1427,21 +1452,7 @@ impl StrategyEngine {
             self.pnl_mark_values_from(fair_values)
         };
         let marks = shared_marks.or(pnl_mark_values.as_ref());
-        let metrics = cached
-            .copied()
-            .or_else(|| self.mark_to_pnl_mark_values(marks, timestamp));
-        // After the marks, whose pause and resume it overrides, and before the
-        // Actors, so they see the mode it sets. Only here: an order event's
-        // cycle is for that order, and a boundary is not one of its events.
-        self.strategy.state.apply_trading_hours(timestamp);
-        self.strategy.update_minimum_marks(marks);
-        // After the marks too, which may have just entered `ReducePosition`.
-        self.strategy
-            .stop_reduce_position_when_flat(self.order_manager.has_open_orders(), marks);
-        let metrics = metrics.map(|metrics| StrategyMetrics {
-            mode: self.strategy.effective_mode(),
-            ..metrics
-        });
+        let metrics = self.apply_pnl_marks(marks, cached, timestamp);
         let actor_notifications = match &signal_notifications {
             CycleNotifications::Store(raw) => self
                 .valuation_batch
@@ -1731,17 +1742,20 @@ impl StrategyEngine {
         let pnl_values_changed = self.pnl_mark_signal_notifications_changed(raw);
         if actor_values_changed || pnl_values_changed {
             let fair_values = self.signal_snapshots();
+            let prior_mode = self.strategy.state.mode;
             if pnl_values_changed {
                 cycle.pnl_mark_values = self.pnl_mark_values_from(&fair_values);
-                self.strategy
-                    .update_minimum_marks(cycle.pnl_mark_values.as_ref());
+                cycle.metrics =
+                    self.apply_pnl_marks(cycle.pnl_mark_values.as_ref(), None, timestamp);
             }
-            if actor_values_changed && self.feeds_valid() {
+            let mode_changed = self.strategy.state.mode != prior_mode;
+            if (actor_values_changed || mode_changed) && self.feeds_valid() {
                 let books = self.aggregate_books();
                 self.collect_signal_tail_actions_from(
                     timestamp,
                     cycle,
                     notifications,
+                    mode_changed,
                     trigger_type,
                     &fair_values,
                     &books,
@@ -1775,13 +1789,17 @@ impl StrategyEngine {
         let cycle_start = profile_start(self.profile.enabled());
         let notifications = signal_notifications.as_slice();
         cycle.pnl_mark_values = self.pnl_mark_values_from(fair_values);
-        self.strategy
-            .update_minimum_marks(cycle.pnl_mark_values.as_ref());
+        let prior_mode = self.strategy.state.mode;
+        if self.pnl_mark_signal_notifications_changed(notifications) {
+            cycle.metrics = self.apply_pnl_marks(cycle.pnl_mark_values.as_ref(), None, timestamp);
+        }
+        let mode_changed = self.strategy.state.mode != prior_mode;
         if feeds_valid {
             self.collect_signal_tail_actions_from(
                 timestamp,
                 cycle,
                 notifications,
+                mode_changed,
                 trigger_type,
                 fair_values,
                 books,
@@ -1799,11 +1817,13 @@ impl StrategyEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_signal_tail_actions_from(
         &mut self,
         timestamp: Timestamp,
         cycle: &mut StrategyEngineCycle,
         notifications: &[SignalNotification],
+        mode_changed: bool,
         trigger_type: ActionTriggerType,
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
@@ -1816,7 +1836,12 @@ impl StrategyEngine {
         let actor_start = profile_start(self.profile.enabled());
         let order_intents = self
             .strategy
-            .collect_actor_intents_from_end_of_packet_updates(fair_values, books, notifications);
+            .collect_actor_intents_from_end_of_packet_updates(
+                fair_values,
+                books,
+                notifications,
+                mode_changed,
+            );
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.actor_intents, actor_start);
         #[cfg(feature = "profiling")]

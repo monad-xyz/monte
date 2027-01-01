@@ -135,11 +135,20 @@ impl ActorSlot {
     }
 
     fn additional_signals(&self) -> impl Iterator<Item = &SignalId> {
+        self.additional_pricing_signals()
+            .chain(self.order_reference_price.iter())
+    }
+
+    /// Signals the Actor prices from: its valuations and its edge.
+    pub(crate) fn pricing_signals(&self) -> impl Iterator<Item = &SignalId> {
+        std::iter::once(&self.valuation).chain(self.additional_pricing_signals())
+    }
+
+    fn additional_pricing_signals(&self) -> impl Iterator<Item = &SignalId> {
         self.bid_valuation
             .iter()
             .chain(self.ask_valuation.iter())
             .chain(self.edge_signal.iter())
-            .chain(self.order_reference_price.iter())
     }
 
     pub fn with_order_rules(mut self, order_rules: OrderSizeRules) -> Self {
@@ -886,15 +895,21 @@ impl StrategyRuntime {
         })
     }
 
+    /// Actors whose pricing changed at the end of the packet, or every Actor
+    /// when `mode_changed`: the next cycle starts in the new mode, so it would
+    /// not wake them.
     pub fn collect_actor_intents_from_end_of_packet_updates(
         &self,
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
         signal_notifications: &[SignalNotification],
+        mode_changed: bool,
     ) -> Vec<OrderIntent> {
-        if !signal_notifications.iter().any(|notification| {
-            notification.update.value_dirty || notification.update.validity_changed
-        }) {
+        if !mode_changed
+            && !signal_notifications.iter().any(|notification| {
+                notification.update.value_dirty || notification.update.validity_changed
+            })
+        {
             return Vec::new();
         }
 
@@ -906,19 +921,15 @@ impl StrategyRuntime {
             ActorPhase::Signals,
             |signal_id| fair_values.get(signal_id).cloned(),
             |slot, ctx, _| {
-                // The next packet starts from this edge and sees no change,
-                // so quotes at the old edge must be rechecked now.
-                if slot
-                    .edge_signal
-                    .as_ref()
-                    .is_some_and(|signal_id| signal_changed_for(signal_notifications, signal_id))
+                // The next packet starts from these values and sees no change,
+                // so quotes at the old ones must be rechecked now. A changed
+                // order reference wakes the next decision instead.
+                if mode_changed
+                    || slot
+                        .pricing_signals()
+                        .any(|signal_id| signal_changed_for(signal_notifications, signal_id))
                 {
                     slot.actor.on_signal_update(ctx)
-                } else if slot
-                    .valuations()
-                    .any(|signal_id| signal_changed_for(signal_notifications, signal_id))
-                {
-                    slot.actor.on_end_of_packet_signal_changed(ctx)
                 } else {
                     Vec::new()
                 }
