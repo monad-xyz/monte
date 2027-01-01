@@ -306,7 +306,9 @@ impl NonceClock {
     /// The counter of `address`: a venue session per instrument on one key would otherwise
     /// each issue the same millisecond, and the exchange refuses the second action.
     fn shared(address: String) -> Self {
-        let mut clocks = SHARED_CLOCKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut clocks = SHARED_CLOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self {
             last: Arc::clone(clocks.entry(address).or_default()),
         }
@@ -316,7 +318,9 @@ impl NonceClock {
         let after = |last: u64| now_ms.max(last + 1);
         let last = self
             .last
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(after(last)))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                Some(after(last))
+            })
             .unwrap_or_else(|last| last);
         after(last)
     }
@@ -623,8 +627,7 @@ mod tests {
     /// `0x1719…75ea`, on mainnet and testnet.
     #[test]
     fn signs_for_a_vault_as_the_hyperliquid_sdk_does() {
-        const SDK_KEY: &str =
-            "0x0123456789012345678901234567890123456789012345678901234567890123";
+        const SDK_KEY: &str = "0x0123456789012345678901234567890123456789012345678901234567890123";
         const VAULT: &str = "0x1719884eb866cb12b2287399b15f7db5e7d775ea";
         // `{"type": "dummy", "num": float_to_int_for_hashing(1000)}`.
         let dummy = Wire::Map(vec![
@@ -702,7 +705,9 @@ mod tests {
         let mut wallet = signer(false);
         let expiry = Some(NONCE + 10_000);
         let order = wallet.sign_fresh(order_action(), NONCE, expiry).unwrap();
-        let expected = signer(false).sign_with_nonce(&order.action, NONCE, expiry).unwrap();
+        let expected = signer(false)
+            .sign_with_nonce(&order.action, NONCE, expiry)
+            .unwrap();
         assert_eq!(order.signature, expected);
         let mut direct = String::new();
         order.write_payload_json(&mut direct);
@@ -711,7 +716,10 @@ mod tests {
         assert_eq!(noop.nonce, NONCE);
         assert_eq!(noop.expires_after, None);
         assert_ne!(order.signature.r, noop.signature.r);
-        assert_eq!(wallet.sign(cancel_action(), NONCE).unwrap().nonce, NONCE + 1);
+        assert_eq!(
+            wallet.sign(cancel_action(), NONCE).unwrap().nonce,
+            NONCE + 1
+        );
     }
 
     #[test]
