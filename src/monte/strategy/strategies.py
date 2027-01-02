@@ -159,12 +159,24 @@ class Strategy:
         return list(projectors.values())
 
     def _infer_feeds(self, signals: Sequence[Signal]) -> list[JsonObject]:
-        instruments = {canonical_instrument_id(actor.instrument) for actor in self.actors}
+        instruments = {
+            _execution_book(canonical_instrument_id(actor.instrument)) for actor in self.actors
+        }
         for signal in signals:
             instruments.update(signal.required_instruments)
         return [{"instrument": instrument} for instrument in sorted(instruments)]
 
 
+
+
+def _execution_book(instrument: str) -> str:
+    """The book that orders in `instrument` execute against. Mirrors
+    `execution_book` in `crates/core/src/execution_book.rs`."""
+    venue, _, rest = instrument.partition(".")
+    chain, _, symbol = rest.partition(".")
+    if venue == "PENDLELOB" and symbol.startswith(("PT_", "YT_")):
+        return f"{venue}.{chain}.{symbol[3:]}"
+    return instrument
 
 
 def _price_signal_to_json(price: PriceSignal) -> str | JsonObject:

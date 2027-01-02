@@ -15,13 +15,11 @@ pt_price = PriceFromApy(rate, expiry_s=EXPIRY_S)
 yt_price = PriceFromApy(rate, expiry_s=EXPIRY_S, is_yt_price=True)
 ```
 
-::: warning PT and YT orders cannot be simulated on new recordings yet
-Signals can read the yield book, live and in replay. Simulated `PT` and `YT` orders still need the separate `PT` and `YT` price books in older recordings. The [Simulation](#simulation) section describes those.
-:::
+A simulated Strategy sends its orders in `PT` or `YT`, at token prices, and they execute against this book. See [Simulation](#simulation).
 
 | | |
 | --- | --- |
-| **Products & IDs** | One instrument per market: `PENDLELOB.<chain ID>.<ASSET>_<DDMMMYYYY>_<ADDR6>`, e.g. `PENDLELOB.143.SUSDE_28JAN2027_9BF15C`. Older recordings hold `PENDLELOB.<chain ID>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` |
+| **Products & IDs** | One instrument per market: `PENDLELOB.<chain ID>.<ASSET>_<DDMMMYYYY>_<ADDR6>`, e.g. `PENDLELOB.143.SUSDE_28JAN2027_9BF15C`. Orders and positions name its token: `PENDLELOB.<chain ID>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` |
 | **Chains** | Ethereum (`1`), BNB Smart Chain (`56`), Monad (`143`), X Layer (`196`), HyperEVM (`999`), Robinhood Chain (`4663`), Base (`8453`), Plasma (`9745`), Arbitrum One (`42161`) |
 | **Book** | The full book, pushed every few seconds, with implied APYs rounded to `precision_decimal` (`0` to `3`, default `3` = `0.001%` = `0.1 bp`). Limit orders only (`includeAmm = false`); uncapped (`caps_book_depth = false`) |
 | **Trades vs. book** | **Optional on-chain `OrderFilledV2` fills.** Socket.IO sends books only. When a chain RPC is configured or `PENDLE_LOB_ENABLE_FILLS=true`, the recorder also watches the limit router's fills (`trades_lead_the_book = false`). [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none. The contract has no such order type |
@@ -30,8 +28,8 @@ Signals can read the yield book, live and in replay. Simulated `PT` and `YT` ord
 | **Venue time ⇒ distinct event** | **No** (Socket.IO frames have no server timestamp and multiple fills can share a block timestamp) |
 | **Clock** | `receivedTimestampNs` (when the recorder received the event, never decreasing within a market); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds on the first non-empty book snapshot (`feed_waits_for_a_snapshot = true`); **live-only** (no backfill) |
-| **Simulation & trading** | **Old `PT` and `YT` recordings only** (`QueueModel::PendleLob`, APY-keyed level images on receive time; `fees_bps` must give the taker fee) · No order entry |
-| **Units** | The archive keeps raw integer token amounts. The book uses natural token units, with an implied yield as the price (`0.05` is 5% a year). The old `PT` and `YT` books are quoted in the `accountingAsset`, with prices in `(0, 1)`. Listed in `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry is needed. |
+| **Simulation & trading** | **Simulates `PT` and `YT` orders on the market's book** (levels keyed by yield, on receive time; `fees_bps` must give the taker fee) · No order entry |
+| **Units** | The archive keeps raw integer token amounts. The book uses natural token units, with an implied yield as the price (`0.05` is 5% a year). `PT` and `YT` orders, fills and PnL are in the `accountingAsset`, with prices in `(0, 1)`. Listed in `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry is needed. |
 | **Config hot-reload** | No (restart `monte-recorder-<name>` after editing `instruments`) |
 
 ::: warning Watch out
@@ -40,7 +38,7 @@ Signals can read the yield book, live and in replay. Simulated `PT` and `YT` ord
 - **Books and fills arrive separately:** Pendle's Socket.IO stream sends books with no server timestamp. Fills come from the chain, over RPC. Both are archived in one file per market, in the order the recorder received them.
 - **The book can stay crossed.** Pendle never matches two makers, so their orders can overlap, for days on some markets. Monte keeps such a book as sent. The Feed reports it as crossed and holds strategies until it uncrosses, and `Midpoint` and `Microprice` are invalid meanwhile. A locked book (`best_bid == best_ask`) is valid.
 - **Use sizes, not notionals, on the yield book.** A level's price is a yield, so price times size is not an amount of money. `PriceForNotional` and the `notional` trade attributes are meaningless there. Use `PriceForSize` and `signed_quantity`: 1 `PT` or `YT` is a claim on 1 unit of the `accountingAsset`.
-- **`caps_book_depth` is `false`:** in the old `YT` books, `YT` tokens trade near zero (e.g. `~0.0056 USDe` on Monad `sUSDe`), where bps-based depth capping would drop most resting `YT` levels.
+- **`caps_book_depth` is `false`:** a yield of 4% is a price of `0.04`, where bps-based depth capping would drop most levels.
 - **Book snapshots are not order-flow impulses:** every frame is a full `BookSnapshot`. `PassiveOFIImpulse` treats a book snapshot as a resync and does not score it as passive flow, so on `PENDLELOB` that signal stays at 0 when the resting book changes. Book-state signals (`BookField`, `Midpoint`, `Microprice`, `PriceForNotional`, `PriceForSize`, `PriceForRestingQuantity`) update on each image; `ImpliedApy` and `TimeToExpiry` recompute from the graph clock (`now_ns`).
 - **Live-only:** a stopped recorder leaves a permanent gap that cannot be backfilled from Pendle's API.
 :::
@@ -126,11 +124,9 @@ For example, USDat on Ethereum showed a 3.88% bid and a 4.80% ask on 2 January 2
 
 #### PT and YT books in older recordings
 
-Recordings with a `_pt` or `_yt` directory hold prices instead, computed when they were recorded:
-
-- `PT` price is `notionalSize / pySize`, with the short side as bids and the long side as asks. `YT` price is 1 minus it, with the sides swapped.
-- Entries with the same price are summed. Entries with zero size, or a price at or above 1, are left out.
-- `impliedApy` is not recorded. The simulator estimates it from the price.
+Recordings with a `_pt` or `_yt` directory hold prices computed when they were
+recorded, without the rates. This version of Monte cannot replay them: to read
+one, use the version that recorded it.
 
 ### What the book does not show
 
@@ -144,7 +140,7 @@ A Pendle limit order is a signed offer that Pendle serves off chain. It locks no
 
 - **Unfunded orders stay visible.** An order whose maker no longer has the balance or the allowance cannot fill, but the book still shows it. The displayed quantity ahead of an order can therefore be too large, in the archive as in the simulator.
 - **The taker chooses the orders.** The contract fills the orders a taker passes and enforces no priority. Of 3,244 decoded fill transactions, 84% went through Pendle's router. The best rate usually goes first. On Monad, 97% of the better-priced orders that takers skipped had almost no balance or allowance left.
-- **Age does not decide at one rate.** On Monad, filling the smaller orders whole before the largest one explains 28 of 34 cases, and filling the oldest first explains 15. The book does not show individual orders, so the simulator cannot apply that rule. It puts our order behind the quantity shown at its rate, or in front of it with [`PendleFrontQueue`](../../concepts/simulator-fill-model/level-venues.md#pendle-lob-apy-keyed-levels). Run both to see how much a result depends on that place.
+- **Age does not decide at one rate.** On Monad, filling the smaller orders whole before the largest one explains 28 of 34 cases, and filling the oldest first explains 15. The book does not show individual orders, so the simulator cannot apply that rule. It puts our order behind the quantity shown at its level, or in front of it with [`PendleFrontQueue`](../../concepts/simulator-fill-model/level-venues.md#pendle-lob-apy-keyed-levels). Run both to see how much a result depends on that place.
 
 ### Trades and book alignment
 
@@ -191,7 +187,7 @@ For a `YT` order settled in `SY` (`token` is the market's `sy_address`), `yt_pri
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time).
-- **Venue time:** absent on Socket.IO frames. Book rows write `timestampNs = receivedTimestampNs`. Each fill stores its block time in `timestampNs`. Both the live stream and replay expose that time as `venue_timestamp_ns`. Older fills without block time use receive time to estimate APY. See [Clock field per venue](../../reference/market-data-spec/README.md#clock-field-per-venue).
+- **Venue time:** absent on Socket.IO frames. Book rows write `timestampNs = receivedTimestampNs`. Each fill stores its block time in `timestampNs`. Both the live stream and replay expose that time as `venue_timestamp_ns`. A recorded fill without block time uses receive time to estimate its yield. See [Clock field per venue](../../reference/market-data-spec/README.md#clock-field-per-venue).
 
 ::: details Socket.IO and REST comparison
 
@@ -233,20 +229,77 @@ Counters overlap. The largest costs included comparisons and Avro schema parsing
 
 ## Simulation
 
-`PENDLELOB` is simulatable on receive time via `QueueModel::PendleLob` (`crates/simulator/src/simulator/pendle_lob.rs`).
+A Strategy trades a market's `PT` and `YT` at ordinary token prices, and both
+execute against the market's one yield book. They are separate instruments with
+separate positions:
 
-- **APY-native queue tracking:** Pendle makers rest orders at fixed implied APY rather than fixed `accountingAsset` prices. About every 180 s, Pendle's Socket.IO server refreshes its clock and shifts all `PT` prices upward (and `YT` prices downward) without canceling orders, while on-chain `OrderFilledV2` fills print at exact `block.timestamp`. `QueueModel::PendleLob` keys the simulator's `LevelBook` by canonical quantized implied APY (`0.001%` = `1e-5` bucket, matching `precision_decimal = 3`) while inferring the time at which Socket.IO priced each image, so resting queues and consumed liquidity survive both cached repeats and clock refreshes. Prices are compared within the rounding of whole token units. With 6 decimals, a level or fill of a maker trading `YT` is rounded by up to `1 / yt_price` units, because Pendle divides its proceeds by the `YT` price. Simulation reads `pt_decimals` from the recorded `market_definition` segment header, falling back to inferring 6 vs. 18 decimals from observed quantities when `pt_decimals` is absent.
-- **Accounting-asset prices externally:** the `Feed`, strategy orders, passive fill prices, aggressive crossing fills, and PnL marks remain in `accountingAsset` prices. Within each APY bucket, executable depth is preserved per exact `accountingAsset` price slice; only an IOC takes them, and only those its exact price reaches. A limit order that crosses the book, post-only or not, rests until a taker fills it: posting on Pendle only signs an offer. A maker arriving through a resting order does not fill it, since Pendle never matches two makers. An order rests at an implied rate, so a passive fill pays the price of that rate at the trade's block time, which drifts from the submitted price as maturity nears. A resting order needs a price strictly between 0 and 1, and is rejected as `price_out_of_range` otherwise. The Quoter does not send such a price: near maturity, it stops asking for `PT` once its ask rounds to 1. IOC orders walk exact-price slices at each slice's own `accountingAsset` price.
-- **Expiry:** as soon as simulated time reaches or passes the maturity timestamp encoded in the instrument ID (`T <= 0`), snapshots, trades, and pending submissions or replacements invalidate the book and clear simulated liquidity even without another snapshot arriving.
-- **Yield and maturity:** `include_yield=True` counts `YT` interest and redemption at maturity. It needs the same market recorded on `PENDLE`; see [Yield and maturity](pendle.md#yield-and-maturity). Rewards paid for holding a token, such as MON, are counted with [`holder_rewards`](pendle.md#rewards-for-holding-pt-or-yt).
-- **Maker rewards:** `maker_rewards` reports what Pendle would have paid the simulated orders; see [Maker rewards](#maker-rewards).
-- **Whole token units:** when `pt_decimals <= 8` (for example 6 or 8 decimals), amounts and fees settle in whole units of `10^-pt_decimals` (such as `0.000001` for 6 decimals), as in the contract. A seller's proceeds are rounded down, and a buyer pays the next unit, so a fill price can differ from its rate by up to `10^-pt_decimals / quantity`. The contract rounds in units of the market's `SY`, so where one `SY` is not worth exactly 1 `accountingAsset`, a simulated fill can be about one unit off the real one, and the fee of a `YT` purchase up to `10^-pt_decimals / yt_price` off. Tokens with more than 8 decimals (such as 18) are not rounded, because `f64` cannot hold their last units.
-- **Taker fee:** makers pay nothing. Takers pay a fee on the PT value of the fill, even when they trade YT, and it falls with the time left. YT costs little, so the fee can be several percent of what a YT trade costs: on 24 December 2026, buying 518 YT-USDat on Monad for 1.93 USDat cost 0.058 more in fees (3%). Set `fees_bps` to the market's annual rate, for example `{"PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8": {"taker_per_year": 20.16}}`. The current rate is `feeRate` in Pendle's [market list](https://api-v2.pendle.finance/core/v1/143/markets/active) times 10,000. Pendle sets it per market and changes it every few days: this market moved between 13.8 and 23.6 bps from August to December 2026. For a past period, call `getLnFeeRateRoot(<YT address>)` on the limit router at a block of that period, then `feeRate = exp(result / 1e18) - 1`. A flat `taker` also works, but `fees_bps` must stay below 100 bps, too little for most YT. With `f = (1 + feeRate)^(years left)`, the fee is `pt_price * size` times:
-  - `1 - 1/f` when the taker sells PT or buys YT.
-  - `f - 1` when the taker buys PT or sells YT.
-- **Receive time only:** `supports_venue_time` is `false` because Socket.IO snapshots have no venue timestamp. Block time determines the APY of a fill. Receive time determines when the simulator processes it.
+| Instrument | Use |
+| --- | --- |
+| `PENDLELOB.1.USDAT_14JAN2027_4CCF6D` | The market's book. Signals read it, and its prices are yields. Nothing trades it directly. |
+| `PENDLELOB.1.PT_USDAT_14JAN2027_4CCF6D` | Orders and positions in `PT`, priced in the `accountingAsset` |
+| `PENDLELOB.1.YT_USDAT_14JAN2027_4CCF6D` | Orders and positions in `YT`, priced in the `accountingAsset` |
 
-See [Pendle LOB (APY-Keyed Levels)](../../concepts/simulator-fill-model/level-venues.md#pendle-lob-apy-keyed-levels) for details.
+To quote `PT` around the book's midpoint, turn that yield into a price with
+[`PriceFromApy`](../../signals/price-from-apy.md):
+
+```python
+BOOK = "PENDLELOB.1.USDAT_14JAN2027_4CCF6D"
+PT = "PENDLELOB.1.PT_USDAT_14JAN2027_4CCF6D"
+
+pt_price = PriceFromApy(Midpoint(BOOK), 1_799_884_800)  # maturity, in Unix seconds
+strategy = Strategy(actors=[Quoter(valuation=pt_price, instrument=PT, ...)], ...)
+simulation = StrategySimulation(
+    strategy=strategy,
+    simulator=SimulatorConfig(PT, receive_latency(10)),
+    instruments=[BOOK],  # the recording to replay
+    fees_bps={PT: {"taker_per_year": 20.16}},
+    ...,
+)
+```
+
+- **The Actors see token prices.** Monte shows each Actor the yield book
+  converted into its own token's price at that moment. Selling `PT` buys yield,
+  so the `PT` asks are the book's bids.
+- **Default PnL mark.** Without `pnl_mark_signal`, a `PT` or `YT` is marked to
+  the price of its book's `Microprice`, which is a yield.
+- **A crossed book pauses the Strategy.** Pendle never matches two makers, so a
+  book can stay crossed for days. As on any venue, a Strategy that requires that
+  book then waits. See [Feed Validity](../../architecture/feed-validity.md).
+
+### How orders fill
+
+- **A resting order keeps its yield, not its price.** Posting on Pendle signs a
+  fixed rate. The simulator takes the yield of your price when the order is
+  sent, and a fill pays the price of that yield in the trade's block. For
+  example, a `PT` bid at 0.99850 with 11.7 days left stands for 4.8% a year. Two
+  days later it pays 0.99875 for the same 4.8%. As maturity nears, a `PT` bid
+  and a `YT` ask therefore fill above the price they were sent at.
+- **Only a taker fills a resting order.** A limit order that crosses the book,
+  post-only or not, rests until a recorded trade reaches it.
+- **An IOC keeps its price.** It takes the levels its price reaches on arrival,
+  each at the price of the level's yield, since a taker on Pendle names token
+  amounts.
+- **`PT` and `YT` share the liquidity.** What a `PT` sale takes is gone for a
+  `YT` purchase, and resting orders in both wait in the same queue.
+- **Limits on prices.** A resting order needs a price strictly between 0 and 1,
+  and is rejected as `price_out_of_range` otherwise. Near maturity, the Quoter
+  stops asking for `PT` once its ask rounds to 1.
+- **The price step gets coarse in yield near maturity.** With 12 days left, a
+  `PT` tick of `0.000001` is about 0.003% of yield, or three of Pendle's 0.001%
+  steps. Set a smaller `tick_sizes` if the exact level matters.
+
+[Pendle LOB](../../concepts/simulator-fill-model/level-venues.md#pendle-lob-apy-keyed-levels)
+explains the queue and how a trade is matched to its level.
+
+### Fees, rounding and settlement
+
+- **Taker fee:** makers pay nothing. Takers pay a fee on the `PT` value of the fill, even when they trade `YT`, and it falls with the time left. `YT` costs little, so the fee can be several percent of what a `YT` trade costs: on 24 December 2026, buying 518 YT-USDat on Monad for 1.93 USDat cost 0.058 more in fees (3%). Set `fees_bps` to the market's annual rate, for example `{"PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8": {"taker_per_year": 20.16}}`. The current rate is `feeRate` in Pendle's [market list](https://api-v2.pendle.finance/core/v1/143/markets/active) times 10,000. Pendle sets it per market and changes it every few days: this market moved between 13.8 and 23.6 bps from August to December 2026. For a past period, call `getLnFeeRateRoot(<YT address>)` on the limit router at a block of that period, then `feeRate = exp(result / 1e18) - 1`. A flat `taker` also works, but `fees_bps` must stay below 100 bps, too little for most `YT`. With `f = (1 + feeRate)^(years left)`, the fee is `pt_price * size` times:
+  - `1 - 1/f` when the taker sells `PT` or buys `YT`.
+  - `f - 1` when the taker buys `PT` or sells `YT`.
+- **Whole token units:** with 8 decimals or fewer, amounts and fees settle in whole units of `10^-pt_decimals`, as in the contract. A seller's proceeds are rounded down, and a buyer pays the next unit, so a fill price can differ from its yield's by up to `10^-pt_decimals / quantity`. The contract rounds in units of the market's `SY`, so where one `SY` is not worth exactly 1 `accountingAsset`, a simulated fill can be about one unit off the real one, and the fee of a `YT` purchase up to `10^-pt_decimals / yt_price` off. Tokens with more decimals (such as 18) are not rounded, because `f64` cannot hold their last units.
+- **Maturity:** the book is cleared and orders are refused from the maturity in the instrument ID, even if no message arrives. `include_yield=True` counts `YT` interest and redemption at maturity. It needs the same market recorded on `PENDLE`; see [Yield and maturity](pendle.md#yield-and-maturity).
+- **Rewards:** [`maker_rewards`](#maker-rewards) reports what Pendle would have paid the simulated orders, and [`holder_rewards`](pendle.md#rewards-for-holding-pt-or-yt) what a token's holder earns, such as MON.
+- **Receive time only:** `supports_venue_time` is `false` because Socket.IO snapshots have no venue timestamp. Block time sets the price of a fill. Receive time sets when the simulator processes it.
 
 ## Maker rewards
 
@@ -408,7 +461,7 @@ cargo run -p monte-market-data-recorder --bin recorder -- pendle_lob
 MARKET_DATA_ROOT/pendlelob/events/<chain_id>_<market_address>/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro
 ```
 
-- **Rows:** one file per market holds `Book` and `Fill` rows, in receive order. Older recordings are in `<chain_id>_<market_address>_pt` and `_yt`.
+- **Rows:** one file per market holds `Book` and `Fill` rows, in receive order.
 - **Live stream:** `md.pendlelob.<symbol>.default`, such as `md.pendlelob.143.susde_28jan2027_9bf15c.default`. It carries the yield book and its trades, in the packets that replay builds from the archive.
 - **Schema:** [pendle_lob_event.avsc](../../../crates/market_data/schemas/pendle_lob_event.avsc).
 

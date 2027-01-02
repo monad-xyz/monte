@@ -8,7 +8,7 @@
 
 use crate::feed_policy::ResolvedFeedPolicy;
 use crate::market_data::{MarketUpdateHeader, SourceExchange};
-use monte_core::{InstrumentId, Timestamp};
+use monte_core::{InstrumentId, Timestamp, YieldToken, execution_book};
 use monte_feed::Feed;
 
 /// Where a feed sits in its Engine. Assigned when the feed is built and never
@@ -75,6 +75,15 @@ impl Feeds {
     /// The feed's index.
     pub fn index_of(&self, instrument: &InstrumentId) -> Option<FeedIndex> {
         self.by_instrument.get(instrument).copied()
+    }
+
+    /// The feed of the book that orders in `instrument` execute against.
+    pub fn execution_index_of(&self, instrument: &InstrumentId) -> Option<FeedIndex> {
+        // A token of a yield book has no feed of its own.
+        self.index_of(instrument).or_else(|| {
+            YieldToken::of(instrument)?;
+            self.index_of(&execution_book(instrument))
+        })
     }
 
     pub fn contains_key(&self, instrument: &InstrumentId) -> bool {

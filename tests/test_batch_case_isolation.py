@@ -117,17 +117,22 @@ class BatchCaseIsolationTest(unittest.TestCase):
             **settings,
         }
 
+        # Every case simulates all of them, as a batch requires.
+        traded = sorted({case.actors[0].instrument for case in strategies.values()})
+
         def run(root: Path, names: Sequence[str]) -> dict[str, dict[str, bytes]]:
             cases = []
             for name in names:
-                traded = strategies[name].actors[0].instrument
                 latency = (latencies or {}).get(name, receive_latency(50))
                 cases.append(
                     SimulationCase(
                         name,
                         strategies[name],
                         SimulationOutput(root / name, SIMULATION_CSVS),
-                        simulator=SimulatorConfig(traded, latency_model=latency),
+                        simulator=[
+                            SimulatorConfig(instrument, latency_model=latency)
+                            for instrument in traded
+                        ],
                     )
                 )
             StrategySimulationBatch(
@@ -207,6 +212,35 @@ class BatchCaseIsolationTest(unittest.TestCase):
             for mode, settings in modes.items()
         }
         self.assertEqual(self.changed_by_batching(cases, [COINBASE, KURU2]), {})
+
+    def test_cases_on_one_yield_book_match_their_solo_runs(self) -> None:
+        """PT and YT execute against their market's book, whose yields turn into
+        prices that move with time."""
+        book = "PENDLELOB.1.USDAT_14JAN2027_4CCF6D"
+        pt, yt = (book.replace("USDAT", f"{token}_USDAT") for token in ("PT", "YT"))
+        mid = Midpoint(book)
+
+        def case(instrument: str, edge: float, apy: Signal = mid, **settings: Any):
+            price = PriceFromApy(apy, 1_799_884_800, is_yt_price=instrument == yt)
+            return strategy(price, instrument, quantity=100, edge=edge, **settings)
+
+        cases = {
+            "pt": case(pt, 1.0),
+            "pt_modify": case(pt, 0.5, quoter={"price_change_mode": "modify"}),
+            "pt_taker": case(pt, 1.0, Constant(0.055), aggressor=True),
+            "pt_lagged": case(pt, 0.8, TimeLag(mid, 20)),
+            "yt": case(yt, 500.0),
+            "yt_taker": case(yt, 1.0, Constant(0.055), aggressor=True),
+        }
+        changed = self.changed_by_batching(
+            cases,
+            [book],
+            start_ns=1_798_871_710_000_000_000,
+            end_ns=1_798_872_550_000_000_000,
+            tick_sizes={pt: 1e-6, yt: 1e-6},
+            fees_bps={token: {"taker_per_year": 14.4} for token in (pt, yt)},
+        )
+        self.assertEqual(changed, {})
 
     def test_cases_with_the_same_clock_match_their_solo_runs(self) -> None:
         average = EMA(Midpoint(COINBASE), TimeClock(0.3), Constant(5))

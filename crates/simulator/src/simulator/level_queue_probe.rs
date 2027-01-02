@@ -25,7 +25,7 @@ impl LevelQueueEstimate {
             .with_level_queue_model(model)
             .validate()?;
         Ok(Self {
-            position: LevelQueuePosition::joining(Some(quantity.max(0.0))),
+            position: LevelQueuePosition::joining(Some(quantity.max(0.0)), model),
             model,
         })
     }

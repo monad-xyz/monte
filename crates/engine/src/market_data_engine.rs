@@ -2,7 +2,7 @@ use crate::feed_policy::FeedPolicyOverride;
 use crate::feeds::{FeedIndex, Feeds};
 use crate::market_data::*;
 use monte_config::{FeedConfig, FeedSettings, SignalConfig};
-use monte_core::{BookEvent, InstrumentId, SignalId, Timestamp};
+use monte_core::{BookEvent, InstrumentId, SignalId, Timestamp, YieldToken};
 use monte_feed::{
     BookUpdate, CrossingEvidence, DEFAULT_MAX_BOOK_DEPTH_BPS, Feed, FeedBookUpdate,
     FeedMultiLevelBookUpdate, FeedScalarUpdate, FeedTradeUpdate, MultiLevelBookUpdate,
@@ -1832,7 +1832,8 @@ impl MarketDataEngine {
 
     /// `aggregate_books` for only the named instruments. A side's levels are
     /// rebuilt whenever it changes, so building a deep book nobody reads costs
-    /// more than the reads themselves.
+    /// more than the reads themselves. An instrument whose orders execute
+    /// against a yield book gets that book in its own token's price.
     pub fn aggregate_books_for<'a>(
         &self,
         instruments: impl IntoIterator<Item = &'a InstrumentId>,
@@ -1842,15 +1843,23 @@ impl MarketDataEngine {
             if books.contains_key(instrument) {
                 continue;
             }
-            if let Some(feed) = self
-                .feeds
-                .get(instrument)
-                .filter(|feed| feed.has_book_data())
-            {
-                books.insert(instrument.clone(), feed.to_book_event());
+            if let Some(book) = self.execution_book_event(instrument) {
+                books.insert(instrument.clone(), book);
             }
         }
         books
+    }
+
+    fn execution_book_event(&self, instrument: &InstrumentId) -> Option<BookEvent> {
+        let feed = self.feeds.at(self.feeds.execution_index_of(instrument)?);
+        if !feed.has_book_data() {
+            return None;
+        }
+        let book = feed.to_book_event();
+        if feed.instrument() == instrument {
+            return Some(book);
+        }
+        YieldToken::of(instrument)?.view(&book, instrument, self.now_ns())
     }
 
     /// Whether `instrument`'s feed can be priced against: seeded, not marked

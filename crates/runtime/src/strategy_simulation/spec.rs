@@ -7,19 +7,19 @@ use super::settlement::{DEFAULT_YIELD_FEE_RATE, Schedule, add_funding, add_yield
 use anyhow::{Context, Result, anyhow, bail};
 use monte_config::{StrategyConfig, ValidationRegistry};
 use monte_core::fees::{MAX_FEE_BPS, valid_fee_bps};
-use monte_core::{InstrumentId, Timestamp};
+use monte_core::{InstrumentId, Timestamp, execution_book};
 use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
 use monte_market_data::replay::{
     HistoricalMarketDataReader, RecordedTicks, recorded_base_asset,
-    recorded_kraken_futures_definition, recorded_pendle_lob_pt_decimals, recorded_size_rules,
+    recorded_kraken_futures_definition, recorded_pendle_lob_definition, recorded_size_rules,
     size_units_for_step,
 };
 use monte_simulator::{
     DEFAULT_CANCEL_AHEAD_EXPONENT, KrakenFuturesRules, LatencyLeg, LatencyModel, LatencySample,
     LatencyTrace, LevelQueueModel, LighterAccountType, MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS,
-    OrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig, RequestLatency, SimulatorClock,
-    supports_venue_time,
+    OrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig, PendleLobRules, RequestLatency,
+    SimulatorClock, supports_venue_time,
 };
 use monte_strategy::OrderSizeRules;
 use monte_venues::fees::{
@@ -145,7 +145,7 @@ pub(crate) struct SimulationSpec {
     pub(crate) init_ns: Option<Timestamp>,
     pub(crate) default_tick_size: f64,
     pub(crate) kraken_futures: BTreeMap<InstrumentId, KrakenFuturesRules>,
-    pub(crate) pendle_lob_pt_decimals: BTreeMap<InstrumentId, u8>,
+    pub(crate) pendle_lob_rules: BTreeMap<InstrumentId, PendleLobRules>,
     pub(crate) tick_sizes: BTreeMap<InstrumentId, f64>,
     pub(crate) size_steps: BTreeMap<InstrumentId, f64>,
     pub(crate) min_order_notionals: BTreeMap<InstrumentId, f64>,
@@ -225,7 +225,7 @@ impl SimulationSpec {
             ignore_drawdown_limits: raw.ignore_drawdown_limits,
             strategy_cases,
             kraken_futures: BTreeMap::new(),
-            pendle_lob_pt_decimals: BTreeMap::new(),
+            pendle_lob_rules: BTreeMap::new(),
             market_data_root: raw.market_data_root,
             // Two names for one market (`KURU1.MONUSDC`, `KURU1.MONUSDC`) read
             // as one instrument; replay it once.
@@ -246,11 +246,14 @@ impl SimulationSpec {
         for simulator in &spec.simulators {
             let instrument = &simulator.instrument;
             if SourceExchange::from_instrument(instrument) == SourceExchange::PendleLob {
-                if let Some(pt_decimals) =
-                    recorded_pendle_lob_pt_decimals(&spec.market_data_root, instrument.as_str())?
+                let book = execution_book(instrument);
+                if let Some(market) = recorded_pendle_lob_definition(&spec.market_data_root, &book)?
                 {
-                    spec.pendle_lob_pt_decimals
-                        .insert(instrument.clone(), pt_decimals);
+                    let rules = PendleLobRules {
+                        pt_decimals: market.pt_decimals,
+                        precision_decimal: market.precision_decimal,
+                    };
+                    spec.pendle_lob_rules.insert(instrument.clone(), rules);
                 }
                 continue;
             }
@@ -657,6 +660,20 @@ impl SimulationSpec {
         {
             bail!(
                 "{prefix}cannot simulate {}: this venue has no fill model",
+                simulator.instrument
+            );
+        }
+        // Its orders would otherwise wait on a book that never comes.
+        if let Some((simulator, book)) = simulators
+            .iter()
+            .map(|simulator| (simulator, execution_book(&simulator.instrument)))
+            .find(|(simulator, book)| {
+                book != &simulator.instrument && !self.instruments.contains(book)
+            })
+        {
+            bail!(
+                "{prefix}cannot simulate {} without {book}, the book its orders execute against: \
+                 add it to instruments",
                 simulator.instrument
             );
         }
@@ -2050,7 +2067,7 @@ mod tests {
                     r#"{{
                   "strategy_path": "strategy.json",
                   "market_data_root": "/data/market_data",
-                  "instruments": ["KURU1.MONUSDC", "{instrument}"],
+                  "instruments": ["KURU1.MONUSDC", "PENDLELOB.143.SUSDE_28JAN2027_9BF15C"],
                   "start_ns": 1,
                   "end_ns": 2,
                   "default_tick_size": 0.000001,
@@ -2077,7 +2094,7 @@ mod tests {
                     r#"{{
                   "strategy_path": "strategy.json",
                   "market_data_root": "/data/market_data",
-                  "instruments": ["KURU1.MONUSDC", "{instrument}"],
+                  "instruments": ["KURU1.MONUSDC", "PENDLELOB.143.SUSDE_28JAN2027_9BF15C"],
                   "start_ns": 1,
                   "end_ns": 2,
                   "default_tick_size": 0.000001,
@@ -2260,6 +2277,7 @@ mod tests {
         } else {
             format!(", {fields}")
         };
+        let book = execution_book(&InstrumentId::from(instrument));
         let dir = test_dir("second-simulator-venue");
         let strategy_path = dir.join("strategy.json");
         let simulation_path = dir.join("simulation.json");
@@ -2270,7 +2288,7 @@ mod tests {
                 r#"{{
               "strategy_path": "strategy.json",
               "market_data_root": "/data/market_data",
-              "instruments": ["KURU1.MONUSDC", "{instrument}"],
+              "instruments": ["KURU1.MONUSDC", "{book}"],
               "start_ns": 1,
               "end_ns": 2,
               "default_tick_size": 0.000001,
@@ -3256,47 +3274,58 @@ mod tests {
     }
 
     #[test]
-    fn pendle_lob_spec_reads_pt_decimals_from_market_definition() {
-        let dir = test_dir("pendle_lob_pt_decimals");
+    fn a_pendle_lob_token_reads_its_rules_from_its_markets_recording() {
+        const BOOK: &str = "PENDLELOB.1.USD3_28JAN2027_111111";
+        const PT: &str = "PENDLELOB.1.PT_USD3_28JAN2027_111111";
+        let dir = test_dir("pendle_lob_rules");
         let md = dir.join("md");
-        let inst_6 = "PENDLELOB.1.PT_USD3_28JAN2027_111111";
-        let inst_18 = "PENDLELOB.1.PT_STRCX_28JAN2027_222222";
+        let definition = serde_json::json!({
+            "schema_version": 1,
+            "instrument": BOOK,
+            "chain_id": 1,
+            "market_address": "0x1111111111111111111111111111111111111111",
+            "sy_address": "0x2222222222222222222222222222222222222222",
+            "pt_address": "0x3333333333333333333333333333333333333333",
+            "yt_address": "0x4444444444444444444444444444444444444444",
+            "accounting_asset_address": "0x5555555555555555555555555555555555555555",
+            "pt_symbol": "PT-USD3-28JAN2027",
+            "sy_symbol": "SY-USD3",
+            "accounting_asset_symbol": "USDC",
+            "pt_decimals": 6,
+            "sy_decimals": 6,
+            "accounting_asset_decimals": 6,
+            "expiry": 1_801_094_400,
+            "precision_decimal": 2,
+        });
         write_test_avro_with_def(
-            &md.join("pendlelob/events/1_0x111111_pt/1970/01/01/1_100.avro"),
-            &serde_json::json!({"instrument": inst_6, "pt_decimals": 6}),
+            &md.join("pendlelob/events/1_0x1111/1970/01/01/1_100.avro"),
+            &definition,
         );
-        write_test_avro_with_def(
-            &md.join("pendlelob/events/1_0x222222_pt/1970/01/01/1_100.avro"),
-            &serde_json::json!({"instrument": inst_18, "pt_decimals": 18}),
-        );
-
-        for (inst, expected) in [(inst_6, 6u8), (inst_18, 18u8)] {
-            let case_dir = dir.join(format!("case_{expected}"));
-            fs::create_dir_all(&case_dir).unwrap();
-            fs::write(
-                case_dir.join("strategy.json"),
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "actors": [],
-                    "signals": [],
-                    "feeds": [{"instrument": inst}],
-                    "pnl_monitor_params": {"drawdown_reduce": 1, "drawdown_shutdown": 2}
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-            let sim_path = case_dir.join("simulation.json");
+        fs::write(
+            dir.join("strategy.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "actors": [],
+                "signals": [],
+                "feeds": [{"instrument": BOOK}],
+                "pnl_monitor_params": {"drawdown_reduce": 1, "drawdown_shutdown": 2}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sim_path = dir.join("simulation.json");
+        let load = |simulated: &str, instruments: &[&str]| {
             fs::write(
                 &sim_path,
                 serde_json::to_string_pretty(&serde_json::json!({
                     "strategy_path": "strategy.json",
                     "market_data_root": md,
-                    "instruments": [inst],
+                    "instruments": instruments,
                     "start_ns": 10,
                     "end_ns": 90,
                     "default_tick_size": 0.000001,
-                    "fees_bps": {inst: {"maker": 0.0, "taker": 5.0}},
+                    "fees_bps": {simulated: {"maker": 0.0, "taker": 5.0}},
                     "simulator": {
-                        "instrument": inst,
+                        "instrument": simulated,
                         "latency_model": {
                             "type": "constant_receive",
                             "alo_submit_ms": 0,
@@ -3308,13 +3337,24 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            let spec = SimulationSpec::from_path(&sim_path).unwrap();
-            assert_eq!(
-                spec.pendle_lob_pt_decimals.get(&InstrumentId::from(inst)),
-                Some(&expected),
-                "{inst}"
-            );
-        }
+            SimulationSpec::from_path(&sim_path)
+        };
+        let spec = load(PT, &[BOOK]).unwrap();
+        assert_eq!(
+            spec.pendle_lob_rules[&InstrumentId::from(PT)],
+            PendleLobRules {
+                pt_decimals: 6,
+                precision_decimal: 2
+            }
+        );
+        let error = load(PT, &[PT]).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("cannot simulate {PT} without {BOOK}")),
+            "{error}"
+        );
+        // The market's yield is not something to hold.
+        let error = load(BOOK, &[BOOK]).unwrap_err().to_string();
+        assert!(error.contains("cannot simulate"), "{error}");
 
         fs::remove_dir_all(dir).unwrap();
     }

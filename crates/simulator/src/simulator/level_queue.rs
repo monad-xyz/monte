@@ -40,11 +40,6 @@ pub(super) enum QueueModel {
     /// and `pyIndex` redraws, the book invalidates at maturity, and passive
     /// resting orders are rejected because the AMM holds no resting limit orders.
     PendleAmm(super::pendle_amm::PendleAmmModel),
-    /// Pendle Limit Order Book (`PENDLELOB`): resting limit orders live at
-    /// fixed implied APY rather than fixed PT/YT price, so `LevelBook` keys
-    /// levels, trades, and resting queues by canonical APY bucket while
-    /// executing fills at real `accountingAsset` prices.
-    PendleLob(super::pendle_lob::PendleLobModel),
 }
 
 impl QueueModel {
@@ -56,6 +51,7 @@ impl QueueModel {
         let levels = |images, book_lead_ns| {
             Some(Self::Levels(LevelFeed {
                 images,
+                whole_book: matches!(source, SourceExchange::Kalshi | SourceExchange::PendleLob),
                 is_kalshi: source == SourceExchange::Kalshi,
                 book_lead_ns,
                 drop_merge_ns: book_lead_ns,
@@ -129,6 +125,7 @@ impl QueueModel {
             // followed their exact same-venue-time reductions by 52.314 ms.
             SourceExchange::KrakenFutures => Some(Self::Levels(LevelFeed {
                 images: false,
+                whole_book: false,
                 is_kalshi: false,
                 book_lead_ns: 53 * NS_PER_MS,
                 // Only group by receive time when venue time is absent.
@@ -151,6 +148,7 @@ impl QueueModel {
             // `ticker` shows most trades first, by up to 13.7 ms on 2026-12-26.
             SourceExchange::Lighter => Some(Self::Levels(LevelFeed {
                 images: false,
+                whole_book: false,
                 is_kalshi: false,
                 book_lead_ns: 15 * NS_PER_MS,
                 drop_merge_ns: 15 * NS_PER_MS,
@@ -162,19 +160,11 @@ impl QueueModel {
             SourceExchange::Pendle => {
                 super::pendle_amm::PendleAmmModel::from_instrument(instrument).map(Self::PendleAmm)
             }
-            SourceExchange::PendleLob => super::pendle_lob::PendleLobModel::from_instrument(
-                instrument,
-                LevelFeed {
-                    images: true,
-                    is_kalshi: false,
-                    book_lead_ns: PENDLE_LOB_BOOK_LEAD_NS,
-                    drop_merge_ns: PENDLE_LOB_BOOK_LEAD_NS,
-                    matching: Matching::ReceiveTime,
-                    is_kraken_futures: false,
-                    crossing_spares_canceling: false,
-                },
-            )
-            .map(Self::PendleLob),
+            // Whole images about every 5 s. Fills follow their block by seconds,
+            // and may come before or after the image that shows them: unmeasured.
+            SourceExchange::PendleLob => {
+                super::pendle_lob::YieldBook::of(instrument, None).and_then(|_| levels(true, 0))
+            }
             // Measured 2026-12-28 on live wss://api.arcus.xyz/v1/ws: the book
             // arrives first for 563 of 786 trades, by up to 20.5 ms. See
             // level-venue-measurements.md.
@@ -219,10 +209,6 @@ const COINBASE_BOOK_LEAD_NS: Timestamp = 100 * NS_PER_MS;
 /// rather than the 380-645 ms perp trade-lag tail so a 20 ms book does not
 /// misclassify genuine cancels as shown trades.
 const GATE_BOOK_LEAD_NS: Timestamp = 200 * NS_PER_MS;
-/// Pendle Limit Order Book publishes Socket.IO book snapshots on a ~4-5 s
-/// cadence while on-chain `OrderFilledV2` logs arrive within ~1 s of block
-/// inclusion, so trades lead the book snapshots (`0` ns book lead).
-const PENDLE_LOB_BOOK_LEAD_NS: Timestamp = 0;
 /// How long a trade on a venue that sends level changes stands in for the
 /// change that will show it. Changes follow their trades within 150 ms on
 /// Bybit, OKX and Lighter, 4 ms on Kraken, and 600 ms on Coinbase. One that never comes was
@@ -267,6 +253,9 @@ pub(super) struct LevelFeed {
     /// Each book message is an image of every level the venue shows, rather
     /// than changes to the levels that moved.
     pub(super) images: bool,
+    /// Whether the book is known at every price: one it does not show is
+    /// empty, even past its deepest level.
+    pub(super) whole_book: bool,
     /// How long a level's drop can come before the trades it shows. Zero on
     /// a venue whose trades come before the book message that shows them.
     pub(super) book_lead_ns: Timestamp,
@@ -402,21 +391,13 @@ impl JoinsBehind {
 }
 
 impl LevelQueuePosition {
-    /// An order joining the back of a level that shows `quantity`, or one out
-    /// of view.
-    pub(super) fn joining(quantity: Option<f64>) -> Self {
-        match quantity {
-            Some(quantity) => Self::in_view(quantity, quantity),
-            None => Self::OutOfView,
-        }
-    }
-
-    /// An order joining a PENDLELOB level that shows `quantity`, on the side of
-    /// it that `model` says, or one out of view.
-    pub(super) fn joining_pendle(quantity: Option<f64>, model: LevelQueueModel) -> Self {
+    /// An order joining a level that shows `quantity`, on the side of it that
+    /// `model` says, or one out of view.
+    pub(super) fn joining(quantity: Option<f64>, model: LevelQueueModel) -> Self {
         match (quantity, model) {
             (Some(quantity), LevelQueueModel::PendleFront) => Self::in_view(0.0, quantity),
-            _ => Self::joining(quantity),
+            (Some(quantity), _) => Self::in_view(quantity, quantity),
+            (None, _) => Self::OutOfView,
         }
     }
 
@@ -501,7 +482,7 @@ impl LevelQueuePosition {
             joins_behind,
         } = self
         else {
-            *self = Self::joining(Some(quantity));
+            *self = Self::joining(Some(quantity), model);
             return;
         };
         let (ahead, level_quantity) = (*current, *held);
@@ -615,6 +596,7 @@ impl LevelBook {
     pub(super) fn can_follow_snapshot(&self, source: &Self) -> bool {
         self.feed.images == source.feed.images
             && (!self.feed.images
+                || self.feed.whole_book
                 || self.shares_depth(source)
                 || (self.quantities.is_empty()
                     && source.quantities.is_empty()
@@ -1031,18 +1013,6 @@ impl LevelBook {
         if quantity <= QTY_EPSILON {
             return;
         }
-        self.apply_print_depth(timestamp, resting_side, price, quantity, batch);
-    }
-
-    // A valid print can clear better levels even if its exact price has no depth.
-    pub(super) fn apply_print_depth(
-        &mut self,
-        timestamp: Timestamp,
-        resting_side: Side,
-        price: f64,
-        quantity: f64,
-        batch: Option<Timestamp>,
-    ) {
         let mut inserted_traded = false;
         let better_batch = batch.filter(|_| self.feed.matching == Matching::NetChanges);
         let may_have_better = match resting_side {
@@ -1071,7 +1041,7 @@ impl LevelBook {
             }
         }
         let key = LevelKey::new(resting_side, price);
-        if quantity > QTY_EPSILON && (batch.is_some() || self.quantities.contains_key(&key)) {
+        if batch.is_some() || self.quantities.contains_key(&key) {
             self.traded
                 .entry(key)
                 .or_default()
@@ -1096,9 +1066,7 @@ impl LevelBook {
         if let Some(quantity) = self.level(key) {
             return Some(quantity);
         }
-        // A seeded Kalshi snapshot covers the full book, including prices
-        // beyond the last occupied level and levels subsequently deleted.
-        if self.feed.is_kalshi {
+        if self.feed.whole_book {
             return Some(0.0);
         }
         // A Kraken print can exhaust the last known level before the
@@ -1303,6 +1271,19 @@ impl LevelBook {
         })
     }
 
+    /// The levels of `side` priced within `bounds`, lowest first, with what trades
+    /// have left of them.
+    pub(super) fn levels_between(
+        &self,
+        side: Side,
+        bounds: [f64; 2],
+    ) -> impl Iterator<Item = (f64, f64)> + '_ {
+        let [low, high] = bounds.map(Bound::Included);
+        self.quantities
+            .range(LevelKey::range(side, (low, high)))
+            .filter_map(|(&key, _)| Some((key.price(), self.level(key)?)))
+    }
+
     /// Whether `snapshot` shows exactly the levels held here.
     pub(super) fn shows(&self, snapshot: &BookSnapshot) -> bool {
         let same = |side, levels: &[monte_feed::FeedBookLevel]| {
@@ -1463,6 +1444,7 @@ mod tests {
 
     const IMAGES: LevelFeed = LevelFeed {
         images: true,
+        whole_book: false,
         book_lead_ns: 0,
         drop_merge_ns: 0,
         matching: Matching::ReceiveTime,
@@ -1475,6 +1457,7 @@ mod tests {
     /// does.
     const LEADING_IMAGES: LevelFeed = LevelFeed {
         images: true,
+        whole_book: false,
         book_lead_ns: 5 * NS_PER_MS,
         drop_merge_ns: 5 * NS_PER_MS,
         matching: Matching::ReceiveTime,
@@ -1486,6 +1469,7 @@ mod tests {
     /// Changes from a venue whose trades lead its book, as Bybit's do.
     const CHANGES: LevelFeed = LevelFeed {
         images: false,
+        whole_book: false,
         book_lead_ns: 0,
         drop_merge_ns: 0,
         matching: Matching::ReceiveTime,
@@ -1561,14 +1545,14 @@ mod tests {
     /// it, whatever the exponent says.
     #[test]
     fn a_cancel_with_nothing_behind_is_all_ahead() {
-        let mut position = LevelQueuePosition::joining(Some(100.0));
+        let mut position = LevelQueuePosition::joining(Some(100.0), POWER);
         position.on_level(90.0, POWER, None);
         assert_eq!(position, in_view(90.0, 90.0));
     }
 
     #[test]
     fn a_cancel_splits_by_the_share_ahead() {
-        let mut position = LevelQueuePosition::joining(Some(100.0));
+        let mut position = LevelQueuePosition::joining(Some(100.0), POWER);
         position.on_level(150.0, POWER, None);
         assert_eq!(position.ahead(), Some(100.0));
         // 100 of 150 ahead: (2/3)^2 = 4/9 of the 30 canceled was ahead.
@@ -1601,7 +1585,7 @@ mod tests {
     /// other orders too, so the size need only come within 1%.
     #[test]
     fn an_order_that_joined_behind_us_leaves_from_behind() {
-        let mut position = LevelQueuePosition::joining(Some(360_000.0));
+        let mut position = LevelQueuePosition::joining(Some(360_000.0), POWER);
         position.on_level(114_000.0, POWER, None);
         assert_eq!(position.ahead(), Some(114_000.0));
         for _ in 0..4 {
@@ -1620,7 +1604,7 @@ mod tests {
     /// add up to: they cannot all still be there.
     #[test]
     fn joins_behind_fit_in_the_quantity_behind() {
-        let mut position = LevelQueuePosition::joining(Some(100.0));
+        let mut position = LevelQueuePosition::joining(Some(100.0), POWER);
         position.on_level(150.0, POWER, None);
         position.on_level(180.0, POWER, None);
         // 80 behind, of joins of 50 and 30; then everything behind leaves.
@@ -1649,7 +1633,7 @@ mod tests {
 
     #[test]
     fn an_order_out_of_view_joins_the_back_once_its_level_is_shown() {
-        let mut position = LevelQueuePosition::joining(None);
+        let mut position = LevelQueuePosition::joining(None, POWER);
         assert_eq!(position.on_trade(5.0, None), 0.0);
         position.on_level(20.0, POWER, None);
         assert_eq!(position, in_view(20.0, 20.0));
@@ -2058,9 +2042,9 @@ mod tests {
         // Two resting orders at the same price with different join histories:
         // RiskAverse always satisfies ahead_1 <= ahead_2 even across JoinsBehind
         // 1%-tolerance matches and arbitrary cancel sizes.
-        let mut o1 = LevelQueuePosition::joining(Some(40.0));
+        let mut o1 = LevelQueuePosition::joining(Some(40.0), POWER);
         o1.on_level(60.0, LevelQueueModel::RiskAverse, None);
-        let mut o2 = LevelQueuePosition::joining(Some(60.0));
+        let mut o2 = LevelQueuePosition::joining(Some(60.0), POWER);
         for (ts, qty) in [(2, 100.0), (3, 30.0), (4, 80.0), (5, 25.0), (6, 0.0)] {
             o1.on_level(qty, LevelQueueModel::RiskAverse, None);
             o2.on_level(qty, LevelQueueModel::RiskAverse, None);
@@ -2102,7 +2086,7 @@ mod tests {
         for model in models {
             for trial in 0..50 {
                 let init_qty = 0.001 + rng.next_f64() * 1000.0;
-                let mut pos = LevelQueuePosition::joining(Some(init_qty));
+                let mut pos = LevelQueuePosition::joining(Some(init_qty), POWER);
                 let mut ts = 0u64;
                 let feed = if trial % 2 == 0 {
                     CHANGES

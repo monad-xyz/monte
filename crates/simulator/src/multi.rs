@@ -136,19 +136,18 @@ impl MultiInstrumentOrderBookExchangeSimulator {
         &self.gas
     }
 
-    /// Sample `instrument`'s orders at each of `ranges`, oldest first, to work
-    /// out Pendle's maker rewards.
+    /// Sample the orders on `instrument`'s book at each of `ranges`, oldest
+    /// first, to work out Pendle's maker rewards. They cover `PT` and `YT` alike.
     pub fn with_reward_ranges(
         mut self,
         instrument: &InstrumentId,
         ranges: Arc<[RewardRanges]>,
     ) -> Result<Self, ExecutionError> {
-        self.sole_simulator_for_mut(instrument, "maker rewards")?
-            .meter_rewards(ranges);
+        self.simulator_for_mut(instrument)?.meter_rewards(ranges);
         Ok(self)
     }
 
-    /// `instrument`'s orders at each reward range reached so far.
+    /// The orders on `instrument`'s book at each reward range reached so far.
     pub fn reward_samples(&self, instrument: &InstrumentId) -> &[RewardSample] {
         self.simulator_for(instrument)
             .map_or(&[], OrderBookExchangeSimulator::reward_samples)
@@ -907,16 +906,8 @@ mod tests {
     }
 
     #[test]
-    fn settings_for_a_whole_book_are_refused_when_instruments_share_it() {
+    fn instruments_that_share_a_book_need_the_same_config() {
         let config = OrderBookExchangeSimulatorConfig::new(0, 0);
-        let rewards = on_book(&[PT, YT], config).with_reward_ranges(&PT.into(), Arc::from([]));
-        assert!(rewards.is_err());
-        assert!(
-            on_book(&[PT], config)
-                .with_reward_ranges(&PT.into(), Arc::from([]))
-                .is_ok()
-        );
-
         let slower = OrderBookExchangeSimulatorConfig::new(1, 0);
         let mixed = MultiInstrumentOrderBookExchangeSimulator::with_books(
             [(PT.into(), config), (YT.into(), slower)],

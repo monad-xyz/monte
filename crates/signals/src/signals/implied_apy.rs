@@ -27,7 +27,7 @@
 //! of zero or less.
 
 use monte_config::SignalConfig;
-use monte_core::SignalId;
+use monte_core::{SignalId, yield_token_price};
 
 use super::time_to_expiry::{NS_PER_YEAR, required_expiry_ns_param};
 use crate::{
@@ -126,14 +126,7 @@ impl ImpliedApySignal {
     }
 
     fn price(&self, apy: f64, t_years: f64) -> Option<f64> {
-        let ln_pt_price = -libm::log1p(apy) * t_years;
-        // `expm1` keeps the digits of a YT price near zero, which `1 - exp`
-        // would lose.
-        let price = if self.is_yt_price {
-            -libm::expm1(ln_pt_price)
-        } else {
-            libm::exp(ln_pt_price)
-        };
+        let price = yield_token_price(self.is_yt_price, apy, t_years);
         // False for the NaN of an APY below -1.
         (price > 0.0 && price < 1.0).then_some(price)
     }

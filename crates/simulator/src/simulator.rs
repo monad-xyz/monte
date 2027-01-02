@@ -6,7 +6,7 @@ mod maker_rewards;
 mod pendle_amm;
 mod pendle_fee;
 mod pendle_lob;
-pub(crate) use pendle_lob::PendleRest;
+pub(crate) use pendle_lob::YieldOrder;
 mod traded;
 mod traits;
 
@@ -32,7 +32,9 @@ use monte_core::venue_capabilities::{
     FilledTotal, ModifySupport, VenueCapabilities, child_cancel_reaches_parent, modify_total_rule,
     venue_capabilities_for_instrument,
 };
-use monte_core::{InstrumentId, InternalOrderId, OrderId, Side, Timestamp, VenueOrderId};
+use monte_core::{
+    InstrumentId, InternalOrderId, OrderId, Side, Timestamp, VenueOrderId, execution_book,
+};
 use monte_engine::{
     BookSnapshot, LevelUpdate, MarketDataPacket, MarketDataUpdate, MarketDataUpdatePayload,
     SourceExchange, TradeOrderUpdate,
@@ -52,6 +54,7 @@ use std::{
 #[derive(Clone, Debug)]
 struct PendingSubmission {
     held: bool,
+    sent_timestamp: Timestamp,
     visible_timestamp: Timestamp,
     sequence: u64,
     order: GenericOrder,
@@ -71,6 +74,7 @@ struct PendingCancel {
 
 #[derive(Clone, Debug)]
 struct PendingReplace {
+    sent_timestamp: Timestamp,
     visible_timestamp: Timestamp,
     sequence: u64,
     replace: GenericReplace,
@@ -214,9 +218,8 @@ pub struct OrderBookExchangeSimulator {
     /// The venue's levels, on a level venue. Empty otherwise.
     level_book: LevelBook,
     clmm_curves: BTreeMap<LevelKey, monte_feed::CurveRange>,
-    /// Per-bucket exact-price depth and cached pricing clock for `PENDLELOB`,
-    /// kept empty on all price-keyed venues.
-    pendle_lob: pendle_lob::PendleLobState,
+    /// What turns a price into a yield on a `PENDLELOB` book, which is in yield.
+    yield_book: Option<pendle_lob::YieldBook>,
     /// Book timestamp and consumed-liquidity carryover state for `PENDLE` AMM.
     pendle_amm: pendle_amm::PendleAmmState,
     /// Whether the venue is order-by-order, so updates remove the real orders
@@ -270,8 +273,8 @@ impl OrderBookExchangeSimulator {
             "taker_fee_per_year_bps is only supported on PENDLELOB instruments; got {instrument}"
         );
         assert!(
-            exchange == SourceExchange::PendleLob || config.pendle_lob_pt_decimals.is_none(),
-            "pendle_lob_pt_decimals is only supported on PENDLELOB instruments; got {instrument}"
+            exchange == SourceExchange::PendleLob || config.pendle_lob_rules.is_none(),
+            "pendle_lob_rules is only supported on PENDLELOB instruments; got {instrument}"
         );
         let is_lighter = exchange == SourceExchange::Lighter;
         assert!(
@@ -283,13 +286,8 @@ impl OrderBookExchangeSimulator {
             "level_queue_model pendle_front is only supported on PENDLELOB instruments; got \
              {instrument}"
         );
-        let mut queue_model =
+        let queue_model =
             QueueModel::for_instrument(&instrument).unwrap_or(QueueModel::OrderByOrder);
-        if let (QueueModel::PendleLob(model), Some(pt_decimals)) =
-            (&mut queue_model, config.pendle_lob_pt_decimals)
-        {
-            model.set_pt_decimals(pt_decimals);
-        }
         Self {
             capabilities: venue_capabilities_for_instrument(&instrument),
             modify_total_rule: modify_total_rule(&instrument),
@@ -302,12 +300,11 @@ impl OrderBookExchangeSimulator {
             clmm_curves: BTreeMap::new(),
             level_book: LevelBook::new(match queue_model {
                 QueueModel::Levels(feed) => feed,
-                QueueModel::PendleLob(model) => model.feed,
                 QueueModel::OrderByOrder | QueueModel::Clmm | QueueModel::PendleAmm(_) => {
                     LevelFeed::default()
                 }
             }),
-            pendle_lob: pendle_lob::PendleLobState::default(),
+            yield_book: pendle_lob::YieldBook::of(&instrument, config.pendle_lob_rules),
             pendle_amm: pendle_amm::PendleAmmState::default(),
             instrument,
             traded: None,
@@ -352,7 +349,11 @@ impl OrderBookExchangeSimulator {
     /// venue (see `QueueModel::for_instrument`). Anywhere else an order would
     /// join an empty queue and fill on every trade at its price.
     pub fn simulates(instrument: &InstrumentId) -> bool {
-        QueueModel::for_instrument(instrument).is_some()
+        // `PENDLELOB` trades `PT` and `YT`, not the yield its book is in.
+        let trades_its_book = SourceExchange::from_instrument(instrument)
+            != SourceExchange::PendleLob
+            || pendle_lob::token_of(instrument).is_some();
+        trades_its_book && QueueModel::for_instrument(&execution_book(instrument)).is_some()
     }
 
     pub fn instrument(&self) -> &InstrumentId {
@@ -420,7 +421,7 @@ impl OrderBookExchangeSimulator {
     }
 
     fn counts_book_cross_fills(&self) -> bool {
-        matches!(self.queue_model, QueueModel::Levels(_))
+        matches!(self.queue_model, QueueModel::Levels(_)) && self.yield_book.is_none()
     }
 
     pub fn submit_generic(
@@ -520,6 +521,7 @@ impl OrderBookExchangeSimulator {
         let sequence = self.next_sequence();
         self.pending_submissions.push(PendingSubmission {
             held: false,
+            sent_timestamp: timestamp,
             visible_timestamp,
             sequence,
             order,
@@ -690,6 +692,7 @@ impl OrderBookExchangeSimulator {
                 });
             self.pending_replaces.push(PendingReplace {
                 remaining_of_total,
+                sent_timestamp: timestamp,
                 visible_timestamp,
                 sequence,
                 replace,
@@ -999,6 +1002,7 @@ impl OrderBookExchangeSimulator {
         };
         let resting_side = opposite_side(trade.trade_update().side);
         matches!(self.queue_model, QueueModel::Levels(_))
+            && self.yield_book.is_none()
             && update
                 .header
                 .venue_timestamp_ns
@@ -1022,10 +1026,7 @@ impl OrderBookExchangeSimulator {
         }
         if matches!(
             self.queue_model,
-            QueueModel::Levels(_)
-                | QueueModel::Clmm
-                | QueueModel::PendleAmm(_)
-                | QueueModel::PendleLob(_)
+            QueueModel::Levels(_) | QueueModel::Clmm | QueueModel::PendleAmm(_)
         ) {
             match &update.payload {
                 // Off-book prints never consume visible depth.
@@ -1101,10 +1102,7 @@ impl OrderBookExchangeSimulator {
         self.advance_to(snapshot.timestamp);
         if matches!(
             self.queue_model,
-            QueueModel::Levels(_)
-                | QueueModel::Clmm
-                | QueueModel::PendleAmm(_)
-                | QueueModel::PendleLob(_)
+            QueueModel::Levels(_) | QueueModel::Clmm | QueueModel::PendleAmm(_)
         ) {
             self.apply_level_image(
                 snapshot,
@@ -1160,32 +1158,19 @@ impl OrderBookExchangeSimulator {
             // orders the pool never reached.
             return;
         }
-        if let QueueModel::PendleLob(model) = &mut self.queue_model {
-            model.observe_quantities(std::iter::once(update.size));
-            let model = *model;
+        if let Some(book) = self.yield_book {
             if self.invalidate_if_pendle_expired(update.timestamp) {
                 return;
             }
-            // Block time determines price, while receive time schedules the print.
-            // Legacy recordings only have receive time.
-            let pricing_ts = venue_timestamp.unwrap_or(update.timestamp);
-            let mut error = model.settlement_error(update.price, update.size);
-            if venue_timestamp.is_none() {
-                error += model.drift(update.price, pricing_ts, pendle_lob::PRINT_DELAY_NS);
-            }
-            let Some(print) = self.match_pendle_print(
-                model,
-                resting_side,
-                (update.price, update.size),
-                pricing_ts,
-                error,
-            ) else {
-                return;
-            };
+            // The block's time sets the prices, while receive time schedules the
+            // print.
+            let block = venue_timestamp.unwrap_or(update.timestamp);
+            let (level, print) =
+                self.locate_print(book, resting_side, update.price, update.size, block);
             self.fill_level_trade(
                 update.timestamp,
                 resting_side,
-                print.key,
+                level,
                 update.size,
                 batch,
                 Some(print),
@@ -1504,20 +1489,17 @@ impl OrderBookExchangeSimulator {
         trade_price: f64,
     ) -> Vec<(LevelKey, InternalOrderId)> {
         self.orders_best_first(resting_side, |order| {
-            trade_price_crosses_order(order.side, trade_price, order.queue_price)
+            trade_price_crosses_order(order.book_side, trade_price, order.queue_price)
         })
     }
 
-    // Compare orders submitted across clock refreshes at one common time, by
-    // their own rate. Orders at one rate tie, whenever they were submitted: the
-    // rounding drops what projecting the price adds, far below an APY bucket.
+    /// What ranks our orders at one side of the book. Yields of orders sent at
+    /// different times for one level differ by float noise, which the rounding
+    /// drops.
     fn order_priority_price(&self, order: &SimulatedOrder) -> f64 {
-        match (self.queue_model, order.pendle_rate) {
-            (QueueModel::PendleLob(_), Some(rate)) => {
-                let common = self.pendle_lob.pricing_timestamp(order.side, rate.clock);
-                (self.pendle_price_at(order, common) * 1e10).round() / 1e10
-            }
-            _ => order.price,
+        match order.yield_order {
+            Some(terms) => (terms.implied_yield * 1e10).round() / 1e10,
+            None => order.price,
         }
     }
 
@@ -1525,39 +1507,13 @@ impl OrderBookExchangeSimulator {
     /// A Pendle limit order is only a signed offer: posting it takes nothing,
     /// and just an IOC, which stands for a call to the router, does.
     fn crossing_orders_rest(&self) -> bool {
-        matches!(self.queue_model, QueueModel::PendleLob(_))
+        self.yield_book.is_some()
     }
 
-    /// A Pendle order rests at an implied rate, which only a price strictly
+    /// A Pendle order rests at an implied yield, which only a price strictly
     /// between 0 and 1 has.
     fn price_can_rest(&self, price: f64) -> bool {
-        !matches!(self.queue_model, QueueModel::PendleLob(_)) || (price > 0.0 && price < 1.0)
-    }
-
-    /// A resting order keeps its implied rate, so its price moves with time.
-    fn pendle_price_at(&self, order: &SimulatedOrder, timestamp: Timestamp) -> f64 {
-        match (self.queue_model, order.pendle_rate) {
-            (QueueModel::PendleLob(model), Some(rate)) => {
-                model.implied_price_at(rate.price, rate.clock, timestamp)
-            }
-            _ => order.price,
-        }
-    }
-
-    /// The price at which a print of block time `timestamp` fills our order.
-    ///
-    /// Time only improves the price of a `PT` ask or a `YT` bid. A block older
-    /// than the image we priced the order on, or an image whose clock we do not
-    /// know, can still project it a little past the submitted price.
-    fn pendle_fill_price_at(&self, order: &SimulatedOrder, timestamp: Timestamp) -> f64 {
-        let price = self.pendle_price_at(order, timestamp);
-        match (self.queue_model, order.side) {
-            (QueueModel::PendleLob(model), side) if !model.buys_pt(side) => match side {
-                Side::Buy => price.min(order.price),
-                Side::Sell => price.max(order.price),
-            },
-            _ => price,
-        }
+        self.yield_book.is_none() || (price > 0.0 && price < 1.0)
     }
 
     /// Our orders on `side` that `include` picks, best price first and in
@@ -1570,10 +1526,10 @@ impl OrderBookExchangeSimulator {
         let mut orders = self
             .live_orders
             .iter()
-            .filter(|(_, order)| order.side == side && include(order))
+            .filter(|(_, order)| order.book_side == side && include(order))
             .map(|(local_order_id, order)| {
                 (
-                    LevelKey::new(order.side, order.queue_price),
+                    LevelKey::new(order.book_side, order.queue_price),
                     self.order_priority_price(order),
                     order.sequence,
                     local_order_id.clone(),
@@ -1716,64 +1672,68 @@ impl OrderBookExchangeSimulator {
         if quantity <= QTY_EPSILON {
             return 0.0;
         }
-        let Some((fill_quantity, side, remaining_size, fully_filled, visible_timestamp)) = ({
-            let Some(order) = self.live_orders.get_mut(local_order_id) else {
-                return 0.0;
-            };
-            let mut fill_quantity = order.remaining_size.min(quantity);
-            if fill_quantity <= QTY_EPSILON {
-                return 0.0;
-            }
-            // A fill that leaves only float noise takes the whole order, and
-            // says so: the order manager must see the same full fill we do,
-            // as a venue reports one (Crystal's `remaining == 0`). A trade
-            // size converted from quote, such as 6.324 / 0.02108 for 300,
-            // otherwise leaves the order open there with nothing to close it.
-            let fully_filled = order.remaining_size - fill_quantity <= QTY_EPSILON;
-            if fully_filled {
-                fill_quantity = order.remaining_size;
-            }
-            order.remaining_size = if fully_filled {
-                0.0
-            } else {
-                order.remaining_size - fill_quantity
-            };
-            let visible_timestamp = self
-                .config
-                .fill_visible_timestamp(timestamp)
-                .max(order.accepted_timestamp);
-            if !fully_filled && self.modify_total_rule.is_some() {
-                for pending in &mut self.pending_replaces {
-                    if &pending.replace.parent.local_order_id == local_order_id
-                        && let Some(remaining) = &mut pending.remaining_of_total
-                    {
-                        *remaining -= fill_quantity;
+        let Some((fill_quantity, side, token, remaining_size, fully_filled, visible_timestamp)) =
+            ({
+                let Some(order) = self.live_orders.get_mut(local_order_id) else {
+                    return 0.0;
+                };
+                let mut fill_quantity = order.remaining_size.min(quantity);
+                if fill_quantity <= QTY_EPSILON {
+                    return 0.0;
+                }
+                // A fill that leaves only float noise takes the whole order, and
+                // says so: the order manager must see the same full fill we do,
+                // as a venue reports one (Crystal's `remaining == 0`). A trade
+                // size converted from quote, such as 6.324 / 0.02108 for 300,
+                // otherwise leaves the order open there with nothing to close it.
+                let fully_filled = order.remaining_size - fill_quantity <= QTY_EPSILON;
+                if fully_filled {
+                    fill_quantity = order.remaining_size;
+                }
+                order.remaining_size = if fully_filled {
+                    0.0
+                } else {
+                    order.remaining_size - fill_quantity
+                };
+                let visible_timestamp = self
+                    .config
+                    .fill_visible_timestamp(timestamp)
+                    .max(order.accepted_timestamp);
+                if !fully_filled && self.modify_total_rule.is_some() {
+                    for pending in &mut self.pending_replaces {
+                        if &pending.replace.parent.local_order_id == local_order_id
+                            && let Some(remaining) = &mut pending.remaining_of_total
+                        {
+                            *remaining -= fill_quantity;
+                        }
+                    }
+                    let received = arrival(
+                        self.latency_trace.as_deref(),
+                        LatencyLeg::Response,
+                        visible_timestamp,
+                        self.config.response_latency_ns(),
+                    );
+                    if received > timestamp {
+                        order.unreported_fills.retain(|(at, _)| *at > timestamp);
+                        order.unreported_fills.push((received, fill_quantity));
                     }
                 }
-                let received = arrival(
-                    self.latency_trace.as_deref(),
-                    LatencyLeg::Response,
+                Some((
+                    fill_quantity,
+                    order.side,
+                    order.yield_order.map(|terms| terms.token),
+                    order.remaining_size,
+                    fully_filled,
                     visible_timestamp,
-                    self.config.response_latency_ns(),
-                );
-                if received > timestamp {
-                    order.unreported_fills.retain(|(at, _)| *at > timestamp);
-                    order.unreported_fills.push((received, fill_quantity));
-                }
-            }
-            Some((
-                fill_quantity,
-                order.side,
-                order.remaining_size,
-                fully_filled,
-                visible_timestamp,
-            ))
-        }) else {
+                ))
+            })
+        else {
             return 0.0;
         };
         let fill_id = self.next_fill_id();
         let price = self.settled_price(liquidity, side, price, fill_quantity);
-        let fee_quote = self.fill_fee_quote(liquidity, side, price, fill_quantity, timestamp);
+        let fee_quote =
+            self.fill_fee_quote(liquidity, token, side, price, fill_quantity, timestamp);
         self.fill_count += 1;
         if book_cross {
             let instrument = self.instrument_of(local_order_id).clone();
@@ -1999,22 +1959,23 @@ impl OrderBookExchangeSimulator {
             return;
         }
         let exchange_order_id = self.next_exchange_order_id();
-        let (pendle_rest, pendle_rate, queue_price) = self.queue_price_for(
+        let (book_side, queue_price, yield_order) = self.resting_place(
+            &pending.order.local_order_id,
             pending.order.side,
             pending.order.price,
-            pending.visible_timestamp,
+            pending.sent_timestamp,
         );
         let (attached_behind_order_id, level_queue) =
-            self.queue_back(LevelKey::new(pending.order.side, queue_price), pendle_rest);
+            self.queue_back(LevelKey::new(book_side, queue_price));
         let order = SimulatedOrder {
             post_only: pending.post_only,
             local_order_id: pending.order.local_order_id.clone(),
             exchange_order_id: exchange_order_id.clone(),
             side: pending.order.side,
             price: pending.order.price,
+            book_side,
             queue_price,
-            pendle_rest,
-            pendle_rate,
+            yield_order,
             size: pending.order.size,
             remaining_size: pending.order.size,
             unreported_fills: Vec::new(),
@@ -2058,10 +2019,16 @@ impl OrderBookExchangeSimulator {
         held: bool,
     ) {
         let mut amm_swap = pendle_amm::SwapProgress::default();
-        while let Some((side, limit_price, remaining_size)) = self
-            .live_orders
-            .get(local_order_id)
-            .map(|order| (order.side, order.price, order.remaining_size))
+        while let Some((side, limit_price, remaining_size, book_side, terms)) =
+            self.live_orders.get(local_order_id).map(|order| {
+                (
+                    order.side,
+                    order.price,
+                    order.remaining_size,
+                    order.book_side,
+                    order.yield_order,
+                )
+            })
         {
             if remaining_size <= QTY_EPSILON {
                 break;
@@ -2109,18 +2076,9 @@ impl OrderBookExchangeSimulator {
                         (quantity, price)
                     }),
                 QueueModel::Levels(_) => {
-                    self.level_book
-                        .next_crossed_level(side, limit_price)
-                        .map(|(key, available)| {
-                            let quantity = available.min(remaining_size);
-                            self.level_book.aggress(key, quantity);
-                            (quantity, key.price())
-                        })
+                    self.aggress_level(book_side, limit_price, remaining_size, terms, timestamp)
                 }
                 QueueModel::Clmm => self.aggress_clmm_level(side, limit_price, remaining_size),
-                QueueModel::PendleLob(_) => {
-                    self.aggress_pendle_lob_level(side, limit_price, remaining_size)
-                }
             };
             let Some((fill_quantity, resting_price)) = fill else {
                 break;
@@ -2211,75 +2169,13 @@ impl OrderBookExchangeSimulator {
         None
     }
 
-    /// The queue price of an order at `price`, and on Pendle the level it
-    /// follows and its own rate.
-    fn queue_price_for(
-        &self,
-        side: Side,
-        price: f64,
-        timestamp: Timestamp,
-    ) -> (
-        Option<pendle_lob::PendleRest>,
-        Option<pendle_lob::PendleRest>,
-        f64,
-    ) {
-        if matches!(self.queue_model, QueueModel::Clmm) {
-            let edge = self
-                .clmm_maker_edge(side, price)
-                .map_or(price, |(edge, _)| edge);
-            return (None, None, edge);
-        }
-        match self.queue_model {
-            QueueModel::PendleLob(model) => {
-                let rate = self.pendle_lob.join(model, side, price, timestamp);
-                let rest = self.pendle_lob.level_of(model, side, rate);
-                (Some(rest), Some(rate), rest.key)
-            }
-            QueueModel::OrderByOrder
-            | QueueModel::Levels(_)
-            | QueueModel::Clmm
-            | QueueModel::PendleAmm(_) => (None, None, price),
-        }
-    }
-
-    /// Match an on-chain print to the resting order it filled: a public level,
-    /// or our own order when no public level is as close.
-    fn match_pendle_print(
-        &self,
-        model: pendle_lob::PendleLobModel,
-        side: Side,
-        (price, size): (f64, f64),
-        timestamp: Timestamp,
-        error: f64,
-    ) -> Option<pendle_lob::PendlePrint> {
-        let unmatched = pendle_lob::PendlePrint {
-            key: model.apy_key(side, price, timestamp, error)?,
-            price,
-            timestamp,
-            slice: None,
-            error,
-        };
-        let public = self.pendle_lob.match_print(model, side, unmatched, size);
-        let own = self
-            .live_orders
-            .values()
-            .filter(|order| order.side == side)
-            .map(|order| {
-                let resting = self.pendle_price_at(order, timestamp);
-                let print = pendle_lob::PendlePrint {
-                    key: order.queue_price,
-                    price: resting,
-                    ..unmatched
-                };
-                ((resting - price).abs(), print)
-            })
-            .filter(|(distance, _)| *distance <= error)
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        Some(match (public, own) {
-            (Some(public), Some(own)) if own.0 + f64::EPSILON < public.0 => own.1,
-            (Some((_, print)), _) | (None, Some((_, print))) => print,
-            (None, None) => unmatched,
-        })
+    /// The price a resting order at `price` queues at: on a pool, the edge of
+    /// the range it snaps to.
+    fn pool_edge(&self, side: Side, price: f64) -> f64 {
+        matches!(self.queue_model, QueueModel::Clmm)
+            .then(|| self.clmm_maker_edge(side, price))
+            .flatten()
+            .map_or(price, |(edge, _)| edge)
     }
 
     fn crossed_liquidity(
@@ -2287,6 +2183,9 @@ impl OrderBookExchangeSimulator {
         taker_side: Side,
         limit_price: f64,
     ) -> Option<CrossedRealLiquidity> {
+        if self.crossing_orders_rest() {
+            return None;
+        }
         match self.queue_model {
             QueueModel::OrderByOrder => self.crossed_real_liquidity(taker_side, limit_price),
             QueueModel::Clmm => {
@@ -2301,8 +2200,6 @@ impl OrderBookExchangeSimulator {
             QueueModel::Levels(_) | QueueModel::PendleAmm(_) => {
                 self.level_book.crossed_liquidity(taker_side, limit_price)
             }
-            // Posting takes nothing there, whatever the price.
-            QueueModel::PendleLob(_) => None,
         }
     }
 
@@ -2311,11 +2208,7 @@ impl OrderBookExchangeSimulator {
     /// (or ahead of it under `LevelQueueModel::PendleFront`),
     /// or with no FIFO queue ahead on a CLMM (liquidity fills pro-rata / on
     /// crossing rather than waiting behind earlier orders).
-    fn queue_back(
-        &self,
-        key: LevelKey,
-        pendle_rest: Option<pendle_lob::PendleRest>,
-    ) -> (Option<OrderId>, Option<LevelQueuePosition>) {
+    fn queue_back(&self, key: LevelKey) -> (Option<OrderId>, Option<LevelQueuePosition>) {
         match self.queue_model {
             QueueModel::OrderByOrder => (
                 self.real_queues
@@ -2323,20 +2216,11 @@ impl OrderBookExchangeSimulator {
                     .and_then(|queue| queue.back().cloned()),
                 None,
             ),
-            QueueModel::PendleLob(model) => (
-                None,
-                Some(LevelQueuePosition::joining_pendle(
-                    pendle_rest.and_then(|rest| {
-                        self.pendle_lob
-                            .queue_depth(&self.level_book, model, key.side(), rest)
-                    }),
-                    self.config.level_queue_model,
-                )),
-            ),
             QueueModel::Levels(_) => (
                 None,
                 Some(LevelQueuePosition::joining(
                     self.level_book.visible_quantity(key),
+                    self.config.level_queue_model,
                 )),
             ),
             QueueModel::Clmm | QueueModel::PendleAmm(_) => {
@@ -2580,19 +2464,23 @@ impl OrderBookExchangeSimulator {
             .remove(&replace.parent.local_order_id)
             .unwrap();
         self.remove_pending_cancels_for(&replace.parent.local_order_id);
-        let (pendle_rest, pendle_rate, queue_price) =
-            self.queue_price_for(replace.order.side, replace.order.price, timestamp);
+        let (book_side, queue_price, yield_order) = self.resting_place(
+            &replace.order.local_order_id,
+            replace.order.side,
+            replace.order.price,
+            pending.sent_timestamp,
+        );
         let (attached_behind_order_id, level_queue) =
-            self.queue_back(LevelKey::new(replace.order.side, queue_price), pendle_rest);
+            self.queue_back(LevelKey::new(book_side, queue_price));
         let order = SimulatedOrder {
             post_only: pending.post_only,
             local_order_id: replace.order.local_order_id.clone(),
             exchange_order_id: exchange_order_id.clone(),
             side: replace.order.side,
             price: replace.order.price,
+            book_side,
             queue_price,
-            pendle_rest,
-            pendle_rate,
+            yield_order,
             size: replace.order.size,
             remaining_size: if exhausted { 0.0 } else { remaining_size },
             unreported_fills: parent.unreported_fills,

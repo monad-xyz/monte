@@ -37,16 +37,15 @@ pub struct SimulatedOrder {
     pub exchange_order_id: VenueOrderId,
     pub side: Side,
     pub price: f64,
-    /// Price key used to track this order inside `LevelBook`. Equals `price` on
-    /// every price-keyed venue, and holds the time-invariant canonical APY key
-    /// on `PENDLELOB`.
+    /// The side of the book the order rests on. It differs from `side` only
+    /// for `PT` on `PENDLELOB`, whose book is in yield.
+    pub(crate) book_side: Side,
+    /// The price of the level the order queues at in `LevelBook`. Equals
+    /// `price` except on a pool, where it is the edge of the range, and on
+    /// `PENDLELOB`, where it is a yield.
     pub(crate) queue_price: f64,
-    /// Where the order rests on `PENDLELOB`: the public level it follows, for
-    /// its place in the queue. `None` on other venues.
-    pub(crate) pendle_rest: Option<crate::simulator::PendleRest>,
-    /// The displayed price and clock that fix the order's own implied rate on
-    /// `PENDLELOB`. The level it follows can come to show another rate.
-    pub(crate) pendle_rate: Option<crate::simulator::PendleRest>,
+    /// Its terms on a `PENDLELOB` yield book. `None` on other venues.
+    pub(crate) yield_order: Option<crate::simulator::YieldOrder>,
     pub size: f64,
     pub remaining_size: f64,
     /// Kalshi fills still in transit, carried across native amends by receipt time.

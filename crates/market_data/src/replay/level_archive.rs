@@ -225,7 +225,7 @@ fn segment_rows<'a>(
     segments: &'a mut Segments,
     path: &Path,
 ) -> Result<&'a [ArchivedRecord]> {
-    if super::pendle_lob::is_yield_book(instrument) {
+    if instrument.as_str().starts_with("PENDLELOB.") {
         return super::pendle_lob::yield_book_rows(segments, path);
     }
     segments.rows_with(

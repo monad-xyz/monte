@@ -50,7 +50,7 @@ When adding a venue or changing fill rules, use the
 | --- | --- | --- |
 | Order-by-order | Aftermath Perps, Kuru, KURU2, Crystal | Behind the named resting orders ([Queue Model](#queue-model)) |
 | Level | Arcus, ATLAS, Based, Binance, Bitget, Bullet, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kalshi, Kraken (spot), Kraken Futures, KuCoin, Lighter, OKX, Ondo, Polymarket, QFEX, Travix, Upbit | Estimated from the levels ([Level Venues](level-venues.md)) |
-| Pendle LOB | PENDLELOB | Estimated by implied-APY bucket ([Level Venues](level-venues.md#pendle-lob-apy-keyed-levels)) |
+| Pendle LOB | PENDLELOB | Estimated from the levels of the market's yield book, which its `PT` and `YT` share ([Level Venues](level-venues.md#pendle-lob-apy-keyed-levels)) |
 | AMM curve | UNIV3, UNIV4 (`Clmm`), PENDLE (`PendleAmm`, IOC swaps only) | No FIFO queue; IOC swaps walk the drawn curve levels (UNIV3/UNIV4 also allow resting range orders with no queue ahead; PENDLE rejects passive orders) |
 
 Strategy simulation rejects a simulator on any other instrument, including
@@ -209,8 +209,8 @@ Simulator rejection reason IDs:
 
 - **One [execution book](../../glossary.md#venues-and-instruments) per
   simulator.** Strategy simulation wraps one per book in
-  `MultiInstrumentOrderBookExchangeSimulator`. Today each instrument has its own
-  book, so that is one per instrument.
+  `MultiInstrumentOrderBookExchangeSimulator`. Each instrument has its own book,
+  except that a `PENDLELOB` market's `PT` and `YT` share one.
 - **GTC limit and IOC orders only.** Other order shapes, and modifies to
   anything but a GTC limit order, return an `ExecutionError`.
 - **Fees, and gas only where `gas` lists the instrument.** A passive fill

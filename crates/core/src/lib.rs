@@ -1,6 +1,8 @@
 pub mod build_info;
 pub mod clock;
 pub mod endpoint_url;
+mod execution_book;
+pub use execution_book::{YieldToken, execution_book, market_expiry_s, yield_token_price};
 pub mod fees;
 pub mod logging;
 pub mod nats_auth;
@@ -224,14 +226,6 @@ id_type!(OrderId, allocated_id);
 mod internal_order_id;
 pub use internal_order_id::{InternalOrderId, OrderIdBuffer};
 id_type!(VenueOrderId, allocated_id);
-
-/// The book that orders in `instrument` execute against, named by the
-/// instrument ID its market data arrives under. Today that is always
-/// `instrument` itself. It follows from the ID rather than from a setting,
-/// since a wrong one would fill orders against another market.
-pub fn execution_book(instrument: &InstrumentId) -> InstrumentId {
-    instrument.clone()
-}
 
 /// Event timestamp in nanoseconds since the Unix epoch.
 pub type Timestamp = u64;

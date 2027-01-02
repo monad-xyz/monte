@@ -10,9 +10,12 @@
 //! A configured `Microprice` on the instrument with `exclude_own_orders` is
 //! that mark; without one, `Microprice:pnl_mark_<instrument>` (`.` as `_`) is
 //! added. So a strategy that already prices with it does not compute it twice.
+//!
+//! A `PENDLELOB` `PT` or `YT` has no book of its own. Its mark is a
+//! `PriceFromApy` over that microprice of its market's book, which is a yield.
 
 use monte_config::{PnlMarkSignalConfig, SignalConfig, StrategyConfig};
-use monte_core::{InstrumentId, SignalId};
+use monte_core::{InstrumentId, SignalId, YieldToken, execution_book};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,6 +24,7 @@ use std::{
 };
 
 const SIGNAL_TYPE: &str = "Microprice";
+const YIELD_SIGNAL_TYPE: &str = "PriceFromApy";
 
 /// The config already uses the id of the mark to add for `instrument`, for a
 /// signal that is not that mark.
@@ -28,16 +32,21 @@ const SIGNAL_TYPE: &str = "Microprice";
 pub struct MarkSignalIdTaken {
     pub id: SignalId,
     pub instrument: InstrumentId,
+    /// What the signal must be to keep its id.
+    expected: String,
 }
 
 impl fmt::Display for MarkSignalIdTaken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { id, instrument } = self;
+        let Self {
+            id,
+            instrument,
+            expected,
+        } = self;
         write!(
             f,
             "{id} is the default PnL mark the strategy process adds for {instrument}; \
-             configure it as a Microprice on {instrument} with \
-             exclude_own_orders true, or rename it"
+             configure it as {expected}, or rename it"
         )
     }
 }
@@ -48,7 +57,7 @@ impl Error for MarkSignalIdTaken {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DefaultPnlMarkError {
     SignalIdTaken(MarkSignalIdTaken),
-    /// The default reads the instrument's own book. The strategy has no feed
+    /// The default reads the book the instrument trades on. The strategy has no feed
     /// for it, or says it may be empty (`requires_book: false`), and an
     /// invalid mark would pause it.
     NeedsBook(InstrumentId),
@@ -58,12 +67,20 @@ impl fmt::Display for DefaultPnlMarkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SignalIdTaken(error) => error.fmt(f),
-            Self::NeedsBook(instrument) => write!(
-                f,
-                "without pnl_mark_signal, {instrument} is marked to its own Microprice, \
-                 but its book is not in feeds or has requires_book false: \
-                 set pnl_mark_signal, or require the book"
-            ),
+            Self::NeedsBook(instrument) => {
+                let book = execution_book(instrument);
+                let whose = if &book == instrument {
+                    "its own"
+                } else {
+                    book.as_str()
+                };
+                write!(
+                    f,
+                    "without pnl_mark_signal, {instrument} is marked to {whose} Microprice, \
+                     but its book is not in feeds or has requires_book false: \
+                     set pnl_mark_signal, or require the book"
+                )
+            }
         }
     }
 }
@@ -93,7 +110,7 @@ pub fn with_default_pnl_mark_signals<'a>(
     let marks = resolve(strategy, instruments)?;
     if let Some(instrument) = marks
         .keys()
-        .find(|&instrument| !has_required_book(strategy, instrument))
+        .find(|&instrument| !has_required_book(strategy, &execution_book(instrument)))
     {
         return Err(DefaultPnlMarkError::NeedsBook(instrument.clone()));
     }
@@ -125,25 +142,23 @@ fn names_instrument(params: &Map<String, Value>, instrument: &InstrumentId) -> b
 }
 
 fn add_missing(strategy: &mut StrategyConfig, marks: BTreeMap<InstrumentId, Mark>) {
-    strategy
-        .signals
-        .extend(marks.into_values().filter_map(|mark| match mark {
-            Mark::Added(config) => Some(config),
-            Mark::Configured(_) => None,
-        }));
+    for signal in marks.into_values().flat_map(|mark| mark.added) {
+        // The `PT` and `YT` of a market price the same yield.
+        if !strategy.signals.contains(&signal) {
+            strategy.signals.push(signal);
+        }
+    }
 }
 
-enum Mark {
-    Configured(SignalId),
-    Added(SignalConfig),
+struct Mark {
+    id: SignalId,
+    /// The signals to add for it, inputs first.
+    added: Vec<SignalConfig>,
 }
 
 impl Mark {
     fn id(&self) -> &SignalId {
-        match self {
-            Self::Configured(id) => id,
-            Self::Added(config) => config.id.as_ref().expect("added signals have ids"),
-        }
+        &self.id
     }
 }
 
@@ -155,36 +170,110 @@ fn resolve<'a>(
     instruments
         .into_iter()
         .map(|instrument| {
-            if let Some(id) = strategy
-                .signals
-                .iter()
-                .find(|signal| is_default_mark(signal, instrument))
-                .and_then(|signal| signal.id.clone())
-            {
-                return Ok((instrument.clone(), Mark::Configured(id)));
-            }
-            let added = added_signal_config(instrument);
-            if strategy.signals.iter().any(|signal| signal.id == added.id) {
-                return Err(MarkSignalIdTaken {
-                    id: added.id.expect("added signals have ids"),
-                    instrument: instrument.clone(),
-                });
-            }
-            Ok((instrument.clone(), Mark::Added(added)))
+            let book = execution_book(instrument);
+            let microprice = find_or_add(
+                strategy,
+                instrument,
+                SIGNAL_TYPE,
+                &book,
+                Map::from_iter([
+                    ("instrument".to_owned(), Value::from(book.as_str())),
+                    ("exclude_own_orders".to_owned(), Value::Bool(true)),
+                ]),
+                |params| {
+                    names_instrument(params, &book)
+                        && params.get("exclude_own_orders") == Some(&Value::Bool(true))
+                },
+                &format!("a Microprice on {book} with exclude_own_orders true"),
+            )?;
+            let mark = match YieldToken::of(instrument) {
+                Some(token) => price_of_yield(strategy, instrument, token, microprice)?,
+                None => microprice,
+            };
+            Ok((instrument.clone(), mark))
         })
         .collect()
 }
 
-fn is_default_mark(signal: &SignalConfig, instrument: &InstrumentId) -> bool {
-    signal.id.is_some()
-        && signal.signal_type.as_deref() == Some(SIGNAL_TYPE)
-        && names_instrument(&signal.params, instrument)
-        && signal.params.get("exclude_own_orders") == Some(&Value::Bool(true))
+/// What `instrument` costs at the yield `mark` gives.
+fn price_of_yield(
+    strategy: &StrategyConfig,
+    instrument: &InstrumentId,
+    token: YieldToken,
+    mut mark: Mark,
+) -> Result<Mark, MarkSignalIdTaken> {
+    let mut params = Map::from_iter([
+        ("input".to_owned(), Value::from(mark.id.as_str())),
+        ("expiry_s".to_owned(), Value::from(token.expiry_s)),
+    ]);
+    if token.is_yt {
+        params.insert("is_yt_price".to_owned(), Value::Bool(true));
+    }
+    let price = find_or_add(
+        strategy,
+        instrument,
+        YIELD_SIGNAL_TYPE,
+        instrument,
+        params.clone(),
+        |configured| {
+            let is_yt = |params: &Map<String, Value>| {
+                params.get("is_yt_price").and_then(Value::as_bool) == Some(true)
+            };
+            ["input", "expiry_s"]
+                .iter()
+                .all(|key| configured.get(*key) == params.get(*key))
+                && is_yt(configured) == token.is_yt
+        },
+        &format!("its PriceFromApy over {}", mark.id),
+    )?;
+    mark.added.extend(price.added);
+    mark.id = price.id;
+    Ok(mark)
 }
 
-/// `Microprice:pnl_mark_<instrument>`, with each character a signal id
+/// The configured signal of `signal_type` that `matches`, or one to add with
+/// `params`, named for `of`.
+fn find_or_add(
+    strategy: &StrategyConfig,
+    instrument: &InstrumentId,
+    signal_type: &str,
+    of: &InstrumentId,
+    params: Map<String, Value>,
+    matches: impl Fn(&Map<String, Value>) -> bool,
+    expected: &str,
+) -> Result<Mark, MarkSignalIdTaken> {
+    let configured = strategy.signals.iter().find_map(|signal| {
+        (signal.signal_type.as_deref() == Some(signal_type) && matches(&signal.params))
+            .then(|| signal.id.clone())
+            .flatten()
+    });
+    if let Some(id) = configured {
+        return Ok(Mark {
+            id,
+            added: Vec::new(),
+        });
+    }
+    let id = added_signal_id(signal_type, of);
+    if (strategy.signals.iter()).any(|signal| signal.id.as_ref() == Some(&id)) {
+        return Err(MarkSignalIdTaken {
+            id,
+            instrument: instrument.clone(),
+            expected: expected.to_owned(),
+        });
+    }
+    Ok(Mark {
+        id: id.clone(),
+        added: vec![SignalConfig {
+            id: Some(id),
+            signal_type: Some(signal_type.to_owned()),
+            params,
+        }],
+    })
+}
+
+/// `<signal_type>:pnl_mark_<instrument>`, with each character a signal id
 /// cannot hold, such as the instrument's `.`, as `_`.
-fn added_signal_config(instrument: &InstrumentId) -> SignalConfig {
+fn added_signal_id(signal_type: &str, instrument: &InstrumentId) -> SignalId {
     let identifier: String = instrument
         .as_str()
         .chars()
@@ -193,16 +282,7 @@ fn added_signal_config(instrument: &InstrumentId) -> SignalConfig {
             _ => '_',
         })
         .collect();
-    SignalConfig {
-        id: Some(SignalId::from(format!(
-            "{SIGNAL_TYPE}:pnl_mark_{identifier}"
-        ))),
-        signal_type: Some(SIGNAL_TYPE.to_owned()),
-        params: Map::from_iter([
-            ("instrument".to_owned(), Value::from(instrument.as_str())),
-            ("exclude_own_orders".to_owned(), Value::Bool(true)),
-        ]),
-    }
+    SignalId::from(format!("{signal_type}:pnl_mark_{identifier}"))
 }
 
 #[cfg(test)]
@@ -374,5 +454,79 @@ mod tests {
         );
         // The simulator resolves the marks before the engine does it again.
         assert_eq!(with_default_pnl_mark_signals(&with, []).unwrap(), with);
+    }
+
+    /// A `PENDLELOB` market's book is in yield, so each of its tokens is marked to
+    /// what it costs at the yield of one shared microprice.
+    #[test]
+    fn the_tokens_of_a_yield_book_are_marked_to_their_price_at_its_yield() {
+        const PT: &str = "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C";
+        const YT: &str = "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C";
+        const BOOK: &str = "PENDLELOB.143.SUSDE_28JAN2027_9BF15C";
+        let held = [PT, YT].map(InstrumentId::from);
+        let mut strategy = unmarked("");
+        let error = with_default_pnl_mark_signals(&strategy, &held).unwrap_err();
+        assert_eq!(error, DefaultPnlMarkError::NeedsBook(held[0].clone()));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("marked to {BOOK} Microprice"))
+        );
+
+        let mut feed = strategy.feeds[0].clone();
+        feed.params.insert("instrument".to_owned(), BOOK.into());
+        strategy.feeds.push(feed);
+        let with = with_default_pnl_mark_signals(&strategy, &held).unwrap();
+        let yield_mark = "Microprice:pnl_mark_PENDLELOB_143_SUSDE_28JAN2027_9BF15C";
+        let pt_mark = "PriceFromApy:pnl_mark_PENDLELOB_143_PT_SUSDE_28JAN2027_9BF15C";
+        let yt_mark = "PriceFromApy:pnl_mark_PENDLELOB_143_YT_SUSDE_28JAN2027_9BF15C";
+        assert_eq!(ids(&with.signals)[2..], [yield_mark, pt_mark, yt_mark]);
+        assert_eq!(
+            Value::Object(with.signals[4].params.clone()),
+            serde_json::json!({
+                "input": yield_mark,
+                "expiry_s": 1_801_094_400,
+                "is_yt_price": true,
+            })
+        );
+        let Some(PnlMarkSignalConfig::ByInstrument(marks)) = &with.pnl_mark_signal else {
+            panic!("{:?}", with.pnl_mark_signal)
+        };
+        assert_eq!(marks[&held[0]], pt_mark.into());
+        assert_eq!(marks[&held[1]], yt_mark.into());
+
+        // Configured ones are used, and an id taken by something else is refused.
+        let mut configured = with.clone();
+        configured.pnl_mark_signal = None;
+        for signal in &mut configured.signals[2..] {
+            let id = signal
+                .id
+                .as_ref()
+                .unwrap()
+                .as_str()
+                .replace("pnl_mark", "mine");
+            signal.id = Some(id.into());
+        }
+        let input = configured.signals[2].id.clone().unwrap();
+        for signal in &mut configured.signals[3..] {
+            signal
+                .params
+                .insert("input".to_owned(), input.as_str().into());
+        }
+        let used = with_default_pnl_mark_signals(&configured, &held).unwrap();
+        assert_eq!(used.signals, configured.signals);
+
+        let mut taken = with;
+        taken.pnl_mark_signal = None;
+        taken.signals[3]
+            .params
+            .insert("expiry_s".to_owned(), 5.into());
+        let error = with_default_pnl_mark_signals(&taken, &held).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("configure it as its PriceFromApy over Microprice:pnl_mark"),
+            "{error}"
+        );
     }
 }
