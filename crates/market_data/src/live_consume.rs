@@ -1,5 +1,6 @@
 use crate::live_publish::market_data_subject;
 use crate::nats_auth;
+use crate::nats_auth::MAX_NATS_PROTOCOL_LINE_BYTES;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate, SourceExchange};
@@ -39,6 +40,10 @@ use wire::{FlatLevel, FlatUpdate, OnePassUpdate, WireEnvelope, WireUpdate};
 /// cannot do its other work until the payload lands; a client on a slow link
 /// raises it with `set_payload_read_timeout`.
 const DEFAULT_PAYLOAD_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The production server accepts at most 8 MB per message. Keep a client-side
+/// ceiling even when a replacement server advertises a larger limit.
+const MAX_NATS_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 /// How long a busy-polling read waits once bytes have arrived. Bytes that
 /// complete a message return at once; this only bounds the wait when they
@@ -415,7 +420,10 @@ impl NatsClient {
             if !self.reader.buffer().contains(&b'\n') {
                 self.set_read_timeout(idle_timeout)?;
             }
-            let bytes = match self.reader.read_line(&mut self.pending_line) {
+            let bytes = match nats_auth::read_bounded_protocol_line(
+                &mut self.reader,
+                &mut self.pending_line,
+            ) {
                 Ok(bytes) => bytes,
                 Err(error) if idle_timeout.is_some() && is_timeout_error(&error) => {
                     return Ok(None);
@@ -504,8 +512,7 @@ impl NatsClient {
 
     fn read_info_line(&mut self) -> Result<String> {
         let mut line = String::new();
-        self.reader
-            .read_line(&mut line)
+        nats_auth::read_bounded_protocol_line(&mut self.reader, &mut line)
             .context("failed to read NATS INFO line")?;
         if !line.starts_with("INFO ") {
             bail!("expected NATS INFO line, received {}", line.trim_end());
@@ -535,7 +542,11 @@ impl NatsClient {
         if self.reader.buffer().len() < header.size.saturating_add(2) {
             self.set_read_timeout(allow_idle_timeout.then_some(self.payload_read_timeout))?;
         }
-        let mut payload = vec![0_u8; header.size];
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(header.size)
+            .context("cannot reserve NATS payload")?;
+        payload.resize(header.size, 0);
         self.reader
             .read_exact(&mut payload)
             .context("failed to read NATS payload")?;
@@ -579,6 +590,10 @@ fn parse_msg_header(line: &str) -> Result<Option<MsgHeader>> {
     let size = size_str
         .parse::<usize>()
         .with_context(|| format!("invalid NATS message size in {line}"))?;
+    ensure!(
+        size <= MAX_NATS_PAYLOAD_BYTES,
+        "NATS message size {size} exceeds the client limit of {MAX_NATS_PAYLOAD_BYTES} bytes"
+    );
     let subscription_id = sid_str
         .parse::<u64>()
         .context("invalid NATS subscription ID")?;
@@ -755,7 +770,25 @@ fn read_line_waiting(
     // after collecting the entire line so no partial character is lost.
     let mut line = Vec::new();
     loop {
-        match reader.read_until(b'\n', &mut line) {
+        let remaining = MAX_NATS_PROTOCOL_LINE_BYTES
+            .saturating_add(1)
+            .saturating_sub(line.len());
+        if remaining == 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "NATS protocol line too long",
+            ));
+        }
+        let read = (&mut *reader)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut line);
+        if line.len() > MAX_NATS_PROTOCOL_LINE_BYTES {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "NATS protocol line too long",
+            ));
+        }
+        match read {
             Ok(_) if !line.ends_with(b"\n") => {
                 return Err(Error::new(
                     ErrorKind::UnexpectedEof,
@@ -1739,6 +1772,16 @@ mod answer_server_tests {
     }
 
     #[test]
+    fn oversized_server_line_is_rejected_before_it_grows_unbounded() {
+        let (mut reader, _, mut server) = connected();
+        server
+            .write_all(&vec![b'A'; MAX_NATS_PROTOCOL_LINE_BYTES + 1])
+            .unwrap();
+        let error = read_line_waiting(&mut reader, ANSWER_SERVER_READ_TIMEOUT).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn blocking_read_timeout_is_not_retried() {
         let (mut reader, _, mut server) = connected();
         server.write_all(b"PI").unwrap();
@@ -1973,6 +2016,24 @@ mod busy_poll_tests {
         let message = poll(&mut client).unwrap().unwrap();
         assert_eq!(message.payload, b"ok");
         drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn oversized_message_header_is_rejected_before_payload_allocation() {
+        let (mut client, mut server) = connected();
+        write!(server, "MSG md.a 1 {}\r\n", MAX_NATS_PAYLOAD_BYTES + 1).unwrap();
+        let error = poll(&mut client).unwrap_err();
+        assert!(error.to_string().contains("exceeds the client limit"));
+    }
+
+    #[test]
+    fn oversized_protocol_line_is_rejected_before_payload_allocation() {
+        let (mut client, mut server) = connected();
+        server
+            .write_all(&vec![b'A'; MAX_NATS_PROTOCOL_LINE_BYTES + 1])
+            .unwrap();
+        let error = poll(&mut client).unwrap_err();
+        assert!(format!("{error:#}").contains("NATS protocol line too long"));
     }
 
     #[test]

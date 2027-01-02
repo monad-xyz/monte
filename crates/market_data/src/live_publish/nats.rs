@@ -7,7 +7,7 @@ use crate::instrument_list::{
 use crate::nats_auth;
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{BufReader, ErrorKind, Write},
     net::{TcpStream, ToSocketAddrs},
     os::fd::AsRawFd,
     sync::{
@@ -501,7 +501,7 @@ fn connect_nats(
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut info = String::new();
-    reader.read_line(&mut info)?;
+    nats_auth::read_bounded_protocol_line(&mut reader, &mut info)?;
     // A server that requires TLS gets no CONNECT, so no credentials.
     nats_auth::read_server_info(&info).map_err(std::io::Error::other)?;
     write!(
@@ -523,7 +523,7 @@ fn connect_nats(
 mod tests {
     use super::super::*;
     use super::*;
-    use std::io::Read;
+    use std::io::{BufRead, Read};
     use std::net::TcpListener;
 
     /// Read lines from the publisher until one satisfies `done`, failing the
@@ -702,6 +702,21 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("wrong-secret"), "{message}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn publisher_rejects_an_oversized_info_line() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(&vec![b'A'; nats_auth::MAX_NATS_PROTOCOL_LINE_BYTES + 1])
+                .unwrap();
+        });
+        let error = connect_nats(&host, "test").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         server.join().unwrap();
     }
 

@@ -18,6 +18,40 @@ use serde::Deserialize;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 
+/// Reject protocol lines before a server can make a client grow a buffer
+/// without bound, including during the initial handshake.
+pub const MAX_NATS_PROTOCOL_LINE_BYTES: usize = 16 * 1024;
+
+pub fn read_bounded_protocol_line(
+    reader: &mut impl BufRead,
+    line: &mut String,
+) -> std::io::Result<usize> {
+    use std::io::{Error, ErrorKind};
+    let remaining = MAX_NATS_PROTOCOL_LINE_BYTES
+        .saturating_add(1)
+        .saturating_sub(line.len());
+    if remaining == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "NATS protocol line too long",
+        ));
+    }
+    let read = reader.take(remaining as u64).read_line(line)?;
+    if line.len() > MAX_NATS_PROTOCOL_LINE_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "NATS protocol line too long",
+        ));
+    }
+    if read > 0 && !line.ends_with('\n') {
+        return Err(Error::new(
+            ErrorKind::UnexpectedEof,
+            "NATS server closed an incomplete protocol line",
+        ));
+    }
+    Ok(read)
+}
+
 /// The credentials a client sends in `CONNECT`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum NatsAuth {
@@ -331,8 +365,7 @@ pub fn await_connect_accepted<R: Read>(
 ) -> Result<(), String> {
     loop {
         let mut line = String::new();
-        let bytes = reader
-            .read_line(&mut line)
+        let bytes = read_bounded_protocol_line(reader, &mut line)
             .map_err(|error| format!("NATS server did not answer CONNECT: {error}"))?;
         if bytes == 0 {
             return Err("NATS server closed the connection after CONNECT".to_owned());
@@ -573,6 +606,16 @@ mod tests {
             read_server_info(r#"INFO {"tls_required":true,"auth_required":true}"#).unwrap_err();
         assert!(tls.contains("requires TLS"), "{tls}");
         assert!(tls.contains("nats-server.md"), "{tls}");
+    }
+
+    #[test]
+    fn connect_handshake_rejects_an_oversized_server_line() {
+        let mut reader = BufReader::new(std::io::Cursor::new(vec![
+            b'A';
+            MAX_NATS_PROTOCOL_LINE_BYTES + 1
+        ]));
+        let error = await_connect_accepted(&mut reader, &mut Vec::new()).unwrap_err();
+        assert!(error.contains("NATS protocol line too long"), "{error}");
     }
 
     #[test]

@@ -5,7 +5,46 @@ use super::EvmError;
 use super::hex::{decode_hex_data, hex_data, parse_hex_u64, parse_hex_u128};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::io::Read;
 use std::time::Duration;
+
+/// A large log or receipt read may be legitimate, but a single RPC answer
+/// must not grow without bound in a process that holds live orders.
+const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RPC_ERROR_TEXT_BYTES: usize = 1024;
+
+#[derive(Debug)]
+enum BodyReadError {
+    TooLarge,
+    ReadFailed(std::io::ErrorKind),
+}
+
+fn read_bounded_body(
+    response: reqwest::blocking::Response,
+    limit: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(BodyReadError::TooLarge);
+    }
+    let mut body = Vec::new();
+    response
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| BodyReadError::ReadFailed(error.kind()))?;
+    if body.len() > limit {
+        return Err(BodyReadError::TooLarge);
+    }
+    Ok(body)
+}
+
+fn error_excerpt(body: &[u8]) -> String {
+    let prefix = &body[..body.len().min(MAX_RPC_ERROR_TEXT_BYTES)];
+    let suffix = if body.len() > prefix.len() { "..." } else { "" };
+    format!("{}{}", String::from_utf8_lossy(prefix), suffix)
+}
 
 /// A failed JSON-RPC call. `may_be_live` is set when the request may have
 /// reached the node without a usable answer, so a sent transaction must still
@@ -83,23 +122,30 @@ pub(crate) fn post_json_rpc_with_timeout<T: for<'de> Deserialize<'de>>(
         )
     })?;
     let status = response.status();
-    let body = response.text().map_err(|e| {
-        error(
-            format!("rpc {method} body read failed: {}", e.without_url()),
-            true,
-            true,
-        )
+    let body = read_bounded_body(response, MAX_RPC_RESPONSE_BYTES).map_err(|failure| {
+        let message = match failure {
+            BodyReadError::TooLarge => {
+                format!("rpc {method} response exceeds the {MAX_RPC_RESPONSE_BYTES}-byte limit")
+            }
+            BodyReadError::ReadFailed(kind) => {
+                format!("rpc {method} body read failed ({kind:?})")
+            }
+        };
+        error(message, true, true)
     })?;
     if !status.is_success() {
         return Err(error(
-            format!("rpc {method} failed with HTTP {status}: {body}"),
+            format!(
+                "rpc {method} failed with HTTP {status}: {}",
+                error_excerpt(&body)
+            ),
             status.is_server_error(),
             status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS,
         ));
     }
-    let envelope: Envelope<T> = serde_json::from_str(&body).map_err(|e| {
+    let envelope: Envelope<T> = serde_json::from_slice(&body).map_err(|e| {
         error(
-            format!("rpc {method} decode failed: {e}: {body}"),
+            format!("rpc {method} decode failed: {e}: {}", error_excerpt(&body)),
             true,
             false,
         )
@@ -108,7 +154,12 @@ pub(crate) fn post_json_rpc_with_timeout<T: for<'de> Deserialize<'de>>(
         return Err(RpcCallError {
             message: format!(
                 "rpc {method} returned error {}: {}",
-                node_error.code, node_error.message
+                node_error.code,
+                node_error
+                    .message
+                    .chars()
+                    .take(MAX_RPC_ERROR_TEXT_BYTES)
+                    .collect::<String>()
             ),
             may_be_live: false,
             transient: false,
@@ -237,6 +288,76 @@ mod tests {
         let rpc = JsonRpc::new(format!("http://{addr}"), Some(Duration::from_secs(2))).unwrap();
         let err = rpc.hex_u64("eth_blockNumber", json!([])).unwrap_err();
         assert!(err.to_string().contains("307"), "unexpected error: {err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn json_rpc_rejects_oversized_content_length_without_reading_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_RPC_RESPONSE_BYTES + 1
+            )
+            .unwrap();
+        });
+
+        let rpc = JsonRpc::new(format!("http://{addr}"), Some(Duration::from_secs(2))).unwrap();
+        let error = post_json_rpc::<Value>(&rpc.http, &rpc.url, "eth_call", json!([])).unwrap_err();
+        assert!(error.message.contains("response exceeds"), "{error:?}");
+        assert!(error.may_be_live);
+        assert!(error.transient);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn bounded_body_rejects_chunked_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+                .unwrap();
+        });
+
+        let response = reqwest::blocking::Client::new()
+            .post(format!("http://{addr}"))
+            .body("{}")
+            .send()
+            .unwrap();
+        assert!(matches!(
+            read_bounded_body(response, 4),
+            Err(BodyReadError::TooLarge)
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn json_rpc_body_read_error_keeps_a_url_safe_cause() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nab")
+                .unwrap();
+        });
+
+        let rpc = JsonRpc::new(format!("http://{addr}"), Some(Duration::from_secs(2))).unwrap();
+        let error = post_json_rpc::<Value>(&rpc.http, &rpc.url, "eth_call", json!([])).unwrap_err();
+        assert!(error.message.contains("body read failed ("), "{error:?}");
+        assert!(!error.message.contains(&addr.to_string()));
+        assert!(error.may_be_live);
         server.join().unwrap();
     }
 }
