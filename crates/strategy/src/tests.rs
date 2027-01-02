@@ -2723,7 +2723,7 @@ fn time_moves_the_prices_of_a_yield_books_tokens() {
     assert!(changed(&data).is_empty());
     // A book in price stays as it is until an update changes it.
     data.on_packet(image(START + 1_000_000_000, other.as_str(), 99.0, 101.0));
-    assert_eq!(changed(&data), [other.clone()]);
+    assert_eq!(changed(&data), std::slice::from_ref(&other));
     data.on_packet(image(START + 2_000_000_000, other.as_str(), 99.0, 101.0));
     assert_eq!(changed(&data), tokens);
 }
