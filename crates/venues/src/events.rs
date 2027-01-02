@@ -250,7 +250,8 @@ pub(crate) fn connection_rotate_failed(venue: &str, cause: impl Display) {
     );
 }
 
-/// Log when the last attempt to cancel failed, so nothing will try again.
+/// Log when the last attempt to cancel failed, or was never confirmed, so
+/// nothing will try again.
 pub(crate) fn order_left_resting(venue: &str, cause: impl Display) {
     error!(
         event = "strategy.order.left_resting",

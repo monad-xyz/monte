@@ -57,6 +57,9 @@ impl<O> RestingOrders<O> {
     }
 }
 
+/// The moment at which [`cancel_resting`] logs orders left resting itself.
+pub(crate) const STARTUP: &str = "startup";
+
 /// A venue's view of the orders its account rests at startup.
 pub trait RestingAtStartup {
     /// What the venue needs to cancel one order, printed in the startup log.
@@ -78,11 +81,13 @@ pub fn cancel_resting_at_startup<V: RestingAtStartup>(
     venue: &mut V,
     venue_name: &str,
 ) -> Result<usize, ExecutionError> {
-    cancel_resting(venue, venue_name, "startup")
+    cancel_resting(venue, venue_name, STARTUP)
 }
 
 /// [`cancel_resting_at_startup`] at another `moment` a venue sweeps its
-/// account, such as KURU2's shutdown sweep. `moment` names it in logs.
+/// account, such as KURU2's shutdown sweep. `moment` names it in logs. The
+/// caller logs a failure as orders left resting: its sweep can also fail before
+/// or around this.
 pub(crate) fn cancel_resting<V: RestingAtStartup>(
     venue: &mut V,
     venue_name: &str,
@@ -183,13 +188,15 @@ fn left_resting<O: Debug>(
     orders: &[O],
     cause: &str,
 ) -> ExecutionError {
-    crate::events::order_left_resting(
-        venue_name,
-        format_args!(
-            "{} orders ({moment} cancels failed: {cause}): {orders:?}",
-            orders.len()
-        ),
-    );
+    if moment == STARTUP {
+        crate::events::order_left_resting(
+            venue_name,
+            format_args!(
+                "{} orders (startup cancels failed: {cause}): {orders:?}",
+                orders.len()
+            ),
+        );
+    }
     ExecutionError::new(format!(
         "{venue_name}: {cause}; {} orders may still rest: {orders:?}",
         orders.len()
@@ -334,6 +341,11 @@ mod tests {
         let mut venue = FakeVenue::resting(&[3]);
         venue.reappear = vec![7];
         cancel_and_confirm(&mut venue, "Test", "shutdown", Duration::ZERO).unwrap_err();
+        assert!(recording.take().is_empty(), "the caller logs it");
+
+        let mut venue = FakeVenue::resting(&[3]);
+        venue.reappear = vec![7];
+        cancel_and_confirm(&mut venue, "Test", STARTUP, Duration::ZERO).unwrap_err();
         let events = recording.take();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["event"], "strategy.order.left_resting");

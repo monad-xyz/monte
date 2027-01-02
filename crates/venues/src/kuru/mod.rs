@@ -996,11 +996,27 @@ impl KuruAsyncExecutionClient {
     /// order the strategy never learned of, such as one whose Relay reply was
     /// lost. Returns how many cancels it sent; `None` when there is nothing to
     /// sweep (direct order entry, or already swept). Sends nothing afterwards.
-    pub fn sweep_after_shutdown(&mut self) -> Result<Option<usize>, KuruClientError> {
-        match self.kuru2_sweep.take() {
-            Some(sweep) => sweep.run(&self.params).map(Some),
-            None => Ok(None),
+    ///
+    /// `open_orders` is whether the strategy still has orders open, or cannot
+    /// tell. With no sweep to catch them, they are logged as left resting.
+    pub fn sweep_after_shutdown(
+        &mut self,
+        open_orders: bool,
+    ) -> Result<Option<usize>, KuruClientError> {
+        let Some(sweep) = self.kuru2_sweep.take() else {
+            if open_orders {
+                crate::events::order_left_resting(
+                    "kuru2",
+                    "shutdown ended before every cancel was confirmed",
+                );
+            }
+            return Ok(None);
+        };
+        let swept = sweep.run(&self.params);
+        if let Err(error) = &swept {
+            crate::events::order_left_resting("kuru2", error);
         }
+        swept.map(Some)
     }
 
     /// Answer an action without sending it, timing it so the caller does not

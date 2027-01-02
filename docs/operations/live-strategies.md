@@ -910,7 +910,7 @@ these events.
 | `strategy.connection.recovery_failed` | WARN | `error`, `step`, `venue` | A step of settling orders after an outage failed, such as reading the `position`. It is usually retried. |
 | `strategy.connection.restored` | INFO | `outage_seconds`, `position`, `venue` | The connection was replaced, and every order settled. |
 | `strategy.connection.rotate_failed` | WARN | `error`, `venue` | A planned reconnect, or a renewal of the key behind the connection, failed. The current connection still works. |
-| `strategy.order.left_resting` | ERROR | `error`, `venue` | The last attempt to cancel failed, so orders may be open with nothing managing them. Check the account by hand. |
+| `strategy.order.left_resting` | ERROR | `error`, `venue` | The last attempt to cancel failed or was never confirmed, so orders may be open with nothing managing them. Check the account by hand. |
 | `strategy.order.cancel_refused` | ERROR | `order_id`, `rejects` | The venue keeps refusing to cancel an order. The process shuts down after 3 refusals and exits at once after 6. |
 | `strategy.order.cancel_failed` | WARN | `error`, `order_id`, `venue` | A cancel failed during shutdown. Another attempt or a check follows. |
 | `strategy.order.state_unknown` | WARN | `detail`, `venue` | The venue's answer about an order is missing or unclear. |

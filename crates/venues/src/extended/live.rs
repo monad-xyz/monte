@@ -1219,6 +1219,7 @@ async fn shutdown_cleanup(state: &mut SessionState) {
         return;
     }
     if state.outcome_unknown {
+        crate::events::dead_man_switch_left_armed(super::VENUE, "a placement is unconfirmed");
         return;
     }
     state.switch.finish_attempt().await;
