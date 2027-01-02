@@ -82,12 +82,13 @@ main() {
     # The fallbacks can find a cargo that ignores rust-toolchain.toml, such as
     # a distro one: say which built the binaries.
     echo "build-release.sh: building with $CARGO ($("$CARGO" --version))" >&2
-    # Untracked files count only where the binaries are built from, the same
+    # Include ignored Cargo configuration, which can affect the build, and the
     # paths crates/build_git_commit.rs stamps -dirty for: cargo builds an
     # untracked src/bin/*.rs too.
     if [ -n "$stage" ] && {
         [ -n "$(git status --porcelain --untracked-files=no)" ] ||
-            [ -n "$(git status --porcelain -- crates Cargo.toml Cargo.lock)" ]
+            [ -n "$(git status --porcelain -- crates Cargo.toml Cargo.lock)" ] ||
+            [ -n "$(git status --porcelain --ignored -- .cargo)" ]
     }; then
         echo "build-release.sh: refusing to stage a build of a checkout with uncommitted changes" >&2
         exit 1
@@ -100,7 +101,8 @@ main() {
         fi
         if [ -n "$stage" ] && [ -n "$ext_root" ] && {
             [ -n "$(git -C "$ext_root" status --porcelain --untracked-files=no)" ] ||
-                [ -n "$(git -C "$ext_dir" status --porcelain -- src build.rs Cargo.toml Cargo.lock)" ]
+                [ -n "$(git -C "$ext_dir" status --porcelain -- src build.rs Cargo.toml Cargo.lock)" ] ||
+                [ -n "$(git -C "$ext_root" status --porcelain --ignored -- .cargo)" ]
         }; then
             echo "build-release.sh: refusing to stage a build of an extension repo with uncommitted changes ($ext_root)" >&2
             exit 1
@@ -124,11 +126,11 @@ main() {
 # so systemd units and local tools pick them up.
 build_extension_binaries() {
     manifest=$1
-    "$CARGO" build --release --manifest-path "$manifest" --bins
+    "$CARGO" build --release --locked --manifest-path "$manifest" --bins
     mkdir -p target/release
     ext_list=$(mktemp)
     trap 'rm -f "$ext_list"' EXIT
-    "$CARGO" build --release --manifest-path "$manifest" --bins \
+    "$CARGO" build --release --locked --manifest-path "$manifest" --bins \
         --message-format=json-render-diagnostics \
         | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 | sort -u >"$ext_list"
     if [ ! -s "$ext_list" ]; then
@@ -166,7 +168,7 @@ stage_binaries() {
         cp -p "$exe" "$stage_dir/bin/"
     done <"$stage_dir/executables"
     if [ -n "$manifest" ]; then
-        "$CARGO" build --release --manifest-path "$manifest" --bins \
+        "$CARGO" build --release --locked --manifest-path "$manifest" --bins \
             --message-format=json-render-diagnostics \
             | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 | sort -u >"$stage_dir/extension_executables"
         while IFS= read -r exe; do
