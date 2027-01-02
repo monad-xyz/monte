@@ -5905,13 +5905,42 @@ fn engine_submit_reject_policy_suppresses_immediate_matching_resubmit() {
 /// nothing was wrong with it, so the same quote may go straight back out.
 #[test]
 fn engine_submit_reject_policy_ignores_a_modify_of_an_order_already_gone() {
-    let (_, same_price_cycle, buy_price) =
-        requote_after_buy_reject(RejectReason::ReplacedOrderGone);
+    let (_, reject_cycle, buy_price) = reject_buy_quote(
+        RejectReason::ReplacedOrderGone,
+        RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:engine"),
+    );
 
-    assert!(same_price_cycle.order_requests.iter().any(|request| matches!(
+    assert!(reject_cycle.order_requests.iter().any(|request| matches!(
         request,
         OrderRequest::Submit(request) if request.side == Side::Buy && request.price == buy_price
     )));
+}
+
+#[test]
+fn a_bid_refused_after_fair_value_moved_is_quoted_again_at_once() {
+    // Pending bids cannot be canceled, so the move waits for the answer.
+    let options = RuntimeBuildOptions::new(0.01)
+        .with_strategy_id("Strategy:engine")
+        .with_cancel_identifier(CancelOrderIdentifier::VenueOrderId);
+    let (mut engine, buy_order_id, buy_price) = quote_with_ask_resting(options);
+    engine
+        .on_book_update(
+            "REF.MONUSDC",
+            BookUpdate::new(7, Side::Buy, 100.10, 0.0, 10_000.0),
+        )
+        .unwrap();
+    let refused = engine
+        .on_order_event(OrderEvent::Rejected {
+            timestamp: 8,
+            internal_order_id: buy_order_id,
+            reason: RejectReason::PostOnlyWouldCross("would cross".to_owned()),
+            transaction_hash: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        refused.order_requests.as_slice(),
+        [OrderRequest::Submit(bid)] if bid.side == Side::Buy && bid.price > buy_price
+    ));
 }
 
 /// When the submit reject policy stops the strategy, the mode change says
@@ -5960,7 +5989,6 @@ fn requote_after_buy_reject_with(
 ) -> (StrategyEngine, StrategyEngineCycle, f64) {
     let (mut engine, reject_cycle, buy_price) = reject_buy_quote(reason, options);
     if engine.strategy.state.mode != StrategyMode::Stopped {
-        assert!(reject_cycle.order_intents.is_empty());
         assert!(reject_cycle.order_requests.is_empty());
     }
 

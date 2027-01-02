@@ -1904,6 +1904,34 @@ mod tests {
     }
 
     #[test]
+    fn quoter_quotes_a_side_again_only_when_a_refusal_leaves_it_empty() {
+        let ask = resting_order(Side::Sell, 100.02, 1000.0);
+        for mode in [
+            QuoterPriceChangeMode::CancelThenSubmit,
+            QuoterPriceChangeMode::CancelAndSubmit,
+            QuoterPriceChangeMode::SubmitThenCancel,
+            QuoterPriceChangeMode::Modify,
+        ] {
+            let quoter =
+                Quoter::with_price_change_mode(sample_actor_params("Quoter:q1"), 0.5, mode);
+            let empty = ctx(0.0, StrategyMode::Normal, true, vec![ask.clone()]);
+            assert_eq!(
+                quoter.on_order_event(&empty, &refused_buy()),
+                [submit_limit(Side::Buy, 99.98)],
+                "{mode:?}"
+            );
+
+            let old_bid = resting_order(Side::Buy, 99.5, 1000.0);
+            let quoted = ctx(0.0, StrategyMode::Normal, true, vec![old_bid, ask.clone()]);
+            assert_eq!(
+                quoter.on_order_event(&quoted, &refused_buy()),
+                [],
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
     fn quoter_can_modify_for_price_changes() {
         let quoter = Quoter::with_price_change_mode(
             sample_actor_params("Quoter:q1"),
@@ -2534,6 +2562,19 @@ mod tests {
 
         assert_eq!(
             side_intents(&quoter.on_signal_update(&context), Side::Buy, &buys),
+            vec![submit_limit(Side::Buy, 1999.0 * 0.05)]
+        );
+    }
+
+    #[test]
+    fn quoter_levels_submit_a_refused_level_again() {
+        let quoter = sample_quoter().with_levels(3, Some(0.05));
+        let buys = level_orders(Side::Buy, &[1998.0, 1997.0]);
+        let context = ctx(0.0, StrategyMode::Normal, true, buys.clone());
+        let intents = quoter.on_order_event(&context, &refused_buy());
+
+        assert_eq!(
+            side_intents(&intents, Side::Buy, &buys),
             vec![submit_limit(Side::Buy, 1999.0 * 0.05)]
         );
     }
@@ -3579,6 +3620,22 @@ mod tests {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+        }
+    }
+
+    fn refused_buy() -> ActorOrderEvent {
+        ActorOrderEvent {
+            timestamp: 10,
+            internal_order_id: InternalOrderId::from("refused-buy"),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from("KURU1.MONUSDC"),
+            side: Side::Buy,
+            status: ActorOrderStatus::Rejected,
+            remaining_quantity: 1000.0,
+            filled_quantity: 0.0,
+            event: ActorOrderEventKind::Rejected {
+                reason: "post-only order would cross".to_owned(),
+            },
         }
     }
 

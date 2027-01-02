@@ -214,8 +214,8 @@ resubmitting the outermost order:
   flight; **`submit_then_cancel`** cancels only once every level rests.
 - **Pending submits:** on a venue that can cancel an order only once accepted
   (`can_cancel_pending_submit = false`), a side with a pending submit adds no
-  new levels until it is accepted. A fast move then cannot stack a ladder per
-  update; the ladder follows about one acceptance later. `submit_then_cancel`
+  new levels until it is accepted or refused. A fast move then cannot stack a
+  ladder per update; the ladder follows about one answer later. `submit_then_cancel`
   waits like this on every venue.
 - **`modify`** is not supported with more than one level: a modify names a
   side, not the order at one end of the ladder.

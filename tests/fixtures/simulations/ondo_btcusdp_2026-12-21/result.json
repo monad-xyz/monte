@@ -27,18 +27,18 @@
       "max_position": 0.002,
       "min_position": -0.0048,
       "num_book_cross_fills": 13,
-      "num_cancel_attempts": 193,
+      "num_cancel_attempts": 194,
       "num_cancel_rejects": 0,
-      "num_cancel_successes": 193,
+      "num_cancel_successes": 194,
       "num_fills": 23,
-      "num_submit_attempts": 219,
+      "num_submit_attempts": 220,
       "num_submit_rejects": 9,
-      "num_submit_successes": 210,
+      "num_submit_successes": 211,
       "pass_volume": 0.018800000000000004,
       "volume": 0.018800000000000004
     }
   },
   "max_drawdown": 0.6281183649677757,
-  "num_actions": 412,
+  "num_actions": 414,
   "pnl": -0.5422414240028672
 }

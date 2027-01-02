@@ -78,7 +78,7 @@ impl Quoter {
         // A submit not yet accepted holds its funds and, on a venue that can
         // cancel an order only once it is accepted, cannot be canceled yet. Submitting
         // again before it is accepted stacks a new ladder on every price
-        // move; its acceptance resyncs the ladder instead.
+        // move; its acceptance or refusal resyncs the ladder instead.
         // `SubmitThenCancel` does not cancel until replacements rest, so it
         // waits for any pending submit.
         let awaiting_submit = side_orders(ctx, side).any(|order| {
@@ -133,7 +133,9 @@ impl Quoter {
         event: &ActorOrderEvent,
     ) -> Vec<OrderIntent> {
         match event.event {
-            ActorOrderEventKind::Accepted => self.on_signal_update(ctx),
+            ActorOrderEventKind::Accepted | ActorOrderEventKind::Rejected { .. } => {
+                self.on_signal_update(ctx)
+            }
             ActorOrderEventKind::CancelAccepted
                 if matches!(
                     self.price_change_mode,

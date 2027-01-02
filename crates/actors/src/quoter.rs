@@ -268,6 +268,12 @@ impl Actor for Quoter {
             {
                 self.on_signal_update(ctx)
             }
+            // Its fair value can have moved while the order was pending.
+            ActorOrderEventKind::Rejected { .. }
+                if side_orders(ctx, event.side).next().is_none() =>
+            {
+                self.on_signal_update(ctx)
+            }
             _ => Vec::new(),
         }
     }

@@ -1,5 +1,5 @@
 {
-  "closed_usd": 158.77038461999985,
+  "closed_usd": 158.7679841399999,
   "instr_stats": {
     "BYBIT.BTCUSDTP": {
       "aggr_volume": 0.0,
@@ -27,7 +27,7 @@
       "max_position": 0.005,
       "min_position": -0.003,
       "num_book_cross_fills": 5,
-      "num_cancel_attempts": 235,
+      "num_cancel_attempts": 234,
       "num_cancel_rejects": 0,
       "num_cancel_successes": 227,
       "num_fills": 20,
@@ -38,7 +38,7 @@
       "volume": 0.02000000000000001
     }
   },
-  "max_drawdown": 0.4334968678894029,
-  "num_actions": 496,
-  "pnl": -0.41883257470490776
+  "max_drawdown": 0.43589734788935175,
+  "num_actions": 495,
+  "pnl": -0.4212330547048566
 }
