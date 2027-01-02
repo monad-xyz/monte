@@ -158,11 +158,17 @@ pub struct HyperliquidLiveConfig {
 }
 
 /// Check the account, open the session, and start the venue. Sends no order.
+///
+/// The bot gives every Hyperliquid venue its own key and account, and refuses a
+/// config that shares either. A program that calls this directly may open one
+/// session per instrument on one key, such as both sides of a HIP-4 outcome:
+/// those sessions share the key's action-nonce counter.
 pub fn connect_hyperliquid_live_venue(
     config: HyperliquidLiveConfig,
 ) -> Result<(WorkerVenue, u32), ExecutionError> {
-    let signer = HyperliquidSigner::new(&config.private_key_hex, config.mainnet)
+    let mut signer = HyperliquidSigner::new(&config.private_key_hex, config.mainnet)
         .map_err(ExecutionError::new)?;
+    signer.share_nonce_clock();
     spawn_live_venue_with_sz_decimals(
         config,
         signer,
