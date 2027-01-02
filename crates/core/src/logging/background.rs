@@ -113,11 +113,19 @@ fn write_lines(
 #[must_use = "dropping this at once leaves the last lines before an exit unwritten"]
 pub struct FlushOnDrop(pub(super) Option<Queue>);
 
-impl Drop for FlushOnDrop {
-    fn drop(&mut self) {
+impl FlushOnDrop {
+    /// Write the lines queued so far, waiting at most a second. Call it before
+    /// logging a line that must not be lost: a full queue would drop it.
+    pub fn flush(&self) {
         if let Some(queue) = &self.0 {
             queue.flush(FLUSH_TIMEOUT);
         }
+    }
+}
+
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -186,6 +194,29 @@ mod tests {
         assert_eq!(
             *written.lock().unwrap(),
             ["first", "dropped 3", "second", "third"]
+        );
+    }
+
+    /// The line that says why a recorder stopped must survive a burst before it.
+    #[test]
+    fn a_flush_makes_room_for_the_next_line() {
+        let (queue, held, permit, written) = queue(2);
+        queue.push("first".to_owned());
+        held.recv().unwrap();
+        // The writer is stuck on `first`, so these fill the queue.
+        for line in ["second", "third"] {
+            queue.push(line.to_owned());
+        }
+        for _ in 0..4 {
+            permit.send(()).unwrap();
+        }
+        let flush = FlushOnDrop(Some(queue.clone()));
+        flush.flush();
+        queue.push("why it stopped".to_owned());
+        drop(flush);
+        assert_eq!(
+            *written.lock().unwrap(),
+            ["first", "second", "third", "why it stopped"]
         );
     }
 
