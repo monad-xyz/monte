@@ -1452,9 +1452,12 @@ def _remote_simulation_case_dirs(payload: JsonObject) -> dict[str, str]:
         if not isinstance(case, dict):
             raise ValueError("remote simulation batch strategy_cases must be objects")
         name = _simulation_case_name(case)
-        candidate = _safe_remote_case_dir(name)
-        if candidate in used:
-            candidate = f"{candidate}_{index}"
+        base = _safe_remote_case_dir(name)
+        candidate = base
+        suffix = index
+        while candidate in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
         used.add(candidate)
         case_dirs[name] = candidate
     return case_dirs

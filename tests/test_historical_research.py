@@ -1221,6 +1221,41 @@ class HistoricalResearchTests(unittest.TestCase):
                 )
                 self.assertIn(f"--end {end_ns + lookahead_ms * 1_000_000} ", commands[0][-1])
 
+    def test_remote_simulation_batch_keeps_each_case_strategy(self) -> None:
+        client = RemoteHistoricalResearchClient(
+            RemoteHistoricalResearchConfig(host="research", colo="fal")
+        )
+        names = ["fast_fill_3", "fast_fill", "fast fill", "fast_fill_4", "fast+fill"]
+        uploaded = {}
+
+        def capture_upload(_runner, _remote_dirs, files) -> None:
+            for path, destination in files:
+                uploaded[destination] = json.loads(path.read_text(encoding="utf-8"))
+            raise StopIteration
+
+        with TemporaryDirectory() as tmp:
+            cases = [
+                {
+                    "name": name,
+                    "strategy": {"baseline_edge_bps": edge},
+                    "output": SimulationOutput(Path(tmp) / name).to_dict(),
+                }
+                for edge, name in enumerate(names, start=1)
+            ]
+            spec = {
+                "strategy_cases": cases,
+                "instruments": ["KURU1.MONUSDC"],
+                "start_ns": 1,
+                "end_ns": 2,
+            }
+            with patch.object(client, "_upload_remote_files", side_effect=capture_upload):
+                with self.assertRaises(StopIteration):
+                    client.run_simulation_batch(spec, runner=self.fail)
+
+        batch = next(data for path, data in uploaded.items() if path.endswith("/simulation.json"))
+        paths = [case["strategy_path"] for case in batch["strategy_cases"]]
+        self.assertEqual([uploaded[path]["baseline_edge_bps"] for path in paths], [1, 2, 3, 4, 5])
+
     def test_remote_simulation_batch_runs_on_host_and_copies_archive_back(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
