@@ -271,6 +271,14 @@ impl PendleLobModel {
         (range.start() - below..=range.end() + above).contains(&apy)
     }
 
+    /// The `PT` price that goes with `price` on this instrument.
+    pub(super) fn pt_side_price(self, price: f64) -> f64 {
+        match self.kind {
+            PendleLobKind::Pt => price,
+            PendleLobKind::Yt => 1.0 - price,
+        }
+    }
+
     /// The `PT` price of an implied APY.
     pub(super) fn pt_price(self, apy: f64, timestamp: Timestamp) -> f64 {
         let years = self.expiry_ns.saturating_sub(timestamp) as f64 / YEAR_NS;
@@ -907,6 +915,43 @@ impl PendleLobState {
         {
             slice.aggressed = (slice.aggressed + quantity).min(slice.quantity);
         }
+    }
+
+    /// Take what our IOCs took from `other`, the book of the market's other
+    /// token. Returns the key of each level this took more from, and how much.
+    ///
+    /// Until both have their new image, one still shows the price that a level
+    /// had in the last image of the other. A level that left has no such match.
+    pub(super) fn take_mirrored(&mut self, other: &Self) -> Vec<(LevelKey, f64)> {
+        let mut added = Vec::new();
+        for (other_key, taken) in other.slices().filter(|(_, s)| s.aggressed > QTY_EPSILON) {
+            let side = opposite_side(other_key.side());
+            let own = || self.slices().filter(|(key, _)| key.side() == side);
+            let at = |a: f64, b: f64| (1.0 - a - b).abs() <= f64::EPSILON;
+            let was_at = |a: Option<f64>, b| a.is_some_and(|a| at(a, b));
+            let same = own().find(|(_, s)| at(s.price, taken.price)).or_else(|| {
+                own().find(|(_, s)| {
+                    was_at(s.previous_price, taken.price) || was_at(taken.previous_price, s.price)
+                })
+            });
+            let Some((key, price)) = same.map(|(key, slice)| (key, slice.price)) else {
+                continue;
+            };
+            let slices = &mut self.buckets.get_mut(&key).unwrap().slices;
+            let slice = slices.iter_mut().find(|s| s.price == price).unwrap();
+            let more = taken.aggressed.min(slice.quantity) - slice.aggressed;
+            if more > QTY_EPSILON {
+                slice.aggressed += more;
+                added.push((key, more));
+            }
+        }
+        added
+    }
+
+    fn slices(&self) -> impl Iterator<Item = (LevelKey, &RealPriceSlice)> {
+        self.buckets
+            .iter()
+            .flat_map(|(&key, bucket)| bucket.slices.iter().map(move |slice| (key, slice)))
     }
 }
 
