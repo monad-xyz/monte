@@ -47,10 +47,14 @@ impl OrderBookExchangeSimulator {
             if self.invalidate_if_pendle_expired(snapshot.timestamp) {
                 return;
             }
+            self.pendle_lob.forget_shown_trades(snapshot.timestamp);
             let mapped = self.pendle_lob.map_snapshot(model, snapshot);
             // Pendle sends full snapshots, including the empty tail.
             self.level_book
                 .apply_snapshot(&mapped, recorder, false, None);
+            for (key, at, quantity) in self.pendle_lob.unshown_trades() {
+                self.level_book.keep_trade(key, at, quantity);
+            }
         } else if let QueueModel::PendleAmm(model) = self.queue_model {
             if self.invalidate_if_pendle_expired(snapshot.timestamp) {
                 return;
