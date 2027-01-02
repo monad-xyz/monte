@@ -13,6 +13,8 @@
 mod config;
 mod parse;
 #[cfg(test)]
+mod parse_bench;
+#[cfg(test)]
 mod tests;
 
 use crate::background_avro_writer::BackgroundAvroWriter;
@@ -37,9 +39,11 @@ use config::{Config, MarketConfig};
 use dotenvy::dotenv;
 use futures_util::{Sink, SinkExt, StreamExt};
 use monte_venues::polymarket;
+#[cfg(test)]
+use parse::parse_message;
 use parse::{
     AssetPriceChanges, BookSnapshotMsg, FeedSequence, ParsedEvent, ParsedTrade, PolymarketPayload,
-    PolymarketTradeExtra, ReportedBbo, parse_message,
+    PolymarketTradeExtra, ReportedBbo, dispatch_message,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -348,7 +352,7 @@ impl App {
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
-        for event in parse_message(text)? {
+        dispatch_message(text, |event| {
             match event {
                 ParsedEvent::BookSnapshot(snap) => {
                     self.handle_book_snapshot(snap, received_timestamp_ns);
@@ -380,8 +384,8 @@ impl App {
                 }
                 ParsedEvent::Ignored => {}
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn handle_book_snapshot(&mut self, snap: BookSnapshotMsg, received_timestamp_ns: i64) {

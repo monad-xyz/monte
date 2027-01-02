@@ -1573,3 +1573,492 @@ async fn nex_epoch_and_seq_tracking_handles_duplicates_stale_books_gaps_and_rest
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fast_parser_matches_serde_across_edge_cases_escapes_and_many_assets() {
+    // 1. Escaped strings inside asset_id, hash, epoch, and event_type fall back cleanly.
+    let escaped_book = format!(
+        r#"{{"event_type":"bo\u006fk","market":"{CONDITION_ID}","asset_id":"{YES_TOKEN}","timestamp":"1796974830866","hash":"a\"b","epoch":"ep\"1","seq":" 17 ","tick_size":" 0.01 ","bids":[{{"size":"100.5","price":"0.40"}},{{"price":"0.39","size":"0"}}],"asks":[{{"price":"0.60","size":"50"}}]}}"#
+    );
+    let events = parse_message(&escaped_book).expect("escaped book");
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        ParsedEvent::BookSnapshot(snap) => {
+            assert_eq!(snap.asset_id, YES_TOKEN);
+            assert_eq!(snap.hash.as_deref(), Some("a\"b"));
+            assert_eq!(
+                snap.sequence,
+                Some(FeedSequence {
+                    epoch: "ep\"1".to_owned(),
+                    seq: 17
+                })
+            );
+            assert_eq!(snap.tick_size.as_deref(), Some("0.01"));
+            assert_eq!(
+                snap.bids,
+                vec![Level {
+                    price: 0.40,
+                    size: 100.5
+                }]
+            );
+            assert_eq!(
+                snap.asks,
+                vec![Level {
+                    price: 0.60,
+                    size: 50.0
+                }]
+            );
+        }
+        other => panic!("expected BookSnapshot, got {other:?}"),
+    }
+
+    // 2. Non-leading `event_type` and `price_changes` appearing before `timestamp`.
+    let reordered_pc = format!(
+        r#"{{"market":"{CONDITION_ID}","price_changes":[{{"asset_id":"{NO_TOKEN}","price":"0.65","size":"10","side":"BUY","epoch":"ep-a","seq":1,"best_bid":"0.65","best_ask":"0.70"}},{{"asset_id":"{YES_TOKEN}","price":"0.35","size":"20","side":"SELL","epoch":"ep-a","seq":2,"best_bid":"","best_ask":null}},{{"asset_id":"{NO_TOKEN}","price":"0.64","size":"0","side":"BUY","epoch":" ep-a ","seq":3,"best_bid":"0","best_ask":"0.00"}}],"event_type":"price_change","timestamp":"1796974838017"}}"#
+    );
+    let events = parse_message(&reordered_pc).expect("reordered price_change");
+    match &events[0] {
+        ParsedEvent::PriceChanges(groups) => {
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].asset_id, NO_TOKEN);
+            assert_eq!(groups[0].timestamp_ns, 1_796_974_838_017_000_000);
+            assert_eq!(groups[0].changes.len(), 2);
+            assert_eq!(groups[0].changes[0].sequence.as_ref().unwrap().seq, 1);
+            assert_eq!(groups[0].changes[1].sequence.as_ref().unwrap().seq, 3);
+            assert_eq!(groups[0].changes[1].reported_best_bid, ReportedBbo::Empty);
+            assert_eq!(groups[0].changes[1].reported_best_ask, ReportedBbo::Empty);
+            assert_eq!(groups[1].asset_id, YES_TOKEN);
+            assert_eq!(groups[1].timestamp_ns, 1_796_974_838_017_000_000);
+            assert_eq!(groups[1].changes[0].reported_best_bid, ReportedBbo::Empty);
+            assert_eq!(groups[1].changes[0].reported_best_ask, ReportedBbo::Absent);
+        }
+        other => panic!("expected PriceChanges, got {other:?}"),
+    }
+
+    // 3. Fast-path parity: canonical `price_change` with `price_changes` before `timestamp`,
+    //    escaped array batch, and >16 distinct assets exercising the HashMap transition.
+    let fast_reordered_pc = format!(
+        r#"{{"event_type":"price_change","price_changes":[{{"asset_id":"{YES_TOKEN}","price":"0.35","size":"20","side":"BUY","hash":"h1","epoch":"ep-x","seq":7,"best_bid":"0.35","best_ask":"0.36"}}],"timestamp":"1796974838017"}}"#
+    );
+    let fast_events = parse_message(&fast_reordered_pc).expect("fast reordered pc");
+    let serde_events = [
+        super::parse::parse_event_object_serde_for_test(&fast_reordered_pc)
+            .expect("serde reordered pc"),
+    ];
+    assert_eq!(format!("{fast_events:?}"), format!("{serde_events:?}"));
+
+    let ignored_with_null_and_bools = format!(
+        r#"{{"event_type":"best_bid_ask","market":"{CONDITION_ID}","asset_id":"{YES_TOKEN}","best_bid":null,"best_ask":"0.51","active":true,"closed":false,"meta":{{"n":null,"ok":true,"off":false}},"timestamp":"1796974853164"}}"#
+    );
+    let ignored_fast = parse_message(&ignored_with_null_and_bools).expect("ignored fast");
+    let ignored_serde =
+        [
+            super::parse::parse_event_object_serde_for_test(&ignored_with_null_and_bools)
+                .expect("ignored serde"),
+        ];
+    assert_eq!(format!("{ignored_fast:?}"), format!("{ignored_serde:?}"));
+
+    let mut many_entries = Vec::new();
+    for i in 0..24usize {
+        many_entries.push(format!(
+            r#"{{"asset_id":"asset-{i:02}","price":"0.50","size":"{}","side":"BUY","hash":"h{i}","epoch":"ep-many","seq":{},"best_bid":"0.49","best_ask":"0.51"}}"#,
+            10 + i,
+            100 + i
+        ));
+    }
+    let many_frame = format!(
+        r#"{{"event_type":"price_change","market":"{CONDITION_ID}","timestamp":"1796974838017","price_changes":[{}]}}"#,
+        many_entries.join(",")
+    );
+    let many_fast = parse_message(&many_frame).expect("many assets fast");
+    let many_serde = vec![
+        super::parse::parse_event_object_serde_for_test(&many_frame).expect("many assets serde"),
+    ];
+    assert_eq!(format!("{many_fast:?}"), format!("{many_serde:?}"));
+
+    // 4. Whitespace-formatted JSON, empty arrays, null optional fields, and escaped array frames.
+    let pretty_book = format!(
+        "  [ {{ \"event_type\" : \"book\" , \"asset_id\" : \"{YES_TOKEN}\" , \"timestamp\" : \"1796974830866\" , \"hash\" : null , \"epoch\" : null , \"seq\" : null , \"tick_size\" : null , \"bids\" : [] , \"asks\" : [] }} ]  "
+    );
+    let events = parse_message(&pretty_book).expect("pretty empty book array");
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        ParsedEvent::BookSnapshot(snap) => {
+            assert_eq!(snap.asset_id, YES_TOKEN);
+            assert!(snap.hash.is_none());
+            assert!(snap.sequence.is_none());
+            assert!(snap.tick_size.is_none());
+            assert!(snap.bids.is_empty());
+            assert!(snap.asks.is_empty());
+        }
+        other => panic!("expected BookSnapshot, got {other:?}"),
+    }
+
+    // 5. Trailing garbage, trailing commas, duplicate keys, and invalid seq fail loudly.
+    for bad in [
+        r#"{"event_type":"best_bid_ask",}"#.to_string(),
+        r#"{"event_type":"best_bid_ask"} trailing"#.to_string(),
+        format!(
+            r#"{{"event_type":"book","asset_id":"{YES_TOKEN}","timestamp":"1796974830866","asset_id":"{YES_TOKEN}"}}"#
+        ),
+        format!(
+            r#"{{"event_type":"book","asset_id":"{YES_TOKEN}","timestamp":"1796974830866","seq":-1}}"#
+        ),
+        format!(
+            r#"{{"event_type":"book","asset_id":"{YES_TOKEN}","timestamp":"1796974830866","seq":12.5}}"#
+        ),
+        r#"[{"event_type":"best_bid_ask"},]"#.to_string(),
+    ] {
+        assert!(parse_message(&bad).is_err(), "expected error for {bad}");
+    }
+
+    // 6. Schema drift on rare `tick_size_change` stays tolerant.
+    let drifted_tick = r#"{"event_type":"tick_size_change","asset_id":12345,"old_tick_size":false,"timestamp":"1796974855000"}"#;
+    match &parse_message(drifted_tick).expect("tolerant tick_size_change")[0] {
+        ParsedEvent::TickSizeChange {
+            asset_id,
+            old_tick_size,
+            new_tick_size,
+        } => {
+            assert!(asset_id.is_empty());
+            assert!(old_tick_size.is_none());
+            assert!(new_tick_size.is_none());
+        }
+        other => panic!("expected TickSizeChange, got {other:?}"),
+    }
+
+    // 7. Bit-exact IEEE-754 parity between fast decimal path and serde/std fallback.
+    for (price, size) in [
+        ("0.50", "100.00"),
+        ("0.1", "0.3"),
+        ("0.0000000000000000000001", "0.0"),
+        ("999999999999999", "76.923077"),
+        ("0.999999999999999", "0"),
+        ("1234567890123456.5", "1e-5"),
+        ("10000000000000003", "90000000000000000000"),
+        ("99999999999999999999", "0.00000000000000000000001"),
+    ] {
+        let frame = format!(
+            r#"{{"event_type":"book","asset_id":"{YES_TOKEN}","timestamp":"1796974830866","bids":[{{"price":"{price}","size":"{size}"}}],"asks":[]}}"#
+        );
+        let fast = parse_message(&frame).expect("fast decimal book");
+        let serde =
+            super::parse::parse_event_object_serde_for_test(&frame).expect("serde decimal book");
+        match (&fast[0], &serde) {
+            (ParsedEvent::BookSnapshot(a), ParsedEvent::BookSnapshot(b)) => {
+                assert_eq!(a.bids.len(), b.bids.len());
+                for (la, lb) in a.bids.iter().zip(b.bids.iter()) {
+                    assert_eq!(la.price.to_bits(), lb.price.to_bits(), "price {price}");
+                    assert_eq!(la.size.to_bits(), lb.size.to_bits(), "size {size}");
+                }
+            }
+            _ => panic!("expected BookSnapshot"),
+        }
+    }
+
+    // 8. 13-digit millisecond timestamps that overflow `i64` nanoseconds (`ms * 1_000_000`)
+    // must not panic or wrap; they must fall back cleanly and match `serde_json` error semantics.
+    let max_valid_ms = r#"{"event_type":"book","asset_id":"680365523289402212777539161929193033256950430613224179496882687630311948288","timestamp":"9223372036854","bids":[],"asks":[]}"#;
+    let fast = parse_message(max_valid_ms).expect("max valid ms");
+    let serde = super::parse::parse_event_object_serde_for_test(max_valid_ms).expect("serde max");
+    assert_eq!(format!("{:?}", fast[0]), format!("{serde:?}"));
+
+    for overflow_ts in [
+        format!(
+            r#"{{"event_type":"book","asset_id":"{YES_TOKEN}","timestamp":"9223372036855","bids":[],"asks":[]}}"#
+        ),
+        format!(
+            r#"{{"event_type":"book","asset_id":"{YES_TOKEN}","timestamp":"9999999999999","bids":[],"asks":[]}}"#
+        ),
+        format!(
+            r#"{{"event_type":"price_change","market":"{CONDITION_ID}","timestamp":"9999999999999","price_changes":[{{"asset_id":"{YES_TOKEN}","price":"0.50","size":"10","side":"BUY"}}]}}"#
+        ),
+        format!(
+            r#"{{"event_type":"last_trade_price","market":"{CONDITION_ID}","asset_id":"{YES_TOKEN}","price":"0.50","size":"10","side":"BUY","timestamp":"9999999999999"}}"#
+        ),
+    ] {
+        assert!(
+            parse_message(&overflow_ts).is_err(),
+            "expected overflow error for {overflow_ts}"
+        );
+        assert!(
+            super::parse::parse_event_object_serde_for_test(&overflow_ts).is_err(),
+            "expected serde overflow error for {overflow_ts}"
+        );
+    }
+}
+
+#[test]
+fn fast_parser_hits_all_canonical_frames_and_enforces_fallback_boundaries() {
+    use super::parse::TestFastParser;
+
+    let assert_fast_event = |frame: &str| -> ParsedEvent {
+        let mut parser = TestFastParser::new(frame);
+        let event = parser
+            .parse_event()
+            .unwrap_or_else(|| panic!("expected FastParser hit for canonical frame: {frame}"));
+        assert!(
+            parser.is_finished(),
+            "expected FastParser to finish canonical frame: {frame}"
+        );
+        event
+    };
+
+    let assert_fast_array = |frame: &str| -> Vec<ParsedEvent> {
+        let mut parser = TestFastParser::new(frame);
+        let events = parser
+            .parse_array()
+            .unwrap_or_else(|| panic!("expected FastParser array hit for frame: {frame}"));
+        assert!(
+            parser.is_finished(),
+            "expected FastParser array to finish frame: {frame}"
+        );
+        events
+    };
+
+    let assert_fast_miss = |frame: &str| {
+        let mut parser = TestFastParser::new(frame);
+        let parsed = parser.parse_event();
+        assert!(
+            parsed.is_none() || !parser.is_finished(),
+            "expected FastParser fallback (None) for non-canonical frame: {frame}"
+        );
+    };
+
+    // 1. Canonical `book` (single object and array) must hit fast path directly.
+    let book_single = format!(
+        r#"{{"event_type":"book","market":"{CONDITION_ID}","asset_id":"{YES_TOKEN}","timestamp":"1796974830866","hash":"h1","epoch":"ep-1","seq":42,"tick_size":"0.01","bids":[{{"price":"0.30","size":"100"}},{{"price":"0.31","size":"250.5"}}],"asks":[{{"price":"0.33","size":"500"}}]}}"#
+    );
+    match assert_fast_event(&book_single) {
+        ParsedEvent::BookSnapshot(snap) => {
+            assert_eq!(snap.asset_id, YES_TOKEN);
+            assert_eq!(snap.bids.len(), 2);
+            assert_eq!(snap.asks.len(), 1);
+        }
+        other => panic!("expected BookSnapshot, got {other:?}"),
+    }
+    let book_array = format!("[{book_single},{book_single}]");
+    assert_eq!(assert_fast_array(&book_array).len(), 2);
+
+    // 2. Unescaped reversed-order book levels (`{"size":...,"price":...}`) hit fast path
+    //    and match serde_json parity (including filtering size == 0).
+    let reversed_book = format!(
+        r#"{{"event_type":"book","market":"{CONDITION_ID}","asset_id":"{YES_TOKEN}","timestamp":"1796974830866","bids":[{{"size":"100.5","price":"0.40"}},{{"size":"0","price":"0.39"}}],"asks":[{{"size":"50","price":"0.60"}}]}}"#
+    );
+    let fast_rev = assert_fast_event(&reversed_book);
+    let serde_rev = super::parse::parse_event_object_serde_for_test(&reversed_book)
+        .expect("serde reversed book");
+    assert_eq!(format!("{fast_rev:?}"), format!("{serde_rev:?}"));
+    match fast_rev {
+        ParsedEvent::BookSnapshot(snap) => {
+            assert_eq!(
+                snap.bids,
+                vec![Level {
+                    price: 0.40,
+                    size: 100.5
+                }]
+            );
+            assert_eq!(
+                snap.asks,
+                vec![Level {
+                    price: 0.60,
+                    size: 50.0
+                }]
+            );
+        }
+        other => panic!("expected BookSnapshot, got {other:?}"),
+    }
+
+    // 3. Canonical `price_change` (single-asset, cross-asset, and >16 distinct assets)
+    //    must all hit FastParser directly.
+    let pc_single = format!(
+        r#"{{"event_type":"price_change","market":"{CONDITION_ID}","timestamp":"1796974838017","price_changes":[{{"asset_id":"{YES_TOKEN}","price":"0.49","size":"120.5","side":"BUY","hash":"h1","epoch":"ep-1","seq":101,"best_bid":"0.49","best_ask":"0.51"}}]}}"#
+    );
+    match assert_fast_event(&pc_single) {
+        ParsedEvent::PriceChanges(groups) => {
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].changes.len(), 1);
+        }
+        other => panic!("expected PriceChanges, got {other:?}"),
+    }
+
+    let pc_cross = format!(
+        r#"{{"event_type":"price_change","market":"{CONDITION_ID}","timestamp":"1796974838017","price_changes":[{{"asset_id":"{NO_TOKEN}","price":"0.49","size":"80.25","side":"SELL","hash":"","epoch":"ep-1","seq":101,"best_bid":"0.48","best_ask":"0.50"}},{{"asset_id":"{YES_TOKEN}","price":"0.50","size":"120.5","side":"BUY","hash":"","epoch":"ep-1","seq":101,"best_bid":"0.49","best_ask":"0.51"}},{{"asset_id":"{YES_TOKEN}","price":"0.51","size":"0","side":"SELL","hash":"","epoch":"ep-1","seq":102,"best_bid":"0.50","best_ask":"0.52"}}]}}"#
+    );
+    let fast_cross = assert_fast_event(&pc_cross);
+    let serde_cross =
+        super::parse::parse_event_object_serde_for_test(&pc_cross).expect("serde cross-asset pc");
+    assert_eq!(format!("{fast_cross:?}"), format!("{serde_cross:?}"));
+
+    let mut many_entries = Vec::new();
+    for i in 0..24usize {
+        many_entries.push(format!(
+            r#"{{"asset_id":"asset-{i:02}","price":"0.50","size":"{}","side":"BUY","hash":"h{i}","epoch":"ep-many","seq":{},"best_bid":"0.49","best_ask":"0.51"}}"#,
+            10 + i,
+            100 + i
+        ));
+    }
+    let pc_many = format!(
+        r#"{{"event_type":"price_change","market":"{CONDITION_ID}","timestamp":"1796974838017","price_changes":[{}]}}"#,
+        many_entries.join(",")
+    );
+    let fast_many = assert_fast_event(&pc_many);
+    let serde_many =
+        super::parse::parse_event_object_serde_for_test(&pc_many).expect("serde >16 assets pc");
+    assert_eq!(format!("{fast_many:?}"), format!("{serde_many:?}"));
+
+    // 4. Canonical `last_trade_price`, `tick_size_change`, and `best_bid_ask`
+    //    (including nested unknown objects with null/bool/string/number values)
+    //    must all hit FastParser directly.
+    let trade = format!(
+        r#"{{"event_type":"last_trade_price","market":"{CONDITION_ID}","asset_id":"{YES_TOKEN}","price":"0.50","size":"76.923077","fee_rate_bps":"0","side":"BUY","timestamp":"1796974853183","transaction_hash":"0xe277a9d5"}}"#
+    );
+    let fast_trade = assert_fast_event(&trade);
+    let serde_trade = super::parse::parse_event_object_serde_for_test(&trade).expect("serde trade");
+    assert_eq!(format!("{fast_trade:?}"), format!("{serde_trade:?}"));
+
+    let tick = format!(
+        r#"{{"event_type":"tick_size_change","market":"{CONDITION_ID}","asset_id":"{YES_TOKEN}","old_tick_size":"0.01","new_tick_size":"0.001","timestamp":"1796974855000"}}"#
+    );
+    let fast_tick = assert_fast_event(&tick);
+    let serde_tick = super::parse::parse_event_object_serde_for_test(&tick).expect("serde tick");
+    assert_eq!(format!("{fast_tick:?}"), format!("{serde_tick:?}"));
+
+    let bba_nested = format!(
+        r#"{{"event_type":"best_bid_ask","market":"{CONDITION_ID}","asset_id":"{YES_TOKEN}","best_bid":"0.31","best_ask":"0.32","meta":{{"n":null,"ok":true,"off":false,"arr":[1,-2.5,1.5e2,0.00000000000000000001,null]}},"timestamp":"1796974853164"}}"#
+    );
+    assert!(matches!(
+        assert_fast_event(&bba_nested),
+        ParsedEvent::Ignored
+    ));
+
+    // Nested unknown object with illegal leading comma must miss fast path and fail.
+    let bad_nested_leading_comma =
+        format!(r#"{{"event_type":"best_bid_ask","asset_id":"{YES_TOKEN}","meta":{{,"n":null}}}}"#);
+    assert_fast_miss(&bad_nested_leading_comma);
+    assert!(parse_message(&bad_nested_leading_comma).is_err());
+
+    // 5. Duplicate `"event_type"` on known and ignored event types must miss fast path
+    //    and fail with error (matching serde_json `duplicate field`).
+    for dup_event_type in [
+        format!(
+            r#"{{"event_type":"best_bid_ask","event_type":"best_bid_ask","asset_id":"{YES_TOKEN}"}}"#
+        ),
+        format!(r#"{{"event_type":"best_bid_ask","event_type":"book","asset_id":"{YES_TOKEN}"}}"#),
+        format!(r#"{{"event_type":null,"event_type":"best_bid_ask","asset_id":"{YES_TOKEN}"}}"#),
+        format!(
+            r#"{{"event_type":"book","event_type":"book","asset_id":"{YES_TOKEN}","timestamp":"1796974830866"}}"#
+        ),
+        r#"{"event_type":"price_change","event_type":"price_change","timestamp":"1796974838017","price_changes":[]}"#.to_owned(),
+        format!(
+            r#"{{"event_type":"last_trade_price","event_type":"last_trade_price","asset_id":"{YES_TOKEN}","price":"0.50","size":"10","side":"BUY","timestamp":"1796974853183"}}"#
+        ),
+        format!(
+            r#"{{"event_type":"tick_size_change","event_type":"tick_size_change","asset_id":"{YES_TOKEN}","old_tick_size":"0.01","new_tick_size":"0.001"}}"#
+        ),
+    ] {
+        assert_fast_miss(&dup_event_type);
+        assert!(
+            parse_message(&dup_event_type).is_err(),
+            "expected duplicate event_type error for {dup_event_type}"
+        );
+    }
+
+    // 6. Illegal leading comma inside `price_changes` object must miss fast path and fail.
+    let bad_leading_comma = format!(
+        r#"{{"event_type":"price_change","timestamp":"1796974838017","price_changes":[{{,"asset_id":"{YES_TOKEN}","price":"0.50","size":"10","side":"BUY"}}]}}"#
+    );
+    assert_fast_miss(&bad_leading_comma);
+    assert!(parse_message(&bad_leading_comma).is_err());
+
+    // 7. Deep nesting (`depth > 64`) safely falls back without stack overflow.
+    let depth_70_arr = format!(
+        r#"{{"event_type":"best_bid_ask","deep":{}1{}}}"#,
+        "[".repeat(70),
+        "]".repeat(70)
+    );
+    assert_fast_miss(&depth_70_arr);
+    assert!(matches!(
+        parse_message(&depth_70_arr).expect("serde handles depth 70")[0],
+        ParsedEvent::Ignored
+    ));
+
+    let depth_70_obj = format!(
+        r#"{{"event_type":"best_bid_ask","deep":{}1{}}}"#,
+        r#"{"a":"#.repeat(70),
+        "}".repeat(70)
+    );
+    assert_fast_miss(&depth_70_obj);
+    assert!(matches!(
+        parse_message(&depth_70_obj).expect("serde handles depth 70 obj")[0],
+        ParsedEvent::Ignored
+    ));
+
+    let depth_200 = format!(
+        r#"{{"event_type":"best_bid_ask","deep":{}1{}}}"#,
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    assert_fast_miss(&depth_200);
+    let depth_200_serde = super::parse::parse_event_object_serde_for_test(&depth_200);
+    assert_eq!(parse_message(&depth_200).is_err(), depth_200_serde.is_err());
+
+    // 8. Malformed `{` flood in `bids` fails cleanly with capped pre-allocation.
+    let brace_flood = format!(
+        r#"{{"event_type":"book","asset_id":"{YES_TOKEN}","timestamp":"1796974830866","bids":[{}],"asks":[]}}"#,
+        "{".repeat(2000)
+    );
+    assert!(parse_message(&brace_flood).is_err());
+
+    // 9. Non-finite numbers in ignored fields miss fast path and match serde_json behavior.
+    for non_finite in [
+        r#"{"event_type":"best_bid_ask","x":1e9999}"#,
+        r#"{"event_type":"best_bid_ask","x":-1e9999}"#,
+    ] {
+        assert_fast_miss(non_finite);
+        let fast_res = parse_message(non_finite);
+        let serde_res = super::parse::parse_event_object_serde_for_test(non_finite);
+        assert_eq!(fast_res.is_err(), serde_res.is_err());
+    }
+    let huge_int = format!(r#"{{"event_type":"best_bid_ask","x":{}}}"#, "9".repeat(310));
+    assert_fast_miss(&huge_int);
+    assert_eq!(
+        parse_message(&huge_int).is_err(),
+        super::parse::parse_event_object_serde_for_test(&huge_int).is_err()
+    );
+
+    // 10. `dispatch_message` batch atomicity: partial failure in an array batch must not
+    //     invoke `on_event` for earlier valid elements.
+    let failing_batch = format!(
+        r#"[{book_single},{{"event_type":"book","asset_id":"{YES_TOKEN}","timestamp":"0","bids":[],"asks":[]}}]"#
+    );
+    let mut seen_events = 0usize;
+    let err = dispatch_message(&failing_batch, |_| {
+        seen_events += 1;
+        Ok(())
+    })
+    .expect_err("partial batch failure must error");
+    assert_eq!(seen_events, 0, "first element callback must not execute");
+    // Inner anyhow error chain is preserved without double-wrapping array context.
+    assert!(
+        format!("{err:#}").contains("non-positive Polymarket book timestamp 0"),
+        "expected inner timestamp error chain, got: {err:#}"
+    );
+    assert!(
+        !format!("{err:#}").contains("failed to parse Polymarket websocket event array"),
+        "inner error should not be double-wrapped with array context: {err:#}"
+    );
+
+    let mixed_fast_fallback_batch = format!(
+        r#"[{{"event_type":"best_bid_ask"}},{{"asset_id":"{YES_TOKEN}","event_type":"book","timestamp":"0"}}]"#
+    );
+    let mut seen_mixed = 0usize;
+    assert!(
+        dispatch_message(&mixed_fast_fallback_batch, |_| {
+            seen_mixed += 1;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(seen_mixed, 0);
+}

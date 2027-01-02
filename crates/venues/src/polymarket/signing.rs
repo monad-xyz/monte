@@ -16,18 +16,14 @@
 //!   URL-safe base64-decoded API secret and encodes the MAC as URL-safe base64.
 
 use crate::evm::abi::{Word, address_word, keccak_signature, uint_word};
-use crate::evm::eip712::{
-    Eip712Domain, struct_hash, struct_hash_with_type_hash, typed_data_digest,
-};
+use crate::evm::eip712::{struct_hash_with_type_hash, typed_data_digest};
 use crate::evm::signer::EvmLocalSigner;
-use crate::signing::hmac;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
-use num_bigint::BigUint;
 use serde::Serialize;
-use sha2::Sha256;
-use sha3::{Digest, Keccak256};
-use std::str::FromStr;
+use sha2::{Digest, Sha256};
+use sha3::Keccak256;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Polygon mainnet chain ID.
@@ -56,6 +52,107 @@ pub const EXCHANGE_V3: [u8; 20] = [
 const ORDER_DOMAIN_NAME: &str = "Polymarket CTF Exchange";
 const ORDER_DOMAIN_VERSION_V2: &str = "2";
 const ORDER_DOMAIN_VERSION_V3: &str = "3";
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const ORDER_DOMAIN_TYPE: &str =
+    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
+const POW10_U64: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
+
+/// Pre-seeded RFC 2104 HMAC-SHA256 state holding pre-absorbed `ipad`/`opad`
+/// `Sha256` contexts. Cloning and signing avoids re-hashing the key block and
+/// performs zero heap allocations; `Drop` resets both contexts back to the
+/// public SHA-256 IV so secret-derived chaining state does not linger.
+struct PreparedHmacSha256 {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl PreparedHmacSha256 {
+    fn new(key: &[u8]) -> Self {
+        let mut key_block = Zeroizing::new([0u8; 64]);
+        if key.len() > 64 {
+            let hashed: Zeroizing<[u8; 32]> = Zeroizing::new(Sha256::digest(key).into());
+            key_block[..32].copy_from_slice(&*hashed);
+        } else {
+            key_block[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = Zeroizing::new([0u8; 64]);
+        let mut opad = Zeroizing::new([0u8; 64]);
+        for i in 0..64 {
+            ipad[i] = key_block[i] ^ 0x36;
+            opad[i] = key_block[i] ^ 0x5c;
+        }
+        let mut inner = Sha256::new();
+        inner.update(ipad.as_slice());
+        let mut outer = Sha256::new();
+        outer.update(opad.as_slice());
+        Self { inner, outer }
+    }
+
+    #[inline]
+    fn sign_l2(&self, timestamp_secs: i64, method: &str, path: &str, body: &str) -> [u8; 32] {
+        let mut inner = self.inner.clone();
+        let mut ts_buf = [0u8; 20];
+        let ts_len = format_i64_stack(timestamp_secs, &mut ts_buf);
+        inner.update(&ts_buf[..ts_len]);
+        inner.update(method.as_bytes());
+        inner.update(path.as_bytes());
+        update_sha256_normalized_body(&mut inner, body);
+        let inner_digest: Zeroizing<[u8; 32]> = Zeroizing::new(inner.finalize_reset().into());
+        std::hint::black_box(&inner);
+
+        let mut outer = self.outer.clone();
+        outer.update(inner_digest.as_slice());
+        let mac: [u8; 32] = outer.finalize_reset().into();
+        std::hint::black_box(&outer);
+        mac
+    }
+}
+
+impl Drop for PreparedHmacSha256 {
+    fn drop(&mut self) {
+        self.inner.reset();
+        self.outer.reset();
+        std::hint::black_box((&self.inner, &self.outer));
+    }
+}
+
+fn compute_order_domain_separator(
+    name: &str,
+    version: &str,
+    chain_id: u64,
+    verifying_contract: &[u8; 20],
+) -> Word {
+    struct_hash_with_type_hash(
+        &keccak_signature(ORDER_DOMAIN_TYPE),
+        &[
+            keccak_signature(name),
+            keccak_signature(version),
+            uint_word(u128::from(chain_id)),
+            address_word(verifying_contract),
+        ],
+    )
+}
 
 const ORDER_V2_TYPE: &str = concat!(
     "Order(uint256 salt,address maker,address signer,uint256 tokenId,",
@@ -107,6 +204,8 @@ pub struct PolymarketApiCredentials {
     pub api_key: String,
     api_secret: Zeroizing<String>,
     passphrase: Zeroizing<String>,
+    /// Precomputed HMAC-SHA256 key schedule (ipad/opad) derived from `api_secret`.
+    hmac_state: Arc<PreparedHmacSha256>,
 }
 
 impl PolymarketApiCredentials {
@@ -124,11 +223,14 @@ impl PolymarketApiCredentials {
             return Err("Polymarket API passphrase is empty".to_owned());
         }
         // Validate base64 secret up front so signing cannot fail mid-session.
-        decode_api_secret(&api_secret)?;
+        let hmac_state = decode_api_secret_with(&api_secret, |decoded| {
+            Arc::new(PreparedHmacSha256::new(decoded))
+        })?;
         Ok(Self {
             api_key,
             api_secret: Zeroizing::new(api_secret),
             passphrase: Zeroizing::new(passphrase),
+            hmac_state,
         })
     }
 
@@ -138,6 +240,45 @@ impl PolymarketApiCredentials {
 
     pub fn passphrase(&self) -> &str {
         &self.passphrase
+    }
+
+    /// Computes the URL-safe base64 L2 HMAC-SHA256 `POLY_SIGNATURE` using the
+    /// pre-decoded API secret without intermediate heap allocations.
+    pub fn l2_hmac_signature(
+        &self,
+        timestamp_secs: i64,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> String {
+        let mac = self.hmac_state.sign_l2(timestamp_secs, method, path, body);
+        encode_url_safe_base64_32(&mac)
+    }
+
+    /// Builds L2 authentication headers using the pre-decoded HMAC key and a
+    /// precomputed EIP-55 checksummed `POLY_ADDRESS`.
+    pub fn l2_headers(
+        &self,
+        checksummed_signer_address: &str,
+        timestamp_secs: i64,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> [(&'static str, String); 5] {
+        let mut ts_buf = [0u8; 20];
+        let ts_len = format_i64_stack(timestamp_secs, &mut ts_buf);
+        let timestamp = std::str::from_utf8(&ts_buf[..ts_len])
+            .expect("formatted i64 is ASCII")
+            .to_owned();
+        let mac = self.hmac_state.sign_l2(timestamp_secs, method, path, body);
+        let signature = encode_url_safe_base64_32(&mac);
+        [
+            ("POLY_ADDRESS", checksummed_signer_address.to_owned()),
+            ("POLY_SIGNATURE", signature),
+            ("POLY_TIMESTAMP", timestamp),
+            ("POLY_API_KEY", self.api_key.clone()),
+            ("POLY_PASSPHRASE", self.passphrase().to_owned()),
+        ]
     }
 }
 
@@ -153,13 +294,174 @@ impl std::fmt::Debug for PolymarketApiCredentials {
 
 /// Decodes a Polymarket API secret (URL-safe base64, with or without padding,
 /// accepting standard base64 `+`/`/` variants as well).
-fn decode_api_secret(secret: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-    let normalized = secret.trim().replace('+', "-").replace('/', "_");
-    URL_SAFE
-        .decode(normalized.as_bytes())
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(normalized.as_bytes()))
-        .map(Zeroizing::new)
-        .map_err(|e| format!("invalid Polymarket API secret (base64): {e}"))
+///
+/// Uses a stack buffer for secrets up to 128 encoded bytes (all standard
+/// Polymarket secrets) so normalization and decoding do not allocate on the heap.
+fn decode_api_secret_with<T>(secret: &str, f: impl FnOnce(&[u8]) -> T) -> Result<T, String> {
+    let trimmed = secret.trim().as_bytes();
+    if trimmed.len() <= 128 {
+        let mut normalized = Zeroizing::new([0u8; 128]);
+        for (dst, &src) in normalized.iter_mut().zip(trimmed.iter()) {
+            *dst = match src {
+                b'+' => b'-',
+                b'/' => b'_',
+                other => other,
+            };
+        }
+        let mut out = Zeroizing::new([0u8; 96]);
+        let decoded_len = URL_SAFE
+            .decode_slice(&normalized[..trimmed.len()], &mut *out)
+            .or_else(|_| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode_slice(&normalized[..trimmed.len()], &mut *out)
+            })
+            .map_err(|e| format!("invalid Polymarket API secret (base64): {e}"))?;
+        Ok(f(&out[..decoded_len]))
+    } else {
+        let normalized: Zeroizing<Vec<u8>> = Zeroizing::new(
+            trimmed
+                .iter()
+                .map(|&b| match b {
+                    b'+' => b'-',
+                    b'/' => b'_',
+                    other => other,
+                })
+                .collect(),
+        );
+        let decoded = Zeroizing::new(
+            URL_SAFE
+                .decode(&*normalized)
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&*normalized))
+                .map_err(|e| format!("invalid Polymarket API secret (base64): {e}"))?,
+        );
+        Ok(f(&decoded))
+    }
+}
+
+/// Formats `value` as base-10 ASCII into `buf` without heap allocation,
+/// returning the byte length written at the start of `buf`.
+#[inline]
+pub(crate) fn format_i64_stack(value: i64, buf: &mut [u8; 20]) -> usize {
+    let mut n = value.unsigned_abs();
+    let mut rev = [0u8; 20];
+    let mut len = 0usize;
+    if n == 0 {
+        rev[0] = b'0';
+        len = 1;
+    } else {
+        while n > 0 {
+            rev[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+    }
+    let mut pos = 0usize;
+    if value < 0 {
+        buf[0] = b'-';
+        pos = 1;
+    }
+    for i in 0..len {
+        buf[pos + i] = rev[len - 1 - i];
+    }
+    pos + len
+}
+
+/// Formats `value: u64` as base-10 ASCII into `buf` without heap allocation.
+#[inline]
+fn format_u64_stack(value: u64, buf: &mut [u8; 20]) -> usize {
+    let mut n = value;
+    let mut rev = [0u8; 20];
+    let mut len = 0usize;
+    if n == 0 {
+        rev[0] = b'0';
+        len = 1;
+    } else {
+        while n > 0 {
+            rev[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+    }
+    for i in 0..len {
+        buf[i] = rev[len - 1 - i];
+    }
+    len
+}
+
+/// Formats `value: u128` as base-10 ASCII into `buf` without heap allocation.
+#[inline]
+fn format_u128_stack(value: u128, buf: &mut [u8; 39]) -> usize {
+    let mut n = value;
+    let mut rev = [0u8; 39];
+    let mut len = 0usize;
+    if n == 0 {
+        rev[0] = b'0';
+        len = 1;
+    } else {
+        while n > 0 {
+            rev[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+    }
+    for i in 0..len {
+        buf[i] = rev[len - 1 - i];
+    }
+    len
+}
+
+#[inline]
+fn encode_url_safe_base64_32(mac: &[u8; 32]) -> String {
+    let mut encoded = [0u8; 44];
+    let written = URL_SAFE
+        .encode_slice(mac, &mut encoded)
+        .expect("32-byte MAC encodes to 44 base64 bytes");
+    std::str::from_utf8(&encoded[..written])
+        .expect("base64 output is ASCII")
+        .to_owned()
+}
+
+#[inline]
+fn update_sha256_normalized_body(hasher: &mut Sha256, body: &str) {
+    let body_bytes = body.as_bytes();
+    if !body_bytes.contains(&b'\'') {
+        hasher.update(body_bytes);
+    } else {
+        let mut first = true;
+        for chunk in body.split('\'') {
+            if !first {
+                hasher.update(b"\"");
+            }
+            first = false;
+            hasher.update(chunk.as_bytes());
+        }
+    }
+}
+
+#[inline]
+fn encode_hex_0x(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("0x");
+    push_hex(&mut out, bytes);
+    out
+}
+
+#[inline]
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    for &b in bytes {
+        out.push(HEX_LOWER[(b >> 4) as usize] as char);
+        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+    }
+}
+
+#[inline]
+fn format_hex_lower_40(bytes: &[u8; 20]) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+    }
+    out
 }
 
 /// Polymarket L2 HMAC-SHA256 signature for `POLY_SIGNATURE`.
@@ -170,11 +472,10 @@ pub fn l2_hmac_signature(
     path: &str,
     body: &str,
 ) -> Result<String, String> {
-    let key = decode_api_secret(api_secret)?;
-    let normalized_body = body.replace('\'', "\"");
-    let message = format!("{timestamp_secs}{method}{path}{normalized_body}");
-    let mac = hmac::<Sha256>(&key, message.as_bytes());
-    Ok(URL_SAFE.encode(mac))
+    decode_api_secret_with(api_secret, |decoded| {
+        let hmac_state = PreparedHmacSha256::new(decoded);
+        encode_url_safe_base64_32(&hmac_state.sign_l2(timestamp_secs, method, path, body))
+    })
 }
 
 /// L2 authentication headers for authenticated Polymarket CLOB REST calls.
@@ -186,11 +487,16 @@ pub fn l2_headers(
     path: &str,
     body: &str,
 ) -> Result<[(&'static str, String); 5], String> {
-    let signature = l2_hmac_signature(creds.secret(), timestamp_secs, method, path, body)?;
+    let mut ts_buf = [0u8; 20];
+    let ts_len = format_i64_stack(timestamp_secs, &mut ts_buf);
+    let timestamp = std::str::from_utf8(&ts_buf[..ts_len])
+        .expect("formatted i64 is ASCII")
+        .to_owned();
+    let signature = creds.l2_hmac_signature(timestamp_secs, method, path, body);
     Ok([
         ("POLY_ADDRESS", checksum_address(signer_address)),
         ("POLY_SIGNATURE", signature),
-        ("POLY_TIMESTAMP", timestamp_secs.to_string()),
+        ("POLY_TIMESTAMP", timestamp),
         ("POLY_API_KEY", creds.api_key.clone()),
         ("POLY_PASSPHRASE", creds.passphrase().to_owned()),
     ])
@@ -198,16 +504,23 @@ pub fn l2_headers(
 
 /// EIP-55 mixed-case checksummed `0x`-prefixed Ethereum address.
 pub fn checksum_address(address: &[u8; 20]) -> String {
-    let lower = hex::encode(address);
-    let hash = hex::encode(Keccak256::digest(lower.as_bytes()));
+    let lower = format_hex_lower_40(address);
+    let hash = Keccak256::digest(lower);
     let mut out = String::with_capacity(42);
     out.push_str("0x");
-    for (ch, h) in lower.chars().zip(hash.chars()) {
-        if ch.is_ascii_alphabetic() && h >= '8' {
-            out.push(ch.to_ascii_uppercase());
+    for (pair, &hb) in lower.chunks_exact(2).zip(hash.iter()) {
+        let c0 = pair[0];
+        let c1 = pair[1];
+        out.push(if c0 >= b'a' && (hb >> 4) >= 8 {
+            (c0 - 32) as char
         } else {
-            out.push(ch);
-        }
+            c0 as char
+        });
+        out.push(if c1 >= b'a' && (hb & 0x0f) >= 8 {
+            (c1 - 32) as char
+        } else {
+            c1 as char
+        });
     }
     out
 }
@@ -243,17 +556,51 @@ pub fn parse_builder_code(raw: &str) -> Result<Word, String> {
 /// big-endian 32-byte ABI word.
 pub fn decimal_u256_to_word(raw: &str) -> Result<Word, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
         return Err(format!("invalid uint256 decimal {raw:?}"));
     }
-    let value =
-        BigUint::from_str(trimmed).map_err(|e| format!("invalid uint256 decimal {raw:?}: {e}"))?;
-    let bytes = value.to_bytes_be();
-    if bytes.len() > 32 {
+
+    // Validate and parse 19 decimal digits per chunk (10^19 < u64::MAX) in a
+    // single pass into a little-endian `[u64; 4]` limb array on the stack.
+    // Defer returning overflow until every byte is validated as an ASCII digit
+    // so long inputs with trailing non-digits report the same invalid-decimal
+    // error as `BigUint`.
+    let mut limbs = [0u64; 4];
+    let mut overflow = false;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let chunk_len = (bytes.len() - idx).min(19);
+        let mut chunk_val: u64 = 0;
+        for &b in &bytes[idx..idx + chunk_len] {
+            let digit = b.wrapping_sub(b'0');
+            if digit > 9 {
+                return Err(format!("invalid uint256 decimal {raw:?}"));
+            }
+            chunk_val = chunk_val * 10 + u64::from(digit);
+        }
+        idx += chunk_len;
+
+        if !overflow {
+            let mut carry = u128::from(chunk_val);
+            let pow = u128::from(POW10_U64[chunk_len]);
+            for limb in &mut limbs {
+                let prod = u128::from(*limb) * pow + carry;
+                *limb = prod as u64;
+                carry = prod >> 64;
+            }
+            overflow = carry != 0;
+        }
+    }
+    if overflow {
         return Err(format!("uint256 overflow for {raw:?}"));
     }
+
     let mut word = [0u8; 32];
-    word[32 - bytes.len()..].copy_from_slice(&bytes);
+    word[0..8].copy_from_slice(&limbs[3].to_be_bytes());
+    word[8..16].copy_from_slice(&limbs[2].to_be_bytes());
+    word[16..24].copy_from_slice(&limbs[1].to_be_bytes());
+    word[24..32].copy_from_slice(&limbs[0].to_be_bytes());
     Ok(word)
 }
 
@@ -328,14 +675,26 @@ pub struct PostOrderBody {
 }
 
 /// Polymarket CLOB signer: holds the strategy's secp256k1 key, funder address,
-/// signature type, chain ID, and precomputed EIP-712 type hash.
+/// signature type, chain ID, precomputed EIP-712 domain separators and type
+/// hashes, and cached EIP-55 checksum addresses.
 #[derive(Clone)]
 pub struct PolymarketSigner {
     key: EvmLocalSigner,
     funder: [u8; 20],
+    funder_checksum: String,
+    signer_checksum: String,
     signature_type: PolymarketSignatureType,
     chain_id: u64,
     order_v2_type_hash: Word,
+    ctf_v2_domain_sep: Word,
+    neg_risk_v2_domain_sep: Word,
+    exchange_v3_domain_sep: Word,
+    clob_auth_domain_sep: Word,
+    clob_auth_type_hash: Word,
+    clob_auth_message_hash: Word,
+    solady_type_hash: Word,
+    deposit_wallet_name_hash: Word,
+    deposit_wallet_version_hash: Word,
 }
 
 impl PolymarketSigner {
@@ -378,12 +737,51 @@ impl PolymarketSigner {
                 ));
             }
         };
+        let funder_checksum = checksum_address(&funder_addr);
+        let signer_checksum = checksum_address(&key_addr);
+        let ctf_v2_domain_sep = compute_order_domain_separator(
+            ORDER_DOMAIN_NAME,
+            ORDER_DOMAIN_VERSION_V2,
+            chain_id,
+            &CTF_EXCHANGE_V2,
+        );
+        let neg_risk_v2_domain_sep = compute_order_domain_separator(
+            ORDER_DOMAIN_NAME,
+            ORDER_DOMAIN_VERSION_V2,
+            chain_id,
+            &NEG_RISK_EXCHANGE_V2,
+        );
+        let exchange_v3_domain_sep = compute_order_domain_separator(
+            ORDER_DOMAIN_NAME,
+            ORDER_DOMAIN_VERSION_V3,
+            chain_id,
+            &EXCHANGE_V3,
+        );
+        let clob_auth_domain_sep = struct_hash_with_type_hash(
+            &keccak_signature(CLOB_AUTH_DOMAIN_TYPE),
+            &[
+                keccak_signature(CLOB_AUTH_DOMAIN_NAME),
+                keccak_signature(CLOB_AUTH_DOMAIN_VERSION),
+                uint_word(u128::from(chain_id)),
+            ],
+        );
         Ok(Self {
             key,
             funder: funder_addr,
+            funder_checksum,
+            signer_checksum,
             signature_type,
             chain_id,
             order_v2_type_hash: keccak_signature(ORDER_V2_TYPE),
+            ctf_v2_domain_sep,
+            neg_risk_v2_domain_sep,
+            exchange_v3_domain_sep,
+            clob_auth_domain_sep,
+            clob_auth_type_hash: keccak_signature(CLOB_AUTH_TYPE),
+            clob_auth_message_hash: keccak_signature(CLOB_AUTH_MESSAGE),
+            solady_type_hash: keccak_signature(SOLADY_TYPE_STRING),
+            deposit_wallet_name_hash: keccak_signature(DEPOSIT_WALLET_NAME),
+            deposit_wallet_version_hash: keccak_signature(DEPOSIT_WALLET_VERSION),
         })
     }
 
@@ -395,6 +793,16 @@ impl PolymarketSigner {
     /// The funder / maker address that holds collateral and outcome shares.
     pub fn funder_address(&self) -> [u8; 20] {
         self.funder
+    }
+
+    /// Cached EIP-55 checksummed EOA signing address (for `POLY_ADDRESS`).
+    pub fn checksum_signer_address(&self) -> &str {
+        &self.signer_checksum
+    }
+
+    /// Cached EIP-55 checksummed funder / maker address.
+    pub fn checksum_funder_address(&self) -> &str {
+        &self.funder_checksum
     }
 
     pub fn signature_type(&self) -> PolymarketSignatureType {
@@ -416,30 +824,23 @@ impl PolymarketSigner {
 
     /// L1 EIP-712 `ClobAuth` signature (`0x`-prefixed 65-byte hex).
     pub fn sign_clob_auth(&self, timestamp_secs: i64, nonce: u64) -> Result<String, String> {
-        let domain_sep = struct_hash(
-            CLOB_AUTH_DOMAIN_TYPE,
-            &[
-                keccak_signature(CLOB_AUTH_DOMAIN_NAME),
-                keccak_signature(CLOB_AUTH_DOMAIN_VERSION),
-                uint_word(u128::from(self.chain_id)),
-            ],
-        );
-        let ts_str = timestamp_secs.to_string();
-        let struct_h = struct_hash(
-            CLOB_AUTH_TYPE,
+        let mut ts_buf = [0u8; 20];
+        let ts_len = format_i64_stack(timestamp_secs, &mut ts_buf);
+        let struct_h = struct_hash_with_type_hash(
+            &self.clob_auth_type_hash,
             &[
                 address_word(&self.key.address()),
-                keccak_signature(&ts_str),
+                Keccak256::digest(&ts_buf[..ts_len]).into(),
                 uint_word(u128::from(nonce)),
-                keccak_signature(CLOB_AUTH_MESSAGE),
+                self.clob_auth_message_hash,
             ],
         );
-        let digest = typed_data_digest(&domain_sep, &struct_h);
+        let digest = typed_data_digest(&self.clob_auth_domain_sep, &struct_h);
         let sig = self
             .key
             .sign_digest(&digest)
             .map_err(|e| format!("failed to sign ClobAuth: {e}"))?;
-        Ok(format!("0x{}", hex::encode(sig)))
+        Ok(encode_hex_0x(&sig))
     }
 
     /// Sign a Polymarket V2 (CTF Exchange V2 / NegRisk V2) or V3 (ExchangeV3) order.
@@ -449,20 +850,13 @@ impl PolymarketSigner {
         neg_risk: bool,
         use_v3: bool,
     ) -> Result<SignedOrderWire, String> {
-        let (verifying_contract, version) = if use_v3 {
-            (EXCHANGE_V3, ORDER_DOMAIN_VERSION_V3)
+        let domain_sep = if use_v3 {
+            &self.exchange_v3_domain_sep
         } else if neg_risk {
-            (NEG_RISK_EXCHANGE_V2, ORDER_DOMAIN_VERSION_V2)
+            &self.neg_risk_v2_domain_sep
         } else {
-            (CTF_EXCHANGE_V2, ORDER_DOMAIN_VERSION_V2)
+            &self.ctf_v2_domain_sep
         };
-        let domain = Eip712Domain {
-            name: ORDER_DOMAIN_NAME.to_owned(),
-            version: version.to_owned(),
-            chain_id: self.chain_id,
-            verifying_contract,
-        };
-        let domain_sep = domain.separator();
         let token_id_word = decimal_u256_to_word(&order.token_id)?;
         let contents_hash = struct_hash_with_type_hash(
             &self.order_v2_type_hash,
@@ -482,29 +876,60 @@ impl PolymarketSigner {
         );
 
         let signature = if order.signature_type == PolymarketSignatureType::Poly1271 {
-            self.sign_poly1271(&domain_sep, &contents_hash, &order.signer)?
+            self.sign_poly1271(domain_sep, &contents_hash, &order.signer)?
         } else {
-            let digest = typed_data_digest(&domain_sep, &contents_hash);
+            let digest = typed_data_digest(domain_sep, &contents_hash);
             let sig = self
                 .key
                 .sign_digest(&digest)
                 .map_err(|e| format!("failed to sign Polymarket order: {e}"))?;
-            format!("0x{}", hex::encode(sig))
+            encode_hex_0x(&sig)
         };
+
+        let maker = if order.maker == self.funder {
+            self.funder_checksum.clone()
+        } else {
+            checksum_address(&order.maker)
+        };
+        let signer = if order.signer == self.key.address() {
+            self.signer_checksum.clone()
+        } else if order.signer == self.funder {
+            self.funder_checksum.clone()
+        } else {
+            checksum_address(&order.signer)
+        };
+        let mut u64_buf = [0u8; 20];
+        let exp_len = format_u64_stack(order.expiration, &mut u64_buf);
+        let expiration = std::str::from_utf8(&u64_buf[..exp_len])
+            .expect("formatted u64 is ASCII")
+            .to_owned();
+        let ts_ms_len = format_u64_stack(order.timestamp_ms, &mut u64_buf);
+        let timestamp = std::str::from_utf8(&u64_buf[..ts_ms_len])
+            .expect("formatted u64 is ASCII")
+            .to_owned();
+        let mut u128_buf = [0u8; 39];
+        let maker_amt_len = format_u128_stack(order.maker_amount, &mut u128_buf);
+        let maker_amount = std::str::from_utf8(&u128_buf[..maker_amt_len])
+            .expect("formatted u128 is ASCII")
+            .to_owned();
+        let taker_amt_len = format_u128_stack(order.taker_amount, &mut u128_buf);
+        let taker_amount = std::str::from_utf8(&u128_buf[..taker_amt_len])
+            .expect("formatted u128 is ASCII")
+            .to_owned();
 
         Ok(SignedOrderWire {
             salt: order.salt,
-            maker: checksum_address(&order.maker),
-            signer: checksum_address(&order.signer),
+            maker,
+            signer,
             token_id: order.token_id.clone(),
-            maker_amount: order.maker_amount.to_string(),
-            taker_amount: order.taker_amount.to_string(),
+            maker_amount,
+            taker_amount,
             side: order.side.as_str(),
-            expiration: order.expiration.to_string(),
+            expiration,
             signature_type: order.signature_type.as_u8(),
-            timestamp: order.timestamp_ms.to_string(),
-            metadata: format!("0x{}", hex::encode(order.metadata)),
-            builder: format!("0x{}", hex::encode(order.builder)),
+            timestamp,
+            metadata: encode_hex_0x(&order.metadata),
+            builder: encode_hex_0x(&order.builder),
             signature,
         })
     }
@@ -516,12 +941,12 @@ impl PolymarketSigner {
         contents_hash: &Word,
         deposit_wallet: &[u8; 20],
     ) -> Result<String, String> {
-        let typed_data_sign_hash = struct_hash(
-            SOLADY_TYPE_STRING,
+        let typed_data_sign_hash = struct_hash_with_type_hash(
+            &self.solady_type_hash,
             &[
                 *contents_hash,
-                keccak_signature(DEPOSIT_WALLET_NAME),
-                keccak_signature(DEPOSIT_WALLET_VERSION),
+                self.deposit_wallet_name_hash,
+                self.deposit_wallet_version_hash,
                 uint_word(u128::from(self.chain_id)),
                 address_word(deposit_wallet),
                 [0u8; 32],
@@ -537,11 +962,11 @@ impl PolymarketSigner {
             .map_err(|_| "ORDER_V2_TYPE exceeds u16 length".to_owned())?;
         let mut out = String::with_capacity(2 + 130 + 64 + 64 + type_bytes.len() * 2 + 4);
         out.push_str("0x");
-        out.push_str(&hex::encode(inner));
-        out.push_str(&hex::encode(app_domain_sep));
-        out.push_str(&hex::encode(contents_hash));
-        out.push_str(&hex::encode(type_bytes));
-        out.push_str(&hex::encode(type_len.to_be_bytes()));
+        push_hex(&mut out, &inner);
+        push_hex(&mut out, app_domain_sep);
+        push_hex(&mut out, contents_hash);
+        push_hex(&mut out, type_bytes);
+        push_hex(&mut out, &type_len.to_be_bytes());
         Ok(out)
     }
 }
@@ -913,5 +1338,229 @@ mod tests {
         let raw_key = EvmLocalSigner::from_private_key_hex(TEST_PRIVATE_KEY).unwrap();
         let expected_sig = format!("0x{}", hex::encode(raw_key.sign_digest(&digest).unwrap()));
         assert_eq!(signed_attr.signature, expected_sig);
+    }
+
+    #[test]
+    fn decimal_u256_to_word_matches_biguint_across_boundaries() {
+        use num_bigint::BigUint;
+        use std::str::FromStr;
+
+        let cases = [
+            "0",
+            "1",
+            "9",
+            "10",
+            "42",
+            "18446744073709551615",
+            "18446744073709551616",
+            "340282366920938463463374607431768211455",
+            "340282366920938463463374607431768211456",
+            "6277101735386680763835789423207666416102355444464034512896",
+            "680365523289402212777539161929193033256950430613224179496882687630311948288",
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+            "000000000000000000000000000000000000000000000000000000000000000000000000000000000000123",
+            "  00042  ",
+        ];
+        for raw in cases {
+            let expected_big = BigUint::from_str(raw.trim()).unwrap();
+            let expected_bytes = expected_big.to_bytes_be();
+            let mut expected = [0u8; 32];
+            expected[32 - expected_bytes.len()..].copy_from_slice(&expected_bytes);
+            assert_eq!(
+                decimal_u256_to_word(raw).unwrap(),
+                expected,
+                "mismatch for {raw:?}"
+            );
+        }
+
+        // 2^256 and malformed inputs must fail.
+        for bad in [
+            "",
+            "   ",
+            "-1",
+            "+1",
+            "12a",
+            "12.34",
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936",
+            "9999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+        ] {
+            assert!(
+                decimal_u256_to_word(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+
+        // Long inputs with trailing non-digits must report invalid decimal rather than
+        // overflow (matching the original `BigUint` validation order).
+        let long_non_digit = format!("{}a", "9".repeat(80));
+        assert!(
+            decimal_u256_to_word(&long_non_digit)
+                .unwrap_err()
+                .starts_with("invalid uint256 decimal")
+        );
+        let long_overflow = "9".repeat(80);
+        assert!(
+            decimal_u256_to_word(&long_overflow)
+                .unwrap_err()
+                .starts_with("uint256 overflow")
+        );
+    }
+
+    #[test]
+    fn poly1271_sign_order_matches_checksum_for_default_and_custom_addresses() {
+        let funder_hex = "0x1111111111111111111111111111111111111111";
+        let signer = PolymarketSigner::new(
+            TEST_PRIVATE_KEY,
+            Some(funder_hex),
+            PolymarketSignatureType::Poly1271,
+            POLYGON_CHAIN_ID,
+        )
+        .unwrap();
+        assert_ne!(signer.funder_address(), signer.signer_address());
+        assert_eq!(signer.order_signer_address(), signer.funder_address());
+
+        let base_order = UnsignedOrderV2 {
+            salt: 77,
+            maker: signer.funder_address(),
+            signer: signer.order_signer_address(),
+            token_id: "12345".to_owned(),
+            maker_amount: 1_000_000,
+            taker_amount: 2_000_000,
+            side: OrderSide::Buy,
+            signature_type: PolymarketSignatureType::Poly1271,
+            timestamp_ms: 1_796_977_860_000,
+            metadata: [0u8; 32],
+            builder: [0u8; 32],
+            expiration: 0,
+        };
+        let signed_default = signer.sign_order_v2(&base_order, false, false).unwrap();
+        assert_eq!(signed_default.maker, checksum_address(&base_order.maker));
+        assert_eq!(signed_default.signer, checksum_address(&base_order.signer));
+        assert_eq!(signed_default.signer, signer.checksum_funder_address());
+        assert_ne!(signed_default.signer, signer.checksum_signer_address());
+
+        let mut eoa_signer_order = base_order.clone();
+        eoa_signer_order.signer = signer.signer_address();
+        let signed_eoa = signer
+            .sign_order_v2(&eoa_signer_order, false, false)
+            .unwrap();
+        assert_eq!(signed_eoa.maker, checksum_address(&eoa_signer_order.maker));
+        assert_eq!(
+            signed_eoa.signer,
+            checksum_address(&eoa_signer_order.signer)
+        );
+        assert_eq!(signed_eoa.signer, signer.checksum_signer_address());
+
+        let alt_addr = parse_address("0x3333333333333333333333333333333333333333").unwrap();
+        let mut alt_order = base_order;
+        alt_order.maker = alt_addr;
+        alt_order.signer = alt_addr;
+        let signed_alt = signer.sign_order_v2(&alt_order, false, false).unwrap();
+        assert_eq!(signed_alt.maker, checksum_address(&alt_addr));
+        assert_eq!(signed_alt.signer, checksum_address(&alt_addr));
+    }
+
+    #[test]
+    fn l2_hmac_variants_headers_and_custom_order_addresses_match_reference() {
+        use crate::signing::hmac;
+        use base64::engine::general_purpose::URL_SAFE;
+
+        // 1. Standard base64 (+/), unpadded, and >96-byte secrets match generic HMAC-SHA256.
+        let long_secret = URL_SAFE.encode(vec![0x5a; 96]);
+        let heap_secret = URL_SAFE.encode(vec![0x5a; 99]);
+        let std_b64_secret = base64::engine::general_purpose::STANDARD.encode([
+            0xfb, 0xff, 0xfe, 0xbf, 0xbe, 0x7e, 0x3f, 0x3e, 0x3f, 0x3e, 0xfb, 0xff, 0xfe, 0xbf,
+            0xbe, 0x7e, 0x3f, 0x3e, 0x3f, 0x3e,
+        ]);
+        assert!(std_b64_secret.contains('+') && std_b64_secret.contains('/'));
+        let secrets = [
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            std_b64_secret.as_str(),
+            long_secret.as_str(),
+            heap_secret.as_str(),
+        ];
+        let bodies = [
+            "",
+            r#"{"order":{"salt":42,"side":"BUY"}}"#,
+            "{'order':{'salt':42,'side':'BUY'}}",
+            "'",
+            "''",
+        ];
+        for secret in secrets {
+            let creds = PolymarketApiCredentials::new(
+                "key-1".to_owned(),
+                secret.to_owned(),
+                "pass-1".to_owned(),
+            )
+            .unwrap();
+            for body in bodies {
+                for ts in [0i64, 1, -1, 1_796_977_860, i64::MIN] {
+                    let expected = URL_SAFE.encode(hmac::<Sha256>(
+                        &decode_api_secret_with(secret, |b| b.to_vec()).unwrap(),
+                        format!("{ts}POST/order{}", body.replace('\'', "\"")).as_bytes(),
+                    ));
+                    assert_eq!(
+                        l2_hmac_signature(secret, ts, "POST", "/order", body).unwrap(),
+                        expected
+                    );
+                    assert_eq!(
+                        creds.l2_hmac_signature(ts, "POST", "/order", body),
+                        expected
+                    );
+                }
+            }
+        }
+
+        // 2. `l2_headers` and `PolymarketApiCredentials::l2_headers` agree byte-for-byte.
+        let creds = PolymarketApiCredentials::new(
+            "00000000-0000-0000-0000-000000000000".to_owned(),
+            secrets[0].to_owned(),
+            "passphrase-1".to_owned(),
+        )
+        .unwrap();
+        let addr = [0xab; 20];
+        let h1 = l2_headers(&addr, &creds, 1_796_977_860, "GET", "/book", "{'a':1}").unwrap();
+        let h2 = creds.l2_headers(
+            &checksum_address(&addr),
+            1_796_977_860,
+            "GET",
+            "/book",
+            "{'a':1}",
+        );
+        assert_eq!(h1, h2);
+
+        // 3. `sign_order_v2` with non-default maker/signer matches direct checksum computation.
+        let signer = PolymarketSigner::new(
+            TEST_PRIVATE_KEY,
+            Some("0x1111111111111111111111111111111111111111"),
+            PolymarketSignatureType::Poly1271,
+            POLYGON_CHAIN_ID,
+        )
+        .unwrap();
+        let alt_addr = parse_address("0x2222222222222222222222222222222222222222").unwrap();
+        let order = UnsignedOrderV2 {
+            salt: 99,
+            maker: alt_addr,
+            signer: alt_addr,
+            token_id: "42".to_owned(),
+            maker_amount: 1_000_000,
+            taker_amount: 2_000_000,
+            side: OrderSide::Sell,
+            signature_type: PolymarketSignatureType::Poly1271,
+            timestamp_ms: 1_796_977_860_123,
+            metadata: [0x11; 32],
+            builder: [0x22; 32],
+            expiration: 1_900_000_000,
+        };
+        let signed = signer.sign_order_v2(&order, true, true).unwrap();
+        assert_eq!(signed.maker, checksum_address(&alt_addr));
+        assert_eq!(signed.signer, checksum_address(&alt_addr));
+        assert_eq!(signed.expiration, "1900000000");
+        assert_eq!(signed.timestamp, "1796977860123");
+        assert_eq!(signed.maker_amount, "1000000");
+        assert_eq!(signed.taker_amount, "2000000");
+        assert_eq!(signed.metadata, format!("0x{}", hex::encode([0x11; 32])));
+        assert_eq!(signed.builder, format!("0x{}", hex::encode([0x22; 32])));
     }
 }

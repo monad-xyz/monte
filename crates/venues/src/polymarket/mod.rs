@@ -30,6 +30,8 @@ pub mod units;
 
 #[cfg(test)]
 mod order_entry_tests;
+#[cfg(test)]
+mod signing_bench;
 
 pub use live::{
     PolymarketBalanceParams, PolymarketLiveConfig, PolymarketNetwork,
