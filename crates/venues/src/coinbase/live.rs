@@ -20,6 +20,7 @@ pub(crate) mod rest;
 
 use super::orders::{
     CoinbaseOrders, CreateOrderReply, PreparedCancel, PreparedSubmit, WsUserOrder,
+    classify_cancel_failure,
 };
 use super::signing::CoinbaseSigner;
 pub(crate) use crate::live_session::RecoveryLimits;
@@ -770,71 +771,68 @@ impl Session {
     /// to two rounds so an order that landed right after `abort_all()` is
     /// still caught.
     async fn cancel_everything(&self) {
-        for round in 0..2 {
-            let mut ids = if round == 0 {
-                self.orders.open_venue_order_ids()
-            } else {
-                Vec::new()
-            };
-            match self
-                .rest
-                .list_open_orders_for(Some(self.orders.product_id()))
-                .await
-            {
-                Ok(remote) => {
-                    for order in remote {
-                        if !order.order_id.is_empty() && !ids.contains(&order.order_id) {
-                            ids.push(order.order_id);
+        let known = self.orders.open_venue_order_ids();
+        cancel_all_resting(&self.rest, self.orders.product_id(), known).await;
+    }
+}
+
+/// [`Session::cancel_everything`], given the `known` open orders' venue IDs.
+pub(super) async fn cancel_all_resting(rest: &Rest, product_id: &str, mut known: Vec<String>) {
+    for round in 0..2 {
+        let mut ids = std::mem::take(&mut known);
+        match rest.list_open_orders_for(Some(product_id)).await {
+            Ok(remote) => {
+                for order in remote {
+                    if !order.order_id.is_empty() && !ids.contains(&order.order_id) {
+                        ids.push(order.order_id);
+                    }
+                }
+            }
+            Err(error) => {
+                let cause = format!("open orders: {error}");
+                // With nothing to cancel, this returns below.
+                if round == 0 && !ids.is_empty() {
+                    crate::events::order_cancel_failed(Some(VENUE), None, cause);
+                } else {
+                    crate::events::order_left_resting(VENUE, cause);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        for chunk in ids.chunks(50) {
+            match rest.batch_cancel(chunk).await {
+                Ok(outcome) => {
+                    for item in outcome.results.iter().filter(|item| !item.success) {
+                        let (id, reason) = (&item.order_id, &item.failure_reason);
+                        if round == 0 {
+                            crate::events::order_cancel_failed(Some(VENUE), Some(id), reason);
+                        } else if !matches!(
+                            classify_cancel_failure(reason),
+                            RejectReason::OrderAlreadyFilled | RejectReason::OrderNotLive(_)
+                        ) {
+                            crate::events::order_left_resting(
+                                VENUE,
+                                format_args!("{id}: {reason}"),
+                            );
                         }
                     }
+                }
+                Err(error) if round == 0 => {
+                    crate::events::order_cancel_failed(
+                        Some(VENUE),
+                        None,
+                        format_args!("{error:?}"),
+                    );
                 }
                 Err(error) => {
-                    if round == 0 {
-                        crate::events::order_cancel_failed(
-                            Some(VENUE),
-                            None,
-                            format_args!("open orders: {error}"),
-                        )
-                    } else {
-                        crate::events::order_left_resting(
-                            VENUE,
-                            format_args!("open orders: {error}"),
-                        )
-                    };
+                    crate::events::order_left_resting(VENUE, format_args!("{error:?}"));
                 }
             }
-            if ids.is_empty() {
-                return;
-            }
-            for chunk in ids.chunks(50) {
-                match self.rest.batch_cancel(chunk).await {
-                    Ok(outcome) => {
-                        for item in &outcome.results {
-                            if !item.success {
-                                crate::events::order_cancel_failed(
-                                    Some(VENUE),
-                                    Some(&item.order_id),
-                                    &item.failure_reason,
-                                );
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        if round == 0 {
-                            crate::events::order_cancel_failed(
-                                Some(VENUE),
-                                None,
-                                format_args!("{error:?}"),
-                            )
-                        } else {
-                            crate::events::order_left_resting(VENUE, format_args!("{error:?}"))
-                        };
-                    }
-                }
-            }
-            if round == 0 {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+        }
+        if round == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 }

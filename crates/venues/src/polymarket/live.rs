@@ -23,8 +23,8 @@
 
 use super::orders::{PolymarketOrderTracker, WsOrderMessage, WsTradeMessage};
 use super::rest::{
-    PolymarketMarketInfo, PolymarketRestClient, classify_cancel_reject, classify_submit_reject,
-    is_definitive_submit_reject, is_unmatched_fak,
+    CancelOrdersResponse, PolymarketMarketInfo, PolymarketRestClient, classify_cancel_reject,
+    classify_submit_reject, is_definitive_submit_reject, is_unmatched_fak,
 };
 use super::signing::{
     AMOY_CHAIN_ID, POLYGON_CHAIN_ID, PolymarketApiCredentials, PolymarketSignatureType,
@@ -1125,8 +1125,22 @@ impl PolymarketWorker {
                 &self.info.definition.token_id,
             )
             .await;
-        if let Err(error) = cancelled {
-            crate::events::order_left_resting(VENUE_NAME, &error);
+        match cancelled {
+            Ok(response) => log_refused_final_cancels(&response),
+            Err(error) => crate::events::order_left_resting(VENUE_NAME, &error),
+        }
+    }
+}
+
+/// A cancel-all can succeed and still refuse some orders. One refused because
+/// it has already filled or ended is not resting.
+pub(super) fn log_refused_final_cancels(response: &CancelOrdersResponse) {
+    for (id, reason) in &response.not_canceled {
+        if !matches!(
+            classify_cancel_reject(None, reason),
+            RejectReason::OrderAlreadyFilled | RejectReason::OrderNotLive(_)
+        ) {
+            crate::events::order_left_resting(VENUE_NAME, format_args!("{id}: {reason}"));
         }
     }
 }
