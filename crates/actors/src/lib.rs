@@ -91,7 +91,13 @@ impl StrategyMode {
 pub struct RestingOrder {
     pub internal_order_id: InternalOrderId,
     pub side: Side,
+    /// What the order rests at now. On `PENDLELOB` an order fixes a rate, so
+    /// its price moves with time from the one submitted.
     pub price: f64,
+    /// How far the venue's displayed price for this order can be from `price`.
+    /// Nonzero only where the price of a resting order moves with time, which
+    /// also takes it off the tick grid.
+    pub price_slack: f64,
     /// Remaining quantity.
     pub remaining_quantity: f64,
     /// Quantity already filled on this order.
@@ -1623,6 +1629,7 @@ mod tests {
                 internal_order_id: InternalOrderId::from("resting-buy"),
                 side: Side::Buy,
                 price: 99.99,
+                price_slack: 0.0,
                 remaining_quantity: 1000.0,
                 filled_quantity: 0.0,
                 status: ActorOrderStatus::Resting,
@@ -1633,6 +1640,7 @@ mod tests {
                 internal_order_id: InternalOrderId::from("resting-sell"),
                 side: Side::Sell,
                 price: 100.01,
+                price_slack: 0.0,
                 remaining_quantity: 1000.0,
                 filled_quantity: 0.0,
                 status: ActorOrderStatus::Resting,
@@ -1798,6 +1806,7 @@ mod tests {
             internal_order_id: InternalOrderId::from("pending-buy"),
             side: Side::Buy,
             price: 100.0,
+            price_slack: 0.0,
             remaining_quantity: 1000.0,
             filled_quantity: 0.0,
             status: ActorOrderStatus::PendingSubmit,
@@ -1824,6 +1833,7 @@ mod tests {
             internal_order_id: InternalOrderId::from("pending-buy"),
             side: Side::Buy,
             price: 100.0,
+            price_slack: 0.0,
             remaining_quantity: 1000.0,
             filled_quantity: 0.0,
             status: ActorOrderStatus::PendingSubmit,
@@ -2324,6 +2334,7 @@ mod tests {
             internal_order_id: InternalOrderId::from(id),
             side: Side::Buy,
             price,
+            price_slack: 0.0,
             remaining_quantity: 1000.0,
             filled_quantity: 0.0,
             status: ActorOrderStatus::Resting,
@@ -2376,6 +2387,7 @@ mod tests {
             internal_order_id: InternalOrderId::from("old-buy"),
             side: Side::Buy,
             price: 100.0,
+            price_slack: 0.0,
             remaining_quantity: 1000.0,
             filled_quantity: 0.0,
             status: ActorOrderStatus::Resting,
@@ -2386,6 +2398,7 @@ mod tests {
             internal_order_id: InternalOrderId::from("new-buy"),
             side: Side::Buy,
             price: 99.98,
+            price_slack: 0.0,
             remaining_quantity: 1000.0,
             filled_quantity: 0.0,
             status: ActorOrderStatus::PendingSubmit,
@@ -2536,6 +2549,78 @@ mod tests {
             side_intents(&quoter.on_signal_update(&context), Side::Buy, &buys),
             vec![submit_limit(Side::Buy, 1999.0 * 0.05)]
         );
+    }
+
+    /// On a coarse grid, a bid whose price moved up with time can lack edge and
+    /// still be within one step of the desired price.
+    #[test]
+    fn quoter_replaces_a_drifted_order_that_lacks_edge_within_one_grid_step() {
+        let drifted = |price: f64| RestingOrder {
+            price_slack: 0.001,
+            ..resting_order(Side::Buy, price, 1000.0)
+        };
+        // At best 0.9 bps of edge, where the band ends at 1 bp. The new bid
+        // rounds down to 99.95.
+        let bid = drifted(99.992);
+        let run = |quoter: &Quoter, orders: &[RestingOrder]| {
+            let mut context = ctx(0.0, StrategyMode::Normal, true, orders.to_vec());
+            context.tick_size = 0.05;
+            intents_on_side(&quoter.on_signal_update(&context), Side::Buy, orders)
+        };
+        let quoter_in =
+            |mode| Quoter::with_price_change_mode(sample_actor_params("Quoter:q1"), 0.5, mode);
+        let cancel_side = OrderIntent::Cancel {
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from("KURU1.MONUSDC"),
+            side: Side::Buy,
+        };
+        let submit = submit_limit(Side::Buy, 99.95);
+        for (mode, expected) in [
+            (
+                QuoterPriceChangeMode::CancelAndSubmit,
+                vec![cancel_side.clone(), submit.clone()],
+            ),
+            (QuoterPriceChangeMode::CancelThenSubmit, vec![cancel_side]),
+            (QuoterPriceChangeMode::SubmitThenCancel, vec![submit]),
+        ] {
+            let quoter = quoter_in(mode);
+            assert_eq!(
+                run(&quoter, std::slice::from_ref(&bid)),
+                expected,
+                "{mode:?}"
+            );
+            // With enough edge, the same distance keeps the order.
+            assert!(run(&quoter, &[drifted(99.97)]).is_empty(), "{mode:?}");
+
+            let ladder = [bid.clone(), drifted(99.942), drifted(99.892)];
+            assert_eq!(
+                run(&quoter.with_levels(3, Some(0.05)), &ladder),
+                vec![cancel_order(&bid)],
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoter_levels_rounded_below_the_minimum_value_are_not_sent() {
+        let quoter = sample_quoter().with_levels(3, Some(0.05));
+        let bid = RestingOrder {
+            price_slack: 0.001,
+            ..resting_order(Side::Buy, 99.968, 1000.0)
+        };
+        let orders = [bid];
+        let mut context = ctx(0.0, StrategyMode::Normal, true, orders.to_vec());
+        // The next level, 99.918, is worth enough, but is sent at 99.90.
+        for (min_notional, expected) in [
+            (99_900.0, vec![submit_limit(Side::Buy, 99.9)]),
+            (99_910.0, vec![]),
+        ] {
+            context.order_rules.min_notional = min_notional;
+            assert_eq!(
+                intents_on_side(&quoter.on_signal_update(&context), Side::Buy, &orders),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -2847,6 +2932,7 @@ mod tests {
             internal_order_id: InternalOrderId::from("sell-neg"),
             side: Side::Sell,
             price: 99.99,
+            price_slack: 0.0,
             remaining_quantity: 1000.0,
             filled_quantity: 0.0,
             status: ActorOrderStatus::Resting,
@@ -2904,6 +2990,7 @@ mod tests {
             internal_order_id: InternalOrderId::from("sell-zero"),
             side: Side::Sell,
             price: 100.0,
+            price_slack: 0.0,
             remaining_quantity: 1000.0,
             filled_quantity: 0.0,
             status: ActorOrderStatus::Resting,
@@ -2968,6 +3055,7 @@ mod tests {
             internal_order_id: InternalOrderId::from("buy-1"),
             side: Side::Buy,
             price: 1.0,
+            price_slack: 0.0,
             remaining_quantity: 1000.0,
             filled_quantity: 0.0,
             status: ActorOrderStatus::Resting,
@@ -3574,6 +3662,7 @@ mod tests {
             internal_order_id: InternalOrderId::from(format!("resting-{side:?}-{price}")),
             side,
             price,
+            price_slack: 0.0,
             remaining_quantity,
             filled_quantity: 0.0,
             status: ActorOrderStatus::Resting,
