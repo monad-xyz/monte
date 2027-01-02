@@ -313,19 +313,40 @@ async fn open_authenticated_socket(ws_url: &str, token: &str) -> Result<Socket, 
     Ok(socket)
 }
 
-/// Send a cancel for each order, several at a time. Returns those refused
-/// because the login expired.
+/// An order whose cancel failed, and may still be open.
+struct FailedCancel {
+    id: String,
+    cause: String,
+    login_expired: bool,
+}
+
+/// Send a cancel for each order, several at a time. Returns those that failed,
+/// except orders the venue says have already ended.
 async fn cancel_each(
     rest: &RestClient,
     token: &str,
     ids: Vec<String>,
     pair_id: i64,
     max_in_flight: usize,
-) -> Vec<String> {
+) -> Vec<FailedCancel> {
     futures_util::stream::iter(ids)
         .map(|id| async move {
-            let result = rest.cancel_order(token, &id, pair_id).await;
-            result.is_err_and(|err| err.contains("401")).then_some(id)
+            let (cause, login_expired) = match rest.cancel_order(token, &id, pair_id).await {
+                Ok(Ok(_))
+                | Ok(Err(RejectReason::OrderAlreadyFilled | RejectReason::OrderNotLive(_))) => {
+                    return None;
+                }
+                Ok(Err(reason)) => (format!("{reason:?}"), false),
+                Err(error) => {
+                    let login_expired = error.contains("401");
+                    (error, login_expired)
+                }
+            };
+            Some(FailedCancel {
+                id,
+                cause,
+                login_expired,
+            })
         })
         .buffer_unordered(max_in_flight)
         .filter_map(std::future::ready)
@@ -373,10 +394,10 @@ impl Session {
                 // Cancel what we know of now, since an answer can take as long
                 // as the HTTP timeout. A submit in flight may still rest after
                 // this sweep, so sweep again once all are answered.
-                self.cancel_all_best_effort().await;
+                self.cancel_all_best_effort(false).await;
                 let _ = self.finish_writes().await;
             }
-            self.cancel_all_best_effort().await;
+            self.cancel_all_best_effort(true).await;
             self.drain_untimed_with_default();
             if let SessionEnd::Fatal { error, .. } = end {
                 self.output.stop(error);
@@ -879,7 +900,8 @@ impl Session {
         }
     }
 
-    async fn cancel_all_best_effort(&mut self) {
+    /// `last` when no other sweep follows, so what fails is left resting.
+    async fn cancel_all_best_effort(&mut self, last: bool) {
         let pair_id = self.orders.pair_id();
         let limit = self.writes.max_in_flight();
         let mut token = self.auth.token.clone();
@@ -893,12 +915,14 @@ impl Session {
             .map(|(_, id)| id)
             .collect();
         seen.extend(ids.iter().cloned());
-        let refused = cancel_each(&self.rest, &token, ids, pair_id, limit).await;
-        if !refused.is_empty()
+        let mut failed = cancel_each(&self.rest, &token, ids, pair_id, limit).await;
+        if failed.iter().any(|cancel| cancel.login_expired)
             && let Ok(fresh) = self.rest.login(&self.signer).await
         {
             token = fresh.token;
-            cancel_each(&self.rest, &token, refused, pair_id, limit).await;
+            let expired = failed.extract_if(.., |cancel| cancel.login_expired);
+            let ids = expired.map(|cancel| cancel.id).collect();
+            failed.extend(cancel_each(&self.rest, &token, ids, pair_id, limit).await);
         }
 
         // Then sweep GET /api/v1/order for this market to catch any order whose
@@ -920,14 +944,26 @@ impl Session {
             },
         };
         if let Err(error) = &open {
-            crate::events::order_left_resting(VENUE, format_args!("open orders: {error}"));
+            let cause = format_args!("open orders: {error}");
+            if last {
+                crate::events::order_left_resting(VENUE, cause);
+            } else {
+                crate::events::order_cancel_failed(Some(VENUE), None, cause);
+            }
         }
         if let Ok(orders) = open {
             let found = orders.iter().map(|order| order.order_id_str());
             let ids = found
                 .filter(|id| !id.is_empty() && seen.insert(id.clone()))
                 .collect();
-            cancel_each(&self.rest, &token, ids, pair_id, limit).await;
+            failed.extend(cancel_each(&self.rest, &token, ids, pair_id, limit).await);
+        }
+        for FailedCancel { id, cause, .. } in failed {
+            if last {
+                crate::events::order_left_resting(VENUE, format_args!("{id}: {cause}"));
+            } else {
+                crate::events::order_cancel_failed(Some(VENUE), Some(&id), cause);
+            }
         }
     }
 

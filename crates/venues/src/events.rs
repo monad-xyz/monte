@@ -31,6 +31,7 @@
 //! │   ├── discarded          ERROR  arrived but was not counted
 //! │   └── reversed           WARN   the venue cancelled the trade
 //! ├── position
+//! │   ├── unconfirmed        ERROR  exited unsure of the last fills
 //! │   ├── mismatch           WARN   ours differs from the venue's
 //! │   └── check_failed       WARN   could not be compared
 //! ├── dead_man_switch        the venue's cancel if we go silent
@@ -51,10 +52,11 @@ use tracing::{error, info, warn};
 
 /// A venue as events name it: as recorders do, such as `kraken_futures`.
 fn venue_name(venue: &str) -> String {
-    match venue {
-        "AFPERPS" => "aftermath_perps".to_owned(),
-        "PENDLELOB" => "pendle_lob".to_owned(),
-        _ => venue.to_ascii_lowercase().replace(' ', "_"),
+    let name = venue.to_ascii_lowercase().replace(' ', "_");
+    match name.as_str() {
+        "afperps" | "aftermathperps" => "aftermath_perps".to_owned(),
+        "pendlelob" => "pendle_lob".to_owned(),
+        _ => name,
     }
 }
 
@@ -117,6 +119,37 @@ impl Attempt<'_> {
             Self::Reconnect(venue) => connection_reconnect_failed(venue, cause),
             Self::Recover(venue, step) => connection_recovery_failed(venue, step, cause),
         }
+    }
+}
+
+/// Why a session's final sweep could not vouch for the account.
+#[derive(Debug)]
+pub(crate) enum UncleanShutdown {
+    /// Orders may still be open.
+    OrdersResting(String),
+    /// No orders are open, but their last fills could not be confirmed.
+    FillsUnconfirmed(String),
+}
+
+impl UncleanShutdown {
+    pub(crate) fn log(&self, venue: &str) {
+        match self {
+            Self::OrdersResting(cause) => order_left_resting(venue, cause),
+            Self::FillsUnconfirmed(cause) => position_unconfirmed(venue, cause),
+        }
+    }
+}
+
+impl From<String> for UncleanShutdown {
+    fn from(cause: String) -> Self {
+        Self::OrdersResting(cause)
+    }
+}
+
+impl Display for UncleanShutdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::OrdersResting(cause) | Self::FillsUnconfirmed(cause)) = self;
+        f.write_str(cause)
     }
 }
 
@@ -283,6 +316,17 @@ pub fn fill_reversed(order_id: impl Display, fill_id: &str) {
     );
 }
 
+/// Log when shutdown left no orders open but could not confirm their last
+/// fills. If orders may be open, log [`order_left_resting`] instead.
+pub(crate) fn position_unconfirmed(venue: &str, cause: impl Display) {
+    error!(
+        event = "strategy.position.unconfirmed",
+        venue = venue_name(venue),
+        error = %cause,
+        "no orders rest, but their last fills are unconfirmed; check the position by hand"
+    );
+}
+
 pub fn position_mismatch(venue: &str, detail: impl Display) {
     warn!(
         event = "strategy.position.mismatch",
@@ -378,7 +422,8 @@ pub(crate) mod recording {
     /// An event's fields as text, its level among them as `level`.
     pub(crate) type Fields = BTreeMap<&'static str, String>;
 
-    /// The events this thread logs while it lives.
+    /// The events logged while it lives by this thread, and by any venue worker
+    /// it starts.
     pub(crate) struct Recording {
         events: Arc<Mutex<Vec<Fields>>>,
         _guard: DefaultGuard,
@@ -394,7 +439,14 @@ pub(crate) mod recording {
 
         /// The events since the last call. Dependencies' lines have no name.
         pub(crate) fn take(&self) -> Vec<Fields> {
-            let mut events = std::mem::take(&mut *self.events.lock().unwrap());
+            let events = self.peek();
+            self.events.lock().unwrap().clear();
+            events
+        }
+
+        /// The same events, which the next call returns too.
+        pub(crate) fn peek(&self) -> Vec<Fields> {
+            let mut events = self.events.lock().unwrap().clone();
             events.retain(|fields| fields.contains_key("event"));
             events
         }
@@ -455,6 +507,7 @@ mod tests {
         fill_missing("buy-1", second);
         fill_discarded("KURU2", "no acceptance");
         fill_reversed("buy-1", "fill-1");
+        position_unconfirmed("OKX", "timed out");
         position_mismatch("KURU2", "1 and 2");
         position_check_failed("KURU2", "timed out");
         dead_man_switch_off("OKX", "disabled in the config");
@@ -512,6 +565,21 @@ mod tests {
             .map(|event| format!("{} {}", event["event"], event["level"]))
             .collect();
         assert_eq!(logged, tree);
+    }
+
+    /// However a venue's code spells its name, events use the recorders' one.
+    #[test]
+    fn venues_are_named_as_recorders_name_them() {
+        for (given, logged) in [
+            ("AFPERPS", "aftermath_perps"),
+            ("AftermathPerps", "aftermath_perps"),
+            ("aftermathperps", "aftermath_perps"),
+            ("PENDLELOB", "pendle_lob"),
+            ("Kraken Futures", "kraken_futures"),
+            ("KURU2", "kuru2"),
+        ] {
+            assert_eq!(venue_name(given), logged);
+        }
     }
 
     /// The guide lists exactly the values `reason` can have on lost data.

@@ -70,6 +70,14 @@ impl LiveVenueSlot {
         }
     }
 
+    /// The venue's name in log events, which tell KURU2 from Kuru.
+    fn event_name(&self) -> String {
+        match self {
+            Self::Kuru2(_) => "kuru2".to_owned(),
+            _ => self.label(),
+        }
+    }
+
     fn gas_spent_mon(&self) -> f64 {
         match self {
             Self::Kuru2(venue) => venue.inner.client().inner().gas_spent().mon(),
@@ -241,7 +249,7 @@ impl MultiLiveVenue {
 
     fn set_aside(venue: &mut RoutedVenue, error: &ExecutionError) {
         if venue.failed.is_none() {
-            monte_venues::events::order_cancel_failed(Some(&venue.slot.label()), None, error);
+            monte_venues::events::order_cancel_failed(Some(&venue.slot.event_name()), None, error);
             venue.failed = Some(error.to_string());
         }
     }

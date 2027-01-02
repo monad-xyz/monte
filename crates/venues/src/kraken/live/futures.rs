@@ -1,6 +1,7 @@
 //! Unified WebSocket v2. A lost private stream stops trading. A fresh
 //! authenticated connection sweeps only this product's remaining orders.
 use super::*;
+use crate::events::UncleanShutdown;
 use crate::kraken::orders::Reply;
 use crate::kraken::{DEFAULT_REST_URL, orders::futures::Execution};
 use crate::kraken_futures::{Instruments, REST};
@@ -503,19 +504,22 @@ impl Session {
             &self.output,
         );
         let fresh = Box::pin(sweep(&self.rest, &self.websocket_url, &symbol, pending));
-        let result = cleanup(drain, fresh).await.and_then(|()| {
+        let swept = cleanup(drain, fresh).await;
+        let result = swept.map_err(UncleanShutdown::from).and_then(|()| {
             // An empty snapshot proves no open orders remain. Only the
             // original stream can account for the fills on those orders.
             if !self.output.is_stopped()
                 && (self.orders.has_open_orders() || self.orders.execution_blocked())
             {
-                return Err("shutdown execution accounting incomplete".to_owned());
+                return Err(UncleanShutdown::FillsUnconfirmed(
+                    "shutdown execution accounting incomplete".to_owned(),
+                ));
             }
             Ok(())
         });
         if let Err(error) = result {
+            error.log(NAME);
             let error = format!("Kraken Futures cleanup failed: {error}");
-            crate::events::order_left_resting("kraken_futures", &error);
             self.output.cleanup_failed(ExecutionError::new(error));
         }
         crate::live_session::drain_commands_after_fatal(&mut self.commands, &self.output).await;

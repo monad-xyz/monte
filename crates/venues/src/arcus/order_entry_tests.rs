@@ -1038,11 +1038,15 @@ fn an_unconfirmed_ending_is_a_failed_shutdown_and_keeps_the_switch() {
         missing_order,
         wrong_position,
     ] {
+        let recording = crate::events::recording::Recording::start();
         let (server, mut worker) = connected();
         rest(&mut worker, "a");
         fault(&mut server.venue());
         let error = worker.verify_shutdown().unwrap_err().to_string();
         assert!(error.contains("fills may be unreported"), "{error}");
+        let events = recording.take();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "strategy.position.unconfirmed");
         assert!(
             server.venue().switch.is_some(),
             "only a confirmed ending disarms it"

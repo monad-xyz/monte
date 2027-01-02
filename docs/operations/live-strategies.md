@@ -917,6 +917,7 @@ these events.
 | `strategy.fill.missing` | ERROR | `order_id`, `waited_seconds` | The venue said an order had filled, but the fill never arrived. The process shuts down. |
 | `strategy.fill.discarded` | ERROR | `detail`, `venue` | A KURU2 fill arrived but was not counted, so the position may be wrong. |
 | `strategy.fill.reversed` | WARN | `fill_id`, `order_id` | The venue cancelled a trade it had reported. The fill was taken back out of the position. |
+| `strategy.position.unconfirmed` | ERROR | `error`, `venue` | The process exited with no orders open, but could not confirm their last fills, so the position may be wrong. Check it by hand. |
 | `strategy.position.mismatch` | WARN | `detail`, `venue` | The KURU2 position or open orders differ from the chain's. If that persists, `process.fatal_error` follows. |
 | `strategy.position.check_failed` | WARN | `error`, `venue` | That check could not read the chain. |
 | `strategy.dead_man_switch.off` | WARN | `detail`, `venue` | The dead-man switch is off, so orders can outlive the process. |

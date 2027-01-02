@@ -1002,9 +1002,12 @@ impl Session {
                     .await;
             };
             if tokio::time::timeout_at(deadline, settle).await.is_err() {
-                self.output.cleanup_failed(ExecutionError::new(format!(
+                let error = format!(
                     "Phoenix shutdown cannot verify {pending} outstanding placement transactions"
-                )));
+                );
+                // One can still land after the final cancel below.
+                crate::events::order_left_resting(VENUE, &error);
+                self.output.cleanup_failed(ExecutionError::new(error));
                 break;
             }
         }

@@ -911,6 +911,7 @@ impl Session {
             return;
         }
         if let Err(error) = self.settle_last().await {
+            crate::events::position_unconfirmed(VENUE, &error);
             self.output.cleanup_failed(ExecutionError::new(format!(
                 "Arcus did not confirm how the last orders ended, so fills may be unreported: {error}"
             )));
