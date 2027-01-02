@@ -5417,7 +5417,8 @@ fn pendle_amm_ioc_walks_fee_inclusive_levels_and_rejects_passive_orders() {
         );
     }
 
-    // Public trades on Pendle AMM are a no-op; IOC sell still walks bid levels.
+    // Public trades on Pendle AMM are a no-op. An IOC sell moves the pool back
+    // through what the buys took, so it gets more than the drawn bid.
     simulator.on_trade_update(
         &InstrumentId::from(instrument),
         &TradeUpdate::new(4, Side::Sell, 0.9942, 50.0),
@@ -5452,7 +5453,7 @@ fn pendle_amm_ioc_walks_fee_inclusive_levels_and_rejects_passive_orders() {
                 fee_quote,
                 ..
             } if *internal_order_id == ioc_sell
-                && (*price - 0.9942).abs() < 1e-12
+                && *price > 0.9942 && *price < 0.9947
                 && (*quantity - 50.0).abs() < 1e-9
                 && *fee_quote == 0.0
         )),
@@ -5586,6 +5587,75 @@ fn pendle_amm_ioc_walks_fee_inclusive_levels_and_rejects_passive_orders() {
         )),
         "{fee_events:?}"
     );
+}
+
+/// The contract compares a limit with the price of the whole swap, so a sale
+/// that returns a purchase and goes on to the drawn bids is priced as one.
+#[test]
+fn pendle_amm_sale_past_a_purchase_fills_to_its_limit() {
+    let instrument = InstrumentId::from("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C");
+    for (size, expected) in [
+        (100.0, 100.0),
+        (101.0, 101.0),
+        (250.0, 250.0),
+        (300.0, 250.0),
+    ] {
+        let mut simulator = OrderBookExchangeSimulator::new(
+            instrument.clone(),
+            OrderBookExchangeSimulatorConfig::new(0, 0),
+        );
+        simulator.on_book_snapshot(&BookSnapshot {
+            instrument: instrument.clone(),
+            timestamp: 1,
+            bids: vec![
+                monte_core::BookLevel::new(0.9942, 150.0).into(),
+                monte_core::BookLevel::new(0.9939, 300.0).into(),
+            ],
+            asks: vec![
+                monte_core::BookLevel::new(0.9945, 100.0).into(),
+                monte_core::BookLevel::new(0.9948, 200.0).into(),
+            ],
+            curves: None,
+        });
+        let mut ioc = |id: &str, side, price, quantity| {
+            simulator
+                .submit(SubmitOrderRequest {
+                    timestamp: 2,
+                    internal_order_id: InternalOrderId::from(id),
+                    actor_id: ActorId::from("Aggressor:a1"),
+                    instrument: instrument.clone(),
+                    side,
+                    order_type: OrderType::Ioc,
+                    time_in_force: TimeInForce::Ioc,
+                    price,
+                    quantity,
+                    post_only: false,
+                    reference_price: None,
+                })
+                .unwrap();
+            simulator.advance_to(2);
+            let mut filled = 0.0;
+            for event in simulator.poll_order_events() {
+                if let OrderEvent::Filled {
+                    quantity,
+                    price: paid,
+                    ..
+                } = event
+                {
+                    filled += quantity;
+                    assert!(side == Side::Buy || paid >= price, "{paid} under {price}");
+                }
+            }
+            filled
+        };
+        assert_eq!(ioc("buy", Side::Buy, 0.9945, 100.0), 100.0);
+        let sold = ioc("sell", Side::Sell, 0.9942, size);
+        assert!((sold - expected).abs() < 1e-9, "sold {sold} of {size}");
+        // What the limit refused once, it refuses again.
+        if size > expected {
+            assert_eq!(ioc("again", Side::Sell, 0.9942, 50.0), 0.0);
+        }
+    }
 }
 
 #[test]
