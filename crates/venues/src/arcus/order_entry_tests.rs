@@ -956,6 +956,7 @@ fn stopping_during_recovery_still_reports_the_gap() {
 #[test]
 fn an_order_that_arrives_after_the_last_cancels_is_not_left_open() {
     for refused in [false, true] {
+        let recording = crate::events::recording::Recording::start();
         let (server, mut worker) = connected();
         server.venue().on_place.push_back(Fault::LoseRequest);
         worker.submit(order("a")).unwrap();
@@ -980,6 +981,11 @@ fn an_order_that_arrives_after_the_last_cancels_is_not_left_open() {
             }
         }
         assert_eq!(worker.verify_shutdown().is_err(), refused);
+        let mut events = recording.take();
+        events.retain(|event| event["level"] == "ERROR");
+        let logged: Vec<_> = events.iter().map(|event| event["event"].as_str()).collect();
+        let left = usize::from(refused);
+        assert_eq!(logged, vec!["strategy.order.left_resting"; left]);
         assert_eq!(server.venue().switch.is_some(), refused);
         assert_eq!(server.venue().open().len(), usize::from(refused));
         let seen: Vec<_> = worker.poll().iter().map(brief).collect();
