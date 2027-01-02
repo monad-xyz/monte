@@ -463,12 +463,14 @@ fn uncovered_days(
         first.timestamp_ns < start + DAY,
         "missing initial funding history"
     );
+    let regular = |hours: u64| matches!(hours, 1 | 2 | 4 | 8);
     let mut gaps = BTreeSet::new();
-    let intervals = rows
+    let mut intervals = rows
         .windows(2)
         .map(|pair| slot(pair[1].timestamp_ns).saturating_sub(slot(pair[0].timestamp_ns)))
         .collect::<Vec<_>>();
-    for (i, &hours) in intervals.iter().enumerate() {
+    for i in 0..intervals.len() {
+        let hours = intervals[i];
         ensure!(
             hours > 0,
             "duplicate or unordered funding at {}",
@@ -490,11 +492,26 @@ fn uncovered_days(
         }
         let prev = i.checked_sub(1).and_then(|j| intervals.get(j)).copied();
         let next = intervals.get(i + 1).copied();
+        // A market that slows down settles next on its new schedule, any number
+        // of hours later. Count that as the first interval of the new schedule,
+        // once the one after `next` shows that `next` skipped no settlement.
+        if let (Some(prev), Some(next)) = (prev, next)
+            && prev < hours
+            && hours < next
+            && !regular(hours)
+            && regular(prev)
+            && regular(next)
+            && slot(rows[i + 1].timestamp_ns) % next == 0
+            && intervals.get(i + 2).is_some_and(|&after| after >= next)
+        {
+            intervals[i] = next;
+            continue;
+        }
         // A longer final interval may hide a skipped settlement just before
         // midnight. Withhold the affected days until the next interval can
         // distinguish a cadence change from an isolated gap.
         let missed_step = prev.filter(|&n| n < hours && (next.is_none() || next == prev));
-        if !matches!(hours, 1 | 2 | 4 | 8) || missed_step.is_some() {
+        if !regular(hours) || missed_step.is_some() {
             let step = missed_step.unwrap_or(1);
             let left = slot(rows[i].timestamp_ns);
             let right = slot(rows[i + 1].timestamp_ns);
@@ -938,6 +955,25 @@ mod tests {
         assert_eq!(check(&[21, 22, 24], 24).unwrap(), BTreeSet::from([DAY]));
         assert_eq!(check(&[21, 22, 24, 25], 25).unwrap(), BTreeSet::from([DAY]));
         assert!(check(&[21, 22, 24, 26], 26).unwrap().is_empty());
+        // A market that slows down can settle after 3, 5, 6 or 7 hours, once its
+        // next two intervals show that this was on the new schedule.
+        assert_eq!(check(&[16, 17, 24], 24).unwrap(), BTreeSet::from([DAY]));
+        assert_eq!(
+            check(&[16, 17, 24, 32], 32).unwrap(),
+            BTreeSet::from([DAY, 2 * DAY])
+        );
+        assert!(check(&[16, 17, 24, 32, 40], 40).unwrap().is_empty());
+        assert!(check(&[4, 5, 8, 12, 16], 16).unwrap().is_empty());
+        assert!(check(&[0, 2, 8, 16, 24], 24).unwrap().is_empty());
+        // Every four hours from 08:00, but 12:00 or 20:00 is missing.
+        assert_eq!(
+            check(&[4, 5, 8, 16, 20], 20).unwrap(),
+            BTreeSet::from([DAY])
+        );
+        assert_eq!(check(&[12, 13, 16, 24], 24).unwrap(), BTreeSet::from([DAY]));
+        assert_eq!(check(&[1, 2, 5, 9], 9).unwrap(), BTreeSet::from([DAY]));
+        assert_eq!(check(&[4, 5, 8, 9], 9).unwrap(), BTreeSet::from([DAY]));
+        assert_eq!(check(&[0, 8, 13, 21], 21).unwrap(), BTreeSet::from([DAY]));
         assert_eq!(
             check(&[20, 24, 32, 36, 40], 40).unwrap(),
             BTreeSet::from([2 * DAY])

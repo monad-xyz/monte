@@ -438,9 +438,11 @@ while a settlement is overdue, judged by the longest interval in the past day.
 A settlement Binance adds after a day is archived is not collected.
 
 For other venues the collector checks observed settlement intervals, allowing
-changes between one, two, four and eight hours. When the last interval
-lengthens, the collector withholds the affected days until another settlement
-can confirm a cadence change. The scheduled job
+changes between one, two, four and eight hours. The first interval after a
+market slows down can be any shorter length, if it ends on the new schedule and
+the next two settlements keep to it. When the last interval lengthens, the
+collector withholds the affected days until another settlement can confirm a
+cadence change. The scheduled job
 continues with the remaining days and retries gaps daily.
 An explicit backfill reports an error for incomplete days. A sustained
 change in cadence can resemble missing rows, so this check cannot prove
