@@ -204,6 +204,9 @@ def _builtin_signal_types() -> dict[str, type[Signal]]:
         for signal_type in _signal_subclasses(Signal):
             if not signal_type.__module__.startswith(package_prefix):
                 continue
+            # A base that Signals share is not one itself.
+            if signal_type.__name__.startswith("_"):
+                continue
             type_name = str(
                 getattr(signal_type, "signal_type", signal_type.__name__)
             )

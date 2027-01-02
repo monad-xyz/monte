@@ -67,6 +67,11 @@ class CustomSignalRegistrationTests(unittest.TestCase):
         self.assertEqual(rebuilt, composed)
         self.assertIn("TestSpreadBps", registered_signal_types())
 
+    def test_builtin_types_leave_out_shared_bases(self) -> None:
+        names = registered_signal_types()
+        self.assertIn("PriceFromApy", names)
+        self.assertEqual([name for name in names if name.startswith("_")], [])
+
     def test_register_with_explicit_type_name_and_conflict_checks(self) -> None:
         @register_signal_type(type_name="RenamedCustomSignal")
         @dataclass(frozen=True)
