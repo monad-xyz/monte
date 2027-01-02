@@ -3,7 +3,7 @@
 
 use super::level_queue::Matching;
 use super::pendle_amm::CurveChange;
-use super::pendle_lob::{PendleLobKind, PendleLobState};
+use super::pendle_lob::YieldPrint;
 use super::{LevelKey, LevelQueuePosition, OrderBookExchangeSimulator, QueueModel};
 use crate::orders::SimulatedOrder;
 use crate::util::{QTY_EPSILON, limit_price_crosses_resting, opposite_side};
@@ -11,6 +11,7 @@ use monte_core::{InternalOrderId, Side, Timestamp};
 use monte_engine::BookSnapshot;
 use monte_execution::FillLiquidity;
 use monte_feed::BookUpdate;
+use monte_venues::pendle::definition::PendleTokenKind;
 
 impl OrderBookExchangeSimulator {
     /// A level venue's book image: each order of ours updates its place in
@@ -26,13 +27,12 @@ impl OrderBookExchangeSimulator {
         let recorder = origin == RecorderBookSnapshot;
         if matches!(
             self.queue_model,
-            QueueModel::Levels(_) | QueueModel::PendleLob(_) | QueueModel::PendleAmm(_)
+            QueueModel::Levels(_) | QueueModel::PendleAmm(_)
         ) && !matches!(origin, RecorderBookSnapshot | EmptyBookSeed)
             && snapshot.bids.is_empty()
             && snapshot.asks.is_empty()
         {
             self.level_book.invalidate();
-            self.pendle_lob.clear();
             self.pendle_amm.clear();
             for order in self.live_orders.values_mut() {
                 order.level_queue = Some(LevelQueuePosition::OutOfView);
@@ -40,18 +40,7 @@ impl OrderBookExchangeSimulator {
             return;
         }
         self.level_book.next_order_sequence = self.next_order_sequence;
-        if let QueueModel::PendleLob(model) = &mut self.queue_model {
-            let levels = snapshot.bids.iter().chain(&snapshot.asks);
-            model.observe_quantities(levels.map(monte_feed::FeedBookLevel::quantity));
-            let model = *model;
-            if self.invalidate_if_pendle_expired(snapshot.timestamp) {
-                return;
-            }
-            let mapped = self.pendle_lob.map_snapshot(model, snapshot);
-            // Pendle sends full snapshots, including the empty tail.
-            self.level_book
-                .apply_snapshot(&mapped, recorder, false, None);
-        } else if let QueueModel::PendleAmm(model) = self.queue_model {
+        if let QueueModel::PendleAmm(model) = self.queue_model {
             if self.invalidate_if_pendle_expired(snapshot.timestamp) {
                 return;
             }
@@ -89,7 +78,11 @@ impl OrderBookExchangeSimulator {
             }
             self.level_book.apply_image(snapshot);
         } else {
-            let partial = self.level_book.feed().images;
+            if self.invalidate_if_pendle_expired(snapshot.timestamp) {
+                return;
+            }
+            let feed = self.level_book.feed();
+            let partial = feed.images && !feed.whole_book;
             self.level_book
                 .apply_snapshot(snapshot, recorder, partial, batch);
         }
@@ -130,8 +123,8 @@ impl OrderBookExchangeSimulator {
                     .filter(|pt_out| pt_out.is_finite())
                     .map(|pt_out| CurveChange::Swap {
                         asks_taken: match model.kind {
-                            PendleLobKind::Pt => pt_out,
-                            PendleLobKind::Yt => -pt_out,
+                            PendleTokenKind::Pt => pt_out,
+                            PendleTokenKind::Yt => -pt_out,
                         },
                     }),
                 _ => None,
@@ -190,7 +183,7 @@ impl OrderBookExchangeSimulator {
                     .live_orders
                     .values_mut()
                     .filter_map(|order| {
-                        let key = LevelKey::new(order.side, order.queue_price);
+                        let key = LevelKey::new(order.book_side, order.queue_price);
                         Some((key, order.level_queue.as_mut()?))
                     })
                     .collect::<Vec<_>>();
@@ -213,7 +206,7 @@ impl OrderBookExchangeSimulator {
                 self.level_book
                     .apply_changes_at(timestamp, changes, batch, |key, size, book| {
                         for order in self.live_orders.values_mut() {
-                            if LevelKey::new(order.side, order.queue_price) == key
+                            if LevelKey::new(order.book_side, order.queue_price) == key
                                 && let Some(position) = order.level_queue.as_mut()
                             {
                                 position.on_level(
@@ -238,40 +231,15 @@ impl OrderBookExchangeSimulator {
             let Some(position) = order.level_queue.as_mut() else {
                 continue;
             };
-            let depth = if let QueueModel::PendleLob(model) = self.queue_model {
-                order.pendle_rest.and_then(|rest| {
-                    let rest = self
-                        .pendle_lob
-                        .follow(model, order.side, rest)
-                        .unwrap_or(rest);
-                    order.pendle_rest = Some(rest);
-                    // A level can come to average other makers of its bucket,
-                    // so it only helps while our own clock is uncertain.
-                    if order
-                        .pendle_rate
-                        .is_some_and(|rate| PendleLobState::refines(model, rate, rest))
-                    {
-                        order.pendle_rate = Some(rest);
-                    }
-                    order.queue_price = rest.key;
-                    let depth =
-                        self.pendle_lob
-                            .queue_depth(&self.level_book, model, order.side, rest)?;
-                    if *position == LevelQueuePosition::OutOfView {
-                        *position = LevelQueuePosition::joining_pendle(Some(depth), queue_model);
-                    }
-                    Some(depth)
-                })
-            } else {
-                self.level_book
-                    .visible_quantity(LevelKey::new(order.side, order.queue_price))
-            };
+            let depth = self
+                .level_book
+                .visible_quantity(LevelKey::new(order.book_side, order.queue_price));
             if let Some(quantity) = depth {
                 position.on_level(
                     quantity,
                     queue_model,
                     self.level_book.pending_drop(
-                        LevelKey::new(order.side, order.queue_price),
+                        LevelKey::new(order.book_side, order.queue_price),
                         batch,
                         timestamp,
                     ),
@@ -302,7 +270,7 @@ impl OrderBookExchangeSimulator {
     /// fills, so the switch does not apply to its resting range orders.
     pub(super) fn fill_level_crosses(&mut self, timestamp: Timestamp) {
         if (!self.config.fill_on_book_cross && matches!(self.queue_model, QueueModel::Levels(_)))
-            || matches!(self.queue_model, QueueModel::PendleLob(_))
+            || self.yield_book.is_some()
             || self.live_orders.is_empty()
             || self.level_book.crosses_itself()
         {
@@ -349,7 +317,7 @@ impl OrderBookExchangeSimulator {
     fn passive_fill_price(&self, order: &SimulatedOrder, fill_ts: Timestamp) -> f64 {
         match self.queue_model {
             QueueModel::Clmm => order.queue_price,
-            _ => self.pendle_fill_price_at(order, fill_ts),
+            _ => self.resting_price_at(order, fill_ts),
         }
     }
 
@@ -433,7 +401,7 @@ impl OrderBookExchangeSimulator {
         price: f64,
         quantity: f64,
         batch: Option<Timestamp>,
-        pendle_print: Option<super::pendle_lob::PendlePrint>,
+        print: Option<YieldPrint>,
     ) {
         // Binance has printed trades with a zero price and size, which say
         // nothing about the book: taking them at face value would clear
@@ -442,43 +410,23 @@ impl OrderBookExchangeSimulator {
             return;
         }
         let key = LevelKey::new(resting_side, price);
-        // Pendle has no book-lead window, so the full print applies to depth.
-        let depletion = match (self.queue_model, pendle_print) {
-            (QueueModel::PendleLob(model), Some(print)) => {
-                self.pendle_lob
-                    .print_depletion(&self.level_book, key, model, print, quantity)
-            }
-            _ => 0.0,
-        };
-        let fill_ts = pendle_print.map_or(timestamp, |print| print.timestamp);
-        // Only marketable exact prices participate in the print and advance their queues.
+        let fill_ts = print.map_or(timestamp, |print| print.block);
         let mut at_price = self
             .live_orders
             .iter()
-            .filter(|(_, order)| LevelKey::new(order.side, order.queue_price) == key)
+            .filter(|(_, order)| LevelKey::new(order.book_side, order.queue_price) == key)
             .map(|(id, order)| {
-                // An order on Pendle fixes a rate, so it fills at the price of
-                // that rate when the trade settles.
-                let projected = self.pendle_price_at(order, fill_ts);
-                let limit = match (self.queue_model, pendle_print) {
-                    (QueueModel::PendleLob(_), Some(print)) => {
-                        let error = if print.slice.is_some()
-                            && print.slice == order.pendle_rest.map(|rest| rest.price)
-                        {
-                            print.error
-                        } else {
-                            f64::EPSILON
-                        };
-                        if (projected - print.price).abs() <= error {
-                            print.price
-                        } else {
-                            projected
-                        }
-                    }
-                    _ => price,
+                // A level of a yield book rounds its makers' yields, so our
+                // orders there can differ. Each fills at its own.
+                let (priority, paid) = match print {
+                    Some(_) => (
+                        self.order_priority_price(order),
+                        self.resting_price_at(order, fill_ts),
+                    ),
+                    None => (price, price),
                 };
-                let fill_price = self.pendle_fill_price_at(order, fill_ts);
-                (order.sequence, id.clone(), 0.0, limit, fill_price)
+                let terms = print.zip(order.yield_order);
+                (order.sequence, id.clone(), 0.0, priority, paid, terms)
             })
             .collect::<Vec<_>>();
         at_price.sort_by(|a, b| {
@@ -519,13 +467,8 @@ impl OrderBookExchangeSimulator {
                 fill_ts,
             );
             let mut max_prior_fills = 0.0_f64;
-            for (sequence, id, prior_fills, limit_price, fill_price) in &mut at_price {
+            for (sequence, id, prior_fills, _, paid, terms) in &mut at_price {
                 if cutoff.is_some_and(|limit| *sequence >= limit) {
-                    continue;
-                }
-                if let Some(print) = pendle_print
-                    && !limit_price_crosses_resting(resting_side, *limit_price, print.price)
-                {
                     continue;
                 }
                 let Some(order) = self.live_orders.get_mut(id) else {
@@ -534,16 +477,13 @@ impl OrderBookExchangeSimulator {
                 let Some(position) = order.level_queue.as_mut() else {
                     continue;
                 };
-                // Only a print identified at a worse public slice proves
-                // trade-through despite the approximate snapshot clock.
-                if let Some(print) = pendle_print
-                    && print.slice.is_some()
-                    && print.slice != order.pendle_rest.map(|rest| rest.price)
-                    && *limit_price != print.price
-                {
+                if terms.is_some_and(|(print, order)| print.passed(resting_side, order)) {
                     position.clear_through(batch, cutoff);
                 }
                 let reached = position.on_trade(part, matched);
+                if terms.is_some_and(|(print, order)| !print.reaches(resting_side, order)) {
+                    continue;
+                }
                 // Queue depth counts only real orders. If earlier fills of
                 // ours exceed the volume reaching this order, deduct the
                 // difference from later parts of this same print. Carry the
@@ -554,14 +494,10 @@ impl OrderBookExchangeSimulator {
                 max_prior_fills = effective_prior;
                 let available = reached.min(part) - (effective_prior + filled);
                 *prior_fills = (-available).max(0.0);
-                let paid = match self.queue_model {
-                    QueueModel::PendleLob(_) => *fill_price,
-                    _ => price,
-                };
                 filled += self.fill_simulated_order(
                     timestamp,
                     id,
-                    paid,
+                    *paid,
                     available.max(0.0),
                     FillLiquidity::Passive,
                 );
@@ -576,13 +512,8 @@ impl OrderBookExchangeSimulator {
                 matched_batch = next;
             }
         }
-        if pendle_print.is_some() {
-            self.level_book
-                .apply_print_depth(timestamp, resting_side, price, depletion, batch);
-        } else {
-            self.level_book
-                .apply_trade(timestamp, resting_side, price, remaining, book_batch);
-        }
+        self.level_book
+            .apply_trade(timestamp, resting_side, price, remaining, book_batch);
     }
 
     /// Live post-only eligibility depends on the nearest edge of the

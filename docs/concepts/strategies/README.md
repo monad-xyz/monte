@@ -158,6 +158,10 @@ always use the PnL mark, whether it is this default or your own. An Actor's
 valuation is never the default: a position marked to the model that opened it
 hides that model's losses.
 
+A `PENDLELOB` `PT` or `YT` trades on its market's one book, whose prices are
+yields. Its default mark is the token's price at that book's `Microprice`, from
+[`PriceFromApy`](../../signals/price-from-apy.md).
+
 The default needs another trader's quote on both sides of the book. Without
 one the mark is invalid, which pauses the Strategy and cancels its orders. Set
 `pnl_mark_signal` to a reference price, such as the midpoint on a more liquid

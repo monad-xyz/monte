@@ -173,17 +173,17 @@ commit messages. Use these terms; do not introduce synonyms.
   [Pendle market data](venues/market-data/pendle.md).
 - **PENDLELOB**: off-chain Pendle limit order books on Pendle V2 markets. Each
   market has one book, quoted in implied yield, as in
-  `PENDLELOB.143.SUSDE_28JAN2027_9BF15C`. Older recordings hold a `PT` and a
-  `YT` book instead, quoted in the SY's `accountingAsset`, as in
+  `PENDLELOB.143.SUSDE_28JAN2027_9BF15C`. Orders and positions are in its `PT` or
+  `YT`, priced in the SY's `accountingAsset`, as in
   `PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C`; see
   [Pendle LOB market data](venues/market-data/pendle-lob.md).
 - **Instrument**: one tradable book on one venue. Its **instrument ID** is
   `VENUE.SYMBOL`, for example `KURU2.MONUSDC`.
   - Replaces: market (as a synonym), pair, product.
 - **Execution book**: the book an instrument's orders execute against, named by
-  the instrument ID its market data arrives under. Today every instrument is
-  its own. The exchange simulator also allows several instruments to share one,
-  and so its liquidity, for a venue that matches them together.
+  the instrument ID its market data arrives under. Usually that is the
+  instrument itself. On `PENDLELOB`, a market's `PT` and `YT` share the market's
+  one book, and so its liquidity.
   - In code: `monte_core::execution_book`.
 - **Symbol**: the canonical part of an instrument ID after the first dot, for
   example `MONUSDC`. Never the full instrument ID, and never the venue's own

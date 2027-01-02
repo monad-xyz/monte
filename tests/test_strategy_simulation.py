@@ -23,7 +23,15 @@ from monte.signal_sampling import (
     SignalSamplingSpec,
     TradeSampler,
 )
-from monte.signals import Constant, Microprice, Midpoint, Now, Signal, TimeLag
+from monte.signals import (
+    Constant,
+    Microprice,
+    Midpoint,
+    Now,
+    PriceFromApy,
+    Signal,
+    TimeLag,
+)
 from monte.strategy import (
     Aggressor,
     ConstantReceive,
@@ -3948,210 +3956,161 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertAlmostEqual(stats["aggr_volume"], 1000.0)
         self.assertEqual(stats["num_submit_rejects"], 16)
 
-    def test_pendle_lob_monad_pt_and_yt_simulation(self) -> None:
-        """PENDLELOB PT (6 decimals, USDat) and YT (18 decimals, sUSDe) over
-        live 2026-12-16 Monad Socket.IO snapshots: requires explicit fees_bps,
-        refuses venue time, and simulates APY-keyed queues across Pendle's
-        3-minute clock refresh with real accountingAsset fill prices and fees,
-        at a flat taker rate on PT and at the market's annual rate on YT.
-        """
+    def test_pendle_lob_pt_and_yt_share_one_yield_book(self) -> None:
+        """PT and YT of one Ethereum USDat market (6 decimals) over its recorded
+        yield book of 2027-01-02, 06:35:10 to 06:49:10 UTC. Makers in both are
+        filled by the one real trade, in which a taker bought YT at 4.80%, and
+        takers in both take the same recorded level, at its price."""
         cargo = shutil.which("cargo")
         if cargo is None and not os.environ.get("MONTE_STRATEGY_SIMULATION_BINARY"):
             self.skipTest("cargo is required to run the Rust simulation backend")
 
-        usdat_pt = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8"
-        susde_yt = "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C"
-        init_ns = 1_797_428_020_000_000_000
-        start_ns = 1_797_428_031_000_000_000
-        end_ns = 1_797_428_313_000_000_000
+        book = "PENDLELOB.1.USDAT_14JAN2027_4CCF6D"
+        pt, yt = (book.replace("USDAT", f"{token}_USDAT") for token in ("PT", "YT"))
+        expiry_s = 1_799_884_800
+        taker_per_year = 14.4
+        start_ns = 1_798_871_710_000_000_000
+        end_ns = 1_798_872_550_000_000_000
+        printed_ns = 1_798_871_898_370_651_562
+        block_ns = 1_798_871_891_000_000_000
 
-        def make_sim(
+        def price(instrument: str, implied_yield: float, at_ns: int) -> float:
+            years = (expiry_s - at_ns / 1e9) / 31_536_000
+            pt_price = (1 + implied_yield) ** -years
+            return pt_price if instrument == pt else 1 - pt_price
+
+        def simulation(
             root: Path,
-            instrument: str,
+            actors: list[Any],
             *,
-            fees_bps: dict[str, dict[str, float]] | None,
+            fees: bool = True,
             clock: str = "receive",
-            skew_exit: float = 100.0,
-            starting_pos: float = 500.0,
+            **settings: Any,
         ) -> StrategySimulation:
-            val = Midpoint(instrument)
-            quoter = Quoter(
-                valuation=val,
+            root.mkdir()
+            latency = receive_latency(10)
+            if clock == "venue":
+                latency = venue_latency(10, response_ms=5)
+            return StrategySimulation(
+                strategy=Strategy(
+                    actors=actors,
+                    pnl_monitor_params={"drawdown_reduce": 500, "drawdown_shutdown": 1000},
+                ),
+                market_data_root=self.FIXTURES / "market_data",
+                init_ns=start_ns - 10_000_000_000,
+                start_ns=start_ns,
+                end_ns=end_ns,
+                output=SimulationOutput(root, SIMULATION_CSVS),
+                simulator=[SimulatorConfig(token, latency) for token in (pt, yt)],
+                tick_sizes={pt: 1e-6, yt: 1e-6},
+                fees_bps=(
+                    {token: {"taker_per_year": taker_per_year} for token in (pt, yt)}
+                    if fees
+                    else {}
+                ),
+                **{"starting_positions": {pt: 500.0}, **settings},
+            )
+
+        def valued(instrument: str, implied_yield: Signal) -> Signal:
+            return PriceFromApy(implied_yield, expiry_s, is_yt_price=instrument == yt)
+
+        def run(sim: StrategySimulation) -> tuple[dict, list[dict[str, str]]]:
+            summary = sim.run(self.REPO_ROOT, cargo=cargo or "cargo").summary
+            rows = self.read_responses_and_fills(sim.output.directory)
+            return summary, [row for row in rows if row["response_type"] == "fill"]
+
+        # Between the best yields, 3.88% and 4.80%.
+        quoters = [
+            Quoter(
+                valuation=valued(instrument, Midpoint(book)),
                 instrument=instrument,
                 quantity=100.0,
-                iterations_widen=5,
-                iterations_max=5,
-                baseline_edge_bps=2.0,
+                iterations_widen=1,
+                iterations_max=1,
+                baseline_edge_bps=edge_bps,
                 prop_skew_entry=0,
                 prop_skew_exit=0,
                 prop_maintain=0.5,
                 price_change_mode="cancel_and_submit",
                 post_only=True,
             )
-            aggressor = Aggressor(
-                valuation=val,
-                instrument=instrument,
-                quantity=100.0,
-                iterations_max=5,
-                baseline_edge_bps=1.0,
-                prop_skew_entry=0,
-                prop_skew_exit=skew_exit,
-            )
-            strategy = Strategy(
-                actors=[quoter, aggressor],
-                pnl_mark_signal=val,
-                pnl_monitor_params={
-                    "drawdown_reduce": 500,
-                    "drawdown_shutdown": 1000,
-                    "pnl_mark_resume_delay_seconds": 0,
-                },
-                max_short_position=1000.0,
-            )
-            model = receive_latency(10)
-            if clock == "venue":
-                model = venue_latency(10, response_ms=5)
-            return StrategySimulation(
-                strategy=strategy,
-                market_data_root=self.FIXTURES / "market_data",
-                init_ns=init_ns,
-                start_ns=start_ns,
-                end_ns=end_ns,
-                output=SimulationOutput(root, SIMULATION_CSVS),
-                simulator=SimulatorConfig(instrument, model),
-                instruments=[instrument],
-                tick_sizes={instrument: 1e-6},
-                fees_bps=fees_bps or {},
-                starting_positions={instrument: starting_pos},
-            )
-
+            for instrument, edge_bps in ((pt, 1.0), (yt, 500.0))
+        ]
         with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-
-            # 1. Missing fees_bps must be refused before replay.
-            no_fees_dir = tmp_path / "no_fees"
-            no_fees_dir.mkdir()
-            sim_no_fees = make_sim(no_fees_dir, usdat_pt, fees_bps=None)
+            root = Path(tmp)
             with self.assertRaisesRegex(RuntimeError, "has no default maker fee"):
-                sim_no_fees.run(self.REPO_ROOT, cargo=cargo or "cargo")
+                run(simulation(root / "no_fees", quoters, fees=False))
+            with self.assertRaisesRegex(RuntimeError, f"cannot simulate {pt} on venue time"):
+                run(simulation(root / "venue_time", quoters, clock="venue"))
+            with self.assertRaisesRegex(RuntimeError, f"cannot simulate {pt} without {book}"):
+                run(simulation(root / "no_book", quoters, instruments=[yt]))
 
-            # 2. Venue time must be refused even when fees_bps is set.
-            venue_dir = tmp_path / "venue_time"
-            venue_dir.mkdir()
-            sim_venue = make_sim(
-                venue_dir,
-                usdat_pt,
-                fees_bps={usdat_pt: {"maker": 0.0, "taker": 5.0}},
-                clock="venue",
+            # Selling yield is buying PT or selling YT.
+            # A position of 500 makes an Actor only reduce it: YT only asks.
+            long_yt = {"starting_positions": {yt: 500.0}}
+            summary, fills = run(simulation(root / "makers", quoters, **long_yt))
+            self.assert_summary_pnl_identity(summary)
+            self.assertEqual(
+                [(fill["instrument"], fill["side"], float(fill["quantity"])) for fill in fills],
+                [(yt, "sell", 100.0), (pt, "buy", 100.0)],
             )
-            with self.assertRaisesRegex(
-                RuntimeError, f"cannot simulate {usdat_pt} on venue time"
-            ):
-                sim_venue.run(self.REPO_ROOT, cargo=cargo or "cargo")
+            for fill in fills:
+                token, paid = fill["instrument"], float(fill["price"])
+                self.assertEqual(int(fill["timestamp"]), printed_ns)
+                self.assertEqual(float(fill["fee_quote"]), 0.0)
+                # Better for the taker than the 4.80% they paid, as makers inside
+                # the spread are. So they are filled first.
+                best, touch = (price(token, apy, block_ns) for apy in (0.0388, 0.048))
+                self.assertTrue(min(best, touch) < paid < max(best, touch), fill)
 
-            # 3. Real 6-decimal PT simulation across BBO moves and clock refresh.
-            pt_dir = tmp_path / "pt"
-            pt_dir.mkdir()
-            sim_pt = make_sim(
-                pt_dir,
-                usdat_pt,
-                fees_bps={usdat_pt: {"maker": 0.0, "taker": 5.0}},
-                skew_exit=100.0,
-            )
-            pt_run = sim_pt.run(self.REPO_ROOT, cargo=cargo or "cargo")
-            self.assert_summary_pnl_identity(pt_run.summary)
-            pt_stats = pt_run.summary["instr_stats"][usdat_pt]
-            self.assertGreater(pt_stats["aggr_volume"], 0.0)
-            self.assertGreater(pt_stats["num_fills"], 0)
-            self.assertGreater(pt_stats["num_submit_successes"], 0)
-            pt_rows = self.read_responses_and_fills(pt_dir)
-            pt_fills = [r for r in pt_rows if r["response_type"] == "fill"]
-            self.assertEqual(len(pt_fills), pt_stats["num_fills"])
-            for fill in pt_fills:
-                price = float(fill["price"])
-                qty = float(fill["quantity"])
-                fee = float(fill["fee_quote"])
-                self.assertTrue(0.95 < price < 1.0, fill)
-                if fill["actor_type"] == "Aggressor":
-                    self.assertAlmostEqual(fee, price * qty * 5e-4, places=9)
-                else:
-                    self.assertAlmostEqual(fee, 0.0, places=12)
-
-            # 4. Real 18-decimal YT simulation at small prices (~0.0056 USDe).
-            yt_dir = tmp_path / "yt"
-            yt_dir.mkdir()
-            sim_yt = make_sim(
-                yt_dir,
-                susde_yt,
-                fees_bps={susde_yt: {"taker_per_year": 14.414}},
-                skew_exit=1500.0,
-            )
-            reward_end_ns = start_ns + 200 * 1_000_000_000
-            rewards = {susde_yt: [{"apr": 0.03}, {"apr": 0.5, "end_ns": reward_end_ns}]}
-            sim_yt = replace(sim_yt, holder_rewards=rewards)
-            yt_run = sim_yt.run(self.REPO_ROOT, cargo=cargo or "cargo")
-            yt_summary = dict(yt_run.summary)
-            holder_rewards_quote = yt_summary.pop("holder_rewards_quote")
-            self.assert_summary_pnl_identity(yt_summary)
-            yt_stats = yt_run.summary["instr_stats"][susde_yt]
-            self.assertGreater(yt_stats["aggr_volume"], 0.0)
-            self.assertGreater(yt_stats["num_fills"], 0)
-            self.assertGreater(yt_stats["num_submit_successes"], 0)
-            yt_rows = self.read_responses_and_fills(yt_dir)
-            yt_fills = [r for r in yt_rows if r["response_type"] == "fill"]
-            self.assertEqual(len(yt_fills), yt_stats["num_fills"])
-            for fill in yt_fills:
-                price = float(fill["price"])
-                qty = float(fill["quantity"])
-                fee = float(fill["fee_quote"])
-                self.assertTrue(0.0 < price < 0.05, fill)
-                if fill["actor_type"] == "Aggressor":
-                    years = (1_801_094_400 - int(fill["timestamp"]) / 1e9) / 31_536_000
-                    factor = (1 + 14.414e-4) ** years
-                    rate = 1 - 1 / factor if fill["side"] == "buy" else factor - 1
-                    self.assertAlmostEqual(fee, (1 - price) * qty * rate, places=9)
-                    # Far above any flat rate, because YT costs so little.
-                    self.assertGreater(fee / (price * qty), 0.02)
-                else:
-                    self.assertAlmostEqual(fee, 0.0, places=12)
-
-            # 5. Holding the YT earns the given rewards on each position held.
-            position, since, expected = 500.0, start_ns, 0.0
-            held = [
-                (int(f["timestamp"]), float(f["quantity"]) * (1 if f["side"] == "buy" else -1))
-                for f in yt_fills
+            # Worth 5.5%, yield is cheap at 4.80%: buy YT and sell PT.
+            aggressors = [
+                Aggressor(
+                    valuation=valued(instrument, Constant(0.055)),
+                    instrument=instrument,
+                    quantity=100.0,
+                    iterations_max=3,
+                    baseline_edge_bps=1.0,
+                    prop_skew_entry=0,
+                    prop_skew_exit=0,
+                )
+                for instrument in (pt, yt)
             ]
-            for at, change in [*held, (end_ns, 0.0)]:
-                for apr, until in ((0.03, end_ns), (0.5, reward_end_ns)):
-                    paid_ns = max(min(at, until) - since, 0)
-                    expected += max(position, 0.0) * apr * paid_ns / (365 * 86_400e9)
-                position, since = position + change, at
-            self.assertGreater(expected, 0.0)
-            self.assertAlmostEqual(holder_rewards_quote, expected, places=12)
-            self.assertNotIn("holder_rewards_quote", pt_run.summary)
-            batch = StrategySimulationBatch(
-                cases=[
-                    SimulationCase(name, sim_yt.strategy, SimulationOutput(tmp_path / name))
-                    for name in ("one", "two")
-                ],
-                market_data_root=sim_yt.market_data_root,
-                init_ns=init_ns,
-                start_ns=start_ns,
-                end_ns=end_ns,
-                simulator=sim_yt.simulator,
-                instruments=[susde_yt],
-                tick_sizes=sim_yt.tick_sizes,
-                fees_bps=sim_yt.fees_bps,
-                starting_positions=sim_yt.starting_positions,
-                holder_rewards=rewards,
+            summary, fills = run(simulation(root / "takers", aggressors))
+            self.assert_summary_pnl_identity(summary)
+            self.assertEqual(
+                {(fill["instrument"], fill["side"]) for fill in fills},
+                {(pt, "sell"), (yt, "buy")},
             )
-            summaries = batch.run(self.REPO_ROOT, cargo=cargo or "cargo").summary["strategies"]
-            for summary in summaries.values():
-                self.assertEqual(summary, yt_run.summary)
+            for fill in fills:
+                token, at_ns = fill["instrument"], int(fill["timestamp"])
+                paid, quantity = float(fill["price"]), float(fill["quantity"])
+                # Amounts settle in units of 0.000001.
+                self.assertAlmostEqual(paid, price(token, 0.048, at_ns), delta=1.1e-6 / quantity)
+                factor = (1 + taker_per_year / 1e4) ** ((expiry_s - at_ns / 1e9) / 31_536_000)
+                self.assertAlmostEqual(
+                    float(fill["fee_quote"]),
+                    price(pt, 0.048, at_ns) * quantity * (1 - 1 / factor),
+                    delta=2e-6 / price(yt, 0.048, at_ns),
+                )
 
-            # 6. A reward on an instrument the run cannot hold is a mistake.
-            wrong = replace(sim_yt, holder_rewards={usdat_pt: [{"apr": 0.03}]})
-            with self.assertRaisesRegex(RuntimeError, "neither simulated nor held"):
-                wrong.run(self.REPO_ROOT, cargo=cargo or "cargo")
+            # Holding YT earns the rewards given for it, on each position held.
+            rewards_end_ns = start_ns + 200 * 1_000_000_000
+            rewards = {yt: [{"apr": 0.03}, {"apr": 0.5, "end_ns": rewards_end_ns}]}
+            summary, fills = run(simulation(root / "held", aggressors, holder_rewards=rewards))
+            position, since, expected = 0.0, start_ns, 0.0
+            held = [
+                (int(fill["timestamp"]), float(fill["quantity"]))
+                for fill in fills
+                if fill["instrument"] == yt
+            ]
+            for at, bought in [*held, (end_ns, 0.0)]:
+                for apr, until in ((0.03, end_ns), (0.5, rewards_end_ns)):
+                    paid_ns = max(min(at, until) - since, 0)
+                    expected += position * apr * paid_ns / (365 * 86_400e9)
+                position, since = position + bought, at
+            self.assertGreater(expected, 0.0)
+            self.assertAlmostEqual(summary["holder_rewards_quote"], expected, places=12)
 
     def test_kuru2_monusdc_20261204_simulation_rejects_cutoff_tail(self) -> None:
         cargo = shutil.which("cargo")
@@ -4549,10 +4508,13 @@ class StrategySimulationTests(unittest.TestCase):
         if cargo is None and not os.environ.get("MONTE_STRATEGY_SIMULATION_BINARY"):
             self.skipTest("cargo is required to run the Rust simulation backend")
         susde_yt = "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C"
-        usdat_yt = "PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8"
+        usdat_yt = "PENDLELOB.1.YT_USDAT_14JAN2027_4CCF6D"
 
-        def simulation(root: Path, instrument: str) -> StrategySimulation:
-            mid = Midpoint(instrument)
+        def simulation(
+            root: Path, instrument: str, first_book_ns: int, maturity_s: int
+        ) -> StrategySimulation:
+            book = instrument.replace("YT_", "")
+            mid = PriceFromApy(Midpoint(book), maturity_s, is_yt_price=True)
             quoter = Quoter(
                 valuation=mid,
                 instrument=instrument,
@@ -4578,35 +4540,38 @@ class StrategySimulationTests(unittest.TestCase):
                     max_short_position=1000.0,
                 ),
                 market_data_root=self.FIXTURES / "market_data",
-                init_ns=1_797_428_020_000_000_000,
-                start_ns=1_797_428_031_000_000_000,
-                end_ns=1_797_428_313_000_000_000,
+                init_ns=first_book_ns,
+                start_ns=first_book_ns + 10_000_000_000,
+                end_ns=first_book_ns + 290_000_000_000,
                 output=SimulationOutput(root, SIMULATION_CSVS),
                 simulator=SimulatorConfig(instrument, receive_latency(10)),
-                instruments=[instrument],
+                instruments=[book],
                 tick_sizes={instrument: 1e-6},
                 fees_bps={instrument: {"taker_per_year": 14.414}},
                 starting_positions={instrument: 500.0},
             )
 
+        # When each recording starts, and the market's maturity.
+        susde = (1_798_876_870_000_000_000, 1_801_094_400)
+        usdat = (1_798_871_693_000_000_000, 1_799_884_800)
         with TemporaryDirectory() as tmp:
             roots = [Path(tmp) / name for name in ("off", "on", "batch", "missing")]
             for root in roots:
                 root.mkdir()
             off, on, batch, missing = roots
-            plain = simulation(off, susde_yt)
+            plain = simulation(off, susde_yt, *susde)
             self.assertNotIn("maker_rewards", plain.to_dict())
             without = plain.run(self.REPO_ROOT, cargo=cargo or "cargo").summary
             self.assertNotIn("maker_rewards_quote", without)
 
             single = replace(
-                simulation(on, susde_yt),
+                simulation(on, susde_yt, *susde),
                 maker_rewards={susde_yt: {"long_per_day": 10.0, "short_per_day": 10.0}},
             )
             summary = single.run(self.REPO_ROOT, cargo=cargo or "cargo").summary
             rewards = summary["maker_rewards_quote"]
             self.assertGreater(rewards, 0.0)
-            self.assertLess(rewards, 20.0 * 282 / 86_400)
+            self.assertLess(rewards, 20.0 * 280 / 86_400)
             for key in ("pnl", "closed_usd", "max_drawdown", "num_actions", "instr_stats"):
                 self.assertEqual(summary[key], without[key], key)
             for name in ("actions.csv", "responses.csv"):
@@ -4635,7 +4600,7 @@ class StrategySimulationTests(unittest.TestCase):
                 self.assertEqual(batched["maker_rewards_quote"], rewards)
 
             unrecorded = replace(
-                simulation(missing, usdat_yt), maker_rewards={usdat_yt: {"long_per_day": 1.0}}
+                simulation(missing, usdat_yt, *usdat), maker_rewards={usdat_yt: {"long_per_day": 1.0}}
             )
             with self.assertRaisesRegex(
                 RuntimeError, f"no complete implied APY history for {usdat_yt}"

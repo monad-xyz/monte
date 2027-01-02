@@ -12,7 +12,7 @@ use crate::{
 use monte_actors::{ActorOrderEvent, ActorOrderEventKind, HoldRange, OrderIntent, StrategyMode};
 use monte_config::{PnlMarkSignalConfig, StrategyConfig};
 use monte_core::venue_capabilities::venue_capabilities_for_instrument;
-use monte_core::{ActorId, BookEvent, InstrumentId, SignalId, Timestamp};
+use monte_core::{ActorId, BookEvent, InstrumentId, SignalId, Timestamp, execution_book};
 use monte_engine::BookReachError;
 use monte_execution::{
     LiveOrder, OrderEvent, OrderManager, OrderManagerError, OrderRequest, actor_order_status,
@@ -383,7 +383,7 @@ impl StrategyEngine {
             .map_err(StrategyEngineBuildError::BookReach)?;
         let strategy = StrategyRuntime::from_config(config, options)?;
         for instrument in strategy.traded_instruments() {
-            market_data.set_feed_seed_on_scalar(&instrument, false);
+            market_data.set_feed_seed_on_scalar(&execution_book(&instrument), false);
         }
         let pnl_mark_signals = pnl_mark_signals_for_config(config, options)?;
         if pnl_mark_signals.is_empty() {
@@ -1489,7 +1489,8 @@ impl StrategyEngine {
         };
         self.feed_indices
             .track_traded_books(data, self.strategy.actors());
-        self.feed_indices.update_instrument_wakeups(data);
+        self.feed_indices
+            .update_instrument_wakeups(data, self.strategy.actors());
         if self.feeds_seen_valid {
             self.feed_indices
                 .note_missing_books(data, timestamp, feeds_valid);

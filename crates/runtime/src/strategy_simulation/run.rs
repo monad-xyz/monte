@@ -27,7 +27,7 @@ use super::{
 use crate::markouts::FillMarkouts;
 use anyhow::{Context, Result, anyhow, bail};
 use monte_config::{ArchiveSource, FeedSettings, SignalConfig, StrategyConfig};
-use monte_core::{InstrumentId, SignalId, Timestamp};
+use monte_core::{InstrumentId, SignalId, Timestamp, execution_book};
 use monte_engine::live_feed_health::independent_depth;
 use monte_engine::{
     EventLoopClockConfig, FeedPolicyOverride, MarketDataEngine, MarketDataPacket,
@@ -950,10 +950,7 @@ fn simulator_configs<'a>(
         let config = OrderBookExchangeSimulatorConfig {
             fees: fees.flat,
             taker_fee_per_year_bps: fees.taker_per_year,
-            pendle_lob_pt_decimals: spec
-                .pendle_lob_pt_decimals
-                .get(&simulator.instrument)
-                .copied(),
+            pendle_lob_rules: spec.pendle_lob_rules.get(&simulator.instrument).copied(),
             split_maker_taker: simulator.order_entry_mode
                 == super::spec::OrderEntryMode::SplitMakerTaker,
             lighter_account_type: simulator.account_type.map(Into::into),
@@ -1196,7 +1193,7 @@ fn case_instruments(
             case.strategy
                 .actors
                 .iter()
-                .map(|actor| actor.instrument().clone()),
+                .map(|actor| execution_book(actor.instrument())),
         );
         case_instruments.extend(case.strategy.signals.iter().filter_map(|signal| {
             signal
@@ -1317,7 +1314,7 @@ pub(super) fn combined_feed_sources(
             case.strategy
                 .actors
                 .iter()
-                .map(|actor| actor.instrument().clone()),
+                .map(|actor| execution_book(actor.instrument())),
         );
         case_instruments.extend(case.strategy.signals.iter().filter_map(|signal| {
             signal

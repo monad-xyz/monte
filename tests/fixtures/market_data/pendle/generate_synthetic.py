@@ -3,7 +3,7 @@
 The books under `../pendlelob` were recorded without the pool of their market,
 which Pendle's maker rewards are centered on. These snapshots give that pool:
 the state of a recorded one, stamped every minute over the books, at an implied
-APY of 4.96%, the middle of the book. Only the timestamps and
+APY of 4.70%, near the middle of the book. Only the timestamps and
 `lastLnImpliedRate` are invented.
 
 Run from the repository root to rewrite the segment deterministically, then
@@ -23,7 +23,7 @@ POOL = (
     Path(__file__).resolve().parent
     / "143/snapshot/0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b_yt"
 )
-START_NS = 1_797_427_980_000_000_000
+START_NS = 1_798_876_860_000_000_000
 MINUTE_NS = 60_000_000_000
 SYNC_MARKER = b"synthetic-pendle"
 
@@ -38,11 +38,11 @@ def main() -> None:
         {
             **state,
             "snapshotTimestampNs": START_NS + minute * MINUTE_NS,
-            "lastLnImpliedRate": str(round(math.log1p(0.0496) * 1e18)),
+            "lastLnImpliedRate": str(round(math.log1p(0.047) * 1e18)),
         }
         for minute in range(7)
     ]
-    out_dir = POOL / "2026/12/16"
+    out_dir = POOL / "2027/01/02"
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("*.avro"):
         old.unlink()

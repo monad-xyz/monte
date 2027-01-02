@@ -2,7 +2,7 @@
 //! with whether the strategy needs each one's book.
 
 use crate::{MarketDataEngine, StrategyEngine};
-use monte_core::{BookEvent, InstrumentId, Timestamp};
+use monte_core::{BookEvent, InstrumentId, Timestamp, execution_book};
 use monte_engine::{FeedIndex, Feeds};
 use monte_feed::Feed;
 use std::borrow::Cow;
@@ -42,7 +42,8 @@ fn lets_actors_run(needs: FeedNeeds, feeds: &Feeds, index: Option<FeedIndex>) ->
 /// do not affect this wakeup.
 #[derive(Default)]
 pub struct TradedBookPrices {
-    books: Vec<(FeedIndex, [Option<f64>; 2])>,
+    /// With the instruments whose orders execute against each book.
+    books: Vec<(FeedIndex, [Option<f64>; 2], Vec<InstrumentId>)>,
 }
 
 impl TradedBookPrices {
@@ -50,11 +51,18 @@ impl TradedBookPrices {
         data: &MarketDataEngine,
         instruments: impl Iterator<Item = &'a InstrumentId>,
     ) -> Self {
-        let books = instruments
-            .filter_map(|instrument| data.feeds.index_of(instrument))
-            .collect::<BTreeSet<_>>()
+        let mut by_book = BTreeMap::<_, BTreeSet<_>>::new();
+        for instrument in instruments {
+            if let Some(index) = data.feeds.execution_index_of(instrument) {
+                by_book.entry(index).or_default().insert(instrument);
+            }
+        }
+        let books = by_book
             .into_iter()
-            .map(|index| (index, Self::prices(data, index)))
+            .map(|(index, traded)| {
+                let traded = traded.into_iter().cloned().collect();
+                (index, Self::prices(data, index), traded)
+            })
             .collect();
         Self { books }
     }
@@ -67,13 +75,14 @@ impl TradedBookPrices {
         ]
     }
 
-    /// Read the final book once per packet, after every update has applied.
+    /// Read the final book once per packet, after every update has applied, and
+    /// name each instrument traded on one that changed.
     pub fn update(&mut self, data: &MarketDataEngine, mut changed: impl FnMut(&InstrumentId)) {
-        for (index, previous) in &mut self.books {
+        for (index, previous, traded) in &mut self.books {
             let prices = Self::prices(data, *index);
             if *previous != prices {
                 *previous = prices;
-                changed(data.feeds.at(*index).instrument());
+                traded.iter().for_each(&mut changed);
             }
         }
     }
@@ -316,9 +325,21 @@ impl FeedIndices {
         }
     }
 
-    pub(crate) fn update_instrument_wakeups(&mut self, data: &MarketDataEngine) {
+    pub(crate) fn update_instrument_wakeups(
+        &mut self,
+        data: &MarketDataEngine,
+        actors: &[crate::ActorSlot],
+    ) {
         self.instrument_wakeups.clear();
-        self.instrument_wakeups.append(&mut self.first_books);
+        for book in self.first_books.drain(..) {
+            self.instrument_wakeups.extend(
+                actors
+                    .iter()
+                    .map(|slot| &slot.instrument)
+                    .filter(|&instrument| execution_book(instrument) == book)
+                    .cloned(),
+            );
+        }
         self.traded_prices.update(data, |instrument| {
             self.instrument_wakeups.push(instrument.clone());
         });
@@ -370,7 +391,7 @@ impl StrategyEngine {
         (self.actor_instruments())
             .filter(move |instrument| !books.contains_key(*instrument))
             .filter(|instrument| {
-                (self.market_data.feeds.index_of(instrument))
+                (self.market_data.feeds.execution_index_of(instrument))
                     .is_some_and(|index| self.feed_indices.shown_book_data[index.get()])
             })
             .map(|instrument| {

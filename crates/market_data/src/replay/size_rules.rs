@@ -132,31 +132,18 @@ pub fn recorded_kraken_futures_definition(
     Ok(selected)
 }
 
-/// `pt_decimals` from a recorded `PENDLELOB` market's `market_definition`
-/// segment header (or legacy sidecar), or `None` when no `PENDLELOB` archive
-/// or `pt_decimals` field is present.
-pub fn recorded_pendle_lob_pt_decimals(
+/// The `market_definition` of the recorded `PENDLELOB` market `book`, or `None`
+/// where there is no recording of it.
+pub fn recorded_pendle_lob_definition(
     market_data_root: &Path,
-    instrument: &str,
-) -> Result<Option<u8>> {
+    book: &monte_core::InstrumentId,
+) -> Result<Option<monte_venues::pendle_lob::MarketDefinition>> {
     let root = market_data_root.join("pendlelob/events");
-    let Some((dir, found)) = recorded_market::<Value, Value>(&root, instrument)? else {
-        return Ok(None);
-    };
-    let market = match &found {
-        RecordedMarket::Definition(definition) => definition,
-        RecordedMarket::Legacy(legacy) => &legacy.market,
-    };
-    let Some(value) = market.get("pt_decimals") else {
-        return Ok(None);
-    };
-    let decimals = value
-        .as_u64()
-        .and_then(|d| u8::try_from(d).ok())
-        .with_context(|| {
-            format!("{instrument}'s pt_decimals in pendlelob/events/{dir} is not a u8")
-        })?;
-    Ok(Some(decimals))
+    let found = recorded_market::<_, serde::de::IgnoredAny>(&root, book.as_str())?;
+    Ok(found.and_then(|(_, market)| match market {
+        RecordedMarket::Definition(definition) => Some(definition),
+        RecordedMarket::Legacy(_) => None,
+    }))
 }
 
 /// The tick sizes recorded over a replay window.
@@ -1709,37 +1696,6 @@ mod tests {
             &json!({"instrument": "BYBIT.BTCUSDTP", "tick_size": "-1"}),
         );
         assert_eq!(ticks(&reader, 110, 290), (vec![], false));
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn recorded_pendle_lob_pt_decimals_reads_market_definition_header() {
-        let root = scratch("recorded_pendle_lob_pt_decimals");
-        let inst_6 = "PENDLELOB.1.PT_USD3_28JAN2027_111111";
-        let inst_18 = "PENDLELOB.1.PT_STRCX_28JAN2027_222222";
-        write_segment(
-            &root.join("pendlelob/events/1_0x111111_pt/1970/01/01/1_100.avro"),
-            &json!({"instrument": inst_6, "pt_decimals": 6}),
-        );
-        write_segment(
-            &root.join("pendlelob/events/1_0x222222_pt/1970/01/01/1_100.avro"),
-            &json!({"instrument": inst_18, "pt_decimals": 18}),
-        );
-
-        assert_eq!(
-            recorded_pendle_lob_pt_decimals(&root, inst_6).unwrap(),
-            Some(6)
-        );
-        assert_eq!(
-            recorded_pendle_lob_pt_decimals(&root, inst_18).unwrap(),
-            Some(18)
-        );
-        assert_eq!(
-            recorded_pendle_lob_pt_decimals(&root, "PENDLELOB.1.PT_MISSING_28JAN2027_333333")
-                .unwrap(),
-            None
-        );
 
         fs::remove_dir_all(root).unwrap();
     }

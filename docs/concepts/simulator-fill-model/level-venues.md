@@ -445,78 +445,41 @@ assume zero delay.
 
 ## Pendle LOB (APY-Keyed Levels)
 
-On `PENDLELOB`, makers rest off-chain orders at fixed implied APY rather than
-fixed `accountingAsset` prices. As time to maturity `T` shrinks, Pendle's
-Socket.IO server refreshes its cached clock roughly every three minutes and
-shifts every `PT` price level upward (and every `YT` price level downward)
-without any order cancel or replacement. On-chain `PendleLimitRouter`
-`OrderFilledV2` prints execute at exact `block.timestamp`, which can sit up to
-three minutes ahead of the Socket.IO clock and therefore print slightly above
-the resting `PT` price shown in the last snapshot.
+A `PENDLELOB` market has one book, whose prices are implied yields. Orders in
+its `PT` and its `YT` both execute against it: buying `YT` or selling `PT` buys
+yield. Pendle makers sign a fixed yield, so queues are kept in yield, where an
+untouched order does not move while its token price drifts toward maturity. See
+[Pendle LOB](../../venues/market-data/pendle-lob.md#simulation) for how to set up
+a simulation and what its orders pay.
 
-To preserve queue identity across clock refreshes and align on-chain fills with
-their resting level, `QueueModel::PendleLob` transforms every level, resting
-order, and trade into a canonical quantized implied-APY key before handing it
-to the shared level-image queue engine:
-
-- **Quantization and cached pricing clock:** implied APY is computed from
-  `(price, expiry_ns - pricing_ts)` using `apy = price^(-YEAR / T) - 1` (using
-  `1 - price` on `YT`) and rounded to `1e-5` (`0.001%` = `0.1 bp` APY, matching
-  `precision_decimal = 3`), the way Pendle does: down for makers who buy `YT`,
-  up for makers who sell it.
-- **Pricing clock:** Socket.IO does not send the time at which it priced an
-  image. Most makers post a round APY, so the simulator looks for the whole
-  second at which the prices land on round APYs, on each side of the book. If
-  none stands out, it keeps the receive time and allows for a clock up to
-  200 s older. The clock holds while the prices repeat, and a level Pendle
-  reprices alone gets its own clock. With 6 decimals, a small level is rounded
-  by more than a refresh moves it, so only larger levels or equal prices show
-  that an image repeats.
-- **Trade pricing and priority:** Replay schedules trades on receive time. The simulator uses the recorded block time to recover trade APY, falling back to receive time for older rows. Within a bucket, it projects resting limits to the trade clock. A print belongs to the level nearest its price once both are at the same time, allowing for the contract's rounding to a token unit on small trades. A level smaller than the print gets no wider margin than the print itself. Only marketable orders fill, best price first and FIFO at equal prices.
-- **Queue depth and refreshes:** Each snapshot replaces the full book, including
-  omitted levels beyond the deepest displayed price. Orders join behind public
-  quantity at their exact price, or ahead of it as the next item describes. A
-  print clears better depth and consumes up to its size at the printed price. A
-  print outside an order’s limit leaves its queue unchanged. When the pricing
-  clock changes, the simulator matches
-  unchanged and projected prices first. If the remaining slice counts agree
-  within a bucket, it pairs them in price order to allow for clock uncertainty.
-- **Place at one rate:** Pendle's contract fills whatever orders the taker
+- **Levels.** Pendle shows one level per `0.001%` of yield, or the market's
+  recorded `precision_decimal`, rounded down for makers who buy yield and up for
+  those who sell it. A simulated order rests at the level that would show it.
+  Among our own orders at one level, the better exact yield goes first.
+- **Place at one level.** Pendle's contract fills whatever orders the taker
   passes, and Pendle publishes no rule for how its API picks between makers at
   the same rate. `level_queue_model` sets where our order joins: behind all the
   quantity its level shows with `PowerQueue` (the default) or `RiskAverseQueue`,
   or in front of it with `PendleFrontQueue` (`"pendle_front"` in JSON). In
   front, no cancel is ahead of our order, so there is nothing to split. Run
   `PowerQueue` and `PendleFrontQueue` to see how much the result depends on that
-  place. The two runs are not strict bounds. Pendle shows one level per `0.001%`
-  of APY, which can average makers at slightly different rates, and the
-  simulator compares our rate with that average. An order in the same step at a
-  slightly different rate can fill the same in both runs, even though its real
-  place is unknown. Levels at better rates outside that step and our own older
-  orders go first either way. When no makers quote round APYs, the simulator
-  cannot tell when Pendle priced the book. It can then take a trade at our level
-  as worse than our limit and miss the fill, most often for `PT` bids and `YT`
-  asks. `PendleFrontQueue` shows this more, so it can understate fills there.
-- **Monotonic canonical key:** the bucket maps to `1 / (1 + apy_q)` on `PT`
-  and `apy_q / (1 + apy_q)` on `YT`, strictly preserving price ordering in
-  `(0, 1)` on both sides while keeping `LevelBook` invariant across clock
-  refreshes.
-- **Exact-price depth and marketability:** the `Feed`, strategy orders, PnL
-  marks, and fill reports stay in `accountingAsset` prices. Within each APY
-  bucket, executable quantity is preserved per exact `accountingAsset` price
-  slice. An IOC takes only the slices its exact price reaches, even within one
-  APY bucket, and never consumes worse-priced slices at a better price. A resting
-  order fixes an implied rate, so it fills at the price of that rate at the trade's
-  block time, not at the submitted `order.price`. As maturity nears, that carries
-  a `PT` bid and a `YT` ask past their submitted price, and the order manager
-  accepts it. A `PT` ask and a `YT` bid never fill past theirs. Its price must be strictly between 0 and 1, also in a replacement.
-  An IOC fills slice by slice, at each slice's exact `accountingAsset` price.
-- **Expiry:** as soon as simulated time reaches or passes `expiry_ns` (`T <= 0`,
-  parsed from the instrument ID), snapshots, trades, and pending submissions or
-  replacements invalidate the book and clear simulated liquidity even without a
-  new snapshot arriving.
-- **Fees and clock:** makers pay nothing. Set `fees_bps` to the market's annual
-  taker rate (`taker_per_year`), which the simulator scales by the time left
-  (see [Pendle LOB](../../venues/market-data/pendle-lob.md#simulation)).
-  Simulation runs on receive time only
-  (`supports_venue_time` is `false`).
+  place. The two runs are not strict bounds: a level can hold makers at slightly
+  different yields, and their real order is unknown.
+- **Images.** Each one shows the whole book, so a level it leaves out is empty.
+- **Trades.** A trade's yield is worked back from its on-chain amounts at its
+  block time. The contract rounds amounts to whole token units, which can move
+  that yield off the maker's, most for small trades, 6-decimal tokens and short
+  maturities. When the rounding spans several levels, the trade belongs to the
+  nearest shown level that holds its size. It clears the better levels, and
+  takes up to its size from its own.
+- **Which of our orders a trade fills.** Those it proves the taker had passed,
+  by paying a worse yield, and those at its level once their queue is gone. An
+  order at a worse yield than the trade paid, beyond the rounding, does not
+  fill. An order fills at the price of its own yield in the trade's block. A
+  trade from a block older than the order cannot lower or raise its price.
+- **IOC orders.** An IOC keeps its token price as the limit, and takes each level
+  at the price of that level's yield on arrival.
+- **Maturity.** From the maturity in the instrument ID, the book is cleared and
+  new orders are refused, even if no message arrives.
+- **Clock.** Simulation runs on receive time only (`supports_venue_time` is
+  `false`), since the images carry no venue time.

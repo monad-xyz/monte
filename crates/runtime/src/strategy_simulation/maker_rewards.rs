@@ -12,7 +12,7 @@
 //! book.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use monte_core::{InstrumentId, Timestamp};
+use monte_core::{InstrumentId, Timestamp, execution_book};
 use monte_market_data::pendle::rates::implied_apys;
 use monte_market_data::pendle::yields::token_and_maturity;
 use monte_simulator::{
@@ -89,8 +89,9 @@ pub(crate) struct MakerRewards(Vec<Market>);
 #[derive(Clone, Debug)]
 struct Market {
     spec: MakerRewardsSpec,
-    /// The simulated instruments: `PT`, `YT` or both. Pendle pays them together.
-    instruments: Vec<InstrumentId>,
+    /// A simulated token of the market. Pendle pays orders in its `PT` and `YT`
+    /// together, and they are on one book.
+    instrument: InstrumentId,
     /// When our orders are checked, and what qualifies then.
     ranges: Arc<[RewardRanges]>,
     end: Timestamp,
@@ -104,7 +105,7 @@ impl MakerRewards {
         start: Timestamp,
         end: Timestamp,
     ) -> Result<Self> {
-        let mut markets: BTreeMap<String, Market> = BTreeMap::new();
+        let mut markets: BTreeMap<InstrumentId, Market> = BTreeMap::new();
         for (id, spec) in specs {
             let context = || format!("maker_rewards for {id}");
             spec.validate().with_context(context)?;
@@ -120,15 +121,11 @@ impl MakerRewards {
             let apys = implied_apys(root, id, start, end).with_context(context)?;
             let market = Market {
                 spec: *spec,
-                instruments: simulated
-                    .iter()
-                    .filter(|other| market_of(other) == market_of(id))
-                    .map(|&other| other.clone())
-                    .collect(),
+                instrument: id.clone(),
                 ranges: sample_ranges(spec, &apys, start, end),
                 end,
             };
-            if markets.insert(market_of(id), market).is_some() {
+            if markets.insert(execution_book(id), market).is_some() {
                 bail!(
                     "maker_rewards lists the PT and the YT of {id}'s market. Pendle pays them together: keep one"
                 );
@@ -143,31 +140,20 @@ impl MakerRewards {
         mut simulator: MultiInstrumentOrderBookExchangeSimulator,
     ) -> Result<MultiInstrumentOrderBookExchangeSimulator> {
         for market in &self.0 {
-            for id in &market.instruments {
-                simulator = simulator
-                    .with_reward_ranges(id, Arc::clone(&market.ranges))
-                    .map_err(|error| anyhow!("{error:?}"))?;
-            }
+            simulator = simulator
+                .with_reward_ranges(&market.instrument, Arc::clone(&market.ranges))
+                .map_err(|error| anyhow!("{error:?}"))?;
         }
         Ok(simulator)
     }
 
     /// The rewards the orders of `simulator` earned, in quote.
     pub(super) fn quote(&self, simulator: &MultiInstrumentOrderBookExchangeSimulator) -> f64 {
-        let samples = |id| simulator.reward_samples(id);
         self.0
             .iter()
-            .map(|market| {
-                let samples: Vec<_> = market.instruments.iter().map(samples).collect();
-                market.quote(&samples)
-            })
+            .map(|market| market.quote(simulator.reward_samples(&market.instrument)))
             .sum()
     }
-}
-
-/// The same for the `PT` and the `YT` of one market.
-fn market_of(id: &InstrumentId) -> String {
-    id.as_str().replacen(".YT_", ".PT_", 1)
 }
 
 /// The ranges at each check in `[start, end)`, around the last of `apys`
@@ -200,32 +186,19 @@ fn sample_ranges(
 }
 
 impl Market {
-    /// What the samples of each of `instruments` earned. Each holds until the
-    /// next one.
-    fn quote(&self, samples: &[&[RewardSample]]) -> f64 {
+    /// What `samples` earned. Each holds until the next one.
+    fn quote(&self, samples: &[RewardSample]) -> f64 {
         let next = self.ranges.iter().skip(1).map(|range| range.at);
         let mut total = 0.0;
-        for (i, (range, next)) in self.ranges.iter().zip(next.chain([self.end])).enumerate() {
-            let samples = samples.iter().filter_map(|samples| samples.get(i));
-            let long = combine(samples.clone().map(|sample| sample.long));
-            let short = combine(samples.map(|sample| sample.short));
+        let ends = next.chain([self.end]);
+        for ((range, next), sample) in self.ranges.iter().zip(ends).zip(samples) {
             let days = (next - range.at) as f64 / 1e9 / DAY_SECONDS;
             total += days
-                * (paid_per_day(self.spec.long_per_day, long)
-                    + paid_per_day(self.spec.short_per_day, short));
+                * (paid_per_day(self.spec.long_per_day, sample.long)
+                    + paid_per_day(self.spec.short_per_day, sample.short));
         }
         total
     }
-}
-
-/// One side of a market, from its `PT` and `YT` simulators. Our orders are in
-/// one or the other, while both show the same book.
-fn combine(sides: impl Iterator<Item = QualifyingOrders>) -> QualifyingOrders {
-    sides.fold(QualifyingOrders::default(), |sum, side| QualifyingOrders {
-        notional: sum.notional + side.notional,
-        capital: sum.capital + side.capital,
-        others: sum.others.max(side.others),
-    })
 }
 
 /// What one side that pays `per_day` to all its makers pays us.
@@ -308,11 +281,11 @@ mod tests {
     }
 
     #[test]
-    fn pt_and_yt_orders_of_a_market_are_paid_together() {
+    fn a_sample_is_paid_until_the_next_one() {
         let ranges = sample_ranges(&SPEC, &[(0, 0.05)], 0, 90_000_000_000);
         let market = Market {
             spec: SPEC,
-            instruments: Vec::new(),
+            instrument: "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C".into(),
             ranges,
             end: 90_000_000_000,
         };
@@ -320,17 +293,15 @@ mod tests {
             long,
             short: QualifyingOrders::default(),
         };
-        // 200 of ours beside 600 of others earn a quarter, for 90 seconds. The
-        // others are in both books and count once.
-        let pt = [sample(side(100.0, 1e6, 600.0)); 2];
-        let yt = [sample(side(100.0, 1.0, 600.0)); 2];
-        let paid = market.quote(&[&pt, &yt]);
+        // 200 of ours beside 600 of others earn a quarter, for 90 seconds.
+        let samples = [sample(side(200.0, 1e6, 600.0)); 2];
+        let paid = market.quote(&samples);
         assert!(
             (paid - 10.0 / 4.0 * 90.0 / DAY_SECONDS).abs() < 1e-12,
             "{paid}"
         );
         // A strategy that stopped early earns nothing after.
-        let stopped = market.quote(&[&pt[..1], &yt[..1]]);
+        let stopped = market.quote(&samples[..1]);
         assert!(
             (stopped - 10.0 / 4.0 * 60.0 / DAY_SECONDS).abs() < 1e-12,
             "{stopped}"

@@ -6,10 +6,10 @@ use super::segments::Segments;
 use super::{ArchivedSide, recorded_markets::MARKET_DEFINITION_KEY};
 use crate::level_events::{ArchivedTradeSide, Level};
 use crate::pendle_lob::yield_book::{FillAmounts, YieldBook};
-use anyhow::{Context, Result};
-use monte_core::{InstrumentId, Side, Timestamp};
+use anyhow::{Context, Result, bail};
+use monte_core::{InstrumentId, Side, Timestamp, YieldToken, execution_book};
 use monte_engine::MarketDataPacket;
-use monte_venues::pendle_lob::{MarketDefinition, parse_instrument_expiry_and_kind};
+use monte_venues::pendle_lob::MarketDefinition;
 use num_bigint::BigUint;
 use serde::Deserialize;
 use std::path::Path;
@@ -38,6 +38,13 @@ impl PendleLobHistoricalSource {
         continuation: Option<&mut ReplayContinuation>,
         #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
     ) -> Result<Vec<MarketDataPacket>> {
+        if YieldToken::of(instrument).is_some() {
+            bail!(
+                "{instrument} has no market data of its own: read {}, its market's book in \
+                 implied yield, and price it with PriceFromApy",
+                execution_book(instrument)
+            );
+        }
         load_venue_events_packets(
             &ARCHIVE,
             market_data_root,
@@ -52,14 +59,6 @@ impl PendleLobHistoricalSource {
             profile,
         )
     }
-}
-
-/// Whether `instrument` is a market's own yield book. Recordings from before
-/// the recorder kept it hold level events instead: one normalized price book
-/// each for the market's PT and YT.
-pub(super) fn is_yield_book(instrument: &InstrumentId) -> bool {
-    instrument.as_str().starts_with("PENDLELOB.")
-        && parse_instrument_expiry_and_kind(instrument.as_str()).is_none()
 }
 
 /// A yield book segment's rows as the level events its live stream carried.

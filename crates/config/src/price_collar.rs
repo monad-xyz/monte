@@ -1,5 +1,5 @@
 use crate::{ActorConfig, FeedConfig, PriceSignalConfig, ValidationError};
-use monte_core::{InstrumentId, SignalId};
+use monte_core::{InstrumentId, SignalId, execution_book};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +46,7 @@ pub(crate) fn deserialize_order_reference_price<'de, D: Deserializer<'de>>(
 }
 
 /// Each per-instrument price collar names an instrument traded by at least one
-/// actor (with a feed) and sets a strictly positive, finite maximum deviation
+/// actor (with a feed for its book) and sets a strictly positive, finite maximum deviation
 /// in basis points.
 pub(crate) fn validate_max_order_price_deviation_bps(
     max_order_price_deviation_bps: &BTreeMap<InstrumentId, f64>,
@@ -64,7 +64,7 @@ pub(crate) fn validate_max_order_price_deviation_bps(
         .collect();
     for (instrument, bps) in max_order_price_deviation_bps {
         let owner = format!("max_order_price_deviation_bps.{instrument}");
-        if !subscribed.contains(instrument.as_str()) {
+        if !subscribed.contains(execution_book(instrument).as_str()) {
             errors.push(ValidationError::new(
                 owner.clone(),
                 "names an instrument with no feed",

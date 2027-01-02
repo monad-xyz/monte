@@ -52,6 +52,25 @@ impl Default for LevelQueueModel {
 /// bps: 5% a year (`LIMIT_MAX_LN_FEE_RATE_ROOT` in `PendleFeeSetter.sol`).
 pub const MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS: f64 = 500.0;
 
+/// What a `PENDLELOB` market's recorded definition says about its amounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendleLobRules {
+    /// Decimals of its `PT` and `YT`.
+    pub pt_decimals: u8,
+    /// Decimals of the percentage its book shows yields with, such as 3 for
+    /// steps of 0.001%.
+    pub precision_decimal: i8,
+}
+
+impl Default for PendleLobRules {
+    fn default() -> Self {
+        Self {
+            pt_decimals: 18,
+            precision_decimal: 3,
+        }
+    }
+}
+
 /// The clock a simulator matches on. See "Venue Time" in
 /// `docs/concepts/execution-and-simulator-semantics.md`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -161,11 +180,10 @@ pub struct OrderBookExchangeSimulatorConfig {
     /// taker side of `fees` with the contract's fee, which falls with the time
     /// left. Setting this on any other venue is rejected.
     pub taker_fee_per_year_bps: Option<f64>,
-    /// On `PENDLELOB`, `pt_decimals` from the recorded `market_definition`
-    /// segment header (e.g. `6` or `18`). When `None`, the simulator falls back
-    /// to inferring 6 vs. 18 decimals from observed quantities. Setting this on
-    /// any other venue is rejected.
-    pub pendle_lob_pt_decimals: Option<u8>,
+    /// On `PENDLELOB`, what its recordings say of the market. Without it, fills
+    /// are not rounded to whole token units and yields are taken to show in
+    /// steps of 0.001%. Setting this on any other venue is rejected.
+    pub pendle_lob_rules: Option<PendleLobRules>,
     /// Lighter tier. Defaults to Premium.
     /// Setting this on any other venue is rejected.
     pub lighter_account_type: Option<LighterAccountType>,
@@ -249,7 +267,7 @@ impl OrderBookExchangeSimulatorConfig {
             fill_on_book_cross: true,
             fees: FeeBps::ZERO,
             taker_fee_per_year_bps: None,
-            pendle_lob_pt_decimals: None,
+            pendle_lob_rules: None,
             split_maker_taker: false,
             lighter_account_type: None,
             kraken_futures: None,
@@ -299,8 +317,8 @@ impl OrderBookExchangeSimulatorConfig {
         self
     }
 
-    pub fn with_pendle_lob_pt_decimals(mut self, pt_decimals: u8) -> Self {
-        self.pendle_lob_pt_decimals = Some(pt_decimals);
+    pub fn with_pendle_lob_rules(mut self, rules: PendleLobRules) -> Self {
+        self.pendle_lob_rules = Some(rules);
         self
     }
 

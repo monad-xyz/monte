@@ -1,11 +1,12 @@
 //! What our resting `PENDLELOB` orders and the other makers' put in the
 //! implied-APY range Pendle pays makers for, sampled at given times.
 //!
-//! The simulator only measures. The caller turns the samples of a market's
-//! `PT` and `YT` simulators into rewards, since Pendle pays them together.
+//! The simulator only measures. The caller turns the samples into rewards.
+//! Pendle pays a market's `PT` and `YT` orders together, and they share a book.
 
-use super::{OrderBookExchangeSimulator, QueueModel};
-use monte_core::Timestamp;
+use super::OrderBookExchangeSimulator;
+use monte_core::{Side, Timestamp};
+use monte_venues::pendle::definition::PendleTokenKind;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -79,37 +80,37 @@ impl OrderBookExchangeSimulator {
 
     fn reward_sample(&self, ranges: &RewardRanges) -> RewardSample {
         let mut sample = RewardSample::default();
-        let QueueModel::PendleLob(model) = self.queue_model else {
+        let Some(book) = self.yield_book else {
             return sample;
         };
         // Without a book, there is no telling whom we share the rewards with.
         if !self.level_book.has_levels() {
             return sample;
         }
-        for (key, quantity) in self.pendle_lob.remaining_levels(&self.level_book) {
-            let (range, total) = if model.buys_pt(key.side()) {
-                (&ranges.short, &mut sample.short.others)
-            } else {
-                (&ranges.long, &mut sample.long.others)
-            };
-            let apy = model.key_apy(key.price());
-            if model.label_in_range(key.side(), apy, range) {
-                *total += quantity * model.pt_price(apy, ranges.at);
+        let pt_price = |implied_yield| book.price_of(PendleTokenKind::Pt, implied_yield, ranges.at);
+        for (side, range, total) in [
+            (Side::Buy, &ranges.long, &mut sample.long.others),
+            (Side::Sell, &ranges.short, &mut sample.short.others),
+        ] {
+            for (key, _) in self.level_book.curve_levels(side) {
+                let left = self.level_book.visible_quantity(key).unwrap_or_default()
+                    - self.level_book.aggressed_at(key);
+                if book.level_in_range(side, key.price(), range) {
+                    *total += left.max(0.0) * pt_price(key.price());
+                }
             }
         }
         for order in self.live_orders.values() {
-            let price = self.pendle_price_at(order, ranges.at);
-            let Some((pt_price, apy)) = model.pt_price_and_apy(price, ranges.at) else {
+            let Some(terms) = order.yield_order else {
                 continue;
             };
-            let (range, side) = if model.buys_pt(order.side) {
-                (&ranges.short, &mut sample.short)
-            } else {
-                (&ranges.long, &mut sample.long)
+            let (range, side) = match order.book_side {
+                Side::Buy => (&ranges.long, &mut sample.long),
+                Side::Sell => (&ranges.short, &mut sample.short),
             };
-            if range.contains(&apy) {
-                side.notional += order.remaining_size * pt_price;
-                side.capital += order.remaining_size * price;
+            if range.contains(&terms.implied_yield) {
+                side.notional += order.remaining_size * pt_price(terms.implied_yield);
+                side.capital += order.remaining_size * self.resting_price_at(order, ranges.at);
             }
         }
         sample

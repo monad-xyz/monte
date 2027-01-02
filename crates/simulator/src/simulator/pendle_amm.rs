@@ -15,11 +15,12 @@
 //!   Tagged swaps, repricing, Mint and Burn carry consumption in cumulative
 //!   token quantities independent of delivery latency.
 
-use super::pendle_lob::{PendleLobKind, parse_pendle_instrument};
+use super::pendle_lob::parse_pendle_instrument;
 use super::{LevelBook, LevelKey};
 use crate::util::{QTY_EPSILON, limit_price_crosses_resting, side_rank};
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_feed::BookUpdate;
+use monte_venues::pendle::definition::PendleTokenKind;
 use std::{collections::BTreeSet, ops::Range};
 
 /// Seconds per Pendle 365-day year (`MarketMathCore.IMPLIED_RATE_TIME`), in ns.
@@ -39,7 +40,7 @@ const REL_IMPLIED_LN_RATE_TOL: f64 = 5e-4;
 /// canonical `PENDLE.<chain_id>.<PT|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PendleAmmModel {
-    pub(super) kind: PendleLobKind,
+    pub(super) kind: PendleTokenKind,
     pub(super) expiry_ns: Timestamp,
 }
 
@@ -58,8 +59,8 @@ impl PendleAmmModel {
             return None;
         }
         let pt_price = match self.kind {
-            PendleLobKind::Pt => price,
-            PendleLobKind::Yt => 1.0 - price,
+            PendleTokenKind::Pt => price,
+            PendleTokenKind::Yt => 1.0 - price,
         };
         if !(pt_price > 0.0 && pt_price < 1.0) {
             return None;
@@ -85,8 +86,8 @@ impl PendleAmmModel {
             return price;
         }
         let pt_price = match self.kind {
-            PendleLobKind::Pt => price,
-            PendleLobKind::Yt => 1.0 - price,
+            PendleTokenKind::Pt => price,
+            PendleTokenKind::Yt => 1.0 - price,
         };
         if !(pt_price > 0.0 && pt_price < 1.0) {
             return price;
@@ -97,8 +98,8 @@ impl PendleAmmModel {
             return price;
         }
         match self.kind {
-            PendleLobKind::Pt => pt_at_to,
-            PendleLobKind::Yt => 1.0 - pt_at_to,
+            PendleTokenKind::Pt => pt_at_to,
+            PendleTokenKind::Yt => 1.0 - pt_at_to,
         }
     }
 }
@@ -569,14 +570,14 @@ mod tests {
             "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
         ))
         .unwrap();
-        assert_eq!(pt.kind, PendleLobKind::Pt);
+        assert_eq!(pt.kind, PendleTokenKind::Pt);
         assert_eq!(pt.expiry_ns, 1_801_094_400_000_000_000);
 
         let yt = PendleAmmModel::from_instrument(&InstrumentId::from(
             "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
         ))
         .unwrap();
-        assert_eq!(yt.kind, PendleLobKind::Yt);
+        assert_eq!(yt.kind, PendleTokenKind::Yt);
         assert_eq!(yt.expiry_ns, 1_801_094_400_000_000_000);
 
         assert!(
