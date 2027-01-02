@@ -38,6 +38,7 @@ use super::requests::{DEFAULT_MAX_IN_FLIGHT, TradeReads, WriteDone, WriteKind, W
 use super::rest::{AuthSession, RestClient, UserTradeRecord, net_position_for_pair};
 use super::signing::TravixSigner;
 use super::units::MarketUnits;
+use crate::events::Attempt;
 use crate::live_session::{Interrupt, reject_command_during_recovery};
 use crate::live_session::{
     RecoveryLimits, SessionEnd, Socket, connect, disconnected, drain_commands_during_recovery,
@@ -352,11 +353,12 @@ impl Session {
         loop {
             let mut end = self.run_connected().await;
             if let SessionEnd::Disconnected(reason) = end {
-                eprintln!("Travix order entry disconnected ({reason}); recovering");
+                crate::events::connection_dropped(VENUE, &reason);
                 end = match self.finish_writes().await {
                     Ok(true) => match Box::pin(self.recover()).await {
                         Ok(Some(socket)) => {
                             self.socket = Some(socket);
+                            crate::events::connection_restored(VENUE);
                             continue;
                         }
                         // Channel closed (graceful shutdown) during recovery.
@@ -677,7 +679,7 @@ impl Session {
     async fn reconnect(&mut self, deadline: Instant) -> Result<Option<Socket>, ExecutionError> {
         let result = retry_until_or_shutdown(
             deadline,
-            "Travix reconnect",
+            Attempt::Reconnect("Travix"),
             &mut self.commands,
             &self.output,
             VENUE,
@@ -768,7 +770,7 @@ impl Session {
             {
                 Ok(()) => {}
                 Err(Interrupt::Lost(err)) => {
-                    eprintln!("Travix recovery interrupted ({err}); reconnecting");
+                    crate::events::connection_reconnect_failed(VENUE, &err);
                     recovery.episode.lost().map_err(Interrupt::Failed)?;
                 }
                 Err(other) => return Err(other),
@@ -917,6 +919,9 @@ impl Session {
                 Err(err) => Err(err),
             },
         };
+        if let Err(error) = &open {
+            crate::events::order_left_resting(VENUE, format_args!("open orders: {error}"));
+        }
         if let Ok(orders) = open {
             let found = orders.iter().map(|order| order.order_id_str());
             let ids = found

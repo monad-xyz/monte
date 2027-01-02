@@ -183,11 +183,12 @@ fn left_resting<O: Debug>(
     orders: &[O],
     cause: &str,
 ) -> ExecutionError {
-    eprintln!(
-        "{venue_name}: WARNING: {} orders may still rest with nothing managing them; \
-         check the account and cancel them by hand ({moment} cancels failed: {cause}): \
-         {orders:?}",
-        orders.len()
+    crate::events::order_left_resting(
+        venue_name,
+        format_args!(
+            "{} orders ({moment} cancels failed: {cause}): {orders:?}",
+            orders.len()
+        ),
     );
     ExecutionError::new(format!(
         "{venue_name}: {cause}; {} orders may still rest: {orders:?}",
@@ -321,6 +322,23 @@ mod tests {
                 "other_market={other_market:?}"
             );
         }
+    }
+
+    #[test]
+    fn orders_left_resting_are_logged_as_an_event() {
+        let recording = crate::events::recording::Recording::start();
+        let mut venue = FakeVenue::resting(&[3]);
+        cancel_and_confirm(&mut venue, "Test", "startup", Duration::ZERO).unwrap();
+        assert!(recording.take().is_empty());
+
+        let mut venue = FakeVenue::resting(&[3]);
+        venue.reappear = vec![7];
+        cancel_and_confirm(&mut venue, "Test", "shutdown", Duration::ZERO).unwrap_err();
+        let events = recording.take();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "strategy.order.left_resting");
+        assert_eq!(events[0]["venue"], "test");
+        assert!(events[0]["error"].contains("[7]"), "{}", events[0]["error"]);
     }
 
     #[test]

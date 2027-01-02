@@ -241,10 +241,7 @@ impl MultiLiveVenue {
 
     fn set_aside(venue: &mut RoutedVenue, error: &ExecutionError) {
         if venue.failed.is_none() {
-            eprintln!(
-                "live shutdown: {} failed ({error}); continuing with the other venues' cancels",
-                venue.slot.label()
-            );
+            monte_venues::events::order_cancel_failed(Some(&venue.slot.label()), None, error);
             venue.failed = Some(error.to_string());
         }
     }

@@ -210,11 +210,7 @@ impl<V: PolledVenue> Worker<V> {
                 "{} swept its resting orders after its fatal error ({cancels} cancels)",
                 self.name
             ),
-            Err(error) => eprintln!(
-                "{} could not sweep its resting orders after its fatal error ({error}); \
-                 check the account by hand",
-                self.name
-            ),
+            Err(error) => crate::events::order_left_resting(self.name, error),
         }
         self.fatal_sweep = Some(result);
     }
@@ -341,10 +337,9 @@ impl<V: PolledVenue> Worker<V> {
             }
             Err(failure) => {
                 self.poll_failures += 1;
-                eprintln!(
-                    "{} poll failed ({} in a row): {failure}",
-                    self.name.to_ascii_lowercase(),
-                    self.poll_failures
+                crate::events::order_state_unknown(
+                    self.name,
+                    format_args!("poll failed ({} in a row): {failure}", self.poll_failures),
                 );
                 if self.poll_failures >= self.settings.max_consecutive_poll_failures {
                     self.stop(ExecutionError::new(format!(

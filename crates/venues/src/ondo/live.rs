@@ -731,6 +731,7 @@ impl Session {
         let unsent = self.cancels.drain(..).map(|(cancel, _)| cancel).collect();
         self.out.answered_locally(&WorkerCommand::CancelAll(unsent));
         if let Err(e) = self.shutdown().await {
+            crate::events::order_left_resting(crate::ondo::VENUE, &e);
             self.out.cleanup_failed(ExecutionError::new(e))
         }
         drain_commands_after_fatal(&mut self.rx, &self.out).await;

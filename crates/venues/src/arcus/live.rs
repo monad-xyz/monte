@@ -16,6 +16,7 @@ use super::wire::{
     place_request,
 };
 use super::{REST, VENUE, WS};
+use crate::events::Attempt;
 use crate::live_session::{
     Interrupt, SessionEnd, Socket, connect, disconnected, drain_commands_after_fatal,
     drain_commands_during_recovery, fatal, read_frame, retry_until_or_shutdown, send_text,
@@ -378,7 +379,7 @@ impl Session {
                 }
                 SessionEnd::Fatal { error, .. } => break Some(error),
             };
-            eprintln!("Arcus is reconnecting: {reason}");
+            crate::events::connection_dropped(VENUE, &reason);
             if let Err(error) = self.finish_connection().await {
                 break Some(error);
             }
@@ -395,7 +396,7 @@ impl Session {
             };
             let funding = self.funding(streamed.funding).map_err(Interrupt::Failed);
             match result.and(funding) {
-                Ok(()) => {}
+                Ok(()) => crate::events::connection_restored(VENUE),
                 Err(Interrupt::Shutdown) => break None,
                 Err(Interrupt::Failed(error)) => break Some(error),
                 Err(Interrupt::Lost(error)) => {
@@ -754,7 +755,7 @@ impl Session {
             if step == Step::Connect {
                 let mut connection = retry_until_or_shutdown(
                     deadline,
-                    "Arcus reconnect",
+                    Attempt::Reconnect("Arcus"),
                     commands,
                     output,
                     VENUE,
@@ -781,7 +782,7 @@ impl Session {
                 Step::Read => {
                     let read = retry_until_or_shutdown(
                         deadline,
-                        "Arcus order and fill reads",
+                        Attempt::Recover("Arcus", "reads"),
                         commands,
                         output,
                         VENUE,
@@ -801,7 +802,7 @@ impl Session {
                 Step::Position => {
                     let read = retry_until_or_shutdown(
                         deadline,
-                        "Arcus position read",
+                        Attempt::Recover("Arcus", "position"),
                         commands,
                         output,
                         VENUE,
@@ -824,7 +825,7 @@ impl Session {
                 Step::Arm => {
                     let arm = retry_until_or_shutdown(
                         deadline,
-                        "Arcus dead-man switch",
+                        Attempt::Recover("Arcus", "dead-man switch"),
                         commands,
                         output,
                         VENUE,
@@ -902,6 +903,7 @@ impl Session {
         )
         .await;
         if swept.is_err() {
+            crate::events::order_left_resting(VENUE, &problem);
             self.output.cleanup_failed(ExecutionError::new(format!(
                 "Arcus orders may still be open until the dead-man switch cancels them, \
                  and their last fills are unreported: {problem}"
@@ -916,9 +918,7 @@ impl Session {
         }
         switch.stop().await;
         if let Err(error) = self.rest.set_switch(self.market_id, None).await {
-            eprintln!(
-                "Arcus dead-man switch was not disarmed, and will fire on no orders: {error}"
-            );
+            crate::events::dead_man_switch_left_armed(VENUE, &error);
         }
     }
 

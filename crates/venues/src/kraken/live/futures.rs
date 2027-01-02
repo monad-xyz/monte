@@ -515,7 +515,7 @@ impl Session {
         });
         if let Err(error) = result {
             let error = format!("Kraken Futures cleanup failed: {error}");
-            eprintln!("{error}");
+            crate::events::order_left_resting("kraken_futures", &error);
             self.output.cleanup_failed(ExecutionError::new(error));
         }
         crate::live_session::drain_commands_after_fatal(&mut self.commands, &self.output).await;
@@ -592,7 +592,7 @@ async fn sweep(rest: &Rest, url: &str, symbol: &str, pending: Vec<String>) -> Re
         {
             Ok(true) => return Ok(()),
             Ok(false) => (),
-            Err(error) => eprintln!("Kraken Futures cleanup retry after {error}"),
+            Err(error) => crate::events::order_cancel_failed(Some("kraken_futures"), None, &error),
         }
         sleep(if settled {
             delay

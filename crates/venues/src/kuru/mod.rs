@@ -1274,7 +1274,10 @@ fn run_kuru_receipt_worker(
                         && !pending.logged_poll_error
                     {
                         pending.logged_poll_error = true;
-                        eprintln!("failed to poll Kuru receipt for {tx_hash}: {error}");
+                        crate::events::order_state_unknown(
+                            "kuru2",
+                            format_args!("failed to poll the receipt of {tx_hash}: {error}"),
+                        );
                     }
                     retry_or_expire(
                         tx_hash,
@@ -1355,10 +1358,12 @@ fn retry_or_expire(
     }
     let detail = error.map_or_else(|| "no receipt".to_owned(), |error| error.to_string());
     if let Some(intent) = &pending.intent {
-        eprintln!(
-            "KURU2 Relay transaction {tx_hash} has no receipt after {KURU_RECEIPT_POLL_TIMEOUT:?} \
-             ({detail}); settling intent nonce {} from the chain",
-            intent.header.nonce
+        crate::events::order_state_unknown(
+            "kuru2",
+            format_args!(
+                "relay transaction {tx_hash} has no receipt after {KURU_RECEIPT_POLL_TIMEOUT:?} ({detail}); settling intent nonce {} from the chain",
+                intent.header.nonce
+            ),
         );
         if let Some(pending) = pending_by_hash.remove(&tx_hash) {
             pending.settled.send(Settled::NoReceipt { tx_hash, detail });

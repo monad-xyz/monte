@@ -350,6 +350,7 @@ impl Session {
                         Ok(Some((socket, next_seq))) => {
                             self.socket = Some(socket);
                             self.expected_seq = next_seq;
+                            crate::events::connection_restored(VENUE);
                         }
                         Ok(None) => {
                             if self.orders.has_open_orders() {
@@ -788,7 +789,18 @@ impl Session {
                     }
                 }
                 Err(error) => {
-                    eprintln!("{VENUE}: shutdown/fatal list_open_orders failed: {error}");
+                    if round == 0 {
+                        crate::events::order_cancel_failed(
+                            Some(VENUE),
+                            None,
+                            format_args!("open orders: {error}"),
+                        )
+                    } else {
+                        crate::events::order_left_resting(
+                            VENUE,
+                            format_args!("open orders: {error}"),
+                        )
+                    };
                 }
             }
             if ids.is_empty() {
@@ -799,15 +811,24 @@ impl Session {
                     Ok(outcome) => {
                         for item in &outcome.results {
                             if !item.success {
-                                eprintln!(
-                                    "{VENUE}: shutdown/fatal cancel of {} failed: {}",
-                                    item.order_id, item.failure_reason
+                                crate::events::order_cancel_failed(
+                                    Some(VENUE),
+                                    Some(&item.order_id),
+                                    &item.failure_reason,
                                 );
                             }
                         }
                     }
                     Err(error) => {
-                        eprintln!("{VENUE}: shutdown/fatal cancel_everything failed: {error:?}");
+                        if round == 0 {
+                            crate::events::order_cancel_failed(
+                                Some(VENUE),
+                                None,
+                                format_args!("{error:?}"),
+                            )
+                        } else {
+                            crate::events::order_left_resting(VENUE, format_args!("{error:?}"))
+                        };
                     }
                 }
             }
