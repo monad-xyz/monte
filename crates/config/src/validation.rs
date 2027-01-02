@@ -120,6 +120,7 @@ impl Default for ValidationRegistry {
             "Now",
             "TimeToExpiry",
             "ImpliedApy",
+            "PriceFromApy",
             "RealizedApy",
             "TreeEnsemble",
             "TimeLag",

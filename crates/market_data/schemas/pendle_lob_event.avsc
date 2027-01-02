@@ -16,7 +16,7 @@
     {
       "name": "sequenceNumber",
       "type": "long",
-      "doc": "Row number within one recorder run and market, from 0."
+      "doc": "Sequence number of the live envelope that carried this row, from 0 in each recorder run. Rows received together share one."
     },
     {
       "name": "timestampNs",

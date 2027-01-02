@@ -1,6 +1,7 @@
 //! Configuration loading and startup market resolution for `pendle_lob_recorder`.
 
 use super::fills::{ChainFillConfig, WatchedTarget};
+use super::yield_book::YieldBook;
 use crate::clmm::venue::deserialize_non_null_string;
 use crate::onchain::resolve::listed_once;
 use crate::recorded_instruments::load_recorded;
@@ -51,6 +52,7 @@ pub(super) struct InstrumentConfig {
     pub(super) market_dir: String,
     /// Maturity in Unix nanoseconds. Pendle sends no book after it.
     pub(super) expiry_ns: i64,
+    pub(super) yield_book: YieldBook,
     pub(super) definition_json: String,
 }
 
@@ -124,6 +126,7 @@ impl InstrumentConfig {
             expiry_ns: i64::try_from(def.expiry)
                 .unwrap_or(i64::MAX)
                 .saturating_mul(1_000_000_000),
+            yield_book: YieldBook::new(def),
             definition_json,
         })
     }

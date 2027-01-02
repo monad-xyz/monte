@@ -2,15 +2,21 @@
 
 Pendle's off-chain limit order book for a V2 market, recorded from its public Socket.IO stream (`wss://api-v2.pendle.finance/socket.io/`), with the on-chain fills.
 
-A market has **one** book, in which makers quote an implied yield rather than a price. Both its Principal Token (`PT`) and its Yield Token (`YT`) trade against it. The recorder saves Pendle's own fields and computes no price.
+A market has **one** book, in which makers quote an implied yield rather than a price. Both its Principal Token (`PT`) and its Yield Token (`YT`) trade against it. Monte shows that book as it is: a level's price is a yearly yield, so `0.048` means 4.8%, and its size is in `PT` or `YT`. To get a token price, use [`PriceFromApy`](../../signals/price-from-apy.md):
 
-::: warning Only old recordings can be replayed
-The recorder used to save two price books per market, `PENDLELOB.<chain>.PT_...` and `PENDLELOB.<chain>.YT_...`, and publish them live. It now saves the yield book alone. Until Monte can replay that book:
+```python
+from monte.signals import Microprice, PriceFromApy
 
-- Recordings of the `PT` and `YT` books still replay and simulate as before.
-- New recordings cannot be replayed, and nothing is published live.
+BOOK = "PENDLELOB.1.USDAT_14JAN2027_4CCF6D"
+EXPIRY_S = 1_799_884_800  # 2027-01-14T00:00:00Z
 
-The sections on the Feed, replay and simulation below describe the `PT` and `YT` books.
+rate = Microprice(BOOK, exclude_own_orders=True)
+pt_price = PriceFromApy(rate, expiry_s=EXPIRY_S)
+yt_price = PriceFromApy(rate, expiry_s=EXPIRY_S, is_yt_price=True)
+```
+
+::: warning PT and YT orders cannot be simulated on new recordings yet
+Signals can read the yield book, live and in replay. Simulated `PT` and `YT` orders still need the separate `PT` and `YT` price books in older recordings. The [Simulation](#simulation) section describes those.
 :::
 
 | | |
@@ -25,15 +31,16 @@ The sections on the Feed, replay and simulation below describe the `PT` and `YT`
 | **Clock** | `receivedTimestampNs` (when the recorder received the event, never decreasing within a market); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds on the first non-empty book snapshot (`feed_waits_for_a_snapshot = true`); **live-only** (no backfill) |
 | **Simulation & trading** | **Old `PT` and `YT` recordings only** (`QueueModel::PendleLob`, APY-keyed level images on receive time; `fees_bps` must give the taker fee) · No order entry |
-| **Units** | The archive keeps raw integer token amounts. The `PT` and `YT` books use natural token units, quoted in the `accountingAsset`, with prices in `(0, 1)`. Listed in `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry is needed. |
+| **Units** | The archive keeps raw integer token amounts. The book uses natural token units, with an implied yield as the price (`0.05` is 5% a year). The old `PT` and `YT` books are quoted in the `accountingAsset`, with prices in `(0, 1)`. Listed in `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry is needed. |
 | **Config hot-reload** | No (restart `monte-recorder-<name>` after editing `instruments`) |
 
 ::: warning Watch out
 - **Pure limit orders only (`includeAmm = false`):** `PENDLELOB` carries only off-chain Pendle limit orders and excludes on-chain AMM liquidity. Combine `PENDLELOB.*` with [`PENDLE.*`](pendle.md) when you need both the limit order book and the on-chain AMM curve side by side without double-counting depth.
 - **Run one service for all markets.** Each `order-book` event omits the market and chain, so the recorder opens one socket per market. A connection failure restarts all markets together. A venue-wide archive lock prevents a second writer.
 - **Books and fills arrive separately:** Pendle's Socket.IO stream sends books with no server timestamp. Fills come from the chain, over RPC. Both are archived in one file per market, in the order the recorder received them.
-- **The book can stay crossed.** Pendle never matches two makers, so their orders can overlap, for days on some markets. The archive keeps such a book as sent. In the `PT` and `YT` books, the Feed reports it as crossed and holds strategies until it uncrosses. A locked book (`best_bid == best_ask`) is valid.
-- **`caps_book_depth` is `false`:** `YT` tokens trade near zero (e.g. `~0.0056 USDe` on Monad `sUSDe`), where bps-based depth capping would drop most resting `YT` levels.
+- **The book can stay crossed.** Pendle never matches two makers, so their orders can overlap, for days on some markets. Monte keeps such a book as sent. The Feed reports it as crossed and holds strategies until it uncrosses, and `Midpoint` and `Microprice` are invalid meanwhile. A locked book (`best_bid == best_ask`) is valid.
+- **Use sizes, not notionals, on the yield book.** A level's price is a yield, so price times size is not an amount of money. `PriceForNotional` and the `notional` trade attributes are meaningless there. Use `PriceForSize` and `signed_quantity`: 1 `PT` or `YT` is a claim on 1 unit of the `accountingAsset`.
+- **`caps_book_depth` is `false`:** in the old `YT` books, `YT` tokens trade near zero (e.g. `~0.0056 USDe` on Monad `sUSDe`), where bps-based depth capping would drop most resting `YT` levels.
 - **Book snapshots are not order-flow impulses:** every frame is a full `BookSnapshot`. `PassiveOFIImpulse` treats a book snapshot as a resync and does not score it as passive flow, so on `PENDLELOB` that signal stays at 0 when the resting book changes. Book-state signals (`BookField`, `Midpoint`, `Microprice`, `PriceForNotional`, `PriceForSize`, `PriceForRestingQuantity`) update on each image; `ImpliedApy` and `TimeToExpiry` recompute from the graph clock (`now_ns`).
 - **Live-only:** a stopped recorder leaves a permanent gap that cannot be backfilled from Pendle's API.
 :::
@@ -104,6 +111,19 @@ For example, this long side entry from Monad `sUSDe` offers 1,000 `PT` at an imp
 
 A book arrives about every 5 seconds per market.
 
+#### The book in the Feed
+
+The live stream and replay turn each message into the same book:
+
+| | Side | Best level |
+| --- | --- | --- |
+| `longYieldEntries`: makers buying `YT` or selling `PT` | **Bids**: they buy yield | Highest yield |
+| `shortYieldEntries`: makers selling `YT` or buying `PT` | **Asks**: they sell yield | Lowest yield |
+
+Entries at the same yield are summed. An entry with no size or no `impliedApy` is left out.
+
+For example, USDat on Ethereum showed a 3.88% bid and a 4.80% ask on 2 January 2027. A taker buying `YT` lifts the 4.80% ask. So does a taker selling `PT`: a high yield is a low `PT` price. With 11.7 days left, the two sides were a `PT` bid at 0.99850 (from the yield ask) and a `PT` ask at 0.99878 (from the yield bid).
+
 #### PT and YT books in older recordings
 
 Recordings with a `_pt` or `_yt` directory hold prices instead, computed when they were recorded:
@@ -156,6 +176,14 @@ pt_price = (notionalVolume * pyIndex / 1e18) / py_raw
 yt_price = 1 - pt_price
 ```
 
+In the Feed, a fill is a trade of yield. Its price is the maker's rate, worked back from the fill's price and its block time, and its side is the taker's: a fill of the short side buys yield, one of the long side sells it. With `T` the years from the block to maturity:
+
+```text
+implied_yield = pt_price ^ (-1 / T) - 1
+```
+
+Rounding in the contract's amounts can move this rate slightly from the level's. A real fill at the 4.80% level above came out at 4.80003%. A fill whose amounts give no positive yield is archived, but is not a trade.
+
 For a `YT` order settled in `SY` (`token` is the market's `sy_address`), `yt_price = (sy_raw * pyIndex / 1e18) / py_raw` is more exact, where `sy_raw` is the maker's other amount. The contract derives `notionalVolume` from `sy_raw` with a division that magnifies rounding on small `YT` fills.
 
 - **No local book cleaning:** `trades_lead_the_book` stays `false` because on-chain fills and off-chain Socket.IO snapshots arrive over independent paths and Socket.IO updates are full images. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#pendle-lob).
@@ -163,7 +191,7 @@ For a `YT` order settled in `SY` (`token` is the market's `sy_address`), `yt_pri
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time).
-- **Venue time:** absent on Socket.IO frames. Book rows write `timestampNs = receivedTimestampNs`. Each fill stores its block time in `timestampNs`. Replay of the `PT` and `YT` books exposes that time as `venue_timestamp_ns` when it differs from receive time. Older fills without block time use receive time to estimate APY. See [Clock field per venue](../../reference/market-data-spec/README.md#clock-field-per-venue).
+- **Venue time:** absent on Socket.IO frames. Book rows write `timestampNs = receivedTimestampNs`. Each fill stores its block time in `timestampNs`. Both the live stream and replay expose that time as `venue_timestamp_ns`. Older fills without block time use receive time to estimate APY. See [Clock field per venue](../../reference/market-data-spec/README.md#clock-field-per-venue).
 
 ::: details Socket.IO and REST comparison
 
@@ -381,7 +409,7 @@ MARKET_DATA_ROOT/pendlelob/events/<chain_id>_<market_address>/YYYY/MM/DD/<segmen
 ```
 
 - **Rows:** one file per market holds `Book` and `Fill` rows, in receive order. Older recordings are in `<chain_id>_<market_address>_pt` and `_yt`.
-- **Live stream:** none yet.
+- **Live stream:** `md.pendlelob.<symbol>.default`, such as `md.pendlelob.143.susde_28jan2027_9bf15c.default`. It carries the yield book and its trades, in the packets that replay builds from the archive.
 - **Schema:** [pendle_lob_event.avsc](../../../crates/market_data/schemas/pendle_lob_event.avsc).
 
 ### Venue documentation

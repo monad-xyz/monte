@@ -7,19 +7,26 @@
 //!
 //! A market has one book, in which makers quote an implied yield. The recorder
 //! archives each book message, and each on-chain fill, in Pendle's own fields
-//! under `pendlelob/events/<chain_id>_<market_address>/`. It computes no price
-//! and publishes no live stream.
+//! under `pendlelob/events/<chain_id>_<market_address>/`. It publishes them
+//! live as a book and trades in implied yield, exactly as replay reads them
+//! back from the archive (see [`yield_book`]).
 
 mod archive;
 pub(crate) mod config;
 pub(crate) mod fills;
 mod parse;
 mod ws;
+pub(crate) mod yield_book;
 
 #[cfg(test)]
 mod tests;
 
 use crate::background_avro_writer::BackgroundAvroWriter;
+use crate::level_events::{ArchivedTradeSide, LevelPayload, full_level_updates};
+use crate::live_publish::{
+    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, LiveMarketDataUpdate,
+    new_publisher_session_id,
+};
 use crate::recorder_common::{ShutdownSignal, now_timestamp_ns};
 use crate::recorder_websocket::drain_ready_frames;
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
@@ -30,10 +37,11 @@ use config::{Config, InstrumentConfig};
 use dotenvy::dotenv;
 use futures_util::{Stream, StreamExt, stream};
 use monte_venues::pendle_lob::VENUE;
-use parse::{WireFrame, namespace_connect_packet, parse_wire_frame, subscribe_packet};
+use parse::{BookEntry, WireFrame, namespace_connect_packet, parse_wire_frame, subscribe_packet};
 use std::path::PathBuf;
 use tokio::time::{Duration, Instant, interval, sleep_until};
 use ws::{AnyConnection, HANDSHAKE_TIMEOUT, HandshakeState, MarketConnection};
+use yield_book::{FillAmounts, YieldBook};
 
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
@@ -44,39 +52,107 @@ pub async fn run_from_env() -> Result<()> {
         Schema::parse_str(include_str!("../../schemas/pendle_lob_event.avsc"))
             .context("failed to parse PENDLELOB Avro schema")?,
     ));
-    App::from_config(config, schema)?.run().await
+    let publisher = BestEffortNatsPublisher::from_env("pendle-lob-market-data-writer");
+    App::from_config(config, schema, publisher)?.run().await
 }
 
 struct InstrumentRuntime {
     config: InstrumentConfig,
+    live: LiveBatcher,
     writer: BackgroundAvroWriter,
-    next_sequence: i64,
     receive_floor_ns: i64,
 }
 
 impl InstrumentRuntime {
-    /// Archive one event. Its receive time is raised to `min_received_ns`, and
-    /// to the previous row's, so rows stay in order and never land in a
-    /// finalized segment. `event_ns` is the event's own time, if it has one.
+    /// Archive one event and add it to the live stream. Its receive time is
+    /// raised to `min_received_ns`, and to the previous row's, so rows stay in
+    /// order and never land in a finalized segment. `event_ns` is the event's
+    /// own time, if it has one.
     fn record(
         &mut self,
         received_ns: i64,
         min_received_ns: i64,
         event_ns: Option<i64>,
         payload: Payload,
-    ) {
+    ) -> Result<()> {
         let received_ns = received_ns.max(min_received_ns).max(self.receive_floor_ns);
         self.receive_floor_ns = received_ns;
+        let event_ns = event_ns.unwrap_or(received_ns);
+        let updates = live_updates(
+            &self.config.yield_book,
+            self.live.instrument_id(),
+            &payload,
+            event_ns,
+            received_ns,
+        )?;
         let header = RowHeader {
-            sequence_number: self.next_sequence,
-            timestamp_ns: event_ns.unwrap_or(received_ns),
+            sequence_number: self.live.add(event_ns, received_ns, None, updates),
+            timestamp_ns: event_ns,
             received_ns,
             symbol: self.config.instrument_symbol.clone(),
             precision_decimal: self.config.precision_decimal,
         };
-        self.next_sequence += 1;
         self.writer
             .hold_with(received_ns, move || archive::row(header, payload));
+        Ok(())
+    }
+
+    /// Publish what was added, then let the writer have its rows.
+    fn flush(&mut self) -> Result<()> {
+        self.live.flush();
+        // Replay makes one packet of the rows with one receive time. The next
+        // row belongs to another envelope, so it must not share this one's.
+        self.receive_floor_ns = self.receive_floor_ns.saturating_add(1);
+        self.writer.release()
+    }
+}
+
+/// The updates replay reads back from the same archive row.
+fn live_updates(
+    yield_book: &YieldBook,
+    instrument: &monte_core::InstrumentId,
+    payload: &Payload,
+    event_ns: i64,
+    received_ns: i64,
+) -> Result<Vec<LiveMarketDataUpdate>> {
+    fn entries(side: &Option<Vec<BookEntry>>) -> impl Iterator<Item = (Option<f64>, &str)> {
+        side.iter()
+            .flatten()
+            .map(|entry| (entry.implied_apy, entry.py_size.as_str()))
+    }
+    match payload {
+        Payload::Book(book) => Ok(LevelPayload::<()>::Snapshot {
+            bids: yield_book.bids(entries(&book.long_yield_entries)),
+            asks: yield_book.asks(entries(&book.short_yield_entries)),
+        }
+        .live_updates(ArchivedTradeSide::Aggressor)),
+        Payload::Fill { fill, py_index } => {
+            let amounts = FillAmounts {
+                order_type: fill.order_type,
+                token: &fill.token,
+                net_input_from_maker: &fill.net_input_from_maker,
+                net_output_to_maker: &fill.net_output_to_maker,
+                notional_volume: &fill.notional_volume,
+                py_index,
+            };
+            let Some(trade) = yield_book.trade(&amounts, event_ns) else {
+                return Ok(Vec::new());
+            };
+            // One envelope can hold fills of several blocks, so each trade
+            // carries its own block time.
+            full_level_updates(
+                instrument,
+                &LevelPayload::<()>::Trade {
+                    side: trade.side,
+                    price: trade.implied_yield,
+                    size: trade.size,
+                    trade_id: String::new(),
+                    extra: (),
+                },
+                event_ns,
+                received_ns,
+            )
+        }
     }
 }
 
@@ -123,14 +199,28 @@ struct App {
 }
 
 impl App {
-    fn from_config(config: Config, schema: &'static Schema) -> Result<Self> {
+    fn from_config(
+        config: Config,
+        schema: &'static Schema,
+        publisher: BestEffortNatsPublisher,
+    ) -> Result<Self> {
         let recording_start_ns = now_timestamp_ns()?;
+        let session_id = new_publisher_session_id("pendlelob");
         let instruments = config
             .instruments
             .iter()
             .map(|inst| {
                 Ok(InstrumentRuntime {
                     config: inst.clone(),
+                    live: LiveBatcher::new(
+                        publisher.clone(),
+                        LiveEnvelopeHeader::for_market(
+                            VENUE,
+                            &inst.instrument_symbol,
+                            Some("spot"),
+                            &session_id,
+                        ),
+                    ),
                     writer: new_background(
                         schema,
                         config.avro_codec.codec(),
@@ -139,7 +229,6 @@ impl App {
                         recording_start_ns,
                         config.segment_duration,
                     )?,
-                    next_sequence: 0,
                     receive_floor_ns: 0,
                 })
             })
@@ -153,7 +242,7 @@ impl App {
 
     async fn run(mut self) -> Result<()> {
         let result = self.run_loop().await;
-        let flush_result = self.release_all();
+        let flush_result = self.flush_all();
         let close_result = self.close_writers();
         result.and(flush_result).and(close_result)
     }
@@ -206,9 +295,9 @@ impl App {
                                 fill: item.fill,
                                 py_index: item.py_index,
                             },
-                        );
+                        )?;
                     }
-                    self.release_all()?;
+                    self.flush_all()?;
                 }
                 // Service completed rooms while other upgrades are in flight.
                 Some(result) = opening.next() => connections.push(result?),
@@ -264,7 +353,7 @@ impl App {
                         if let Some((ping_interval_ms, ping_timeout_ms)) = silence_update {
                             conn.update_silence_from_open(ping_interval_ms, ping_timeout_ms);
                         }
-                        instrument.writer.release()?;
+                        instrument.flush()?;
                         for reply in outbound {
                             conn.send_text(reply).await?;
                         }
@@ -311,9 +400,9 @@ impl App {
             .buffer_unordered(MAX_CONNECTING)
     }
 
-    fn release_all(&mut self) -> Result<()> {
+    fn flush_all(&mut self) -> Result<()> {
         for inst in &mut self.instruments {
-            inst.writer.release()?;
+            inst.flush()?;
         }
         Ok(())
     }
@@ -418,7 +507,7 @@ fn handle_text(
                 bail!("{VENUE} ({label}) order-book before subscription");
             };
             *last_book = inbound;
-            instrument.record(received_ns, min_received_ns, None, Payload::Book(book));
+            instrument.record(received_ns, min_received_ns, None, Payload::Book(book))?;
         }
     }
     Ok(())

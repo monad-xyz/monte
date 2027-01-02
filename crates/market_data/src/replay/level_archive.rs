@@ -154,11 +154,13 @@ where
     let start_ns = if archive.seeds_from_snapshot && !continuing {
         let seed = if SourceExchange::from_instrument(instrument) == SourceExchange::Phoenix {
             match super::phoenix::opening_asset(partition_root, start_ns, end_ns)? {
-                Some(asset) => newest_snapshot_ns(partition_root, segments, start_ns, Some(asset))?,
+                Some(asset) => {
+                    newest_snapshot_ns(partition_root, instrument, segments, start_ns, Some(asset))?
+                }
                 None => None,
             }
         } else {
-            newest_snapshot_ns(partition_root, segments, start_ns, None)?
+            newest_snapshot_ns(partition_root, instrument, segments, start_ns, None)?
         };
         seed.unwrap_or(start_ns)
     } else {
@@ -171,11 +173,7 @@ where
     segments.retain(&paths);
     let mut events = Vec::new();
     for path in &paths {
-        let rows = segments.rows_with(
-            path,
-            super::level_avro_fast::LevelArchivePlan::compile,
-            super::level_avro_fast::LevelArchivePlan::decode,
-        )?;
+        let rows = segment_rows(instrument, segments, path)?;
         let before = events.len();
         read_events(archive, rows, start_ns, end_ns, &mut events, book)?;
         if events.len() > before {
@@ -220,10 +218,28 @@ pub(super) fn replay_archive_file(
     Ok(updates)
 }
 
+/// A segment's rows. A Pendle yield book is archived in Pendle's own fields,
+/// so its rows are converted; every other segment holds level events.
+fn segment_rows<'a>(
+    instrument: &InstrumentId,
+    segments: &'a mut Segments,
+    path: &Path,
+) -> Result<&'a [ArchivedRecord]> {
+    if super::pendle_lob::is_yield_book(instrument) {
+        return super::pendle_lob::yield_book_rows(segments, path);
+    }
+    segments.rows_with(
+        path,
+        super::level_avro_fast::LevelArchivePlan::compile,
+        super::level_avro_fast::LevelArchivePlan::decode,
+    )
+}
+
 /// The receive time of the newest archived snapshot at or before `start_ns`,
 /// within [`SEED_LOOKBACK_NS`] of it.
 fn newest_snapshot_ns(
     partition_root: &Path,
+    instrument: &InstrumentId,
     segments: &mut Segments,
     start_ns: i64,
     phoenix_asset: Option<u32>,
@@ -246,12 +262,7 @@ fn newest_snapshot_ns(
         {
             continue;
         }
-        let newest = segments
-            .rows_with::<ArchivedRecord, _>(
-                path,
-                super::level_avro_fast::LevelArchivePlan::compile,
-                super::level_avro_fast::LevelArchivePlan::decode,
-            )?
+        let newest = segment_rows(instrument, segments, path)?
             .iter()
             .filter(|record| {
                 matches!(record.payload, ArchivedPayload::Snapshot { .. })
@@ -554,6 +565,26 @@ pub(super) struct ArchivedRecord {
     pub(super) payload: ArchivedPayload,
 }
 
+impl ArchivedRecord {
+    /// A record with none of the optional fields.
+    pub(super) fn new(
+        timestamp_ns: i64,
+        received_timestamp_ns: i64,
+        payload: ArchivedPayload,
+    ) -> Self {
+        Self {
+            snapshot_kind: 0,
+            received_timestamp_ns,
+            timestamp_ns,
+            source_sequence: None,
+            book_mode: None,
+            source_channel: None,
+            previous_final_update_id: None,
+            payload,
+        }
+    }
+}
+
 /// The payload union, read by branch index: snapshot, level changes, trade.
 #[derive(Deserialize)]
 pub(super) enum ArchivedPayload {
@@ -615,6 +646,39 @@ pub(super) enum ArchivedPayload {
         #[serde(rename = "bidOrderId", default)]
         bid_order_id: Option<i64>,
     },
+}
+
+impl ArchivedPayload {
+    /// A trade with none of the optional fields.
+    pub(super) fn trade(side: ArchivedSide, price: f64, size: f64) -> Self {
+        Self::Trade {
+            side,
+            price,
+            size,
+            trade_id: None,
+            trade_id_core_seq: None,
+            buyer: None,
+            seller: None,
+            maker: None,
+            taker: None,
+            maker_fee: None,
+            taker_fee: None,
+            reason_code: None,
+            batch_start: false,
+            trade_type: None,
+            taker_order_id: None,
+            maker_order_id: None,
+            block_trade: None,
+            rpi: None,
+            count: None,
+            tx_hash: None,
+            is_maker_ask: None,
+            ask_account_id: None,
+            bid_account_id: None,
+            ask_order_id: None,
+            bid_order_id: None,
+        }
+    }
 }
 
 /// An archived UUID string (e.g. Coinbase order ID), parsed inline without

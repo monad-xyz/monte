@@ -55,7 +55,7 @@ pub(crate) use ew_covariance::EwCovarianceFactory;
 pub(crate) use expression::build_expression_signal;
 pub(crate) use external_scalar::build_external_scalar_signal;
 pub(crate) use hold::build_hold_signal;
-pub(crate) use implied_apy::build_implied_apy_signal;
+pub(crate) use implied_apy::{build_implied_apy_signal, build_price_from_apy_signal};
 pub(crate) use invalid::build_invalid_signal;
 pub(crate) use linear_combination::build_linear_combination_signal;
 pub(crate) use market_data_counter::build_market_data_counter_signal;

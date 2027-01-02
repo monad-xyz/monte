@@ -1,6 +1,6 @@
-//! `ImpliedApy` signal.
+//! `ImpliedApy` signal, and `PriceFromApy`, its inverse.
 //!
-//! Parameters:
+//! `ImpliedApy` parameters:
 //! - `input`: signal id emitting a zero-coupon Principal Token (`PT`) price in
 //!   `accountingAsset` (or a Yield Token `YT` price when `is_yt_price` is `true`).
 //! - `expiry_s`: positive integer UNIX expiry timestamp in seconds.
@@ -19,6 +19,12 @@
 //! - Becomes invalid when `now_ns == 0`, `now_ns >= expiry_ns`, `input` is
 //!   invalid or non-finite, `pt_price` is outside `(0.0, 1.0)`, or the
 //!   annualized APY overflows `f64`.
+//!
+//! `PriceFromApy` takes the same parameters and updates at the same times, but
+//! its `input` is an annual APY as a fraction and its value is the PT price,
+//! `(1 + input)^-T`, or the YT price, 1 minus that, when `is_yt_price` is
+//! `true`. It is invalid when the price is outside `(0.0, 1.0)`, so at an APY
+//! of zero or less.
 
 use monte_config::SignalConfig;
 use monte_core::SignalId;
@@ -29,9 +35,16 @@ use crate::{
     optional_bool_param, required_id, required_signal_id_param,
 };
 
+#[derive(Clone, Copy, Debug)]
+enum Conversion {
+    PriceToApy,
+    ApyToPrice,
+}
+
 #[derive(Clone, Debug)]
 struct ImpliedApySignal {
     id: SignalId,
+    conversion: Conversion,
     input: Dependency,
     dependencies: Vec<SignalId>,
     expiry_ns: u64,
@@ -88,25 +101,41 @@ impl ImpliedApySignal {
         if now_ns == 0 || now_ns >= self.expiry_ns {
             return self.set_number_and_validity(None);
         }
-        let Some(raw_price) = ctx.valid_finite_number(&self.input) else {
+        let Some(input) = ctx.valid_finite_number(&self.input) else {
             return self.set_number_and_validity(None);
         };
+        let t_years = ((self.expiry_ns - now_ns) as f64) / NS_PER_YEAR;
+        let next = match self.conversion {
+            Conversion::PriceToApy => self.apy(input, t_years),
+            Conversion::ApyToPrice => self.price(input, t_years),
+        };
+        self.set_number_and_validity(next)
+    }
+
+    fn apy(&self, raw_price: f64, t_years: f64) -> Option<f64> {
         let pt_price = if self.is_yt_price {
             1.0 - raw_price
         } else {
             raw_price
         };
-        if !(pt_price.is_finite() && pt_price > 0.0 && pt_price < 1.0) {
-            return self.set_number_and_validity(None);
-        }
-        let t_years = ((self.expiry_ns - now_ns) as f64) / NS_PER_YEAR;
-        if !(t_years.is_finite() && t_years > 0.0) {
-            return self.set_number_and_validity(None);
+        if !(pt_price > 0.0 && pt_price < 1.0) {
+            return None;
         }
         let ln_implied_rate = -libm::log(pt_price) / t_years;
-        let implied_apy = libm::expm1(ln_implied_rate);
-        let next = Some(implied_apy).filter(|v| v.is_finite());
-        self.set_number_and_validity(next)
+        Some(libm::expm1(ln_implied_rate)).filter(|v| v.is_finite())
+    }
+
+    fn price(&self, apy: f64, t_years: f64) -> Option<f64> {
+        let ln_pt_price = -libm::log1p(apy) * t_years;
+        // `expm1` keeps the digits of a YT price near zero, which `1 - exp`
+        // would lose.
+        let price = if self.is_yt_price {
+            -libm::expm1(ln_pt_price)
+        } else {
+            libm::exp(ln_pt_price)
+        };
+        // False for the NaN of an APY below -1.
+        (price > 0.0 && price < 1.0).then_some(price)
     }
 }
 
@@ -123,11 +152,22 @@ impl MutableSignalState for ImpliedApySignal {
 pub(crate) fn build_implied_apy_signal(
     config: &SignalConfig,
 ) -> Result<Box<dyn Signal>, BuildError> {
+    build(config, Conversion::PriceToApy)
+}
+
+pub(crate) fn build_price_from_apy_signal(
+    config: &SignalConfig,
+) -> Result<Box<dyn Signal>, BuildError> {
+    build(config, Conversion::ApyToPrice)
+}
+
+fn build(config: &SignalConfig, conversion: Conversion) -> Result<Box<dyn Signal>, BuildError> {
     let input = required_signal_id_param(config, "input")?;
     let expiry_ns = required_expiry_ns_param(config)?;
     let is_yt_price = optional_bool_param(config, "is_yt_price", false)?;
     Ok(Box::new(ImpliedApySignal {
         id: required_id(config)?,
+        conversion,
         dependencies: vec![input.clone()],
         input: Dependency::new(input),
         expiry_ns,
@@ -239,6 +279,73 @@ mod tests {
         assert!(!graph.is_valid(&SignalId::from("ImpliedApy:yt")));
     }
 
+    fn constant_rate_graph(apy: f64) -> SignalGraph {
+        let price = |id: &str, is_yt: bool| {
+            signal_config(
+                id,
+                "PriceFromApy",
+                vec![
+                    ("input", Value::from("Constant:apy")),
+                    ("expiry_s", Value::from(SUSDE_EXPIRY_S)),
+                    ("is_yt_price", Value::Bool(is_yt)),
+                ],
+            )
+        };
+        SignalGraph::from_configs(
+            &[
+                signal_config(
+                    "Constant:apy",
+                    "Constant",
+                    vec![("value", Value::from(apy))],
+                ),
+                price("PriceFromApy:pt", false),
+                price("PriceFromApy:yt", true),
+                signal_config(
+                    "ImpliedApy:back",
+                    "ImpliedApy",
+                    vec![
+                        ("input", Value::from("PriceFromApy:pt")),
+                        ("expiry_s", Value::from(SUSDE_EXPIRY_S)),
+                    ],
+                ),
+            ],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap()
+    }
+
+    /// Half a year before maturity, 21% a year discounts PT by sqrt(1.21).
+    #[test]
+    fn price_from_apy_discounts_to_maturity_and_inverts_implied_apy() {
+        let mut graph = constant_rate_graph(0.21);
+        let pt = SignalId::from("PriceFromApy:pt");
+        assert!(!graph.is_valid(&pt), "no clock yet");
+
+        graph.set_now_ns((SUSDE_EXPIRY_S - 365 * 86_400 / 2) * NS_PER_SECOND);
+        assert_signal_number_close(&graph, "PriceFromApy:pt", 1.0 / 1.1);
+        assert_signal_number_close(&graph, "PriceFromApy:yt", 1.0 - 1.0 / 1.1);
+        assert_signal_number_close(&graph, "ImpliedApy:back", 0.21);
+
+        // The rate is unchanged, but the price moves toward 1 with the clock.
+        graph.set_now_ns((SUSDE_EXPIRY_S - 365 * 86_400 / 4) * NS_PER_SECOND);
+        assert_signal_number_close(&graph, "PriceFromApy:pt", 1.0 / 1.1_f64.sqrt());
+
+        graph.set_now_ns(SUSDE_EXPIRY_S * NS_PER_SECOND);
+        assert!(!graph.is_valid(&pt), "matured");
+        assert!(!graph.is_valid(&SignalId::from("PriceFromApy:yt")));
+    }
+
+    #[test]
+    fn price_from_apy_is_invalid_without_a_positive_rate() {
+        for apy in [0.0, -0.01, -1.0, -2.0] {
+            let mut graph = constant_rate_graph(apy);
+            graph.set_now_ns(MONAD_SNAPSHOT_TS_S * NS_PER_SECOND);
+            for id in ["PriceFromApy:pt", "PriceFromApy:yt"] {
+                assert!(!graph.is_valid(&SignalId::from(id)), "{id} at {apy}");
+            }
+        }
+    }
+
     #[test]
     fn rejects_yt_prices_outside_open_unit_interval() {
         for price in [-0.1, 0.0, 1.0, 1.1] {
@@ -283,6 +390,7 @@ mod tests {
         ] {
             let config = signal_config("ImpliedApy:test", "ImpliedApy", params);
             assert!(build_implied_apy_signal(&config).is_err());
+            assert!(build_price_from_apy_signal(&config).is_err());
         }
     }
 
