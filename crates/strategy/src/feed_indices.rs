@@ -2,7 +2,7 @@
 //! with whether the strategy needs each one's book.
 
 use crate::{MarketDataEngine, StrategyEngine};
-use monte_core::{BookEvent, InstrumentId, Timestamp, execution_book};
+use monte_core::{BookEvent, InstrumentId, Timestamp, YieldToken, execution_book};
 use monte_engine::{FeedIndex, Feeds};
 use monte_feed::Feed;
 use std::borrow::Cow;
@@ -60,26 +60,36 @@ impl TradedBookPrices {
         let books = by_book
             .into_iter()
             .map(|(index, traded)| {
-                let traded = traded.into_iter().cloned().collect();
-                (index, Self::prices(data, index), traded)
+                let traded: Vec<_> = traded.into_iter().cloned().collect();
+                (index, Self::prices(data, index, &traded), traded)
             })
             .collect();
         Self { books }
     }
 
-    fn prices(data: &MarketDataEngine, index: FeedIndex) -> [Option<f64>; 2] {
+    fn prices(
+        data: &MarketDataEngine,
+        index: FeedIndex,
+        traded: &[InstrumentId],
+    ) -> [Option<f64>; 2] {
         let feed = data.feeds.at(index);
-        [
+        let prices = [
             feed.best_bid().map(|b| b.price),
             feed.best_ask().map(|a| a.price),
-        ]
+        ];
+        // At an unchanged yield a token's price still moves with time. Those of
+        // `PT` and `YT` move together, so either tells for both.
+        match traded.first().and_then(YieldToken::of) {
+            Some(token) => prices.map(|price| token.price(price?, data.now_ns())),
+            None => prices,
+        }
     }
 
     /// Read the final book once per packet, after every update has applied, and
     /// name each instrument traded on one that changed.
     pub fn update(&mut self, data: &MarketDataEngine, mut changed: impl FnMut(&InstrumentId)) {
         for (index, previous, traded) in &mut self.books {
-            let prices = Self::prices(data, *index);
+            let prices = Self::prices(data, *index, traded);
             if *previous != prices {
                 *previous = prices;
                 traded.iter().for_each(&mut changed);

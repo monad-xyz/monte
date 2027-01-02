@@ -218,8 +218,9 @@ class BatchCaseIsolationTest(unittest.TestCase):
         prices that move with time."""
         book = "PENDLELOB.1.USDAT_14JAN2027_4CCF6D"
         pt, yt = (book.replace("USDAT", f"{token}_USDAT") for token in ("PT", "YT"))
+        mid = Midpoint(book)
 
-        def case(instrument: str, edge: float, apy: Signal = Midpoint(book), **settings: Any):
+        def case(instrument: str, edge: float, apy: Signal = mid, **settings: Any):
             price = PriceFromApy(apy, 1_799_884_800, is_yt_price=instrument == yt)
             return strategy(price, instrument, quantity=100, edge=edge, **settings)
 
@@ -227,7 +228,7 @@ class BatchCaseIsolationTest(unittest.TestCase):
             "pt": case(pt, 1.0),
             "pt_modify": case(pt, 0.5, quoter={"price_change_mode": "modify"}),
             "pt_taker": case(pt, 1.0, Constant(0.055), aggressor=True),
-            "pt_lagged": case(pt, 0.8, TimeLag(Midpoint(book), 20)),
+            "pt_lagged": case(pt, 0.8, TimeLag(mid, 20)),
             "yt": case(yt, 500.0),
             "yt_taker": case(yt, 1.0, Constant(0.055), aggressor=True),
         }

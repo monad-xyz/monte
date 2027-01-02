@@ -143,7 +143,8 @@ impl YieldBook {
             Side::Buy => (steps + error).floor(),
             Side::Sell => (steps - error).ceil(),
         };
-        steps.max(1.0) / self.steps
+        // Adding 0 turns the -0 that `ceil` can give into the 0 of a shown level.
+        (steps + 0.0) / self.steps
     }
 
     /// Whether `level` of `side` can hold makers in `range`. Its yield is

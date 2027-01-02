@@ -2681,6 +2681,53 @@ fn best_price_changes_wake_only_actors_trading_that_book() {
     ]));
 }
 
+/// At a fixed yield `PT` gains and `YT` loses value with time, so a limit can come
+/// into reach without any change of the book.
+#[test]
+fn time_moves_the_prices_of_a_yield_books_tokens() {
+    const BOOK: &str = "PENDLELOB.1.USDAT_14JAN2027_4CCF6D";
+    let tokens = ["PT", "YT"]
+        .map(|token| InstrumentId::from(BOOK.replace("USDAT", &format!("{token}_USDAT"))));
+    let other = InstrumentId::from("KURU1.MONUSDC");
+    let feeds: Vec<monte_config::FeedConfig> = serde_json::from_value(serde_json::json!([
+        {"instrument": BOOK}, {"instrument": other}
+    ]))
+    .unwrap();
+    let mut data = MarketDataEngine::from_signal_configs_and_feeds(
+        &[],
+        &feeds,
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let image = |time, instrument: &str, bid, ask| {
+        MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            time,
+            instrument,
+            [FeedBookLevel::aggregate(bid, 50.0)],
+            [FeedBookLevel::aggregate(ask, 50.0)],
+        ))])
+    };
+    const START: u64 = 1_798_871_710_000_000_000;
+    data.on_packet(image(START, BOOK, 0.0388, 0.048));
+    let traded = [tokens[0].clone(), tokens[1].clone(), other.clone()];
+    let mut prices = crate::TradedBookPrices::new(&data, traded.iter());
+    let mut changed = |data: &MarketDataEngine| {
+        let mut names = Vec::new();
+        prices.update(data, |instrument| names.push(instrument.clone()));
+        names.sort();
+        names
+    };
+    assert!(changed(&data).is_empty());
+    data.on_packet(image(START + 1_000_000_000, BOOK, 0.0388, 0.048));
+    assert_eq!(changed(&data), tokens);
+    assert!(changed(&data).is_empty());
+    // A book in price stays as it is until an update changes it.
+    data.on_packet(image(START + 1_000_000_000, other.as_str(), 99.0, 101.0));
+    assert_eq!(changed(&data), [other.clone()]);
+    data.on_packet(image(START + 2_000_000_000, other.as_str(), 99.0, 101.0));
+    assert_eq!(changed(&data), tokens);
+}
+
 #[test]
 fn a_new_executable_ask_wakes_the_aggressor_at_unchanged_fair_value() {
     let mut engine = runner_with_two_resting_quotes(true).0.engine;

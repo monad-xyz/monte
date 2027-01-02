@@ -405,8 +405,10 @@ impl OrderBookExchangeSimulator {
     ) {
         // Binance has printed trades with a zero price and size, which say
         // nothing about the book: taking them at face value would clear
-        // every level priced better, which is all of one side.
-        if self.level_book.awaiting_seed(resting_side) || !(price > 0.0 && quantity > 0.0) {
+        // every level priced better, which is all of one side. A yield can round
+        // down to a level of 0.
+        let priced = price > 0.0 || print.is_some();
+        if self.level_book.awaiting_seed(resting_side) || !(priced && quantity > 0.0) {
             return;
         }
         let key = LevelKey::new(resting_side, price);

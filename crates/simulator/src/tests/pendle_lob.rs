@@ -436,6 +436,27 @@ fn levels_follow_the_step_of_the_market() {
     }
 }
 
+/// In steps of 1%, makers buying yield at 0.5% show at 0%.
+#[test]
+fn a_yield_that_rounds_to_zero_still_has_a_queue() {
+    let rules = PendleLobRules {
+        pt_decimals: 18,
+        precision_decimal: 0,
+    };
+    let mut sim = market(free().with_pendle_lob_rules(rules));
+    sim.on_book_snapshot(&image(T, &[(0.0, 1_000.0)], &[(0.02, 1_000.0)]));
+    let limit = price(YT, 0.005, T + 1);
+    sim.submit(order(T + 1, "a", YT, Side::Buy, limit, 50.0))
+        .unwrap();
+    sim.advance_to(T + 1);
+    assert_eq!(ahead(&sim, "a"), Some(1_000.0));
+
+    sim.on_market_data_update(&print(T + 10 * SEC, Side::Buy, 0.005, 600.0));
+    assert_eq!(quantities(&mut sim), named(&[]));
+    sim.on_market_data_update(&print(T + 20 * SEC, Side::Buy, 0.005, 420.0));
+    assert_eq!(quantities(&mut sim), named(&[("a", 20.0)]));
+}
+
 /// Posting on Pendle only signs an offer. It takes nothing, even at a price that
 /// crosses the book, and waits for a taker.
 #[test]
