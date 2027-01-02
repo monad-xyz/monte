@@ -1911,7 +1911,7 @@ function originalOrderForFill(fill) {{
     .filter(action => (
       internalOrderText(action) === internalOrderId
       && (!fill.instrument || action.instrument === fill.instrument)
-      && ["submit", "ioc_submit"].includes(String(action.action_type || ""))
+      && ["submit", "ioc_submit", "modify"].includes(String(action.action_type || ""))
       && (
         fillTimestamp === null
         || finiteNumber(action.timestamp_ns) === null
@@ -2228,17 +2228,28 @@ function simulationOrderState(frame) {{
     }}
 
     const actionType = String(record.action_type || "");
-    if (actionType === "submit" || actionType === "ioc_submit") {{
+    if (["submit", "ioc_submit", "modify"].includes(actionType)) {{
       const internalOrderId = internalOrderText(record);
       if (isCurrentPacket && internalOrderId) packetSubmits.add(internalOrderId);
       const order = orderFromAction(record);
       if (order && actionType !== "ioc_submit" && record.time_in_force !== "ioc") {{
+        if (actionType === "modify" && !isCurrentPacket && !simulationResponses().length) {{
+          // No response will say the replaced order left. An actor that modifies has one order per side.
+          for (const [id, other] of activeOrders) {{
+            if (["actor_id", "instrument", "side"].every(key => other[key] === order[key])) activeOrders.delete(id);
+          }}
+        }}
         activeOrders.set(order.internal_order_id, order);
       }}
       continue;
     }}
     if (actionType === "cancel") {{
-      markOrderPendingCancel(activeOrders, record);
+      // A run that wrote no responses never confirms the cancel.
+      if (isCurrentPacket || simulationResponses().length) {{
+        markOrderPendingCancel(activeOrders, record);
+      }} else {{
+        activeOrders.delete(internalOrderText(record));
+      }}
     }}
   }}
 

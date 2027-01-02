@@ -1034,6 +1034,45 @@ class SignalViewerTests(unittest.TestCase):
         self.assertEqual(result["early"], [])
         self.assertEqual(result["late"], ["future-low-packet"])
 
+    def test_a_modify_puts_its_new_order_on_the_book(self) -> None:
+        result = _run_viewer_js(
+            """
+            const record = (timestamp_ns, id, side, price, fields) => ({
+              timestamp_ns, packet_index: timestamp_ns, internal_order_id: id, side, price, quantity: 10,
+              actor_id: "Quoter:q", instrument: "HYPERLIQUID.BTCUSDCP", ...fields,
+            });
+            trace = {
+              simulation_actions: [
+                record(1, "1", "buy", 100, { action_type: "submit" }),
+                record(1, "2", "sell", 110, { action_type: "submit" }),
+                record(3, "3", "buy", 101, { action_type: "modify" }),
+              ],
+              simulation_responses: [
+                record(2, "1", "buy", 100, { response_type: "accepted" }),
+                record(2, "2", "sell", 110, { response_type: "accepted" }),
+              ],
+            };
+            const stateAt = timestamp_ns => simulationOrderState({ timestamp_ns, packet_index: timestamp_ns });
+            const ordersAt = timestamp_ns => stateAt(timestamp_ns).activeOrders
+              .map(order => [order.internal_order_id, order.price, order.status]);
+            this.__result = {
+              orders: ordersAt(3),
+              submitted: Array.from(stateAt(3).submittedOrderIds),
+              fill: fillMetaText(record(4, "3", "buy", 100.5, { fill_edge_bps: 2 })),
+            };
+            trace.simulation_responses = [];
+            this.__result.withoutResponses = ordersAt(4);
+            """
+        )
+        self.assertEqual(
+            result["orders"], [["1", 100, "resting"], ["2", 110, "resting"], ["3", 101, "pending_submit"]]
+        )
+        self.assertEqual(result["submitted"], ["3"])
+        self.assertEqual(result["fill"], "3 | order @ 101 | edge 2 bps")
+        self.assertEqual(
+            result["withoutResponses"], [["2", 110, "pending_submit"], ["3", 101, "pending_submit"]]
+        )
+
     def test_simulation_positions_prefer_instrument_positions(self) -> None:
         result = _run_viewer_js(
             """
@@ -1406,6 +1445,32 @@ class SignalViewerTests(unittest.TestCase):
             [(order["internal_order_id"], order["status"]) for order in orders], [("3", "resting")]
         )
         self.assertFalse(orders[0]["pending_cancel"])
+
+    def test_canceled_orders_leave_the_book_without_a_responses_file(self) -> None:
+        statuses = _run_viewer_js(
+            """
+            const action = (timestamp_ns, id, action_type) => ({
+              timestamp_ns, packet_index: timestamp_ns, action_type, internal_order_id: id,
+              side: "buy", price: 1, quantity: 10,
+            });
+            trace = {
+              simulation_actions: [action(1, "1", "submit"), action(2, "1", "cancel"), action(2, "2", "submit")],
+            };
+            const statusesAt = timestamp_ns => Object.fromEntries(
+              simulationOrderState({ timestamp_ns, packet_index: timestamp_ns }).activeOrders
+                .map(order => [order.internal_order_id, order.status])
+            );
+            this.__result = [statusesAt(1), statusesAt(2), statusesAt(3)];
+            """
+        )
+        self.assertEqual(
+            statuses,
+            [
+                {"1": "pending_submit"},
+                {"1": "pending_cancel", "2": "pending_submit"},
+                {"2": "pending_submit"},
+            ],
+        )
 
     def test_build_signal_viewer_loads_simulation_actions_from_fixture(self) -> None:
         with TemporaryDirectory() as root:

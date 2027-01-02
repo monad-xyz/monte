@@ -125,8 +125,10 @@ build_signal_viewer(
 ## Simulation Events
 
 To debug a simulated decision, run the simulation for the window with
-`"actions"` and `"fills"` among its `SimulationOutput` CSVs, then open the
-viewer on the strategy's top-level valuation Signal(s):
+`"actions"`, `"responses"`, and `"fills"` among its `SimulationOutput` CSVs
+(without `"responses"`, the viewer cannot tell which orders were acknowledged
+or rejected), then open the viewer on the strategy's top-level valuation
+Signal(s):
 
 ```python
 result = simulation.run(repo)
