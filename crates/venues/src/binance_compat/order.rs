@@ -1,10 +1,11 @@
 //! One exchange order can span multiple strategy orders. Wire IDs and
 //! outstanding requests stay here. The ledger owns execution and closure.
+use super::held::worse;
 use super::{FillInput, RestOrderStatus};
 use crate::recovery::live::{Execution, LiveOrder};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::InternalOrderId;
-use monte_execution::{ExecutionError, FillLiquidity, RejectReason};
+use monte_execution::{ExecutionError, FillLiquidity, OrderEvent, RejectReason};
 use std::collections::HashMap;
 
 #[derive(Debug)]
@@ -19,6 +20,7 @@ pub(crate) struct Order<C> {
     pub pending_replace: Option<InternalOrderId>,
     // The submitted limit, to recognize a price-only amendment.
     pub price_ticks: Option<u64>,
+    pub modified_from: Vec<(InternalOrderId, u64)>,
     // Based tracks targeted cancel-all retries.
     pub cancel_all_followup: bool,
 }
@@ -48,6 +50,10 @@ impl<C> Order<C> {
         let total = orig_qty.unwrap_or(child.live.quantity());
         self.live.supersede(&mut child.live, total, stamp, events)?;
         self.pending_replace = None;
+        child.modified_from = std::mem::take(&mut self.modified_from);
+        if let Some(limit) = self.price_ticks {
+            child.modified_from.push((self.live.id().clone(), limit));
+        }
         child.order_id = oid.or(self.order_id);
         child.placing = false;
         child.accept(stamp, events);
@@ -133,6 +139,7 @@ impl<C> Order<C> {
         input: &FillInput<'_>,
         id: String,
         steps: u64,
+        price_ticks: u64,
         quantity: f64,
         fee_quote: f64,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
@@ -180,6 +187,26 @@ impl<C> Order<C> {
         self.placing = false;
         if input.order_id > 0 {
             self.order_id = Some(input.order_id);
+        }
+        // A fill from just before a modify can arrive after its reply. The new
+        // limit would refuse it, so it stays with the order it traded on.
+        let worse_than = |limit| worse(self.live.side(), price_ticks, limit);
+        if self.price_ticks.is_some_and(worse_than)
+            && let Some((parent, _)) = self
+                .modified_from
+                .iter()
+                .rfind(|(_, limit)| !worse_than(*limit))
+        {
+            for event in &mut events {
+                if let OrderEvent::Filled {
+                    internal_order_id,
+                    left_book: false,
+                    ..
+                } = &mut event.event
+                {
+                    *internal_order_id = parent.clone();
+                }
+            }
         }
         Ok(events)
     }

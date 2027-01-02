@@ -753,19 +753,14 @@ impl OrderManager {
     /// Some venues' modifies name a total quantity. A late fill on a replaced
     /// order consumes capacity on successors whose total is fixed. The fill itself
     /// belongs only to the original order, including its fee and execution price.
-    /// Live, only Kalshi orders are adjusted.
+    /// Live, that is certain only for a fill reported after the modify's answer.
     fn adjust_modify_total(&mut self, id: &InternalOrderId, quantity: f64) {
         let original = &self.orders[id];
-        if original.replaced_by.is_none() {
-            return;
-        }
-        let adjusts = if self.modify_total_fixed_at_intent {
-            modify_total_rule(&original.instrument).is_some()
-        } else {
-            original.status == OrderStatus::Canceled
-                && original.instrument.as_str().starts_with("KALSHI.")
-        };
-        if !adjusts {
+        let fixed = self.modify_total_fixed_at_intent || original.status == OrderStatus::Canceled;
+        if original.replaced_by.is_none()
+            || !fixed
+            || modify_total_rule(&original.instrument).is_none()
+        {
             return;
         }
         let mut next = original.replaced_by.clone();

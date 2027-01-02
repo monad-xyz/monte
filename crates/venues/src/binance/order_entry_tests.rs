@@ -2374,6 +2374,98 @@ fn perp_fill_past_the_parent_size_lands_on_the_modify_child() {
     assert_eq!(summary(&events), ["Filled p1 0.002 left_book=false"]);
 }
 
+#[test]
+fn perp_fill_reported_after_the_modify_reply_stays_on_the_order_it_traded_on() {
+    use monte_actors::OrderIntent;
+    use monte_execution::{OrderManager, OrderStatus};
+
+    let instrument = InstrumentId::from("BINANCE.BTCUSDTP");
+    for (side, prices) in [
+        (Side::Buy, [80_000.0, 79_500.0, 79_000.0]),
+        (Side::Sell, [80_000.0, 80_500.0, 81_000.0]),
+    ] {
+        let mut manager = OrderManager::new("s");
+        let mut orders = empty_perp_orders(42);
+        let mut cloid = String::new();
+        let mut ids = Vec::new();
+        for (price, executed) in prices.into_iter().zip(["0", "0.002", "0.005"]) {
+            let intent = if ids.is_empty() {
+                OrderIntent::SubmitLimit {
+                    actor_id: "quoter".into(),
+                    instrument: instrument.clone(),
+                    side,
+                    price,
+                    quantity: 0.010,
+                    post_only: true,
+                }
+            } else {
+                OrderIntent::ModifyLimit {
+                    actor_id: "quoter".into(),
+                    instrument: instrument.clone(),
+                    side,
+                    price,
+                    quantity: 0.010,
+                }
+            };
+            let request = manager.apply_intents([intent], 1_000).unwrap().remove(0);
+            let sent = match &request {
+                OrderRequest::Submit(place) => {
+                    orders.prepare_submit(place, 1_000, 1_700_000_000_000)
+                }
+                OrderRequest::Replace(modify) => {
+                    orders.prepare_replace(modify, 1_000, 1_700_000_000_000)
+                }
+                OrderRequest::Cancel(_) => panic!("unexpected cancel"),
+            };
+            let sent: Value = serde_json::from_str(&sent.unwrap().payload).unwrap();
+            if let Some(id) = sent["params"]["newClientOrderId"].as_str() {
+                cloid = id.to_owned();
+            }
+            let reply = json!({"id": sent["id"], "status": 200, "result": {
+                "orderId": 500, "origQty": "0.010", "executedQty": executed,
+                "status": "PARTIALLY_FILLED"
+            }});
+            for event in orders.on_ws_reply(&reply, 2_000).unwrap() {
+                manager.apply_order_event(event.event).unwrap();
+            }
+            ids.push(request.internal_order_id().clone());
+        }
+
+        let fills = [("0.002", "0.002"), ("0.003", "0.005"), ("0.005", "0.010")];
+        for (trade, (price, (last, cum))) in (301..).zip(prices.into_iter().zip(fills)) {
+            let status = if cum == "0.010" {
+                "FILLED"
+            } else {
+                "PARTIALLY_FILLED"
+            };
+            let mut update = perp_update(&cloid, "TRADE", status, last, cum, "0.010", trade);
+            update["o"]["L"] = json!(price.to_string());
+            for event in orders.on_perp_stream_event(&update, 3_000).unwrap() {
+                manager
+                    .apply_order_event(event.event)
+                    .unwrap_or_else(|error| panic!("{side:?} fill at {price}: {error}"));
+            }
+            let left = manager.live_order(&ids[2]).unwrap().remaining_quantity;
+            assert!(
+                (left - (0.010 - cum.parse::<f64>().unwrap())).abs() < 1e-9,
+                "{left}"
+            );
+        }
+        for (id, filled) in ids.iter().zip([0.002, 0.003, 0.005]) {
+            let order = manager.live_order(id).unwrap();
+            assert!(
+                (order.filled_quantity - filled).abs() < 1e-9,
+                "{side:?} {id}"
+            );
+        }
+        assert_eq!(
+            manager.live_order(&ids[2]).unwrap().status,
+            OrderStatus::Filled
+        );
+        assert!(!orders.has_open_orders());
+    }
+}
+
 fn rest_trade(trade_id: u64, qty: &str) -> super::orders::RestTrade {
     super::orders::RestTrade {
         trade_id,

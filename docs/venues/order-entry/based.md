@@ -53,6 +53,7 @@ keeping its `orderId` and `clientOrderId`.
 - **Quantity:** Based expects the order's *total* size, including what has already filled. A total at or below that amount cancels the order.
 - **What cannot change:** the side, `post_only`, and `time_in_force` (`GTC`/`GTX`).
 - **A refused modify leaves the old order resting, untouched** (`rejected_modify_keeps_parent: true`), for example when a post-only order would cross (`-5022`). Monte reports `CancelRejected(BatchRolledBack)` for the parent and `Rejected` for the child.
+- **Late fills:** a fill from before the modify can arrive after its reply. One at a price worse than the new limit stays with the parent, and reduces the remaining quantity of the child.
 - **One at a time:** the two orders share a `clientOrderId`, so modifies are not [pipelined](../../concepts/order-management.md#pipelined-modifies).
 - **Spot** has no modify. Config validation rejects `price_change_mode: "modify"`.
 

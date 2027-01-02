@@ -78,6 +78,9 @@ On **USD-M**:
   the modify lowered a buy or raised a sell, a fill at a price worse than the new
   limit must be the old order's. Missed fills up to the last such one are recorded
   on the old order.
+- **Fills that arrive after the reply** follow the same rule. One at a price worse
+  than the new limit is recorded on the old order, and reduces the remaining
+  quantity of the new one.
 
 #### Local checks
 

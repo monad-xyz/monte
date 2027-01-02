@@ -23,7 +23,7 @@ pub(crate) struct HeldModify {
     pub(crate) stamp: Stamp,
 }
 
-fn worse(side: Side, price: u64, limit: u64) -> bool {
+pub(super) fn worse(side: Side, price: u64, limit: u64) -> bool {
     match side {
         Side::Buy => price > limit,
         Side::Sell => price < limit,

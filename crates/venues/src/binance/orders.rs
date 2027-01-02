@@ -431,6 +431,7 @@ impl BinanceOrders {
             client_order_id: cloid.clone(),
             post_only: request.post_only,
             price_ticks,
+            modified_from: Vec::new(),
             cancel_all_followup: false,
             order_id: None,
             placing: true,
@@ -605,6 +606,7 @@ impl BinanceOrders {
                     client_order_id: child_cloid.clone(),
                     post_only: request.submit.post_only,
                     price_ticks,
+                    modified_from: Vec::new(),
                     cancel_all_followup: false,
                     order_id: None,
                     placing: true,
@@ -657,6 +659,7 @@ impl BinanceOrders {
                     client_order_id: parent_cloid,
                     post_only: request.submit.post_only,
                     price_ticks,
+                    modified_from: Vec::new(),
                     cancel_all_followup: false,
                     order_id: parent_oid,
                     placing: true,
@@ -793,7 +796,8 @@ impl BinanceOrders {
         } else {
             format!("binance-{}-{}", input.order_id, input.stamp.timestamp())
         };
-        let events = order.execute(&input, id, steps, qty, fee)?;
+        let ticks = self.units.price_to_ticks(input.price);
+        let events = order.execute(&input, id, steps, ticks, qty, fee)?;
         if input.trade_id > 0 {
             self.seen_trades.insert(input.trade_id);
             self.last_trade_id = Some(

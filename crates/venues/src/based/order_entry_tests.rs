@@ -2161,6 +2161,75 @@ fn recovery_splits_fills_around_a_modify_that_lowered_a_buy() {
 }
 
 #[test]
+fn fill_reported_after_the_modify_reply_stays_on_the_parent() {
+    use super::orders::RestCallResult;
+    let mut orders = test_based_orders();
+    let parent = InternalOrderId::from("p1");
+    let child = InternalOrderId::from("c1");
+    let sent = orders
+        .submit(&submit_req("p1", Side::Buy, 48000.0, 0.010, true), 10)
+        .unwrap();
+    let (_, cloid) = sent
+        .params
+        .iter()
+        .find(|(key, _)| *key == "newClientOrderId")
+        .unwrap();
+    orders
+        .on_submit_reply(
+            &parent,
+            RestCallResult::Ok(json!({"orderId": 1001, "status": "NEW", "updateTime": 100})),
+            11,
+        )
+        .unwrap();
+    orders
+        .replace(
+            &ReplaceOrderRequest {
+                cancel: cancel_req("p1", Side::Buy),
+                submit: submit_req("c1", Side::Buy, 47000.0, 0.010, true),
+            },
+            12,
+        )
+        .unwrap();
+    orders
+        .on_modify_reply(
+            &parent,
+            &child,
+            RestCallResult::Ok(json!({
+                "orderId": 1001, "status": "PARTIALLY_FILLED", "origQty": "0.010",
+                "executedQty": "0.004", "updateTime": 101
+            })),
+            13,
+        )
+        .unwrap();
+    let mut fills = Vec::new();
+    for (trade, price, last, cum, status) in [
+        (301, "48000", "0.004", "0.004", "PARTIALLY_FILLED"),
+        (302, "47000", "0.006", "0.010", "FILLED"),
+    ] {
+        let update = json!({
+            "e": "ORDER_TRADE_UPDATE", "E": 102, "o": {
+                "s": "BTCUSDT", "c": cloid, "i": 1001, "x": "TRADE", "X": status, "q": "0.010",
+                "p": price, "l": last, "L": price, "z": cum, "n": "0", "N": "USDT", "m": true,
+                "t": trade, "T": 102
+            }
+        });
+        for event in orders.on_stream_event(&update, 14).unwrap() {
+            if let OrderEvent::Filled {
+                internal_order_id,
+                price,
+                ..
+            } = event.event
+            {
+                fills.push((internal_order_id.to_string(), price));
+            }
+        }
+    }
+    assert_eq!(fills, [("p1".into(), 48000.0), ("c1".into(), 47000.0)]);
+    assert!(!orders.has_open_orders());
+    assert_eq!(orders.expected_perp_position_steps(), 10);
+}
+
+#[test]
 fn recovery_retains_exact_total_across_rest_queries() {
     let mut orders = test_based_orders();
     let id = InternalOrderId::from("p1");

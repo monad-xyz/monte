@@ -650,17 +650,24 @@ fn modify_bid_on(instrument: &str, price: f64) -> OrderIntent {
 }
 
 #[test]
-fn simulated_modify_total_counts_fills_on_either_side_of_the_ack() {
-    for (instrument, before_ack, expected) in [
-        ("KALSHI.TEST", true, 7.),
-        ("KALSHI.TEST", false, 7.),
-        ("BINANCE.BTCUSDTP", true, 7.),
-        ("BINANCE.BTCUSDTP", false, 7.),
-        ("OKX.BTCUSDTP", true, 7.),
-        ("BASED.BTCUSDP", true, 7.),
-        ("BINANCE.BTCUSDT", true, 10.),
+fn modify_total_counts_fills_on_either_side_of_the_ack() {
+    for (instrument, simulated, before_ack, expected) in [
+        ("KALSHI.TEST", true, true, 7.),
+        ("KALSHI.TEST", true, false, 7.),
+        ("BINANCE.BTCUSDTP", true, true, 7.),
+        ("BINANCE.BTCUSDTP", true, false, 7.),
+        ("OKX.BTCUSDTP", true, true, 7.),
+        ("BASED.BTCUSDP", true, true, 7.),
+        ("BINANCE.BTCUSDT", true, true, 10.),
+        ("KALSHI.TEST", false, false, 7.),
+        ("BINANCE.BTCUSDTP", false, false, 7.),
+        ("OKX.BTCUSDTP", false, false, 7.),
+        ("BASED.BTCUSDP", false, false, 7.),
+        ("BINANCE.BTCUSDT", false, false, 10.),
+        // The total may have been sent after this fill, and include it.
+        ("BINANCE.BTCUSDTP", false, true, 10.),
     ] {
-        let mut manager = live_bid_on(instrument).with_modify_total_fixed_at_intent(true);
+        let mut manager = live_bid_on(instrument).with_modify_total_fixed_at_intent(simulated);
         let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
         let child = InternalOrderId::from("Strategy:test|Quoter:q1|buy|2");
         manager
@@ -686,7 +693,7 @@ fn simulated_modify_total_counts_fills_on_either_side_of_the_ack() {
         assert_eq!(
             manager.live_order(&child).unwrap().remaining_quantity,
             expected,
-            "{instrument} before_ack={before_ack}"
+            "{instrument} simulated={simulated} before_ack={before_ack}"
         );
         manager
             .apply_order_event(bid_fill(140, &child, "child-fill", expected))
