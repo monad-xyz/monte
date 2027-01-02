@@ -473,8 +473,10 @@
           throw error;
         }
         render(payload, { urlMode: options.urlMode || "replace" });
+        setLoading(false);
       } catch (error) {
         if (id !== requestId) return;
+        setLoading(false);
         els.status.textContent = "error";
         // A 4xx is a selection the API refuses, such as too long a range.
         els.source.textContent = error.status >= 400 && error.status < 500 ? "invalid selection" : "database error";
@@ -485,8 +487,6 @@
         els.charts.replaceChildren();
         hourlyRows = [];
         updateTableRows();
-      } finally {
-        if (id === requestId) setLoading(false);
       }
     }
 
