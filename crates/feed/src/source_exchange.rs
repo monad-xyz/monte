@@ -52,7 +52,8 @@ pub enum SourceExchange {
     Slipstream,
     /// Pendle V2 AMM pools (`PT` and `YT`), projected into coupled books in `accountingAsset`.
     Pendle,
-    /// Pendle off-chain Limit Order Book (`PT` and `YT`), pulsed Socket.IO snapshots in `accountingAsset`.
+    /// Pendle off-chain Limit Order Book, pulsed Socket.IO snapshots: one book in implied yield per
+    /// market, or the `PT` and `YT` books in `accountingAsset` of older recordings.
     PendleLob,
     Upbit,
     /// Databento order-by-order subscriptions (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`,

@@ -5,10 +5,12 @@ use super::run_from_env;
 use crate::recorder_common::now_timestamp_ns;
 use crate::replay::HistoricalMarketDataReader;
 use crate::test_env::{
-    archived_rows, run_until_done, segment_definition, segment_files, serve_json, with_recorder_env,
+    archived_rows, captured_envelopes, capturing_nats, run_until_done, segment_definition,
+    segment_files, serve_json, with_recorder_env,
 };
 use futures_util::{SinkExt, StreamExt};
-use monte_core::InstrumentId;
+use monte_core::{InstrumentId, Side};
+use monte_engine::MarketDataPacket;
 use monte_venues::pendle_lob::{MarketDefinition, socket_room};
 use serde_json::{Value as JsonValue, json};
 use std::collections::HashMap;
@@ -29,6 +31,28 @@ fn rows(root: &Path) -> Vec<JsonValue> {
         .iter()
         .flat_map(|path| archived_rows(path))
         .collect()
+}
+
+/// What replay reads back from the archive under `root`, after checking that
+/// the `envelopes` published live held the same packets.
+fn replayed_as_published(
+    root: &Path,
+    published: &std::sync::Mutex<Vec<Vec<u8>>>,
+    envelopes: usize,
+) -> Vec<MarketDataPacket> {
+    let live = captured_envelopes(published, SUSDE, envelopes);
+    let sequences: Vec<_> = live
+        .iter()
+        .map(|envelope| envelope.meta.publisher_sequence.unwrap())
+        .collect();
+    assert_eq!(sequences, (0..envelopes as u64).collect::<Vec<_>>());
+    let live: Vec<_> = live.into_iter().filter_map(|env| env.packet).collect();
+    let replayed = HistoricalMarketDataReader::new(Some(root.join("market_data")))
+        .unwrap()
+        .load_packets(&InstrumentId::from(SUSDE), 0, i64::MAX as u64 / 2)
+        .unwrap();
+    assert_eq!(live, replayed, "live packets are the packets replay builds");
+    replayed
 }
 
 /// The payloads of the archived on-chain fills.
@@ -221,7 +245,7 @@ fn a_market_is_listed_once_at_a_precision_pendle_offers() {
 }
 
 #[test]
-fn books_are_archived_as_pendle_sent_them() {
+fn books_are_archived_as_sent_and_published_and_replayed_in_yield() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let rest_url = runtime.block_on(serve_json(|_, _| (200, susde_api_json())));
     // A normal book, a crossed one with a repeated rate and a zero size, and
@@ -274,6 +298,7 @@ fn books_are_archived_as_pendle_sent_them() {
         },
     )])));
 
+    let (nats_url, published) = capturing_nats();
     with_recorder_env(
         "pendle_lob_raw_books",
         &[json!({
@@ -285,6 +310,7 @@ fn books_are_archived_as_pendle_sent_them() {
             ("PENDLE_LOB_REST_URL", Some(rest_url.as_str())),
             ("PENDLE_LOB_WS_URL", Some(ws_url.as_str())),
             ("PENDLE_LOB_ENABLE_FILLS", Some("false")),
+            ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
         ],
         |root| {
             run_until_done(&runtime, run_from_env).expect_err("closed by server");
@@ -306,13 +332,30 @@ fn books_are_archived_as_pendle_sent_them() {
                 assert_eq!(row["timestampNs"], row["receivedTimestampNs"]);
             }
 
-            let reader = HistoricalMarketDataReader::new(Some(root.join("market_data"))).unwrap();
-            let error = reader
-                .load_packets(&InstrumentId::from(SUSDE), 0, u64::MAX / 2)
-                .unwrap_err();
-            assert!(
-                format!("{error:#}").contains("cannot be replayed yet"),
-                "{error:#}"
+            let packets = replayed_as_published(root, &published, books.len());
+            let levels: Vec<_> = packets
+                .iter()
+                .map(|packet| {
+                    let book = packet.updates()[0].as_book_snapshot().unwrap();
+                    let side = |levels: &[monte_feed::FeedBookLevel]| -> Vec<_> {
+                        levels.iter().map(|l| (l.price, l.quantity())).collect()
+                    };
+                    (side(&book.bids), side(&book.asks))
+                })
+                .collect();
+            assert_eq!(
+                levels,
+                [
+                    (
+                        vec![
+                            (0.0477, 1_456_517.223_047_010_6),
+                            (0.04765, 184_641.172_216_517_53)
+                        ],
+                        vec![(0.05149, 1_713_086.193_170_461_9)],
+                    ),
+                    (vec![(0.06, 3e-18)], vec![(0.05, 1e-18)]),
+                    (vec![], vec![]),
+                ]
             );
         },
     );
@@ -682,6 +725,7 @@ fn fills_are_archived_with_the_index_at_their_block() {
         (200, json!({"jsonrpc": "2.0", "id": id, "result": result}))
     }));
 
+    let (nats_url, published) = capturing_nats();
     with_recorder_env(
         "pendle_lob_fills",
         &[json!({"chain_id":143,"market_address":SUSDE_MARKET})],
@@ -689,6 +733,7 @@ fn fills_are_archived_with_the_index_at_their_block() {
             ("PENDLE_LOB_REST_URL", Some(&rest)),
             ("PENDLE_LOB_WS_URL", Some(&ws_url)),
             ("PENDLE_LOB_ENABLE_FILLS", Some("true")),
+            ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
             ("PENDLE_LOB_FILLS_POLL_MS", Some("50")),
             ("RPC_URL", Some(&rpc_url)),
             ("RPC_WEBSOCKET_URL", None),
@@ -701,8 +746,8 @@ fn fills_are_archived_with_the_index_at_their_block() {
             let sequences: Vec<_> = rows.iter().map(|row| &row["sequenceNumber"]).collect();
             assert_eq!(
                 sequences,
-                [0, 1, 2, 3],
-                "one book and three fills: {rows:#?}"
+                [0, 1, 2, 2],
+                "one book and three fills, two in one envelope: {rows:#?}"
             );
             let times: Vec<_> = rows
                 .iter()
@@ -753,6 +798,25 @@ fn fills_are_archived_with_the_index_at_their_block() {
                     fill(0, sy_900, pt, "1100000000000000000", 101, 4, "a"),
                     fill(1, pt, sy_800, "1200000000000000000", 102, 1, "b"),
                     fill(1, pt, sy_800, "1200000000000000000", 103, 1, "c"),
+                ]
+            );
+
+            let packets = replayed_as_published(root, &published, 3);
+            let trades: Vec<_> = packets[1..]
+                .iter()
+                .flat_map(MarketDataPacket::updates)
+                .map(|update| {
+                    let trade = update.as_trade_update().unwrap();
+                    (trade.side, trade.size, update.header.venue_timestamp_ns)
+                })
+                .collect();
+            // The maker who bought PT sold yield, so that taker bought it.
+            assert_eq!(
+                trades,
+                [
+                    (Side::Buy, 1_000.0, Some(101_000_000_000)),
+                    (Side::Sell, 1_000.0, Some(102_000_000_000)),
+                    (Side::Sell, 1_000.0, Some(103_000_000_000)),
                 ]
             );
         },
@@ -868,16 +932,18 @@ fn make_susde_index_log(
 fn record_late_fill(app: &mut super::App, received_ns: i64) {
     let log = make_susde_fill_log("0x65", "0x1", "0x2", "0x4", 0, 900, 1_000, 900);
     let min_received_ns = app.last_rotation_ns;
-    app.instruments[0].record(
-        received_ns,
-        min_received_ns,
-        Some(101_000_000_000),
-        Payload::Fill {
-            fill: super::fills::decode_order_filled_v2(&serde_json::from_value(log).unwrap())
-                .unwrap(),
-            py_index: 1_000_000_000_000_000_000u64.into(),
-        },
-    );
+    app.instruments[0]
+        .record(
+            received_ns,
+            min_received_ns,
+            Some(101_000_000_000),
+            Payload::Fill {
+                fill: super::fills::decode_order_filled_v2(&serde_json::from_value(log).unwrap())
+                    .unwrap(),
+                py_index: 1_000_000_000_000_000_000u64.into(),
+            },
+        )
+        .unwrap();
 }
 
 fn recorder_with_archived_book() -> (std::path::PathBuf, super::App, i64, i64) {
@@ -919,21 +985,46 @@ fn recorder_with_archived_book() -> (std::path::PathBuf, super::App, i64, i64) {
         instruments: vec![inst_cfg],
         fill_chains: Vec::new(),
     };
-    let mut app = super::App::from_config(cfg, schema).unwrap();
+    let mut app = super::App::from_config(
+        cfg,
+        schema,
+        crate::live_publish::BestEffortNatsPublisher::disabled(),
+    )
+    .unwrap();
     let base_ns = (now_timestamp_ns().unwrap() / 1_000_000_000 + 2) * 1_000_000_000;
     let snap_ts = base_ns + 100_000_000;
     let min_received_ns = app.last_rotation_ns;
-    app.instruments[0].record(
-        snap_ts,
-        min_received_ns,
-        None,
-        Payload::Book(Book {
-            long_yield_entries: Some(Vec::new()),
-            short_yield_entries: None,
-        }),
-    );
-    app.release_all().unwrap();
+    app.instruments[0]
+        .record(
+            snap_ts,
+            min_received_ns,
+            None,
+            Payload::Book(Book {
+                long_yield_entries: Some(Vec::new()),
+                short_yield_entries: None,
+            }),
+        )
+        .unwrap();
+    app.flush_all().unwrap();
     (tmp, app, base_ns, snap_ts)
+}
+
+/// A fill that arrives after a book was published keeps its own packet, even
+/// with an older receive time.
+#[test]
+fn a_late_fill_replays_apart_from_the_book_published_before_it() {
+    let (tmp, mut app, _, snap_ts) = recorder_with_archived_book();
+    record_late_fill(&mut app, snap_ts - 1);
+    app.flush_all().unwrap();
+    app.close_writers().unwrap();
+    let replayed = HistoricalMarketDataReader::new(Some(tmp.clone()))
+        .unwrap()
+        .load_packets(&InstrumentId::from(SUSDE), 0, i64::MAX as u64 / 2)
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(app.instruments[0].live.sequences_taken(), 2);
+    let times: Vec<_> = replayed.iter().map(MarketDataPacket::timestamp).collect();
+    assert_eq!(times, [snap_ts as u64, snap_ts as u64 + 1]);
 }
 
 #[test]
@@ -951,7 +1042,7 @@ fn delayed_fill_across_segment_rotation_does_not_reopen_finalized_segment() {
     // Stale fill from before the rotation must be clamped to >= rotation_ts,
     // landing in the next segment rather than reopening the finalized file.
     record_late_fill(&mut app, stale_fill_ts);
-    app.release_all().unwrap();
+    app.flush_all().unwrap();
     app.close_writers().unwrap();
     let files = segment_files(&tmp.join("pendlelob").join("events"));
     assert_eq!(
@@ -1755,22 +1846,6 @@ async fn stale_http_heads_do_not_reset_stalled_scan_timeout() {
 async fn quiet_ws_allows_http_poll_after_silence_limit() {
     run_probe(Probe::Quiet).await
 }
-#[test]
-fn a_fill_received_before_the_last_book_keeps_rows_in_order() {
-    let (tmp, mut app, _, snap_ts) = recorder_with_archived_book();
-    record_late_fill(&mut app, snap_ts - 1);
-    app.release_all().unwrap();
-    app.close_writers().unwrap();
-    let files = segment_files(&tmp.join("pendlelob").join("events"));
-    let rows = archived_rows(&files[0]);
-    let _ = std::fs::remove_dir_all(&tmp);
-    assert_eq!(rows.len(), 2);
-    for (index, row) in rows.iter().enumerate() {
-        assert_eq!(row["sequenceNumber"], index);
-        assert_eq!(row["receivedTimestampNs"], snap_ts);
-    }
-}
-
 #[test]
 fn market_requests_and_fill_chains_cover_all_nine_chains() {
     use super::config::{InstrumentConfig, resolve_fill_chains};
