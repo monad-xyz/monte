@@ -29,8 +29,10 @@ implied_apy     = libm::expm1(ln_implied_rate)
 
 Because `ImpliedApy` operates on any upstream price Signal, it works identically
 on Pendle AMM books ([`PENDLE`](../venues/market-data/pendle.md)), Pendle limit
-order books ([`PENDLELOB`](../venues/market-data/pendle-lob.md)), BBO levels,
-depth walks (`PriceForNotional`), and trade prices.
+order books in older recordings, BBO levels, depth walks (`PriceForNotional`),
+and trade prices. A new
+[`PENDLELOB`](../venues/market-data/pendle-lob.md) recording holds a book that is
+already quoted in yield, so read it directly.
 
 ## Behavior And Validity
 
@@ -60,6 +62,8 @@ pt_ask_apy = ImpliedApy(BookField(PT, "ask", "price", 0), expiry_s=EXPIRY_S)
 
 ## Related Signals
 
+- [`PriceFromApy`](price-from-apy.md): the inverse, from an APY to a `PT` or
+  `YT` price.
 - [`TimeToExpiry`](time-to-expiry.md): remaining time to maturity in years or
   seconds.
 - [`Midpoint`](midpoint.md), [`Microprice`](microprice.md),

@@ -55,9 +55,8 @@ class TimeToExpiry(Signal):
         return f"TimeToExpiry(expiry_s={self.expiry_s}{suffix})"
 
 
-@dataclass(frozen=True)
-class ImpliedApy(Signal):
-    """Annualized implied APY from a zero-coupon PT (or YT) price Signal and expiry."""
+class _MaturityConversion(Signal):
+    """An `input` Signal converted between an APY and a PT or YT price."""
 
     def __init__(
         self,
@@ -72,7 +71,7 @@ class ImpliedApy(Signal):
         params: dict[str, Any] = {"input": input, "expiry_s": expiry_s}
         if is_yt_price:
             params["is_yt_price"] = True
-        super().__init__(name="ImpliedApy", params=params)
+        super().__init__(name=type(self).__name__, params=params)
 
     @property
     def input(self) -> Signal:
@@ -89,16 +88,26 @@ class ImpliedApy(Signal):
     def _readable_str(self) -> str:
         suffix = ", is_yt_price" if self.is_yt_price else ""
         return (
-            f"ImpliedApy(input={_readable_ref(self.input)}, "
+            f"{self.name}(input={_readable_ref(self.input)}, "
             f"expiry_s={self.expiry_s}{suffix})"
         )
 
     def _compact_readable_str(self) -> str:
         suffix = ", is_yt_price" if self.is_yt_price else ""
         return (
-            f"ImpliedApy(input={_compact_readable_ref(self.input)}, "
+            f"{self.name}(input={_compact_readable_ref(self.input)}, "
             f"expiry_s={self.expiry_s}{suffix})"
         )
+
+
+@dataclass(frozen=True, init=False)
+class ImpliedApy(_MaturityConversion):
+    """Annualized implied APY from a zero-coupon PT (or YT) price Signal and expiry."""
+
+
+@dataclass(frozen=True, init=False)
+class PriceFromApy(_MaturityConversion):
+    """PT (or YT) price at an annual APY `input`, such as a PENDLELOB level. Inverts `ImpliedApy`."""
 
 
 @dataclass(frozen=True)
@@ -147,6 +156,7 @@ class RealizedApy(Signal):
 
 __all__ = [
     "ImpliedApy",
+    "PriceFromApy",
     "RealizedApy",
     "TimeToExpiry",
 ]

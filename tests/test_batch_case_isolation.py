@@ -29,6 +29,7 @@ from monte.signals import (
     Midpoint,
     Now,
     PreviousPacket,
+    PriceFromApy,
     Signal,
     TimeClock,
     TimeLag,
@@ -341,6 +342,7 @@ class BatchCaseIsolationTest(unittest.TestCase):
             "now": LinearCombination([1.0, 1e-15, 1.0], [midpoint, Now(), now_offset]),
             "time_to_expiry": near(TimeToExpiry(expiry_s, "seconds"), 1e-6),
             "implied_apy": near(ImpliedApy(midpoint, expiry_s + 10_000_000), 1e-6),
+            "price_from_apy": near(PriceFromApy(midpoint, expiry_s + 10_000_000), 1e-6),
         }
         cases = {name: strategy(valuation) for name, valuation in valuations.items()}
         cases["peer"] = strategy(EMA(Midpoint(BINANCE), TimeClock(0.1), Constant(5)))
