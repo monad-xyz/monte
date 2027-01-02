@@ -2,8 +2,8 @@
 //! classification.
 
 use super::signing::{
-    PolymarketApiCredentials, PolymarketSignatureType, PostOrderBody, decimal_u256_to_word,
-    l2_headers,
+    PolymarketApiCredentials, PolymarketSignatureType, PostOrderBody, checksum_address,
+    decimal_u256_to_word, format_i64_stack,
 };
 use super::units::{TickRounding, parse_raw_atoms};
 use super::{MarketDefinition, MarketId, fetch_definitions};
@@ -11,7 +11,10 @@ use crate::market_rest::get_json;
 use bigdecimal::{BigDecimal, RoundingMode};
 use monte_execution::RejectReason;
 use num_traits::ToPrimitive;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{
+    Client, Method, StatusCode,
+    header::{HeaderName, HeaderValue},
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -20,6 +23,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const REST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PAGINATION_PAGES: usize = 50;
+static POLY_ADDRESS_HEADER: HeaderName = HeaderName::from_static("poly_address");
+static POLY_SIGNATURE_HEADER: HeaderName = HeaderName::from_static("poly_signature");
+static POLY_TIMESTAMP_HEADER: HeaderName = HeaderName::from_static("poly_timestamp");
+static POLY_API_KEY_HEADER: HeaderName = HeaderName::from_static("poly_api_key");
+static POLY_PASSPHRASE_HEADER: HeaderName = HeaderName::from_static("poly_passphrase");
 
 /// Deserialize a JSON field that may be missing OR explicitly `null` (common in
 /// Go-backed APIs for nil slices/maps/strings) as `T::default()`.
@@ -245,7 +253,11 @@ impl std::error::Error for RestError {}
 pub struct PolymarketRestClient {
     http: Client,
     base_url: String,
-    signer_address: [u8; 20],
+    address_header: HeaderValue,
+    api_key_header: HeaderValue,
+    /// Marked `set_sensitive(true)` for header redaction; note that `HeaderValue`'s
+    /// underlying `Bytes` buffer is not zeroized on drop.
+    passphrase_header: HeaderValue,
     creds: PolymarketApiCredentials,
 }
 
@@ -260,10 +272,20 @@ impl PolymarketRestClient {
             .tcp_nodelay(true)
             .build()
             .map_err(|e| format!("failed to build Polymarket HTTP client: {e}"))?;
+        let address_header = HeaderValue::from_str(&checksum_address(&signer_address))
+            .map_err(|e| format!("invalid Polymarket signer address header: {e}"))?;
+        let mut api_key_header = HeaderValue::from_str(&creds.api_key)
+            .map_err(|e| format!("invalid Polymarket API key header: {e}"))?;
+        api_key_header.set_sensitive(true);
+        let mut passphrase_header = HeaderValue::from_str(creds.passphrase())
+            .map_err(|e| format!("invalid Polymarket API passphrase header: {e}"))?;
+        passphrase_header.set_sensitive(true);
         Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_owned(),
-            signer_address,
+            address_header,
+            api_key_header,
+            passphrase_header,
             creds,
         })
     }
@@ -579,6 +601,38 @@ impl PolymarketRestClient {
             .await
     }
 
+    fn build_l2_headers(
+        &self,
+        ts: i64,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Result<[(&'static HeaderName, HeaderValue); 5], RestError> {
+        // L2 HMAC signs the URL path WITHOUT query string (matching rs-clob-client-v2 `request.url().path()`).
+        let signature = self.creds.l2_hmac_signature(ts, method, path, body);
+        let mut ts_buf = [0u8; 20];
+        let ts_len = format_i64_stack(ts, &mut ts_buf);
+        let timestamp_header = HeaderValue::from_str(
+            std::str::from_utf8(&ts_buf[..ts_len]).expect("formatted i64 is ASCII"),
+        )
+        .map_err(|e| RestError {
+            status: None,
+            message: format!("invalid Polymarket timestamp header: {e}"),
+        })?;
+        let mut signature_header = HeaderValue::from_str(&signature).map_err(|e| RestError {
+            status: None,
+            message: format!("invalid Polymarket signature header: {e}"),
+        })?;
+        signature_header.set_sensitive(true);
+        Ok([
+            (&POLY_ADDRESS_HEADER, self.address_header.clone()),
+            (&POLY_SIGNATURE_HEADER, signature_header),
+            (&POLY_TIMESTAMP_HEADER, timestamp_header),
+            (&POLY_API_KEY_HEADER, self.api_key_header.clone()),
+            (&POLY_PASSPHRASE_HEADER, self.passphrase_header.clone()),
+        ])
+    }
+
     async fn send_json<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -604,23 +658,16 @@ impl PolymarketRestClient {
                 message: format!("system clock error: {e}"),
             })?
             .as_secs() as i64;
-        // L2 HMAC signs the URL path WITHOUT query string (matching rs-clob-client-v2 `request.url().path()`).
-        let headers = l2_headers(
-            &self.signer_address,
-            &self.creds,
+        let headers = self.build_l2_headers(
             ts,
             method.as_str(),
             url.path(),
             body.as_deref().unwrap_or(""),
-        )
-        .map_err(|message| RestError {
-            status: None,
-            message,
-        })?;
+        )?;
 
         let mut req = self.http.request(method, url);
-        for (k, v) in headers {
-            req = req.header(k, v);
+        for (name, value) in headers {
+            req = req.header(name, value);
         }
         if let Some(raw_body) = body {
             req = req
@@ -949,5 +996,75 @@ mod tests {
         .unwrap();
         assert!(trade.taker_order_id.is_empty());
         assert!(trade.maker_orders.is_empty());
+    }
+
+    #[test]
+    fn l2_header_names_use_underscores_and_mark_credentials_sensitive() {
+        assert_eq!(POLY_ADDRESS_HEADER.as_str(), "poly_address");
+        assert_eq!(POLY_SIGNATURE_HEADER.as_str(), "poly_signature");
+        assert_eq!(POLY_TIMESTAMP_HEADER.as_str(), "poly_timestamp");
+        assert_eq!(POLY_API_KEY_HEADER.as_str(), "poly_api_key");
+        assert_eq!(POLY_PASSPHRASE_HEADER.as_str(), "poly_passphrase");
+
+        let creds = PolymarketApiCredentials::new(
+            "00000000-0000-0000-0000-000000000000".to_owned(),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+            "super-secret-passphrase".to_owned(),
+        )
+        .unwrap();
+        let signer_address = [0x11; 20];
+        let client =
+            PolymarketRestClient::new("https://clob.polymarket.com", signer_address, creds)
+                .unwrap();
+
+        assert!(!client.address_header.is_sensitive());
+        assert!(client.api_key_header.is_sensitive());
+        assert!(client.passphrase_header.is_sensitive());
+
+        let headers = client
+            .build_l2_headers(1_796_977_860, "POST", "/order", "{}")
+            .unwrap();
+        let expected_names = [
+            ("poly_address", false),
+            ("poly_signature", true),
+            ("poly_timestamp", false),
+            ("poly_api_key", true),
+            ("poly_passphrase", true),
+        ];
+        for ((name, value), (expected_name, expected_sensitive)) in
+            headers.iter().zip(expected_names.iter())
+        {
+            assert_eq!(name.as_str(), *expected_name);
+            assert_eq!(value.is_sensitive(), *expected_sensitive);
+        }
+
+        // Verify exact HeaderMap names and sensitivity on an actual constructed request.
+        let mut req = client.http.request(
+            Method::POST,
+            reqwest::Url::parse("https://clob.polymarket.com/order").unwrap(),
+        );
+        for (name, value) in headers {
+            req = req.header(name, value);
+        }
+        let built = req.build().unwrap();
+        for (expected_name, expected_sensitive) in expected_names {
+            let val = built
+                .headers()
+                .get(expected_name)
+                .unwrap_or_else(|| panic!("missing header {expected_name}"));
+            assert_eq!(val.is_sensitive(), expected_sensitive);
+        }
+        for hyphenated in [
+            "poly-address",
+            "poly-signature",
+            "poly-timestamp",
+            "poly-api-key",
+            "poly-passphrase",
+        ] {
+            assert!(
+                built.headers().get(hyphenated).is_none(),
+                "unexpected hyphenated header {hyphenated}"
+            );
+        }
     }
 }
