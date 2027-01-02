@@ -82,19 +82,6 @@ pub(crate) fn validate_expected_fields(
     Ok(())
 }
 
-/// Select the expected instrument string applicable to `token_kind`.
-pub(crate) fn expected_for_kind<'a>(
-    token_kind: PendleTokenKind,
-    expected_instrument: Option<&'a str>,
-    expected_pt_instrument: Option<&'a str>,
-    expected_yt_instrument: Option<&'a str>,
-) -> Option<&'a str> {
-    match token_kind {
-        PendleTokenKind::Pt => expected_pt_instrument.or(expected_instrument),
-        PendleTokenKind::Yt => expected_yt_instrument.or(expected_instrument),
-    }
-}
-
 /// One entry in `MARKET_DATA_RECORDED_INSTRUMENTS` for `pendle_recorder`.
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

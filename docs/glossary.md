@@ -171,8 +171,10 @@ commit messages. Use these terms; do not introduce synonyms.
   `accountingAsset`, as in `PENDLE.143.PT_SUSDE_28JAN2027_9BF15C` and
   `PENDLE.143.YT_SUSDE_28JAN2027_9BF15C`; see
   [Pendle market data](venues/market-data/pendle.md).
-- **PENDLELOB**: off-chain Pendle limit order books on Pendle V2 markets,
-  pairing `PT` and `YT` books quoted in the SY's `accountingAsset`, as in
+- **PENDLELOB**: off-chain Pendle limit order books on Pendle V2 markets. Each
+  market has one book, quoted in implied yield, as in
+  `PENDLELOB.143.SUSDE_28JAN2027_9BF15C`. Older recordings hold a `PT` and a
+  `YT` book instead, quoted in the SY's `accountingAsset`, as in
   `PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C`; see
   [Pendle LOB market data](venues/market-data/pendle-lob.md).
 - **Instrument**: one tradable book on one venue. Its **instrument ID** is

@@ -2,16 +2,15 @@
 //!
 //! Connects to Pendle's Engine.IO v4 / Socket.IO v4 WebSocket
 //! (`wss://api-v2.pendle.finance/socket.io/?EIO=4&transport=websocket`,
-//! namespace `/pendle-v2`) with one dedicated connection per unique
-//! `(chain_id, market_address, precision_decimal)` room (because Pendle's
-//! `"order-book"` payload omits market identifiers).
+//! namespace `/pendle-v2`) with one connection per market, because Pendle's
+//! `"order-book"` payload omits market identifiers.
 //!
-//! Each pushed venue snapshot is normalized into paired `PT` and/or `YT` level books quoted in the
-//! SY's `accountingAsset`, archived under
-//! `pendlelob/events/<chain_id>_<market_address>_{pt,yt}/` as standard
-//! `LevelPayload::Snapshot` rows and published on NATS via `LiveBatcher` so
-//! live updates match `LevelArchive` replay byte for byte.
+//! A market has one book, in which makers quote an implied yield. The recorder
+//! archives each book message, and each on-chain fill, in Pendle's own fields
+//! under `pendlelob/events/<chain_id>_<market_address>/`. It computes no price
+//! and publishes no live stream.
 
+mod archive;
 pub(crate) mod config;
 pub(crate) mod fills;
 mod parse;
@@ -21,29 +20,20 @@ mod ws;
 mod tests;
 
 use crate::background_avro_writer::BackgroundAvroWriter;
-use crate::level_events::{ArchivedTradeSide, LevelPayload};
-use crate::live_publish::{
-    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
-};
 use crate::recorder_common::{ShutdownSignal, now_timestamp_ns};
 use crate::recorder_websocket::drain_ready_frames;
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, bail};
-use apache_avro::{Codec, Schema, types::Value};
+use apache_avro::{Codec, Schema};
+use archive::{Payload, RowHeader};
 use config::{Config, InstrumentConfig};
 use dotenvy::dotenv;
 use futures_util::{Stream, StreamExt, stream};
 use monte_venues::pendle_lob::VENUE;
-use parse::{
-    NormalizedBook, WireFrame, namespace_connect_packet, normalize_book, parse_wire_frame,
-    subscribe_packet,
-};
-use std::collections::BTreeMap;
+use parse::{WireFrame, namespace_connect_packet, parse_wire_frame, subscribe_packet};
 use std::path::PathBuf;
 use tokio::time::{Duration, Instant, interval, sleep_until};
 use ws::{AnyConnection, HANDSHAKE_TIMEOUT, HandshakeState, MarketConnection};
-
-type PendleLobPayload = LevelPayload<()>;
 
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
@@ -59,19 +49,34 @@ pub async fn run_from_env() -> Result<()> {
 
 struct InstrumentRuntime {
     config: InstrumentConfig,
-    live: LiveBatcher,
     writer: BackgroundAvroWriter,
+    next_sequence: i64,
     receive_floor_ns: i64,
-    crossed: bool,
 }
 
 impl InstrumentRuntime {
-    fn flush(&mut self) -> Result<()> {
-        self.live.flush();
-        // Replay groups rows by receive time. Preserve ties within a batch,
-        // but never merge an older queued fill into a published envelope.
-        self.receive_floor_ns = self.receive_floor_ns.saturating_add(1);
-        self.writer.release()
+    /// Archive one event. Its receive time is raised to `min_received_ns`, and
+    /// to the previous row's, so rows stay in order and never land in a
+    /// finalized segment. `event_ns` is the event's own time, if it has one.
+    fn record(
+        &mut self,
+        received_ns: i64,
+        min_received_ns: i64,
+        event_ns: Option<i64>,
+        payload: Payload,
+    ) {
+        let received_ns = received_ns.max(min_received_ns).max(self.receive_floor_ns);
+        self.receive_floor_ns = received_ns;
+        let header = RowHeader {
+            sequence_number: self.next_sequence,
+            timestamp_ns: event_ns.unwrap_or(received_ns),
+            received_ns,
+            symbol: self.config.instrument_symbol.clone(),
+            precision_decimal: self.config.precision_decimal,
+        };
+        self.next_sequence += 1;
+        self.writer
+            .hold_with(received_ns, move || archive::row(header, payload));
     }
 }
 
@@ -119,44 +124,26 @@ struct App {
 
 impl App {
     fn from_config(config: Config, schema: &'static Schema) -> Result<Self> {
-        let publisher = BestEffortNatsPublisher::from_env("pendle-lob-market-data-writer");
-        Self::from_config_with_publisher(config, schema, publisher)
-    }
-
-    fn from_config_with_publisher(
-        config: Config,
-        schema: &'static Schema,
-        publisher: BestEffortNatsPublisher,
-    ) -> Result<Self> {
         let recording_start_ns = now_timestamp_ns()?;
-        let publisher_session_id = new_publisher_session_id("pendlelob");
-        let mut instruments = Vec::with_capacity(config.instruments.len());
-        for inst in &config.instruments {
-            let live = LiveBatcher::new(
-                publisher.clone(),
-                LiveEnvelopeHeader::for_market(
-                    VENUE,
-                    &inst.instrument_symbol,
-                    Some("spot"),
-                    &publisher_session_id,
-                ),
-            );
-            let writer = new_background(
-                schema,
-                config.avro_codec.codec(),
-                config.data_dir.clone(),
-                inst,
-                recording_start_ns,
-                config.segment_duration,
-            )?;
-            instruments.push(InstrumentRuntime {
-                config: inst.clone(),
-                live,
-                writer,
-                receive_floor_ns: 0,
-                crossed: false,
-            });
-        }
+        let instruments = config
+            .instruments
+            .iter()
+            .map(|inst| {
+                Ok(InstrumentRuntime {
+                    config: inst.clone(),
+                    writer: new_background(
+                        schema,
+                        config.avro_codec.codec(),
+                        config.data_dir.clone(),
+                        inst,
+                        recording_start_ns,
+                        config.segment_duration,
+                    )?,
+                    next_sequence: 0,
+                    receive_floor_ns: 0,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             config,
             instruments,
@@ -166,7 +153,7 @@ impl App {
 
     async fn run(mut self) -> Result<()> {
         let result = self.run_loop().await;
-        let flush_result = self.flush_all();
+        let flush_result = self.release_all();
         let close_result = self.close_writers();
         result.and(flush_result).and(close_result)
     }
@@ -189,7 +176,7 @@ impl App {
                 _ = rotate_tick.tick() => {
                     let now_ns = now_timestamp_ns()?;
                     // A matured market goes quiet for good. Keep the others.
-                    connections.retain(|conn: &MarketConnection| !self.matured(&conn.targets, now_ns));
+                    connections.retain(|conn: &MarketConnection| !self.matured(conn.target, now_ns));
                     check_liveness(&connections)?;
                     self.close_expired_writers(now_ns)?;
                 }
@@ -209,16 +196,19 @@ impl App {
                 } => {
                     let batch = fill_msg
                         .ok_or_else(|| anyhow::anyhow!("{VENUE} on-chain fill watcher stopped unexpectedly"))??;
-                    let mut touched = Vec::new();
                     let min_received_ns = self.last_rotation_ns;
                     for item in batch {
-                        let inst = &mut self.instruments[item.target_index];
-                        record_trade(inst, item.received_ns, min_received_ns, item.block_ns, item.fill);
-                        if !touched.contains(&item.target_index) {
-                            touched.push(item.target_index);
-                        }
+                        self.instruments[item.target_index].record(
+                            item.received_ns,
+                            min_received_ns,
+                            Some(item.block_ns),
+                            Payload::Fill {
+                                fill: item.fill,
+                                py_index: item.py_index,
+                            },
+                        );
                     }
-                    flush_targets(&touched, &mut self.instruments)?;
+                    self.release_all()?;
                 }
                 // Service completed rooms while other upgrades are in flight.
                 Some(result) = opening.next() => connections.push(result?),
@@ -226,7 +216,7 @@ impl App {
                     connections: &mut connections,
                     start: poll_start,
                 } => {
-                    if self.matured(&connections[conn_idx].targets, now_timestamp_ns()?) {
+                    if self.matured(connections[conn_idx].target, now_timestamp_ns()?) {
                         connections.remove(conn_idx);
                         continue;
                     }
@@ -243,9 +233,8 @@ impl App {
                         let mut outbound: Vec<String> = Vec::new();
                         let label = conn.label.clone();
                         let room = conn.room.clone();
-                        let targets = conn.targets.clone();
                         let min_received_ns = self.last_rotation_ns;
-                        let instruments = &mut self.instruments;
+                        let instrument = &mut self.instruments[conn.target];
                         let mut state = conn.state;
                         let mut silence_update: Option<(u64, u64)> = None;
 
@@ -258,8 +247,7 @@ impl App {
                                 handle_text(
                                     &label,
                                     &room,
-                                    &targets,
-                                    instruments,
+                                    instrument,
                                     &mut state,
                                     conn.last_inbound,
                                     min_received_ns,
@@ -276,9 +264,7 @@ impl App {
                         if let Some((ping_interval_ms, ping_timeout_ms)) = silence_update {
                             conn.update_silence_from_open(ping_interval_ms, ping_timeout_ms);
                         }
-                        // Publish live envelopes before releasing held Avro rows so
-                        // waking the writer thread never delays live publication.
-                        flush_targets(&targets, &mut self.instruments)?;
+                        instrument.writer.release()?;
                         for reply in outbound {
                             conn.send_text(reply).await?;
                         }
@@ -290,54 +276,44 @@ impl App {
         Ok(())
     }
 
-    fn matured(&self, targets: &[usize], now_ns: i64) -> bool {
-        targets
-            .iter()
-            .all(|&idx| self.instruments[idx].config.expiry_ns <= now_ns)
+    fn matured(&self, target: usize, now_ns: i64) -> bool {
+        self.instruments[target].config.expiry_ns <= now_ns
     }
 
     fn open_connections(
         &self,
         now_ns: i64,
     ) -> impl Stream<Item = Result<MarketConnection>> + use<> {
-        // Group instruments by unique `(chain_id, market_address, precision_decimal)`
-        // room so paired PT/YT share one Socket.IO connection while separate
-        // markets stay isolated.
-        let mut by_room: BTreeMap<(u64, String, i8), (String, Vec<usize>)> = BTreeMap::new();
-        for (idx, inst) in self.instruments.iter().enumerate() {
-            if inst.config.expiry_ns <= now_ns {
+        let mut rooms = Vec::new();
+        for (target, inst) in self.instruments.iter().enumerate() {
+            let market = &inst.config;
+            if self.matured(target, now_ns) {
                 eprintln!(
                     "{VENUE} {}: matured, not recording its book",
-                    inst.config.instrument_symbol
+                    market.instrument_symbol
                 );
                 continue;
             }
-            let key = (
-                inst.config.chain_id,
-                inst.config.market_address.clone(),
-                inst.config.precision_decimal,
+            let label = format!(
+                "{}:{}:p{}",
+                market.chain_id, market.market_address, market.precision_decimal
             );
-            by_room
-                .entry(key)
-                .or_insert_with(|| (inst.config.room.clone(), Vec::new()))
-                .1
-                .push(idx);
+            rooms.push((label, market.room.clone(), target));
         }
         const MAX_CONNECTING: usize = 16;
         let ws_url = self.config.ws_url.clone();
         let silence_limit = self.config.silence_limit;
-        stream::iter(by_room)
-            .map(move |((chain_id, address, precision), (room, targets))| {
-                let label = format!("{chain_id}:{address}:p{precision}");
+        stream::iter(rooms)
+            .map(move |(label, room, target)| {
                 let url = ws_url.clone();
-                async move { ws::connect(&url, label, room, targets, silence_limit).await }
+                async move { ws::connect(&url, label, room, target, silence_limit).await }
             })
             .buffer_unordered(MAX_CONNECTING)
     }
 
-    fn flush_all(&mut self) -> Result<()> {
+    fn release_all(&mut self) -> Result<()> {
         for inst in &mut self.instruments {
-            inst.flush()?;
+            inst.writer.release()?;
         }
         Ok(())
     }
@@ -398,8 +374,7 @@ fn check_liveness(connections: &[MarketConnection]) -> Result<()> {
 fn handle_text(
     label: &str,
     room: &str,
-    targets: &[usize],
-    instruments: &mut [InstrumentRuntime],
+    instrument: &mut InstrumentRuntime,
     state: &mut HandshakeState,
     inbound: Instant,
     min_received_ns: i64,
@@ -438,125 +413,13 @@ fn handle_text(
             bail!("{VENUE} ({label}) Socket.IO namespace error: {msg}");
         }
         WireFrame::Ignored => {}
-        WireFrame::OrderBook(payload) => {
+        WireFrame::OrderBook(book) => {
             let HandshakeState::Subscribed { last_book } = state else {
                 bail!("{VENUE} ({label}) order-book before subscription");
             };
             *last_book = inbound;
-            for &idx in targets {
-                let inst = &mut instruments[idx];
-                let book =
-                    normalize_book(&payload, inst.config.pt_decimals, inst.config.token_kind)?;
-                // Some markets stay crossed for days. Report only the change.
-                let crossed = matches!(book, NormalizedBook::Crossed { .. });
-                if crossed && !inst.crossed {
-                    eprintln!(
-                        "{VENUE} {}: the book is crossed; the Feed holds strategies until it uncrosses",
-                        inst.config.instrument_symbol
-                    );
-                }
-                inst.crossed = crossed;
-                let (NormalizedBook::Valid { bids, asks } | NormalizedBook::Crossed { bids, asks }) =
-                    book;
-                record_snapshot(inst, received_ns, min_received_ns, bids, asks);
-            }
+            instrument.record(received_ns, min_received_ns, None, Payload::Book(book));
         }
     }
     Ok(())
-}
-
-fn record_snapshot(
-    inst: &mut InstrumentRuntime,
-    raw_received_ns: i64,
-    min_received_ns: i64,
-    bids: Vec<crate::level_events::Level>,
-    asks: Vec<crate::level_events::Level>,
-) {
-    let received_ns = raw_received_ns
-        .max(min_received_ns)
-        .max(inst.receive_floor_ns);
-    inst.receive_floor_ns = received_ns;
-    let payload: PendleLobPayload = LevelPayload::Snapshot { bids, asks };
-    let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
-    let sequence_number = inst.live.add(received_ns, received_ns, None, updates);
-    let symbol = inst.config.instrument_symbol.clone();
-    let precision = i32::from(inst.config.precision_decimal);
-    inst.writer.hold_with(received_ns, move || {
-        encode_avro_event(
-            sequence_number,
-            received_ns,
-            received_ns,
-            &symbol,
-            precision,
-            payload,
-        )
-    });
-}
-
-fn record_trade(
-    inst: &mut InstrumentRuntime,
-    raw_received_ns: i64,
-    min_received_ns: i64,
-    block_ns: i64,
-    fill: fills::NormalizedFill,
-) {
-    let received_ns = raw_received_ns
-        .max(min_received_ns)
-        .max(inst.receive_floor_ns);
-    inst.receive_floor_ns = received_ns;
-    let payload: PendleLobPayload = LevelPayload::Trade {
-        side: fill.side,
-        price: fill.price,
-        size: fill.size,
-        trade_id: fill.trade_id,
-        extra: (),
-    };
-    // One envelope can hold fills from several blocks. Preserve each
-    // trade's own pricing time even when they share a receive timestamp.
-    let mut update = monte_engine::MarketDataUpdate::trade_update(
-        inst.live.instrument_id().clone(),
-        monte_feed::TradeUpdate::new(received_ns as u64, fill.side, fill.price, fill.size),
-    );
-    update.header.venue_timestamp_ns = (block_ns != received_ns).then_some(block_ns as u64);
-    let updates = crate::live_publish::live_updates_from_market_data_updates(vec![update]);
-    let sequence_number = inst.live.add(block_ns, received_ns, None, updates);
-    let symbol = inst.config.instrument_symbol.clone();
-    let precision = i32::from(inst.config.precision_decimal);
-    inst.writer.hold_with(received_ns, move || {
-        encode_avro_event(
-            sequence_number,
-            block_ns,
-            received_ns,
-            &symbol,
-            precision,
-            payload,
-        )
-    });
-}
-
-fn flush_targets(targets: &[usize], instruments: &mut [InstrumentRuntime]) -> Result<()> {
-    for &idx in targets {
-        let inst = &mut instruments[idx];
-        inst.flush()?;
-    }
-    Ok(())
-}
-
-fn encode_avro_event(
-    sequence_number: i64,
-    event_ns: i64,
-    received_ns: i64,
-    symbol: &str,
-    precision_decimal: i32,
-    payload: PendleLobPayload,
-) -> Value {
-    Value::Record(vec![
-        ("eventType".to_owned(), payload.event_type()),
-        ("sequenceNumber".to_owned(), Value::Long(sequence_number)),
-        ("timestampNs".to_owned(), Value::Long(event_ns)),
-        ("receivedTimestampNs".to_owned(), Value::Long(received_ns)),
-        ("symbol".to_owned(), Value::String(symbol.to_owned())),
-        ("precisionDecimal".to_owned(), Value::Int(precision_decimal)),
-        ("payload".to_owned(), payload.to_avro()),
-    ])
 }

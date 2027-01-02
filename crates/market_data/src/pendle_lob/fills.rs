@@ -1,28 +1,14 @@
-//! Live on-chain `PendleLimitRouter.OrderFilledV2` fill ingestion for `PENDLELOB`.
+//! Live on-chain `PendleLimitRouter.OrderFilledV2` fills for `PENDLELOB`.
 //!
-//! Pendle's Socket.IO order-book stream publishes full resting limit-order
-//! snapshots without trade prints, while fills settle on chain through the
-//! deterministic `PendleLimitRouter` contract
-//! (`0x000000000000c9b3e2c3ec88b1b4c0cd853f4321`).
+//! Pendle's Socket.IO stream sends full books without trade prints, while
+//! fills settle on chain through the deterministic `PendleLimitRouter`
+//! contract (`0x000000000000c9b3e2c3ec88b1b4c0cd853f4321`). Each fill keeps the
+//! log's own fields, plus the `pyIndex` needed to price it, which the log
+//! leaves out.
 //!
-//! In `LimitMathCore.sol`:
-//! - `OrderType::SY_FOR_PT` (0) and `OrderType::YT_FOR_SY` (3) consume makers
-//!   resting in `shortYieldEntries` (PT Bids / YT Asks), so the taker sells PT
-//!   and buys YT.
-//! - `OrderType::PT_FOR_SY` (1) and `OrderType::SY_FOR_YT` (2) consume makers
-//!   resting in `longYieldEntries` (PT Asks / YT Bids), so the taker buys PT
-//!   and sells YT.
-//! - For direct SY settlements (`order.token == SY`) on `YT_FOR_SY` and
-//!   `SY_FOR_YT`, `netOutputToMaker` / `netInputFromMaker` carry exact SY
-//!   proceeds, so `yt_price = (sy_raw * pyIndex / 1e18) / py_raw` avoids the
-//!   `(r - 1)` division rounding amplification in `notionalVolume`.
-//! - For `SY_FOR_PT`, `PT_FOR_SY`, and routed non-SY settlements
-//!   (`order.token != SY`), `notionalVolume` is denominated in SY, so
-//!   `pt_price = (notionalVolume * pyIndex / 1e18) / py_raw` and
-//!   `yt_price = 1 - pt_price`.
-//! - `PendleYieldToken._pyIndexCurrent()` emits `NewInterestIndex` on the first
-//!   fill of each block, so watching `NewInterestIndex` on fill blocks keeps
-//!   `pyIndex` exact with zero per-fill `eth_call`s.
+//! `PendleYieldToken._pyIndexCurrent()` emits `NewInterestIndex` on the first
+//! fill of each block, so watching `NewInterestIndex` on fill blocks keeps
+//! `pyIndex` exact with zero per-fill `eth_call`s.
 
 mod blocks;
 
@@ -32,15 +18,12 @@ use crate::pendle::events::yt_new_interest_index_topic;
 use crate::recorder_common::now_timestamp_ns;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::StreamExt;
-use monte_core::Side;
 use monte_venues::evm::abi::{abi_words, address_word, event_topic_hex};
 use monte_venues::evm::hex::{address_hex, decode_hex_data, parse_contract_address};
 use monte_venues::evm::market_definition::view;
-use monte_venues::pendle::definition::PendleTokenKind;
 use monte_venues::pendle_lob::VENUE;
 use num_bigint::BigUint;
-use num_rational::Ratio;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::Zero;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -54,9 +37,6 @@ static ORDER_FILLED_V2_TOPIC: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static SCALE_1E18: LazyLock<BigUint> =
-    LazyLock::new(|| BigUint::from(1_000_000_000_000_000_000u128));
-
 /// Number of recently published fill identities retained across shallow reorgs.
 const DEDUP_CAPACITY: usize = 4_096;
 /// Maximum canonical block history retained for shallow reorg detection.
@@ -68,66 +48,26 @@ pub(crate) fn order_filled_v2_topic() -> &'static str {
     &ORDER_FILLED_V2_TOPIC
 }
 
-/// Pendle V2 `IPLimitOrderType.OrderType` enum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LimitOrderType {
-    SyForPt = 0,
-    PtForSy = 1,
-    SyForYt = 2,
-    YtForSy = 3,
-}
-
-impl LimitOrderType {
-    fn from_u8(raw: u8) -> Result<Self> {
-        match raw {
-            0 => Ok(Self::SyForPt),
-            1 => Ok(Self::PtForSy),
-            2 => Ok(Self::SyForYt),
-            3 => Ok(Self::YtForSy),
-            other => bail!("unknown {VENUE} PendleLimitRouter OrderType {other}"),
-        }
-    }
-
-    /// Aggressor (taker) side for `token_kind`.
-    pub(crate) fn aggressor_side(self, token_kind: PendleTokenKind) -> Side {
-        let consumes_short_yield = matches!(self, Self::SyForPt | Self::YtForSy);
-        match (token_kind, consumes_short_yield) {
-            (PendleTokenKind::Pt, true) => Side::Sell,
-            (PendleTokenKind::Pt, false) => Side::Buy,
-            (PendleTokenKind::Yt, true) => Side::Buy,
-            (PendleTokenKind::Yt, false) => Side::Sell,
-        }
-    }
-
-    /// Whether the maker receives PT/YT (`netOutputToMaker`) rather than
-    /// providing PT/YT (`netInputFromMaker`).
-    const fn maker_receives_py(self) -> bool {
-        matches!(self, Self::SyForPt | Self::SyForYt)
-    }
-}
-
-/// Decoded `PendleLimitRouter.OrderFilledV2` log before `pyIndex` normalization.
+/// The fields of one `PendleLimitRouter.OrderFilledV2` log. Amounts are in raw
+/// token units.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RawOrderFilledV2 {
+pub(crate) struct OrderFilledV2 {
     pub(crate) block_number: u64,
     pub(crate) transaction_index: u64,
     pub(crate) log_index: u64,
-    pub(crate) tx_hash: String,
-    pub(crate) order_type: LimitOrderType,
+    pub(crate) transaction_hash: String,
+    pub(crate) order_hash: String,
+    /// The maker's `IPLimitOrderType.OrderType`: 0 `SY_FOR_PT`, 1 `PT_FOR_SY`,
+    /// 2 `SY_FOR_YT`, 3 `YT_FOR_SY`.
+    pub(crate) order_type: u8,
     pub(crate) yt_address: String,
     pub(crate) token: String,
     pub(crate) net_input_from_maker: BigUint,
     pub(crate) net_output_to_maker: BigUint,
+    pub(crate) fee_amount: BigUint,
     pub(crate) notional_volume: BigUint,
-}
-
-/// Normalized trade print ready for live publication and Avro archiving.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct NormalizedFill {
-    pub(crate) side: Side,
-    pub(crate) price: f64,
-    pub(crate) size: f64,
-    pub(crate) trade_id: String,
+    pub(crate) maker: String,
+    pub(crate) taker: String,
 }
 
 /// Fill routed from a per-chain watcher into `App::run_loop`.
@@ -136,17 +76,15 @@ pub(super) struct DispatchedFill {
     pub(super) target_index: usize,
     pub(super) received_ns: i64,
     pub(super) block_ns: i64,
-    pub(super) fill: NormalizedFill,
+    pub(super) py_index: BigUint,
+    pub(super) fill: OrderFilledV2,
 }
 
-/// Per-instrument target metadata watched on one chain.
+/// One recorded market watched on a chain. Markets can share a YT.
 #[derive(Clone, Debug)]
 pub(super) struct WatchedTarget {
     pub(super) target_index: usize,
-    pub(super) sy_address: String,
     pub(super) yt_address: String,
-    pub(super) pt_decimals: u8,
-    pub(super) token_kind: PendleTokenKind,
 }
 
 /// Per-chain RPC settings for watching `PendleLimitRouter.OrderFilledV2`.
@@ -181,7 +119,7 @@ struct BlockHeader {
 }
 
 /// Decode one `PendleLimitRouter.OrderFilledV2` RPC log.
-pub(crate) fn decode_order_filled_v2(log: &RpcLog) -> Result<RawOrderFilledV2> {
+pub(crate) fn decode_order_filled_v2(log: &RpcLog) -> Result<OrderFilledV2> {
     ensure!(
         log.topics.len() == 4,
         "{VENUE} OrderFilledV2 expected 4 topics, got {}",
@@ -192,25 +130,14 @@ pub(crate) fn decode_order_filled_v2(log: &RpcLog) -> Result<RawOrderFilledV2> {
         "{VENUE} unexpected OrderFilledV2 topic0 {}",
         log.topics[0]
     );
-    let type_bytes = decode_hex_data(&log.topics[2])
-        .with_context(|| format!("{VENUE} invalid OrderFilledV2 orderType topic"))?;
+    let order_hash = topic_word(log, 1, "orderHash")?;
+    let order_type = topic_word(log, 2, "orderType")?;
     ensure!(
-        type_bytes.len() == 32 && type_bytes[..31].iter().all(|&b| b == 0),
+        order_type[..31].iter().all(|&b| b == 0),
         "{VENUE} OrderFilledV2 orderType topic out of range: {}",
         log.topics[2]
     );
-    let order_type = LimitOrderType::from_u8(type_bytes[31])?;
-
-    let yt_bytes = decode_hex_data(&log.topics[3])
-        .with_context(|| format!("{VENUE} invalid OrderFilledV2 YT topic"))?;
-    ensure!(
-        yt_bytes.len() == 32 && yt_bytes[..12].iter().all(|&b| b == 0),
-        "{VENUE} OrderFilledV2 YT topic invalid: {}",
-        log.topics[3]
-    );
-    let mut yt_addr = [0u8; 20];
-    yt_addr.copy_from_slice(&yt_bytes[12..32]);
-    let yt_address = address_hex(&yt_addr);
+    let yt_address = word_address(&topic_word(log, 3, "YT")?, "YT")?;
 
     let words = abi_words(&log.data).map_err(|err| anyhow!("{VENUE} OrderFilledV2 data: {err}"))?;
     ensure!(
@@ -218,34 +145,42 @@ pub(crate) fn decode_order_filled_v2(log: &RpcLog) -> Result<RawOrderFilledV2> {
         "{VENUE} OrderFilledV2 data expected at least 7 words, got {}",
         words.len()
     );
-    ensure!(
-        words[0][..12].iter().all(|&b| b == 0),
-        "{VENUE} OrderFilledV2 token address word invalid"
-    );
-    let mut token_addr = [0u8; 20];
-    token_addr.copy_from_slice(&words[0][12..32]);
-    let token = address_hex(&token_addr);
 
-    let net_input_from_maker = BigUint::from_bytes_be(&words[1]);
-    let net_output_to_maker = BigUint::from_bytes_be(&words[2]);
-    let notional_volume = BigUint::from_bytes_be(&words[4]);
-
-    let block_number = parse_hex_u64(&log.block_number)?;
-    let transaction_index = parse_hex_u64(&log.transaction_index)?;
-    let log_index = parse_hex_u64(&log.log_index)?;
-
-    Ok(RawOrderFilledV2 {
-        block_number,
-        transaction_index,
-        log_index,
-        tx_hash: log.transaction_hash.to_ascii_lowercase(),
-        order_type,
+    Ok(OrderFilledV2 {
+        block_number: parse_hex_u64(&log.block_number)?,
+        transaction_index: parse_hex_u64(&log.transaction_index)?,
+        log_index: parse_hex_u64(&log.log_index)?,
+        transaction_hash: log.transaction_hash.to_ascii_lowercase(),
+        order_hash: format!("0x{}", hex::encode(order_hash)),
+        order_type: order_type[31],
         yt_address,
-        token,
-        net_input_from_maker,
-        net_output_to_maker,
-        notional_volume,
+        token: word_address(&words[0], "token")?,
+        net_input_from_maker: BigUint::from_bytes_be(&words[1]),
+        net_output_to_maker: BigUint::from_bytes_be(&words[2]),
+        fee_amount: BigUint::from_bytes_be(&words[3]),
+        notional_volume: BigUint::from_bytes_be(&words[4]),
+        maker: word_address(&words[5], "maker")?,
+        taker: word_address(&words[6], "taker")?,
     })
+}
+
+fn topic_word(log: &RpcLog, index: usize, field: &str) -> Result<[u8; 32]> {
+    let topic = &log.topics[index];
+    decode_hex_data(topic)
+        .with_context(|| format!("{VENUE} invalid OrderFilledV2 {field} topic"))?
+        .try_into()
+        .map_err(|_| anyhow!("{VENUE} OrderFilledV2 {field} topic is not 32 bytes: {topic}"))
+}
+
+fn word_address(word: &[u8], field: &str) -> Result<String> {
+    ensure!(
+        word[..12].iter().all(|&b| b == 0),
+        "{VENUE} OrderFilledV2 {field} is not an address: 0x{}",
+        hex::encode(word)
+    );
+    let mut address = [0u8; 20];
+    address.copy_from_slice(&word[12..]);
+    Ok(address_hex(&address))
 }
 
 /// Decode one `YT.NewInterestIndex(uint256 indexed newIndex)` log.
@@ -283,104 +218,9 @@ pub(crate) fn decode_new_interest_index(log: &RpcLog) -> Result<(String, BigUint
     Ok((yt_address, py_index))
 }
 
-/// Convert a decoded `OrderFilledV2` log into a canonical `PT` or `YT` trade
-/// print quoted in `accountingAsset` using single-rounding rational division
-/// matching [`super::parse::normalize_book`].
-///
-/// For direct SY settlements (`raw.token == sy_address`) on `YT_FOR_SY` and
-/// `SY_FOR_YT`, the YT price is computed directly from SY proceeds (`takeSy` /
-/// `makeSy`) rather than `1 - notionalVolume / py_raw`, avoiding the `1 / (r - 1)`
-/// truncation amplification in `LimitMathCore.calcYtForSy`. Routed settlements
-/// (`raw.token != sy_address`) have non-SY token amounts on the maker leg and
-/// therefore use SY-denominated `notionalVolume`.
-pub(crate) fn normalize_fill(
-    raw: &RawOrderFilledV2,
-    py_index: &BigUint,
-    sy_address: &str,
-    pt_decimals: u8,
-    token_kind: PendleTokenKind,
-) -> Result<Option<NormalizedFill>> {
-    let py_raw = if raw.order_type.maker_receives_py() {
-        &raw.net_output_to_maker
-    } else {
-        &raw.net_input_from_maker
-    };
-    if py_raw.is_zero() || py_index.is_zero() {
-        return Ok(None);
-    }
-
-    let denominator = py_raw * &*SCALE_1E18;
-    let direct_sy_yt = matches!(
-        raw.order_type,
-        LimitOrderType::YtForSy | LimitOrderType::SyForYt
-    ) && raw.token.eq_ignore_ascii_case(sy_address);
-
-    let (pt_price, yt_price) = if direct_sy_yt {
-        let sy_raw = match raw.order_type {
-            LimitOrderType::YtForSy => &raw.net_output_to_maker,
-            LimitOrderType::SyForYt => &raw.net_input_from_maker,
-            _ => unreachable!(),
-        };
-        if sy_raw.is_zero() {
-            return Ok(None);
-        }
-        let yt_num = sy_raw * py_index;
-        if yt_num >= denominator {
-            return Ok(None);
-        }
-        let yt_px = Ratio::new(yt_num.clone(), denominator.clone())
-            .to_f64()
-            .context("invalid Pendle LOB YT fill price")?
-            .min(1.0_f64.next_down());
-        let pt_px = Ratio::new(&denominator - &yt_num, denominator)
-            .to_f64()
-            .context("invalid Pendle LOB PT fill price")?
-            .min(1.0_f64.next_down());
-        (pt_px, yt_px)
-    } else {
-        if raw.notional_volume.is_zero() {
-            return Ok(None);
-        }
-        let pt_num = &raw.notional_volume * py_index;
-        if pt_num >= denominator {
-            return Ok(None);
-        }
-        let pt_px = Ratio::new(pt_num.clone(), denominator.clone())
-            .to_f64()
-            .context("invalid Pendle LOB PT fill price")?
-            .min(1.0_f64.next_down());
-        let yt_px = Ratio::new(&denominator - &pt_num, denominator)
-            .to_f64()
-            .context("invalid Pendle LOB YT fill price")?
-            .min(1.0_f64.next_down());
-        (pt_px, yt_px)
-    };
-
-    if !(pt_price > 0.0 && pt_price < 1.0 && yt_price > 0.0 && yt_price < 1.0) {
-        return Ok(None);
-    }
-
-    let scale = 10_f64.powi(i32::from(pt_decimals));
-    let size = py_raw.to_f64().context("invalid Pendle LOB fill size")? / scale;
-    if !size.is_finite() || size <= 0.0 {
-        return Ok(None);
-    }
-
-    let price = match token_kind {
-        PendleTokenKind::Pt => pt_price,
-        PendleTokenKind::Yt => yt_price,
-    };
-    Ok(Some(NormalizedFill {
-        side: raw.order_type.aggressor_side(token_kind),
-        price,
-        size,
-        trade_id: format!("{}:{}", raw.tx_hash, raw.log_index),
-    }))
-}
-
 // A reorg can move a transaction behind unrelated logs. Match the event
 // content within the transaction, including its occurrence number when a
-// transaction emits identical fills. Keep the block log index for tradeId.
+// transaction emits identical fills. Keep the block log index in the row.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct FillEvent {
     tx_hash: String,
@@ -419,7 +259,7 @@ impl Deduplicator {
 
 enum BlockLog {
     NewIndex { yt: String, py_index: BigUint },
-    Fill(RawOrderFilledV2, FillIdentity),
+    Fill(OrderFilledV2, FillIdentity),
 }
 
 enum FillPollError {
@@ -910,7 +750,7 @@ async fn fetch_range_fills(
             continue;
         }
         let event = Arc::new(FillEvent {
-            tx_hash: raw.tx_hash.clone(),
+            tx_hash: raw.transaction_hash.clone(),
             topics: log.topics.iter().map(|s| s.to_ascii_lowercase()).collect(),
             data: log.data.to_ascii_lowercase(),
         });
@@ -959,7 +799,7 @@ async fn fetch_range_fills(
     // If a YT's first fill in this block range was not preceded by a
     // NewInterestIndex event inside the range (for example, an AMM swap on an
     // earlier block already advanced _pyIndexStored), refresh pyIndexCurrent()
-    // before normalizing so we never reuse a stale startup index.
+    // before using it so we never reuse a stale startup index.
     let mut first_fill_pos: HashMap<&str, (u64, u64, u64)> = HashMap::new();
     let mut first_index_pos: HashMap<&str, (u64, u64, u64)> = HashMap::new();
     for (pos, event) in &merged {
@@ -1020,20 +860,13 @@ async fn fetch_range_fills(
                     continue;
                 };
                 for target in targets {
-                    if let Some(fill) = normalize_fill(
-                        &raw,
-                        py_index,
-                        &target.sy_address,
-                        target.pt_decimals,
-                        target.token_kind,
-                    )? {
-                        dispatched.push(DispatchedFill {
-                            target_index: target.target_index,
-                            received_ns,
-                            block_ns: headers[&raw.block_number].timestamp_ns,
-                            fill,
-                        });
-                    }
+                    dispatched.push(DispatchedFill {
+                        target_index: target.target_index,
+                        received_ns,
+                        block_ns: headers[&raw.block_number].timestamp_ns,
+                        py_index: py_index.clone(),
+                        fill: raw.clone(),
+                    });
                 }
             }
         }
@@ -1107,245 +940,56 @@ mod unit_tests {
     }
 
     #[test]
-    fn decodes_live_ethereum_fills_across_all_order_types_including_6dec_usdc_zap() {
-        // Real Ethereum tx 0x11e3d555.. (SY_FOR_YT, direct SY settlement, reUSD, pyIndex = 1.12140555e18)
-        let reusd_sy = "0x5086bf358635b81d8c47c66d1c8b9e567db70c72";
-        let log_sy_for_yt = make_fill_log(
+    fn keeps_every_field_of_a_real_fill() {
+        // Real Ethereum tx 0x11e3d555..: SY_FOR_YT, settled in reUSD's SY.
+        let fill = decode_order_filled_v2(&make_fill_log(
             2,
             "0x953ef92d2fbfdb204f3004ed6e45a7a45e63b58d",
-            reusd_sy,
+            "0x5086bf358635b81d8c47c66d1c8b9e567db70c72",
             45_106_703_764_823_732_833,
             1_539_356_106_768_126_166_989,
             1_408_086_326_041_086_120,
             1_327_595_712_244_199_306_073,
-        );
-        let raw = decode_order_filled_v2(&log_sy_for_yt).unwrap();
-        let py_idx = BigUint::from(1_121_405_550_000_000_000u128);
-        let pt = normalize_fill(&raw, &py_idx, reusd_sy, 18, PendleTokenKind::Pt)
-            .unwrap()
-            .unwrap();
-        let yt = normalize_fill(&raw, &py_idx, reusd_sy, 18, PendleTokenKind::Yt)
-            .unwrap()
-            .unwrap();
-        assert_eq!(pt.side, Side::Buy);
-        assert_eq!(yt.side, Side::Sell);
-        assert!((pt.price - 0.967140).abs() < 1e-5, "pt={}", pt.price);
-        assert!((yt.price - 0.032860).abs() < 1e-5, "yt={}", yt.price);
-        assert!((pt.price + yt.price - 1.0).abs() < 1e-15);
-        assert!((pt.size - 1539.356106768126).abs() < 1e-6);
-        assert_eq!(pt.size, yt.size);
+        ))
+        .unwrap();
         assert_eq!(
-            pt.trade_id,
-            "0x11e3d555061b4f7f9fd9b15079151d731253ed0c7042604a632165b2b515ebe2:5"
-        );
-
-        // Real Ethereum tx 0x04485a2f.. (SY_FOR_YT with 6-dec USDC maker token zapped into 18-dec SY)
-        let other_sy = "0x2222222222222222222222222222222222222222";
-        let log_usdc_zap = make_fill_log(
-            2,
-            "0x1114c3a315c7c3fd183c4e7a11e4e46b53f32c8d",
-            "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
-            19_917_901,
-            724_080_377_626_580_422_122,
-            544_244_897_162_915_065,
-            642_327_605_516_935_621_358,
-        );
-        let raw_zap = decode_order_filled_v2(&log_usdc_zap).unwrap();
-        let py_idx_zap = BigUint::from(1_096_266_720_000_000_000u128);
-        let pt_zap = normalize_fill(&raw_zap, &py_idx_zap, other_sy, 18, PendleTokenKind::Pt)
-            .unwrap()
-            .unwrap();
-        let yt_zap = normalize_fill(&raw_zap, &py_idx_zap, other_sy, 18, PendleTokenKind::Yt)
-            .unwrap()
-            .unwrap();
-        assert!(
-            (pt_zap.price - 0.972492).abs() < 1e-5,
-            "pt={}",
-            pt_zap.price
-        );
-        assert!(
-            (yt_zap.price - 0.027508).abs() < 1e-5,
-            "yt={}",
-            yt_zap.price
-        );
-
-        // Real Ethereum tx 0x4122138e.. (SY_FOR_PT) -> PT Sell / YT Buy
-        let sy3 = "0x1aad217b8f78dba5e6693460e8470f8b1a3977f3";
-        let log_sy_for_pt = make_fill_log(
-            0,
-            "0xe9f0c5c8d66652c5e83f395d09cd5187d9a82f86",
-            sy3,
-            20_136_763_057_583_894_974,
-            20_790_299_440_830_755_383,
-            18_232_924_461_619_790,
-            20_136_763_057_583_894_974,
-        );
-        let raw_s2p = decode_order_filled_v2(&log_sy_for_pt).unwrap();
-        let one = BigUint::from(1_000_000_000_000_000_000u128);
-        let pt_s2p = normalize_fill(&raw_s2p, &one, sy3, 18, PendleTokenKind::Pt)
-            .unwrap()
-            .unwrap();
-        let yt_s2p = normalize_fill(&raw_s2p, &one, sy3, 18, PendleTokenKind::Yt)
-            .unwrap()
-            .unwrap();
-        assert_eq!(pt_s2p.side, Side::Sell);
-        assert_eq!(yt_s2p.side, Side::Buy);
-        assert!((pt_s2p.price - 0.968565).abs() < 1e-5);
-
-        // Real Ethereum tx 0x24e9d589.. (YT_FOR_SY, direct SY settlement) -> PT Sell / YT Buy
-        let log_yt_for_sy = make_fill_log(
-            3,
-            "0xe9f0c5c8d66652c5e83f395d09cd5187d9a82f86",
-            sy3,
-            30_453_175_541_243_978_731,
-            974_398_427_334_634_572,
-            26_676_292_061_894_862,
-            29_478_777_113_909_344_129,
-        );
-        let raw_y2s = decode_order_filled_v2(&log_yt_for_sy).unwrap();
-        let pt_y2s = normalize_fill(&raw_y2s, &one, sy3, 18, PendleTokenKind::Pt)
-            .unwrap()
-            .unwrap();
-        let yt_y2s = normalize_fill(&raw_y2s, &one, sy3, 18, PendleTokenKind::Yt)
-            .unwrap()
-            .unwrap();
-        assert_eq!(pt_y2s.side, Side::Sell);
-        assert_eq!(yt_y2s.side, Side::Buy);
-        assert!((pt_y2s.price - 0.968003).abs() < 1e-5);
-        assert!((yt_y2s.price - 0.031997).abs() < 1e-5);
-
-        // PT_FOR_SY (1) -> PT Buy / YT Sell
-        let log_pt_for_sy = make_fill_log(
-            1,
-            "0xe9f0c5c8d66652c5e83f395d09cd5187d9a82f86",
-            sy3,
-            100_000_000_000_000_000_000,
-            98_500_000_000_000_000_000,
-            50_000_000_000_000_000,
-            98_500_000_000_000_000_000,
-        );
-        let raw_p2s = decode_order_filled_v2(&log_pt_for_sy).unwrap();
-        let pt_p2s = normalize_fill(&raw_p2s, &one, sy3, 18, PendleTokenKind::Pt)
-            .unwrap()
-            .unwrap();
-        let yt_p2s = normalize_fill(&raw_p2s, &one, sy3, 18, PendleTokenKind::Yt)
-            .unwrap()
-            .unwrap();
-        assert_eq!(pt_p2s.side, Side::Buy);
-        assert_eq!(yt_p2s.side, Side::Sell);
-        assert!((pt_p2s.price - 0.985).abs() < 1e-12);
-        assert!((yt_p2s.price - 0.015).abs() < 1e-12);
-    }
-
-    #[test]
-    fn small_direct_sy_yt_for_sy_avoids_notional_volume_rounding_amplification() {
-        // 6-decimal market: 1,000,000 raw YT, pyIndex = 1e18, r = 1.0001e18.
-        // LimitMathCore.calcYtForSy floors takeSy to 99 and computes
-        // notionalVolume = 99 / 0.0001 = 990,000 (which would imply YT = 0.01
-        // via 1 - notional/yt, a 101x error vs direct SY proceeds 99/1,000,000).
-        let sy_addr = "0x3333333333333333333333333333333333333333";
-        let yt_addr = "0x4444444444444444444444444444444444444444";
-        let one = BigUint::from(1_000_000_000_000_000_000u128);
-
-        let direct_log = make_fill_log(3, yt_addr, sy_addr, 1_000_000, 99, 0, 990_000);
-        let raw_direct = decode_order_filled_v2(&direct_log).unwrap();
-        let yt_direct = normalize_fill(&raw_direct, &one, sy_addr, 6, PendleTokenKind::Yt)
-            .unwrap()
-            .unwrap();
-        let pt_direct = normalize_fill(&raw_direct, &one, sy_addr, 6, PendleTokenKind::Pt)
-            .unwrap()
-            .unwrap();
-        assert!(
-            (yt_direct.price - 0.000099).abs() < 1e-12,
-            "yt={}",
-            yt_direct.price
-        );
-        assert!(
-            (pt_direct.price - 0.999901).abs() < 1e-12,
-            "pt={}",
-            pt_direct.price
-        );
-        assert!((yt_direct.size - 1.0).abs() < 1e-12);
-
-        // Routed non-SY YT_FOR_SY settlement: netOutputToMaker is in an arbitrary
-        // output token (e.g. 18-dec token != SY) and must NOT be treated as SY.
-        let routed_token = "0x5555555555555555555555555555555555555555";
-        let routed_log = make_fill_log(
-            3,
-            yt_addr,
-            routed_token,
-            100_000_000,                   // 100 YT (6 dec)
-            5_000_000_000_000_000_000u128, // 5e18 routed 18-dec output token
-            0,
-            95_000_000, // 95 SY notional (6 dec) -> PT 0.95 / YT 0.05
-        );
-        let raw_routed = decode_order_filled_v2(&routed_log).unwrap();
-        let yt_routed = normalize_fill(&raw_routed, &one, sy_addr, 6, PendleTokenKind::Yt)
-            .unwrap()
-            .unwrap();
-        let pt_routed = normalize_fill(&raw_routed, &one, sy_addr, 6, PendleTokenKind::Pt)
-            .unwrap()
-            .unwrap();
-        assert!(
-            (pt_routed.price - 0.95).abs() < 1e-12,
-            "pt={}",
-            pt_routed.price
-        );
-        assert!(
-            (yt_routed.price - 0.05).abs() < 1e-12,
-            "yt={}",
-            yt_routed.price
+            fill,
+            OrderFilledV2 {
+                block_number: 0x1971d2a,
+                transaction_index: 1,
+                log_index: 5,
+                transaction_hash:
+                    "0x11e3d555061b4f7f9fd9b15079151d731253ed0c7042604a632165b2b515ebe2".to_owned(),
+                order_hash: format!("0x{:064x}", 0xabcdu64),
+                order_type: 2,
+                yt_address: "0x953ef92d2fbfdb204f3004ed6e45a7a45e63b58d".to_owned(),
+                token: "0x5086bf358635b81d8c47c66d1c8b9e567db70c72".to_owned(),
+                net_input_from_maker: 45_106_703_764_823_732_833u128.into(),
+                net_output_to_maker: 1_539_356_106_768_126_166_989u128.into(),
+                fee_amount: 1_408_086_326_041_086_120u128.into(),
+                notional_volume: 1_327_595_712_244_199_306_073u128.into(),
+                maker: "0x1111111111111111111111111111111111111111".to_owned(),
+                taker: "0x888888888889758f76e7103c6cbf23abbf58f946".to_owned(),
+            }
         );
     }
 
     #[test]
-    fn handles_large_256bit_fills_without_u128_overflow_and_skips_invalid_prices() {
-        // 50,000,000 PT at 18 decimals (5e25): notional * pyIndex = 5e43 > u128::MAX (~3.4e38)
-        let sy = "0xd1279361528c3c4588506e1746f81175dfa5f64e";
-        let log_whale = make_fill_log(
-            0,
-            "0xd0d72f0a23031dd3c7994fe340aa8551736c4efd",
-            sy,
-            49_500_000_000_000_000_000_000_000,
-            50_000_000_000_000_000_000_000_000,
-            0,
-            49_500_000_000_000_000_000_000_000,
-        );
-        let raw = decode_order_filled_v2(&log_whale).unwrap();
-        let py_idx = BigUint::from(1_000_000_000_000_000_000u128);
-        let pt = normalize_fill(&raw, &py_idx, sy, 18, PendleTokenKind::Pt)
-            .unwrap()
-            .unwrap();
-        assert!((pt.price - 0.99).abs() < 1e-12);
-        assert!((pt.size - 50_000_000.0).abs() < 1e-6);
-
-        // Unknown order type must error rather than mis-attributing side.
-        let bad_type = make_fill_log(
-            4,
-            "0xd0d72f0a23031dd3c7994fe340aa8551736c4efd",
-            sy,
-            100,
-            100,
-            0,
-            99,
-        );
-        assert!(decode_order_filled_v2(&bad_type).is_err());
-
-        // Notional >= py_raw (price >= 1.0) is skipped cleanly.
-        let bad_px = make_fill_log(
-            0,
-            "0xd0d72f0a23031dd3c7994fe340aa8551736c4efd",
-            sy,
-            100,
-            100,
-            0,
-            100,
-        );
-        let raw_bad = decode_order_filled_v2(&bad_px).unwrap();
-        assert!(
-            normalize_fill(&raw_bad, &py_idx, sy, 18, PendleTokenKind::Pt)
-                .unwrap()
-                .is_none()
-        );
+    fn rejects_a_log_that_is_not_an_order_filled_v2() {
+        let yt = "0x953ef92d2fbfdb204f3004ed6e45a7a45e63b58d";
+        let good = || make_fill_log(0, yt, yt, 1, 1, 0, 1);
+        assert!(decode_order_filled_v2(&good()).is_ok());
+        let breaks: [fn(&mut RpcLog); 5] = [
+            |log| log.topics[0] = format!("0x{:064x}", 1),
+            |log| log.topics[2] = format!("0x{:064x}", 256),
+            |log| log.topics[3] = format!("0x{}", "f".repeat(64)),
+            |log| log.topics.truncate(3),
+            |log| log.data.truncate(2 + 64 * 6),
+        ];
+        for (index, break_it) in breaks.into_iter().enumerate() {
+            let mut log = good();
+            break_it(&mut log);
+            assert!(decode_order_filled_v2(&log).is_err(), "case {index}");
+        }
     }
 }

@@ -2,11 +2,10 @@
 //!
 //! Pendle's `"order-book"` Socket.IO event carries no market identifier inside
 //! the payload, so the recorder opens one dedicated Socket.IO connection per
-//! unique `(chain_id, market_address, precision_decimal)` room (shared by
-//! paired `PT` and `YT` instruments). Every connection is polled in one event
-//! loop via [`AnyConnection`]; as soon as any connection closes, errors, or
-//! stalls past its silence deadline, the recorder exits with an error so the
-//! service manager restarts it and the gap shows in the segment filenames.
+//! market. Every connection is polled in one event loop via [`AnyConnection`];
+//! as soon as any connection closes, errors, or stalls past its silence
+//! deadline, the recorder exits with an error so the service manager restarts
+//! it and the gap shows in the segment filenames.
 
 use crate::recorder_websocket::{ReceiveClock, RecorderWebSocket, connect_websocket};
 use anyhow::{Context, Result};
@@ -58,7 +57,7 @@ pub(super) enum HandshakeState {
 pub(super) struct MarketConnection {
     pub(super) label: String,
     pub(super) room: String,
-    pub(super) targets: Vec<usize>,
+    pub(super) target: usize,
     pub(super) ws: RecorderWebSocket,
     pub(super) clock: ReceiveClock,
     pub(super) state: HandshakeState,
@@ -88,7 +87,7 @@ pub(super) async fn connect(
     ws_url: &str,
     label: String,
     room: String,
-    targets: Vec<usize>,
+    target: usize,
     max_silence: Duration,
 ) -> Result<MarketConnection> {
     let mut request = ws_url
@@ -105,7 +104,7 @@ pub(super) async fn connect(
     Ok(MarketConnection {
         label,
         room,
-        targets,
+        target,
         ws,
         clock,
         state: HandshakeState::WaitingOpen,

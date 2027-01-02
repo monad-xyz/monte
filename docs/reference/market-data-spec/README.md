@@ -164,7 +164,7 @@ itself each minute, so it has no venue time.
 | **Lighter** — book (`order_book`) | `receivedTimestampNs` | `last_updated_at` (μs) | Not archived |
 | **Lighter** — trades (`trade`) | `receivedTimestampNs` | `transaction_time` (μs) | Not archived |
 | **OKX** — book & trades | `receivedTimestampNs` | `ts` (ms) | Not archived |
-| **PENDLELOB** — book (`order-book`) & trades (`OrderFilledV2`) | `receivedTimestampNs` | `timestampNs` stores block time for fills and receive time for snapshots | None |
+| **PENDLELOB** — book (`order-book`) & trades (`OrderFilledV2`) | `receivedTimestampNs` | `timestampNs` stores block time for fills and receive time for books | None |
 | **PHOENIX** — book (`l2_book` / `l2Book`) & trades (`trades`) | `receivedTimestampNs` (local receive time live; synthetic slot clock in historical backfills) | `timestamp_s` (Solana slot timestamp, s → ns); live `l2Book` frames carry the API server's broadcast time in whole seconds instead | Not archived |
 | **Polymarket** — book (`book`, `price_change`) | `receivedTimestampNs` | `timestamp` (ms; minute images use write time) | Not archived |
 | **Polymarket** — trades (`last_trade_price`) | `receivedTimestampNs` | `timestamp` (ms) | Not archived |

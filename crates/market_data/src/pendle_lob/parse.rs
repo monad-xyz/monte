@@ -1,27 +1,17 @@
-//! Allocation-lean Engine.IO v4 / Socket.IO v4 wire parsing and PT/YT book
-//! normalization for Pendle's Limit Order Book (`PENDLELOB`).
+//! Engine.IO v4 / Socket.IO v4 wire parsing for Pendle's Limit Order Book
+//! (`PENDLELOB`).
 //!
-//! Pendle's Socket.IO server (`/pendle-v2` namespace) pushes full limit-order
-//! depth snapshots (`includeAmm = false`) every few seconds as:
+//! Pendle's Socket.IO server (`/pendle-v2` namespace) pushes the full book of
+//! limit orders (`includeAmm = false`) every few seconds as:
 //! `42/pendle-v2,["order-book",{"longYieldEntries":[...],"shortYieldEntries":[...]}]`.
 //!
-//! Each entry quotes `pySize` (raw `10^pt_decimals` PT/YT units) and
-//! `notionalSize` (raw `10^pt_decimals` `accountingAsset` units). Dividing
-//! `notionalSize / pySize` yields the exact PT price in `accountingAsset` in
-//! `(0, 1)`, and `1 - pt_price` yields the paired YT price:
-//! - On `PT`: `shortYieldEntries` are Bids (descending price), `longYieldEntries` are Asks (ascending price).
-//! - On `YT`: `longYieldEntries` are Bids (descending price), `shortYieldEntries` are Asks (ascending price).
+//! Entries are kept as Pendle sent them: no price, merging, sorting or
+//! skipping, so the archive can be interpreted later.
 
-use crate::level_events::Level;
-use crate::recorder_common::WsStr;
 use anyhow::{Context, Result, bail};
-use monte_venues::pendle::definition::PendleTokenKind;
 use monte_venues::pendle_lob::{SOCKET_IO_NAMESPACE, VENUE};
-use num_rational::Ratio;
-use num_traits::ToPrimitive;
-use serde::Deserialize;
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer};
 
 /// Parsed Engine.IO v4 / Socket.IO v4 frame from Pendle's WebSocket.
 pub(super) enum WireFrame<'a> {
@@ -43,7 +33,7 @@ pub(super) enum WireFrame<'a> {
     /// Socket.IO namespace connect error (`44/pendle-v2...`).
     NamespaceError(&'a str),
     /// Socket.IO `"order-book"` snapshot event (`42/pendle-v2,["order-book",{...}]`).
-    OrderBook(OrderBookPayload<'a>),
+    OrderBook(Book),
 }
 
 #[derive(Deserialize)]
@@ -75,49 +65,61 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
-#[derive(Deserialize)]
+/// One `order-book` message. A side is `None` when Pendle left it out.
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct OrderBookPayload<'a> {
-    #[serde(default, borrow, deserialize_with = "present_array")]
-    long_yield_entries: Option<Vec<Object<OrderBookEntry<'a>>>>,
-    #[serde(default, borrow, deserialize_with = "present_array")]
-    short_yield_entries: Option<Vec<Object<OrderBookEntry<'a>>>>,
+pub(super) struct Book {
+    #[serde(default, deserialize_with = "present_array")]
+    pub(super) long_yield_entries: Option<Vec<BookEntry>>,
+    #[serde(default, deserialize_with = "present_array")]
+    pub(super) short_yield_entries: Option<Vec<BookEntry>>,
 }
 
 // Missing sides are allowed. A present side must be an array, even when empty.
-fn present_array<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Vec::deserialize(deserializer).map(Some)
+fn present_array<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<BookEntry>>, D::Error> {
+    let entries: Vec<Object<BookEntry>> = Vec::deserialize(deserializer)?;
+    Ok(Some(
+        entries.into_iter().map(|Object(entry)| entry).collect(),
+    ))
 }
 
-#[derive(Deserialize)]
+/// One level of Pendle's book, in Pendle's own fields. Amounts are integers in
+/// raw token units.
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct OrderBookEntry<'a> {
-    #[serde(borrow)]
-    pub(super) py_size: WsStr<'a>,
-    #[serde(borrow)]
-    pub(super) notional_size: WsStr<'a>,
+pub(super) struct BookEntry {
+    #[serde(default)]
+    pub(super) implied_apy: Option<f64>,
+    #[serde(deserialize_with = "raw_amount")]
+    pub(super) py_size: String,
+    #[serde(deserialize_with = "raw_amount")]
+    pub(super) notional_size: String,
+    #[serde(default, deserialize_with = "optional_raw_amount")]
+    pub(super) incentive_qualified_py_size: Option<String>,
 }
 
-/// Normalized snapshot ready for archiving and live publishing.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum NormalizedBook {
-    Valid {
-        bids: Vec<Level>,
-        asks: Vec<Level>,
-    },
-    /// The best PT bid is above the best PT ask.
-    Crossed {
-        bids: Vec<Level>,
-        asks: Vec<Level>,
-    },
+fn raw_amount<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    check_raw_amount(String::deserialize(deserializer)?)
 }
 
-/// Parse one Engine.IO v4 / Socket.IO v4 text frame without building a
-/// `serde_json::Value` DOM tree on the hot path.
+fn optional_raw_amount<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(check_raw_amount)
+        .transpose()
+}
+
+fn check_raw_amount<E: serde::de::Error>(raw: String) -> Result<String, E> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(E::custom(format!("{raw:?} is not a raw token amount")));
+    }
+    Ok(raw)
+}
+
+/// Parse one Engine.IO v4 / Socket.IO v4 text frame.
 pub(super) fn parse_wire_frame(text: &str) -> Result<WireFrame<'_>> {
     let Some(first) = text.as_bytes().first().copied() else {
         return Ok(WireFrame::Ignored);
@@ -178,7 +180,7 @@ fn parse_socket_io_frame(rest: &str) -> Result<WireFrame<'_>> {
     }
 }
 
-fn parse_socket_io_event<'a>(json: &'a str) -> Result<WireFrame<'a>> {
+fn parse_socket_io_event(json: &str) -> Result<WireFrame<'_>> {
     // Fast single-pass check: `["order-book",{...}]` without allocating an intermediate Value.
     let trimmed = json.trim_start();
     let Some(after_bracket) = trimmed.strip_prefix('[') else {
@@ -194,121 +196,14 @@ fn parse_socket_io_event<'a>(json: &'a str) -> Result<WireFrame<'a>> {
         let Some(payload_json) = payload_and_close.strip_suffix(']') else {
             bail!("bad {VENUE} order-book event missing closing bracket: {json}");
         };
-        let Object(payload): Object<OrderBookPayload<'a>> = serde_json::from_str(payload_json)
+        let Object(book): Object<Book> = serde_json::from_str(payload_json)
             .with_context(|| format!("bad {VENUE} order-book payload: {json}"))?;
-        if payload.long_yield_entries.is_none() && payload.short_yield_entries.is_none() {
+        if book.long_yield_entries.is_none() && book.short_yield_entries.is_none() {
             bail!("{VENUE} order-book payload contains neither side");
         }
-        return Ok(WireFrame::OrderBook(payload));
+        return Ok(WireFrame::OrderBook(book));
     }
     Ok(WireFrame::Ignored)
-}
-
-/// Convert a Pendle Socket.IO order-book snapshot into canonical `PT` or `YT`
-/// levels (strictly sorted bids descending and asks ascending, with duplicate
-/// price buckets summed).
-pub(super) fn normalize_book(
-    payload: &OrderBookPayload<'_>,
-    pt_decimals: u8,
-    token_kind: PendleTokenKind,
-) -> Result<NormalizedBook> {
-    let scale = 10_f64.powi(i32::from(pt_decimals));
-    // Check the PT book before projecting either side. Two different PT
-    // prices may round to the same YT price, masking a cross.
-    let mut bids = normalize_side(
-        payload.short_yield_entries.as_deref().unwrap_or_default(),
-        scale,
-        true,
-    )?;
-    let mut asks = normalize_side(
-        payload.long_yield_entries.as_deref().unwrap_or_default(),
-        scale,
-        false,
-    )?;
-    // Pendle never matches two makers, so their orders can rest crossed.
-    let crossed = matches!(
-        (bids.first(), asks.first()),
-        (Some(bid), Some(ask)) if bid.price > ask.price
-    );
-    if token_kind == PendleTokenKind::Yt {
-        std::mem::swap(&mut bids, &mut asks);
-        for side in [&mut bids, &mut asks] {
-            for level in side.iter_mut() {
-                level.price = 1.0 - level.price;
-            }
-            // Complementing reverses price order, keeping equal buckets adjacent.
-            side.dedup_by(|next, previous| {
-                if next.price != previous.price {
-                    return false;
-                }
-                previous.size += next.size;
-                true
-            });
-        }
-    }
-    Ok(if crossed {
-        NormalizedBook::Crossed { bids, asks }
-    } else {
-        NormalizedBook::Valid { bids, asks }
-    })
-}
-
-fn normalize_side(
-    entries: &[Object<OrderBookEntry<'_>>],
-    scale: f64,
-    descending: bool,
-) -> Result<Vec<Level>> {
-    // Key by ordered f64 bit representation so identical prices aggregate
-    // cleanly without duplicate levels. Every valid price is finite and in (0, 1),
-    // so IEEE-754 u64 bit order equals numeric order.
-    let mut by_price: BTreeMap<u64, f64> = BTreeMap::new();
-    for Object(entry) in entries {
-        let py_str = entry.py_size.0.as_ref().trim();
-        let notional_str = entry.notional_size.0.as_ref().trim();
-        let py_raw: u128 = py_str
-            .parse()
-            .with_context(|| format!("invalid {VENUE} pySize {py_str:?}"))?;
-        let notional_raw: u128 = notional_str
-            .parse()
-            .with_context(|| format!("invalid {VENUE} notionalSize {notional_str:?}"))?;
-        if py_raw == 0 || notional_raw == 0 || notional_raw >= py_raw {
-            continue;
-        }
-        let size = (py_raw as f64) / scale;
-        // Integers already require `notional < py`, so the true price is in
-        // `(0, 1)`. f64 can still round a near-par ratio up to 1 and drop the
-        // level. Keep it at the last price below 1 so `1 - pt_price` stays
-        // positive. At the other extreme, drop a pair together when its
-        // YT price would round to 1.
-        // Round the ratio once. Rounding each integer first can turn two
-        // exact 99/100 prices at different sizes into a crossed book.
-        let price = Ratio::new_raw(notional_raw, py_raw)
-            .to_f64()
-            .context("invalid Pendle limit price")?
-            .min(1.0f64.next_down());
-        if 1.0 - price == 1.0 {
-            continue;
-        }
-        *by_price.entry(price.to_bits()).or_insert(0.0) += size;
-    }
-
-    let mut out = Vec::with_capacity(by_price.len());
-    if descending {
-        for (bits, size) in by_price.into_iter().rev() {
-            out.push(Level {
-                price: f64::from_bits(bits),
-                size,
-            });
-        }
-    } else {
-        for (bits, size) in by_price {
-            out.push(Level {
-                price: f64::from_bits(bits),
-                size,
-            });
-        }
-    }
-    Ok(out)
 }
 
 /// Build the Engine.IO / Socket.IO namespace connect packet (`/pendle-v2`).
@@ -372,167 +267,92 @@ mod tests {
         );
     }
 
-    #[test]
-    fn normalizes_pt_and_yt_books_with_exact_duality_and_ordering() {
-        let WireFrame::OrderBook(payload) = parse_wire_frame(SAMPLE_MONAD_SUSDE_FRAME).unwrap()
-        else {
-            panic!("expected OrderBook frame");
-        };
-        let NormalizedBook::Valid {
-            bids: pt_bids,
-            asks: pt_asks,
-        } = normalize_book(&payload, 18, PendleTokenKind::Pt).unwrap()
-        else {
-            panic!("expected valid PT book");
-        };
-        let NormalizedBook::Valid {
-            bids: yt_bids,
-            asks: yt_asks,
-        } = normalize_book(&payload, 18, PendleTokenKind::Yt).unwrap()
-        else {
-            panic!("expected valid YT book");
-        };
-
-        assert_eq!(pt_bids.len(), 2);
-        assert_eq!(pt_asks.len(), 2);
-        assert!(pt_bids[0].price > pt_bids[1].price);
-        assert!(pt_asks[0].price < pt_asks[1].price);
-        assert!(pt_bids[0].price < pt_asks[0].price);
-        assert!((pt_bids[0].price - 0.99415837).abs() < 1e-6);
-        assert!((pt_asks[0].price - 0.99457735).abs() < 1e-6);
-
-        assert_eq!(yt_bids.len(), 2);
-        assert_eq!(yt_asks.len(), 2);
-        assert!(yt_bids[0].price > yt_bids[1].price);
-        assert!(yt_asks[0].price < yt_asks[1].price);
-        assert!(yt_bids[0].price < yt_asks[0].price);
-
-        // Exact PT/YT duality at every level.
-        for (pt_ask, yt_bid) in pt_asks.iter().zip(yt_bids.iter()) {
-            assert_eq!(yt_bid.price, 1.0 - pt_ask.price);
-            assert_eq!(yt_bid.size, pt_ask.size);
-        }
-        for (pt_bid, yt_ask) in pt_bids.iter().zip(yt_asks.iter()) {
-            assert_eq!(yt_ask.price, 1.0 - pt_bid.price);
-            assert_eq!(yt_ask.size, pt_bid.size);
+    fn book(json: &str) -> Result<Book> {
+        match parse_wire_frame(&format!(r#"42/pendle-v2,["order-book",{json}]"#))? {
+            WireFrame::OrderBook(book) => Ok(book),
+            _ => panic!("expected an order-book frame"),
         }
     }
 
     #[test]
-    fn sums_duplicate_price_levels_preserves_one_sided_and_detects_crossed_books() {
-        let dup_frame = concat!(
-            "42/pendle-v2,[\"order-book\",{",
-            "\"longYieldEntries\":[",
-            "{\"pySize\":\"1000000\",\"notionalSize\":\"990000\"},",
-            "{\"pySize\":\"2000000\",\"notionalSize\":\"1980000\"}",
-            "],",
-            "\"shortYieldEntries\":[]}]"
-        );
-        let WireFrame::OrderBook(payload) = parse_wire_frame(dup_frame).unwrap() else {
-            panic!("expected OrderBook");
-        };
-        let NormalizedBook::Valid { bids, asks } =
-            normalize_book(&payload, 6, PendleTokenKind::Pt).unwrap()
+    fn keeps_every_entry_as_pendle_sent_it() {
+        let WireFrame::OrderBook(sample) = parse_wire_frame(SAMPLE_MONAD_SUSDE_FRAME).unwrap()
         else {
-            panic!("expected valid one-sided book");
+            panic!("expected an order-book frame");
         };
-        assert!(bids.is_empty());
-        assert_eq!(asks.len(), 1);
-        assert!((asks[0].price - 0.99).abs() < 1e-12);
-        assert!((asks[0].size - 3.0).abs() < 1e-12);
-
-        // Crossed book: shortYield PT price (0.995) > longYield PT price (0.990).
-        let crossed_frame = concat!(
-            "42/pendle-v2,[\"order-book\",{",
-            "\"longYieldEntries\":[{\"pySize\":\"1000000\",\"notionalSize\":\"990000\"}],",
-            "\"shortYieldEntries\":[{\"pySize\":\"1000000\",\"notionalSize\":\"995000\"}]}]"
+        let long = sample.long_yield_entries.unwrap();
+        assert_eq!(long.len(), 2);
+        assert_eq!(long[0].implied_apy, Some(0.0477));
+        assert_eq!(long[0].py_size, "1456517223047010558698725");
+        assert_eq!(long[0].notional_size, "1448618664617748231694101");
+        assert_eq!(
+            long[0].incentive_qualified_py_size.as_deref(),
+            Some("1456517223047010558698725")
         );
-        let WireFrame::OrderBook(crossed) = parse_wire_frame(crossed_frame).unwrap() else {
-            panic!("expected OrderBook");
-        };
-        assert!(matches!(
-            normalize_book(&crossed, 6, PendleTokenKind::Pt).unwrap(),
-            NormalizedBook::Crossed { .. }
-        ));
-        assert!(matches!(
-            normalize_book(&crossed, 6, PendleTokenKind::Yt).unwrap(),
-            NormalizedBook::Crossed { .. }
-        ));
-
-        let locked_frame = concat!(
-            "42/pendle-v2,[\"order-book\",{",
-            "\"longYieldEntries\":[{\"pySize\":\"1000000\",\"notionalSize\":\"990000\"}],",
-            "\"shortYieldEntries\":[{\"pySize\":\"1000000\",\"notionalSize\":\"990000\"}]}]"
+        assert_eq!(
+            sample.short_yield_entries.unwrap()[1].implied_apy,
+            Some(0.052)
         );
-        let WireFrame::OrderBook(locked) = parse_wire_frame(locked_frame).unwrap() else {
-            panic!("expected OrderBook");
-        };
-        for kind in [PendleTokenKind::Pt, PendleTokenKind::Yt] {
-            assert!(matches!(
-                normalize_book(&locked, 6, kind).unwrap(),
-                NormalizedBook::Valid { bids, asks } if bids[0].price == asks[0].price
-            ));
-        }
 
-        // 2^80 is exactly representable. 2^80 - 1 rounds to the same f64, so
-        // the ratio is 1.0 even though notional < py. The level must stay, at
-        // the last price below 1, and the YT price must be its complement.
-        let near_par = concat!(
-            "42/pendle-v2,[\"order-book\",{",
-            "\"longYieldEntries\":[{\"pySize\":\"1208925819614629174706176\",\"notionalSize\":\"1208925819614629174706175\"}],",
-            "\"shortYieldEntries\":[]}]"
+        // Repeated rates, zero sizes, and a notional at or above the size all
+        // stay, in order. So does an amount too large for 128 bits.
+        let huge = "9".repeat(70);
+        let odd = book(&format!(
+            r#"{{"longYieldEntries":[
+                {{"impliedApy":0.05,"pySize":"2","notionalSize":"1"}},
+                {{"impliedApy":0.05,"pySize":"0","notionalSize":"0"}},
+                {{"impliedApy":-0.01,"pySize":"100","notionalSize":"101"}},
+                {{"impliedApy":0,"pySize":"{huge}","notionalSize":"7"}}
+            ]}}"#
+        ))
+        .unwrap();
+        assert!(
+            odd.short_yield_entries.is_none(),
+            "a missing side is not an empty one"
         );
-        let WireFrame::OrderBook(near_par) = parse_wire_frame(near_par).unwrap() else {
-            panic!("expected OrderBook");
-        };
-        let NormalizedBook::Valid { bids, asks } =
-            normalize_book(&near_par, 18, PendleTokenKind::Pt).unwrap()
-        else {
-            panic!("near-par PT level must not be dropped");
-        };
-        assert!(bids.is_empty());
-        assert_eq!(asks.len(), 1);
-        assert_eq!(asks[0].price, 1.0f64.next_down());
-        let NormalizedBook::Valid {
-            bids: yt_bids,
-            asks: yt_asks,
-        } = normalize_book(&near_par, 18, PendleTokenKind::Yt).unwrap()
-        else {
-            panic!("near-par YT level must not be dropped");
-        };
-        assert!(yt_asks.is_empty());
-        assert_eq!(yt_bids.len(), 1);
-        assert_eq!(yt_bids[0].price, 1.0 - asks[0].price);
-        assert_eq!(yt_bids[0].size, asks[0].size);
-
-        // Near-maturity rounding (`notionalSize == pySize`) and zero size are skipped safely.
-        let edge_frame = concat!(
-            "42/pendle-v2,[\"order-book\",{",
-            "\"longYieldEntries\":[",
-            "{\"pySize\":\"1000000\",\"notionalSize\":\"1000000\"},",
-            "{\"pySize\":\"0\",\"notionalSize\":\"0\"},",
-            "{\"pySize\":\"5000000\",\"notionalSize\":\"4990000\"}",
-            "],\"shortYieldEntries\":[]}]"
+        let sizes: Vec<_> = odd
+            .long_yield_entries
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.implied_apy.unwrap(), entry.py_size))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                (0.05, "2".to_owned()),
+                (0.05, "0".to_owned()),
+                (-0.01, "100".to_owned()),
+                (0.0, huge),
+            ]
         );
-        let WireFrame::OrderBook(edge) = parse_wire_frame(edge_frame).unwrap() else {
-            panic!("expected OrderBook");
-        };
-        let NormalizedBook::Valid { bids, asks } =
-            normalize_book(&edge, 6, PendleTokenKind::Pt).unwrap()
-        else {
-            panic!("expected valid book");
-        };
-        assert!(bids.is_empty());
-        assert_eq!(asks.len(), 1);
-        assert!((asks[0].size - 5.0).abs() < 1e-12);
     }
 
     #[test]
-    fn rejects_malformed_numeric_fields() {
-        let bad = r#"42/pendle-v2,["order-book",{"longYieldEntries":[{"pySize":"notanumber","notionalSize":"100"}],"shortYieldEntries":[]}]"#;
-        let WireFrame::OrderBook(payload) = parse_wire_frame(bad).unwrap() else {
-            panic!("expected OrderBook");
-        };
-        assert!(normalize_book(&payload, 18, PendleTokenKind::Pt).is_err());
+    fn optional_fields_may_be_missing_but_not_malformed() {
+        let sparse = book(
+            r#"{"shortYieldEntries":[
+                {"pySize":"2","notionalSize":"1"},
+                {"impliedApy":null,"pySize":"2","notionalSize":"1","incentiveQualifiedPySize":null}
+            ]}"#,
+        )
+        .unwrap();
+        for entry in sparse.short_yield_entries.unwrap() {
+            assert_eq!(entry.implied_apy, None);
+            assert_eq!(entry.incentive_qualified_py_size, None);
+        }
+        for bad in [
+            r#"{"pySize":"notanumber","notionalSize":"1"}"#,
+            r#"{"pySize":"","notionalSize":"1"}"#,
+            r#"{"pySize":"-2","notionalSize":"1"}"#,
+            r#"{"pySize":"2","notionalSize":"1.5"}"#,
+            r#"{"pySize":"2"}"#,
+            r#"{"impliedApy":"0.05","pySize":"2","notionalSize":"1"}"#,
+            r#"{"pySize":"2","notionalSize":"1","incentiveQualifiedPySize":"x"}"#,
+        ] {
+            assert!(
+                book(&format!(r#"{{"longYieldEntries":[{bad}]}}"#)).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

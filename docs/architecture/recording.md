@@ -232,6 +232,8 @@ normalized messages as envelopes on Core NATS, subject
 `md.<venue>.<instrument>.default` (lowercased): one envelope per market per
 socket read. The envelope's format and
 consumers are in [Live Deployment Design](live-deployment-design.md).
+PENDLELOB is the exception: it only records, until Monte can replay its
+[yield book](../venues/market-data/pendle-lob.md).
 
 - Every update must come off the live stream exactly as replay builds it
   from the segment, so research and production see the same data.
