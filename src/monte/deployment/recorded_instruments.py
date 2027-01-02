@@ -163,12 +163,6 @@ _PENDLE_EXTRA_KEYS = {
     EXPECTED_PT_INSTRUMENT_KEY,
     EXPECTED_YT_INSTRUMENT_KEY,
 }
-_PENDLE_LOB_EXTRA_KEYS = {
-    KIND_KEY,
-    PRECISION_DECIMAL_KEY,
-    EXPECTED_PT_INSTRUMENT_KEY,
-    EXPECTED_YT_INSTRUMENT_KEY,
-}
 
 
 def parse_instruments(name: str, binary: str, value: Any) -> tuple[Any, ...]:
@@ -198,10 +192,9 @@ def parse_instruments(name: str, binary: str, value: Any) -> tuple[Any, ...]:
     if binary == "pendle_recorder":
         optional_keys.update(_PENDLE_EXTRA_KEYS)
     elif binary == "pendle_lob_recorder":
-        optional_keys.update(_PENDLE_LOB_EXTRA_KEYS)
+        optional_keys.add(PRECISION_DECIMAL_KEY)
     instruments: list[Any] = []
     seen: list[dict[str, Any]] = []
-    lob_precisions: dict[tuple[int, str], int] = {}
     seen_pendle: set[tuple[int, str, str]] = set()
     for item in value:
         extra_keys = set(item) - set(native_keys) if isinstance(item, dict) else set()
@@ -239,17 +232,12 @@ def parse_instruments(name: str, binary: str, value: Any) -> tuple[Any, ...]:
         elif binary in ("pendle_recorder", "pendle_lob_recorder"):
             if binary == "pendle_recorder":
                 _check_pendle_entry(name, item)
+                kind = item.get(KIND_KEY, "both")
+                sides = ("pt", "yt") if kind == "both" else (kind,)
             else:
                 _check_pendle_lob_entry(name, item)
-            kind = item.get(KIND_KEY, "both")
-            sides = ("pt", "yt") if kind == "both" else (kind,)
+                sides = ("book",)
             addr_lower = item["market_address"].lower()
-            if binary == "pendle_lob_recorder":
-                precision = item.get(PRECISION_DECIMAL_KEY, 3)
-                if lob_precisions.setdefault((item["chain_id"], addr_lower), precision) != precision:
-                    raise ValueError(
-                        f"recorder {name}: Pendle market {addr_lower} must use one precision_decimal"
-                    )
             for side in sides:
                 pair = (item["chain_id"], addr_lower, side)
                 if pair in seen_pendle:
@@ -333,30 +321,25 @@ def _check_pendle_expected(
     item: dict[str, Any],
     field: str,
     expected: str,
-    chain_id: int,
     prefix: str,
-    *,
-    venue: str = "PENDLE",
 ) -> None:
+    """Refuse an expected instrument that cannot be ``item``'s. ``prefix`` is
+    what precedes the asset, such as ``PENDLE.143.PT_``."""
     suffix = item["market_address"][2:8].upper()
     pattern = (
-        rf"{venue}\.{chain_id}\.{prefix}_[A-Z0-9]+_"
+        rf"{re.escape(prefix)}[A-Z0-9]+_"
         r"(?:0[1-9]|[12][0-9]|3[01])(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[0-9]{4}_"
         rf"{suffix}"
     )
     if re.fullmatch(pattern, expected) is None:
         raise ValueError(
             f"recorder {name}: invalid instrument {item!r}; {field} must match "
-            f"{venue}.{chain_id}.{prefix}_<ASSET>_<DDMMMYYYY>_<ADDR6>"
+            f"{prefix}<ASSET>_<DDMMMYYYY>_<ADDR6>"
         )
 
 
-def _check_pendle_common(
-    name: str,
-    item: dict[str, Any],
-    *,
-    venue: str,
-    supported_chains: frozenset[int],
+def _check_pendle_market(
+    name: str, item: dict[str, Any], supported_chains: frozenset[int]
 ) -> None:
     chain_id = item["chain_id"]
     if isinstance(chain_id, bool) or chain_id not in supported_chains:
@@ -365,6 +348,11 @@ def _check_pendle_common(
             f"recorder {name}: invalid instrument {item!r}; chain_id must be one of {supported}"
         )
     _check_evm_address(name, item, "market_address", item["market_address"])
+
+
+def _check_pendle_entry(name: str, item: dict[str, Any]) -> None:
+    """Validate Pendle AMM deployment invariants."""
+    _check_pendle_market(name, item, _SUPPORTED_PENDLE_CHAINS)
     kind = item.get(KIND_KEY, "both")
     if kind not in _PENDLE_KINDS:
         raise ValueError(
@@ -395,43 +383,15 @@ def _check_pendle_common(
             f"recorder {name}: invalid instrument {item!r}; specify only one of "
             "expected_instrument or expected_yt_instrument"
         )
-    if EXPECTED_INSTRUMENT_KEY in item:
-        _check_pendle_expected(
-            name,
-            item,
-            EXPECTED_INSTRUMENT_KEY,
-            item[EXPECTED_INSTRUMENT_KEY],
-            chain_id,
-            kind.upper(),
-            venue=venue,
-        )
-    if EXPECTED_PT_INSTRUMENT_KEY in item:
-        _check_pendle_expected(
-            name,
-            item,
-            EXPECTED_PT_INSTRUMENT_KEY,
-            item[EXPECTED_PT_INSTRUMENT_KEY],
-            chain_id,
-            "PT",
-            venue=venue,
-        )
-    if EXPECTED_YT_INSTRUMENT_KEY in item:
-        _check_pendle_expected(
-            name,
-            item,
-            EXPECTED_YT_INSTRUMENT_KEY,
-            item[EXPECTED_YT_INSTRUMENT_KEY],
-            chain_id,
-            "YT",
-            venue=venue,
-        )
-
-
-def _check_pendle_entry(name: str, item: dict[str, Any]) -> None:
-    """Validate Pendle AMM deployment invariants."""
-    _check_pendle_common(
-        name, item, venue="PENDLE", supported_chains=_SUPPORTED_PENDLE_CHAINS
-    )
+    for field, side in (
+        (EXPECTED_INSTRUMENT_KEY, kind.upper()),
+        (EXPECTED_PT_INSTRUMENT_KEY, "PT"),
+        (EXPECTED_YT_INSTRUMENT_KEY, "YT"),
+    ):
+        if field in item:
+            _check_pendle_expected(
+                name, item, field, item[field], f"PENDLE.{item['chain_id']}.{side}_"
+            )
     for addr_field in (FACTORY_ADDRESS_KEY, ROUTER_ADDRESS_KEY):
         val = item.get(addr_field)
         if val is not None:
@@ -440,15 +400,21 @@ def _check_pendle_entry(name: str, item: dict[str, Any]) -> None:
 
 def _check_pendle_lob_entry(name: str, item: dict[str, Any]) -> None:
     """Validate Pendle Limit Order Book deployment invariants."""
-    _check_pendle_common(
-        name, item, venue="PENDLELOB", supported_chains=_SUPPORTED_PENDLE_LOB_CHAINS
-    )
+    _check_pendle_market(name, item, _SUPPORTED_PENDLE_LOB_CHAINS)
+    if EXPECTED_INSTRUMENT_KEY in item:
+        _check_pendle_expected(
+            name,
+            item,
+            EXPECTED_INSTRUMENT_KEY,
+            item[EXPECTED_INSTRUMENT_KEY],
+            f"PENDLELOB.{item['chain_id']}.",
+        )
     if PRECISION_DECIMAL_KEY in item:
         precision = item[PRECISION_DECIMAL_KEY]
-        if isinstance(precision, bool) or not isinstance(precision, int) or not -3 <= precision <= 3:
+        if isinstance(precision, bool) or not isinstance(precision, int) or not 0 <= precision <= 3:
             raise ValueError(
                 f"recorder {name}: invalid instrument {item!r}; "
-                "precision_decimal must be an integer between -3 and 3"
+                "precision_decimal must be an integer between 0 and 3"
             )
 
 

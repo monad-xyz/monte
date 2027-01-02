@@ -1,9 +1,11 @@
 //! Pendle Limit Order Book (`PENDLELOB`) market definitions:
-//! `PENDLELOB.<chain_id>.<PT|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>`.
+//! `PENDLELOB.<chain_id>.<ASSET>_<DDMMMYYYY>_<ADDR6>`.
 //!
-//! Each Pendle limit order book market mirrors a Pendle V2 pool into paired
-//! `PT` and `YT` books quoted in the SY's `accountingAsset` (`P_PT, P_YT` in
-//! `(0, 1)`, `P_PT + P_YT = 1`). Market metadata is resolved once at startup
+//! Each Pendle V2 market has one limit order book, in which makers quote an
+//! implied yield and both `PT` and `YT` trade. Simulated strategies still
+//! trade it as paired `PENDLELOB.<chain_id>.<PT|YT>_...` instruments, which
+//! recordings made before definition version 2 hold. Market metadata is
+//! resolved once at startup
 //! from Pendle's public REST API (`GET /v1/{chainId}/markets/{address}`) so
 //! recording works across every Pendle EVM chain without an archive RPC.
 
@@ -15,7 +17,6 @@ use crate::pendle::definition::{
 };
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// The instrument ID prefix for Pendle Limit Order Book markets.
 pub const VENUE: &str = "PENDLELOB";
@@ -35,34 +36,31 @@ pub const MIN_PRECISION_DECIMAL: i8 = 0;
 /// Maximum allowed `precisionDecimal` on Pendle's order-book rooms.
 pub const MAX_PRECISION_DECIMAL: i8 = 3;
 /// Bumped when [`MarketDefinition`] changes shape.
-pub const DEFINITION_SCHEMA_VERSION: u32 = 1;
+pub const DEFINITION_SCHEMA_VERSION: u32 = 2;
 
 /// EVM mainnet chains supported by Pendle's Limit Order Book API
 /// (matching `PENDLE` AMM's supported chain set).
 pub const SUPPORTED_CHAINS: &[u64] = crate::pendle::SUPPORTED_CHAINS;
 
-/// One requested Pendle LOB instrument to resolve at recorder startup.
+/// One requested Pendle LOB market to resolve at recorder startup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarketRequest {
     pub chain_id: u64,
     pub market_address: String,
-    pub token_kind: PendleTokenKind,
     pub precision_decimal: i8,
     pub expected_instrument: Option<String>,
 }
 
-/// Resolved metadata for one `PENDLELOB` PT or YT instrument, written into
+/// Resolved metadata for one `PENDLELOB` market, written into
 /// Avro segment headers as `market_definition`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarketDefinition {
     pub schema_version: u32,
-    /// `PENDLELOB.<chain_id>.<PT|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>`.
+    /// `PENDLELOB.<chain_id>.<ASSET>_<DDMMMYYYY>_<ADDR6>`.
     pub instrument: String,
     /// EIP-155 chain ID (`1`, `56`, `143`, `196`, `999`, `4663`, `8453`, `9745`, `42161`).
     pub chain_id: u64,
-    /// Whether this instrument tracks the market's `PT` or `YT` book.
-    pub token_kind: PendleTokenKind,
     /// PendleMarket contract address, lowercase `0x` hex.
     pub market_address: String,
     /// Standardized Yield (`SY`) contract address, lowercase `0x` hex.
@@ -97,15 +95,10 @@ impl MarketDefinition {
         instrument_symbol(&self.instrument)
     }
 
-    /// Archive directory name (`<chain_id>_<market_address>_pt` or `_yt`),
-    /// stored under `pendlelob/events/`.
+    /// Archive directory name (`<chain_id>_<market_address>`), stored under
+    /// `pendlelob/events/`.
     pub fn market_dir(&self) -> String {
-        format!(
-            "{}_{}_{}",
-            self.chain_id,
-            self.market_address,
-            self.token_kind.dir_suffix()
-        )
+        format!("{}_{}", self.chain_id, self.market_address)
     }
 
     /// Pendle Socket.IO room name for this market's order book.
@@ -226,7 +219,6 @@ pub struct ApiToken {
 pub fn resolve(
     chain_id: u64,
     market_address: &str,
-    token_kind: PendleTokenKind,
     precision_decimal: i8,
     api: &ApiMarketResponse,
 ) -> Result<MarketDefinition, String> {
@@ -313,10 +305,7 @@ pub fn resolve(
     let asset_part = canonical_asset_part_for_venue(VENUE, &api.sy.symbol, &api.pt.symbol)?;
     let date_part = format_expiry_date(expiry);
     let addr6 = market_hex[2..8].to_ascii_uppercase();
-    let instrument = format!(
-        "{VENUE}.{chain_id}.{}_{asset_part}_{date_part}_{addr6}",
-        token_kind.prefix()
-    );
+    let instrument = format!("{VENUE}.{chain_id}.{asset_part}_{date_part}_{addr6}");
 
     let accounting_asset_symbol = if !api.accounting_asset.symbol.trim().is_empty() {
         api.accounting_asset.symbol.trim().to_owned()
@@ -330,7 +319,6 @@ pub fn resolve(
         schema_version: DEFINITION_SCHEMA_VERSION,
         instrument,
         chain_id,
-        token_kind,
         market_address: market_hex,
         sy_address: sy_hex,
         pt_address: pt_hex,
@@ -355,9 +343,8 @@ fn parse_expiry_seconds(raw: &str, market_hex: &str) -> Result<u64, String> {
         .map_err(|_| format!("{VENUE} market {market_hex} negative expiry {raw:?}"))
 }
 
-/// Resolve a batch of [`MarketRequest`]s against `rest_url`, deduplicating REST
-/// requests per unique `(chain_id, market_address)` across paired `PT`/`YT`
-/// entries and enforcing distinct resolved instrument IDs.
+/// Resolve a batch of [`MarketRequest`]s against `rest_url`, enforcing distinct
+/// resolved instrument IDs.
 pub async fn resolve_markets(
     http: &reqwest::Client,
     rest_url: &str,
@@ -367,7 +354,6 @@ pub async fn resolve_markets(
         return Err(format!("{VENUE} recorded instruments must not be empty"));
     }
     let base = rest_url.trim_end_matches('/');
-    let mut cache: BTreeMap<(u64, String), ApiMarketResponse> = BTreeMap::new();
     let mut distinct = DistinctNames::new("PENDLELOB markets");
     let mut out = Vec::with_capacity(requests.len());
 
@@ -378,22 +364,9 @@ pub async fn resolve_markets(
             address_hex(&parse_contract_address(&req.market_address).map_err(|err| {
                 format!("{VENUE} market_address {:?}: {err}", req.market_address)
             })?);
-        let key = (req.chain_id, market_hex.clone());
-        let api = match cache.get(&key) {
-            Some(cached) => cached,
-            None => {
-                let url = format!("{base}/v1/{}/markets/{market_hex}", req.chain_id);
-                let fetched: ApiMarketResponse = get_json(http, VENUE, &url).await?;
-                cache.entry(key).or_insert(fetched)
-            }
-        };
-        let def = resolve(
-            req.chain_id,
-            &market_hex,
-            req.token_kind,
-            req.precision_decimal,
-            api,
-        )?;
+        let url = format!("{base}/v1/{}/markets/{market_hex}", req.chain_id);
+        let api: ApiMarketResponse = get_json(http, VENUE, &url).await?;
+        let def = resolve(req.chain_id, &market_hex, req.precision_decimal, &api)?;
         if let Some(expected) = req.expected_instrument.as_deref()
             && def.instrument != expected
         {
@@ -402,10 +375,7 @@ pub async fn resolve_markets(
                 def.instrument
             ));
         }
-        distinct.insert(
-            &def.instrument,
-            format!("{}:{market_hex}:{:?}", req.chain_id, req.token_kind),
-        )?;
+        distinct.insert(&def.instrument, format!("{}:{market_hex}", req.chain_id))?;
         out.push(def);
     }
     Ok(out)
@@ -451,41 +421,28 @@ mod tests {
     }
 
     #[test]
-    fn resolves_paired_pt_and_yt_matching_pendle_amm_naming() {
-        let api = sample_api();
-        let pt = resolve(
+    fn names_one_instrument_per_market() {
+        let def = resolve(
             MONAD_CHAIN_ID,
             SUSDE_MARKET,
-            PendleTokenKind::Pt,
             DEFAULT_PRECISION_DECIMAL,
-            &api,
-        )
-        .unwrap();
-        let yt = resolve(
-            MONAD_CHAIN_ID,
-            SUSDE_MARKET,
-            PendleTokenKind::Yt,
-            DEFAULT_PRECISION_DECIMAL,
-            &api,
+            &sample_api(),
         )
         .unwrap();
 
-        assert_eq!(pt.instrument, "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C");
-        assert_eq!(yt.instrument, "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C");
-        assert_eq!(pt.symbol(), "143.PT_SUSDE_28JAN2027_9BF15C");
-        assert_eq!(pt.expiry, 1_801_094_400);
+        assert_eq!(def.instrument, "PENDLELOB.143.SUSDE_28JAN2027_9BF15C");
+        assert_eq!(def.symbol(), "143.SUSDE_28JAN2027_9BF15C");
+        assert_eq!(def.expiry, 1_801_094_400);
         assert_eq!(
-            pt.market_dir(),
-            "143_0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b_pt"
+            def.market_dir(),
+            "143_0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b"
         );
         assert_eq!(
-            yt.market_dir(),
-            "143_0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b_yt"
-        );
-        assert_eq!(
-            pt.socket_room(),
+            def.socket_room(),
             "market:143-0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b:order-book:precision-3"
         );
+        // Only the PT and YT instruments have a token kind.
+        assert_eq!(parse_instrument_expiry_and_kind(&def.instrument), None);
     }
 
     #[test]
@@ -500,15 +457,8 @@ mod tests {
         api.accounting_asset.address = "0x0000000000000000000000000000000000000000".to_owned();
         api.accounting_asset.symbol = String::new();
 
-        let def = resolve(
-            ETHEREUM_CHAIN_ID,
-            SUSDE_MARKET,
-            PendleTokenKind::Pt,
-            2,
-            &api,
-        )
-        .unwrap();
-        assert_eq!(def.instrument, "PENDLELOB.1.PT_USDT_28JAN2027_9BF15C");
+        let def = resolve(ETHEREUM_CHAIN_ID, SUSDE_MARKET, 2, &api).unwrap();
+        assert_eq!(def.instrument, "PENDLELOB.1.USDT_28JAN2027_9BF15C");
         assert_eq!(def.accounting_asset_symbol, "ETH");
         assert_eq!(def.precision_decimal, 2);
     }
@@ -536,17 +486,10 @@ mod tests {
             api.chain_id = cid;
             api.accounting_asset.address = "0x0000000000000000000000000000000000000000".to_owned();
             api.accounting_asset.symbol = String::new();
-            let def = resolve(
-                cid,
-                SUSDE_MARKET,
-                PendleTokenKind::Pt,
-                DEFAULT_PRECISION_DECIMAL,
-                &api,
-            )
-            .unwrap();
+            let def = resolve(cid, SUSDE_MARKET, DEFAULT_PRECISION_DECIMAL, &api).unwrap();
             assert_eq!(
                 def.instrument,
-                format!("PENDLELOB.{cid}.PT_SUSDE_28JAN2027_9BF15C")
+                format!("PENDLELOB.{cid}.SUSDE_28JAN2027_9BF15C")
             );
             assert_eq!(def.accounting_asset_symbol, expected_native, "chain {cid}");
             assert!(instruments.insert(def.instrument.clone()));
@@ -569,14 +512,13 @@ mod tests {
         let xlayer_def = resolve(
             XLAYER_CHAIN_ID,
             "0x56d13f02c0b6610c84f0306a074eb00a79de567a",
-            PendleTokenKind::Yt,
             3,
             &xlayer_mixed,
         )
         .unwrap();
         assert_eq!(
             xlayer_def.instrument,
-            "PENDLELOB.196.YT_SUSDAT_24JUN2027_56D13F"
+            "PENDLELOB.196.SUSDAT_24JUN2027_56D13F"
         );
         assert_eq!(xlayer_def.sy_decimals, 18);
         assert_eq!(xlayer_def.pt_decimals, 6);
@@ -587,25 +529,19 @@ mod tests {
         let mut not_wl = sample_api();
         not_wl.is_whitelisted_limit_order = false;
         assert!(
-            resolve(
-                MONAD_CHAIN_ID,
-                SUSDE_MARKET,
-                PendleTokenKind::Pt,
-                3,
-                &not_wl
-            )
-            .unwrap_err()
-            .contains("not whitelisted")
+            resolve(MONAD_CHAIN_ID, SUSDE_MARKET, 3, &not_wl)
+                .unwrap_err()
+                .contains("not whitelisted")
         );
 
         let api = sample_api();
         assert!(
-            resolve(MONAD_CHAIN_ID, SUSDE_MARKET, PendleTokenKind::Pt, 4, &api)
+            resolve(MONAD_CHAIN_ID, SUSDE_MARKET, 4, &api)
                 .unwrap_err()
                 .contains("precision_decimal")
         );
         assert!(
-            resolve(10_143, SUSDE_MARKET, PendleTokenKind::Pt, 3, &api)
+            resolve(10_143, SUSDE_MARKET, 3, &api)
                 .unwrap_err()
                 .contains("not supported")
         );
@@ -613,42 +549,23 @@ mod tests {
         let mut mismatch = sample_api();
         mismatch.accounting_asset.decimals = 6;
         assert!(
-            resolve(
-                MONAD_CHAIN_ID,
-                SUSDE_MARKET,
-                PendleTokenKind::Pt,
-                3,
-                &mismatch
-            )
-            .unwrap_err()
-            .contains("accountingAsset decimals")
+            resolve(MONAD_CHAIN_ID, SUSDE_MARKET, 3, &mismatch)
+                .unwrap_err()
+                .contains("accountingAsset decimals")
         );
 
         let mut wrong_chain = sample_api();
         wrong_chain.chain_id = ARBITRUM_CHAIN_ID;
         assert!(
-            resolve(
-                MONAD_CHAIN_ID,
-                SUSDE_MARKET,
-                PendleTokenKind::Pt,
-                3,
-                &wrong_chain
-            )
-            .unwrap_err()
-            .contains("chainId")
+            resolve(MONAD_CHAIN_ID, SUSDE_MARKET, 3, &wrong_chain)
+                .unwrap_err()
+                .contains("chainId")
         );
     }
 
     #[test]
     fn definition_round_trips_and_rejects_unknown_fields() {
-        let def = resolve(
-            MONAD_CHAIN_ID,
-            SUSDE_MARKET,
-            PendleTokenKind::Yt,
-            3,
-            &sample_api(),
-        )
-        .unwrap();
+        let def = resolve(MONAD_CHAIN_ID, SUSDE_MARKET, 3, &sample_api()).unwrap();
         let json = serde_json::to_string(&def).unwrap();
         let decoded: MarketDefinition = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, def);

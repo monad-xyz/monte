@@ -372,6 +372,11 @@ class MarketDataCatalogTests(unittest.TestCase):
                 "events",
             ),
             (
+                ("pendlelob", "events", "143_0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b"),
+                "PENDLELOB.143.SUSDE_28JAN2027_9BF15C",
+                "events",
+            ),
+            (
                 ("pendlelob", "events", "143_0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b_pt"),
                 "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
                 "events",

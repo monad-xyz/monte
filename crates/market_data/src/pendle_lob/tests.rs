@@ -1,17 +1,18 @@
-use super::config::{RecordedMarket, expand_entries};
+use super::archive::Payload;
+use super::config::{RecordedMarket, market_requests};
+use super::parse::Book;
 use super::run_from_env;
-use crate::pendle::run::RecordedKind;
 use crate::recorder_common::now_timestamp_ns;
-use crate::replay::{HistoricalMarketDataReader, HistoricalReplayRun};
+use crate::replay::HistoricalMarketDataReader;
 use crate::test_env::{
-    capturing_nats, run_until_done, segment_definition, segment_files, serve_json,
-    with_recorder_env,
+    archived_rows, run_until_done, segment_definition, segment_files, serve_json, with_recorder_env,
 };
 use futures_util::{SinkExt, StreamExt};
 use monte_core::InstrumentId;
 use monte_venues::pendle_lob::{MarketDefinition, socket_room};
 use serde_json::{Value as JsonValue, json};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::time::Duration;
@@ -19,9 +20,25 @@ use tokio_tungstenite::tungstenite::Message;
 
 const SUSDE_MARKET: &str = "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b";
 const USDAT_MARKET: &str = "0x88c5d8a908834e44b421cb67aec9a931782f9538";
-const SUSDE_PT: &str = "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C";
-const SUSDE_YT: &str = "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C";
-const USDAT_PT: &str = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+const SUSDE: &str = "PENDLELOB.143.SUSDE_28JAN2027_9BF15C";
+const USDAT: &str = "PENDLELOB.143.USDAT_14JAN2027_88C5D8";
+
+/// Every archived row under `root`, in time order.
+fn rows(root: &Path) -> Vec<JsonValue> {
+    segment_files(&root.join("market_data/pendlelob/events"))
+        .iter()
+        .flat_map(|path| archived_rows(path))
+        .collect()
+}
+
+/// The payloads of the archived on-chain fills.
+fn fills(root: &Path) -> Vec<JsonValue> {
+    rows(root)
+        .into_iter()
+        .filter(|row| row["eventType"] == "Fill")
+        .map(|mut row| row["payload"].take())
+        .collect()
+}
 
 fn susde_api_json() -> JsonValue {
     json!({
@@ -169,232 +186,134 @@ fn susde_frame(pt_ask_notional: &str, pt_bid_notional: &str) -> String {
 }
 
 #[test]
-fn expand_entries_validates_kind_precision_duplicates_and_expected_fields() {
-    let valid = RecordedMarket {
+fn a_market_is_listed_once_at_a_precision_pendle_offers() {
+    let market = |address: &str, precision_decimal| RecordedMarket {
         chain_id: 143,
-        market_address: SUSDE_MARKET.to_owned(),
-        kind: RecordedKind::Both,
-        precision_decimal: 3,
-        expected_instrument: None,
-        expected_pt_instrument: Some(SUSDE_PT.to_owned()),
-        expected_yt_instrument: Some(SUSDE_YT.to_owned()),
+        market_address: address.to_owned(),
+        precision_decimal,
+        expected_instrument: Some(SUSDE.to_owned()),
     };
-    let expanded = expand_entries(vec![valid]).unwrap();
-    assert_eq!(expanded.len(), 2);
-
-    // Reject kind="both" with expected_instrument.
-    assert!(
-        expand_entries(vec![RecordedMarket {
-            chain_id: 143,
-            market_address: SUSDE_MARKET.to_owned(),
-            kind: RecordedKind::Both,
-            precision_decimal: 3,
-            expected_instrument: Some(SUSDE_PT.to_owned()),
-            expected_pt_instrument: None,
-            expected_yt_instrument: None,
-        }])
-        .is_err()
-    );
-
-    // Reject kind="pt" with expected_yt_instrument.
-    assert!(
-        expand_entries(vec![RecordedMarket {
-            chain_id: 143,
-            market_address: SUSDE_MARKET.to_owned(),
-            kind: RecordedKind::Pt,
-            precision_decimal: 3,
-            expected_instrument: None,
-            expected_pt_instrument: None,
-            expected_yt_instrument: Some(SUSDE_YT.to_owned()),
-        }])
-        .is_err()
-    );
+    let requests = market_requests(vec![market(SUSDE_MARKET, 3)]).unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].expected_instrument.as_deref(), Some(SUSDE));
 
     // Pendle only has rooms for precisions 0 to 3.
-    for precision_decimal in [-3, -1, 4] {
-        assert!(
-            expand_entries(vec![RecordedMarket {
-                chain_id: 143,
-                market_address: SUSDE_MARKET.to_owned(),
-                kind: RecordedKind::Pt,
-                precision_decimal,
-                expected_instrument: None,
-                expected_pt_instrument: None,
-                expected_yt_instrument: None,
-            }])
-            .is_err()
-        );
+    for precision in [-3, -1, 4] {
+        assert!(market_requests(vec![market(SUSDE_MARKET, precision)]).is_err());
     }
 
-    // Reject duplicate (chain_id, market_address, kind).
-    assert!(
-        expand_entries(vec![
-            RecordedMarket {
-                chain_id: 143,
-                market_address: SUSDE_MARKET.to_owned(),
-                kind: RecordedKind::Both,
-                precision_decimal: 3,
-                expected_instrument: None,
-                expected_pt_instrument: None,
-                expected_yt_instrument: None,
-            },
-            RecordedMarket {
-                chain_id: 143,
-                market_address: SUSDE_MARKET.to_ascii_uppercase(),
-                kind: RecordedKind::Pt,
-                precision_decimal: 3,
-                expected_instrument: None,
-                expected_pt_instrument: None,
-                expected_yt_instrument: None,
-            },
-        ])
-        .is_err()
-    );
+    // A second precision or another spelling of the address is the same market.
+    let upper = SUSDE_MARKET.replace("bf", "BF");
+    for second in [market(&upper, 3), market(SUSDE_MARKET, 1)] {
+        let error = market_requests(vec![market(SUSDE_MARKET, 3), second]).unwrap_err();
+        assert!(error.to_string().contains("listed twice"), "{error:#}");
+    }
+    assert!(market_requests(Vec::new()).is_err());
+
+    // Entries written for the old PT and YT books must be updated.
+    for key in ["kind", "expected_pt_instrument", "expected_yt_instrument"] {
+        let entry = json!({"chain_id": 143, "market_address": SUSDE_MARKET, key: "pt"});
+        assert!(
+            serde_json::from_value::<RecordedMarket>(entry).is_err(),
+            "{key}"
+        );
+    }
 }
 
 #[test]
-fn live_packets_are_the_packets_replay_builds_and_chunk_splits_match() {
+fn books_are_archived_as_pendle_sent_them() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let rest_url = runtime.block_on(serve_json(|target, _| match target {
-        "/v1/143/markets/0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b" => (200, susde_api_json()),
-        _ => (404, json!({"error": "not found"})),
-    }));
-
-    let susde_room = socket_room(143, SUSDE_MARKET, 3);
-    // 2 valid two-sided snapshots + 1 locked, 1 crossed + 1 one-sided snapshot.
-    let crossed = susde_frame("990000000000000000000", "1990000000000000000000");
-    let one_sided = concat!(
-        "42/pendle-v2,[\"order-book\",{",
-        "\"longYieldEntries\":[{\"impliedApy\":0.0477,\"pySize\":\"500000000000000000000\",\"notionalSize\":\"497500000000000000000\"}],",
-        "\"shortYieldEntries\":[]}]"
-    )
-    .to_owned();
-    let mut scripts = HashMap::new();
-    scripts.insert(
-        susde_room,
-        RoomScript {
-            frames: vec![
-                susde_frame("995000000000000000000", "1988000000000000000000"),
-                crossed,
-                susde_frame("995000000000000000000", "1990000000000000000000"),
-                // The YT bid (1 - 0.99) must round-trip exactly through JSON.
-                susde_frame("990000000000000000000", "1978400000000000000000"),
-                one_sided,
+    let rest_url = runtime.block_on(serve_json(|_, _| (200, susde_api_json())));
+    // A normal book, a crossed one with a repeated rate and a zero size, and
+    // one that leaves a side out.
+    let books = [
+        json!({
+            "longYieldEntries": [
+                {"impliedApy": 0.0477, "pySize": "1456517223047010558698725",
+                 "notionalSize": "1448618664617748231694101",
+                 "incentiveQualifiedPySize": "1456517223047010558698725"},
+                {"impliedApy": 0.04765, "pySize": "184641172216517523197836",
+                 "notionalSize": "183640757660965565076994",
+                 "incentiveQualifiedPySize": "0"},
             ],
+            "shortYieldEntries": [
+                {"impliedApy": 0.05149, "pySize": "1713086193170461909080165",
+                 "notionalSize": "1703078001140680092114863",
+                 "incentiveQualifiedPySize": null},
+            ],
+        }),
+        json!({
+            "longYieldEntries": [
+                {"impliedApy": 0.06, "pySize": "3", "notionalSize": "2",
+                 "incentiveQualifiedPySize": null},
+                {"impliedApy": 0.06, "pySize": "0", "notionalSize": "0",
+                 "incentiveQualifiedPySize": null},
+            ],
+            "shortYieldEntries": [
+                {"impliedApy": 0.05, "pySize": "1", "notionalSize": "1",
+                 "incentiveQualifiedPySize": null},
+            ],
+        }),
+        json!({"longYieldEntries": null, "shortYieldEntries": []}),
+    ];
+    let frames = books
+        .iter()
+        .map(|book| {
+            let mut sent = book.clone();
+            sent.as_object_mut()
+                .unwrap()
+                .retain(|_, side| !side.is_null());
+            format!(r#"42/pendle-v2,["order-book",{sent}]"#)
+        })
+        .collect();
+    let ws_url = runtime.block_on(serve_fake_socketio(HashMap::from([(
+        socket_room(143, SUSDE_MARKET, 3),
+        RoomScript {
+            frames,
             close_after: true,
         },
-    );
-    let ws_url = runtime.block_on(serve_fake_socketio(scripts));
-    let (nats_url, payloads) = capturing_nats();
+    )])));
 
     with_recorder_env(
-        "pendle_lob_live_replay",
+        "pendle_lob_raw_books",
         &[json!({
             "chain_id": 143,
             "market_address": SUSDE_MARKET,
-            "kind": "both",
-            "expected_pt_instrument": SUSDE_PT,
-            "expected_yt_instrument": SUSDE_YT
+            "expected_instrument": SUSDE,
         })],
         &[
             ("PENDLE_LOB_REST_URL", Some(rest_url.as_str())),
             ("PENDLE_LOB_WS_URL", Some(ws_url.as_str())),
             ("PENDLE_LOB_ENABLE_FILLS", Some("false")),
-            ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
         ],
         |root| {
-            let before_ns = (now_timestamp_ns().unwrap() - 60_000_000_000) as u64;
             run_until_done(&runtime, run_from_env).expect_err("closed by server");
-            let after_ns = (now_timestamp_ns().unwrap() + 60_000_000_000) as u64;
+            let dir = format!("market_data/pendlelob/events/143_{SUSDE_MARKET}");
+            let files = segment_files(&root.join(dir));
+            assert_eq!(files.len(), 1);
+            let definition: MarketDefinition = segment_definition(&files[0]);
+            assert_eq!(definition.instrument, SUSDE);
+            assert_eq!(definition.schema_version, 2);
 
-            let market_data = root.join("market_data");
-            let files = segment_files(&market_data.join("pendlelob"));
-            assert_eq!(files.len(), 2);
-            for file in files {
-                let def: MarketDefinition = segment_definition(&file);
-                assert!(def.instrument == SUSDE_PT || def.instrument == SUSDE_YT);
-            }
-            let reader = HistoricalMarketDataReader::new(Some(market_data)).unwrap();
-
-            for inst_name in [SUSDE_PT, SUSDE_YT] {
-                let instrument = InstrumentId::from(inst_name);
-                let envelopes = crate::test_env::captured_envelopes(&payloads, inst_name, 5);
-                let sequences: Vec<_> = envelopes
-                    .iter()
-                    .map(|env| env.meta.publisher_sequence)
-                    .collect();
-                assert_eq!(
-                    sequences,
-                    vec![Some(0), Some(1), Some(2), Some(3), Some(4)],
-                    "{inst_name}: a crossed frame leaves no sequence hole"
-                );
-                let live_packets: Vec<_> =
-                    envelopes.into_iter().filter_map(|env| env.packet).collect();
-                let replayed = reader
-                    .load_packets(&instrument, before_ns, after_ns)
-                    .unwrap();
-                assert_eq!(replayed.len(), 5, "{inst_name} replay count");
-                let locked = replayed[2].updates()[0].as_book_snapshot().unwrap();
-                assert_eq!(locked.bids[0].price, locked.asks[0].price);
-                let feed = monte_feed::Feed::from_levels(
-                    instrument.clone(),
-                    locked.bids.to_vec(),
-                    locked.asks.to_vec(),
-                );
-                assert!(feed.is_valid() && !feed.is_crossed());
-                let crossed = replayed[1].updates()[0].as_book_snapshot().unwrap();
-                let feed = monte_feed::Feed::from_levels(
-                    instrument.clone(),
-                    crossed.bids.to_vec(),
-                    crossed.asks.to_vec(),
-                );
-                assert!(feed.is_crossed(), "{inst_name}: a crossed book is kept");
-                assert_eq!(
-                    live_packets, replayed,
-                    "{inst_name}: live envelopes must match Avro replay byte for byte"
-                );
-                for packet in &replayed {
-                    for update in packet.updates() {
-                        assert_eq!(update.header.venue_timestamp_ns, None);
-                    }
-                }
-
-                // Chunk-size invariance: splitting across the 2nd packet must match whole.
-                let chunk_ns = (replayed[1].timestamp() - before_ns).max(1);
-                let run = HistoricalReplayRun::new(
-                    reader.clone(),
-                    vec![instrument.clone()],
-                    before_ns,
-                    after_ns,
-                )
-                .unwrap();
-                let mut stream = run.load_continuous_packet_stream(chunk_ns).unwrap();
-                let chunked: Vec<_> = stream.by_ref().collect();
-                stream.take_error().unwrap();
-                assert_eq!(chunked, replayed, "{inst_name} chunk invariance");
+            let rows = rows(root);
+            assert_eq!(rows.len(), books.len());
+            for (index, (row, sent)) in rows.iter().zip(&books).enumerate() {
+                assert_eq!(&row["payload"], sent, "book {index}");
+                assert_eq!(row["eventType"], "Book");
+                assert_eq!(row["sequenceNumber"], index);
+                assert_eq!(row["symbol"], "143.SUSDE_28JAN2027_9BF15C");
+                assert_eq!(row["precisionDecimal"], 3);
+                assert_eq!(row["timestampNs"], row["receivedTimestampNs"]);
             }
 
-            // Exact PT/YT duality across every snapshot.
-            let pt = reader
-                .load_packets(&InstrumentId::from(SUSDE_PT), before_ns, after_ns)
-                .unwrap();
-            let yt = reader
-                .load_packets(&InstrumentId::from(SUSDE_YT), before_ns, after_ns)
-                .unwrap();
-            for (pt_pkt, yt_pkt) in pt.iter().zip(yt.iter()) {
-                let pt_snap = pt_pkt.updates()[0].as_book_snapshot().unwrap();
-                let yt_snap = yt_pkt.updates()[0].as_book_snapshot().unwrap();
-                assert_eq!(pt_snap.asks.len(), yt_snap.bids.len());
-                assert_eq!(pt_snap.bids.len(), yt_snap.asks.len());
-                for (pt_ask, yt_bid) in pt_snap.asks.iter().zip(yt_snap.bids.iter()) {
-                    assert_eq!(yt_bid.price, 1.0 - pt_ask.price);
-                    assert_eq!(yt_bid.quantity(), pt_ask.quantity());
-                }
-                for (pt_bid, yt_ask) in pt_snap.bids.iter().zip(yt_snap.asks.iter()) {
-                    assert_eq!(yt_ask.price, 1.0 - pt_bid.price);
-                    assert_eq!(yt_ask.quantity(), pt_bid.quantity());
-                }
-            }
+            let reader = HistoricalMarketDataReader::new(Some(root.join("market_data"))).unwrap();
+            let error = reader
+                .load_packets(&InstrumentId::from(SUSDE), 0, u64::MAX / 2)
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("cannot be replayed yet"),
+                "{error:#}"
+            );
         },
     );
 }
@@ -438,8 +357,8 @@ fn multi_market_isolates_rooms_and_exits_when_any_connection_closes() {
     with_recorder_env(
         "pendle_lob_multi_market",
         &[
-            json!({"chain_id": 143, "market_address": SUSDE_MARKET, "kind": "pt"}),
-            json!({"chain_id": 143, "market_address": USDAT_MARKET, "kind": "pt"}),
+            json!({"chain_id": 143, "market_address": SUSDE_MARKET}),
+            json!({"chain_id": 143, "market_address": USDAT_MARKET}),
         ],
         &[
             ("PENDLE_LOB_REST_URL", Some(rest_url.as_str())),
@@ -447,102 +366,36 @@ fn multi_market_isolates_rooms_and_exits_when_any_connection_closes() {
             ("PENDLE_LOB_ENABLE_FILLS", Some("false")),
         ],
         |root| {
-            let before_ns = (now_timestamp_ns().unwrap() - 60_000_000_000) as u64;
             // Must fail fast as soon as USDat's connection closes even though sUSDe is still open.
             run_until_done(&runtime, run_from_env)
                 .expect_err("closing one market connection must exit the recorder");
-            let after_ns = (now_timestamp_ns().unwrap() + 60_000_000_000) as u64;
 
-            let market_data = root.join("market_data");
-            let files = segment_files(&market_data.join("pendlelob"));
-            assert_eq!(files.len(), 2, "both segments finalized on exit: {files:?}");
-            for path in &files {
-                let def: MarketDefinition = segment_definition(path);
-                assert!(def.instrument == SUSDE_PT || def.instrument == USDAT_PT);
-            }
-
-            let reader = HistoricalMarketDataReader::new(Some(market_data)).unwrap();
-            let susde = reader
-                .load_packets(&InstrumentId::from(SUSDE_PT), before_ns, after_ns)
-                .unwrap();
-            let usdat = reader
-                .load_packets(&InstrumentId::from(USDAT_PT), before_ns, after_ns)
-                .unwrap();
-            assert_eq!(susde.len(), 1);
-            assert_eq!(usdat.len(), 1);
-
-            let susde_snap = susde[0].updates()[0].as_book_snapshot().unwrap();
-            assert!((susde_snap.bids[0].price - 0.994).abs() < 1e-9);
-            assert!((susde_snap.asks[0].price - 0.995).abs() < 1e-9);
-            assert!((susde_snap.bids[0].quantity() - 2000.0).abs() < 1e-9);
-
-            let usdat_snap = usdat[0].updates()[0].as_book_snapshot().unwrap();
-            assert!((usdat_snap.bids[0].quantity() - 2734.440717).abs() < 1e-6);
-            assert!((usdat_snap.asks[0].quantity() - 19728.383941).abs() < 1e-6);
+            let files = segment_files(&root.join("market_data/pendlelob"));
+            let mut recorded: Vec<_> = files
+                .iter()
+                .map(|path| {
+                    let definition: MarketDefinition = segment_definition(path);
+                    let rows = archived_rows(path);
+                    assert_eq!(rows.len(), 1, "{path:?}");
+                    let size = rows[0]["payload"]["longYieldEntries"][0]["pySize"].clone();
+                    (definition.instrument, size)
+                })
+                .collect();
+            recorded.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                recorded,
+                [
+                    (SUSDE.to_owned(), json!("1000000000000000000000")),
+                    (USDAT.to_owned(), json!("19728383941")),
+                ]
+            );
         },
-    );
-}
-
-#[test]
-fn separate_sides_must_use_the_same_effective_precision() {
-    let sides = |precision| {
-        serde_json::from_value(json!([
-            {"chain_id":143, "market_address": SUSDE_MARKET, "kind":"pt"},
-            {"chain_id":143, "market_address": SUSDE_MARKET.replace("bf", "BF"), "kind":"yt", "precision_decimal":precision}
-        ])).unwrap()
-    };
-    assert_eq!(expand_entries(sides(3)).unwrap().len(), 2);
-    assert!(
-        expand_entries(sides(1))
-            .unwrap_err()
-            .to_string()
-            .contains("precision_decimal")
     );
 }
 
 #[test]
 fn malformed_socket_type_returns_an_error() {
     assert!(super::parse::parse_wire_frame("4é").is_err());
-}
-
-#[test]
-fn rounding_cannot_hide_a_cross_or_drop_only_one_side_of_a_pair() {
-    use super::parse::{NormalizedBook, WireFrame, normalize_book, parse_wire_frame};
-    use monte_venues::pendle::definition::PendleTokenKind::{Pt, Yt};
-    // Distinct PT prices round to the same YT price of 0.7.
-    let crossed = r#"42/pendle-v2,["order-book",{"shortYieldEntries":[{"pySize":"1000000000000000000","notionalSize":"300000000000000064"}],"longYieldEntries":[{"pySize":"1000000000000000000","notionalSize":"300000000000000000"}]}]"#;
-    let tiny = r#"42/pendle-v2,["order-book",{"shortYieldEntries":[{"pySize":"1000000000000000000","notionalSize":"1"}]}]"#;
-    // Reverse the spread so only YT is locked after rounding.
-    let locked_yt = crossed
-        .replace("shortYieldEntries", "temp")
-        .replace("longYieldEntries", "shortYieldEntries")
-        .replace("temp", "longYieldEntries");
-    for kind in [Yt, Pt] {
-        let WireFrame::OrderBook(payload) = parse_wire_frame(crossed).unwrap() else {
-            panic!()
-        };
-        assert!(matches!(
-            normalize_book(&payload, 18, kind).unwrap(),
-            NormalizedBook::Crossed { .. }
-        ));
-        let WireFrame::OrderBook(payload) = parse_wire_frame(&locked_yt).unwrap() else {
-            panic!()
-        };
-        let NormalizedBook::Valid { bids, asks } = normalize_book(&payload, 18, kind).unwrap()
-        else {
-            panic!("a lock from YT rounding must keep both books valid")
-        };
-        match kind {
-            Pt => assert!(bids[0].price < asks[0].price),
-            Yt => assert_eq!(bids[0].price, asks[0].price),
-        }
-        let WireFrame::OrderBook(payload) = parse_wire_frame(tiny).unwrap() else {
-            panic!()
-        };
-        assert!(
-            matches!(normalize_book(&payload, 18, kind).unwrap(), NormalizedBook::Valid {bids, asks} if bids.is_empty() && asks.is_empty())
-        );
-    }
 }
 
 #[test]
@@ -674,65 +527,9 @@ fn a_book_requires_at_least_one_explicit_array() {
 }
 
 #[test]
-fn adjacent_notionals_preserve_the_spread_direction() {
-    use super::parse::{NormalizedBook, WireFrame, normalize_book, parse_wire_frame};
-    use monte_venues::pendle::definition::PendleTokenKind::{Pt, Yt};
-
-    // Reducing each fraction and casting its terms to f64 before dividing
-    // reverses these two prices. Rounding the quotient preserves their order.
-    let low = 989_999_999_999_999_824_u64;
-    let high = low + 1;
-    for (bid, ask) in [(low, high), (high, low), (low, low)] {
-        let book = json!({
-            "shortYieldEntries": [{"pySize": "1000000000000000000", "notionalSize": bid.to_string()}],
-            "longYieldEntries": [{"pySize": "1000000000000000000", "notionalSize": ask.to_string()}],
-        });
-        let frame = format!(r#"42/pendle-v2,["order-book",{book}]"#);
-        let WireFrame::OrderBook(payload) = parse_wire_frame(&frame).unwrap() else {
-            panic!("expected order book")
-        };
-        for kind in [Pt, Yt] {
-            match normalize_book(&payload, 18, kind).unwrap() {
-                NormalizedBook::Valid { bids, asks } => {
-                    assert_eq!(
-                        bids[0].price.partial_cmp(&asks[0].price),
-                        Some(bid.cmp(&ask))
-                    );
-                    assert!(bids[0].price <= asks[0].price);
-                }
-                NormalizedBook::Crossed { bids, asks } => {
-                    assert_eq!((bid, ask), (high, low));
-                    assert_eq!((bids.len(), asks.len()), (1, 1));
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn equal_ratios_at_different_sizes_keep_both_books_locked() {
-    use super::parse::{NormalizedBook, WireFrame, normalize_book, parse_wire_frame};
-    use monte_venues::pendle::definition::PendleTokenKind::{Pt, Yt};
-    let frame = r#"42/pendle-v2,["order-book",{
-        "shortYieldEntries":[{"pySize":"597000000000000000000","notionalSize":"591030000000000000000"}],
-        "longYieldEntries":[{"pySize":"1000000000000000000","notionalSize":"990000000000000000"}]
-    }]"#;
-    let WireFrame::OrderBook(payload) = parse_wire_frame(frame).unwrap() else {
-        panic!()
-    };
-    for kind in [Pt, Yt] {
-        assert!(matches!(
-            normalize_book(&payload, 18, kind).unwrap(),
-            NormalizedBook::Valid { bids, asks } if bids[0].price == asks[0].price
-        ));
-    }
-}
-
-#[test]
-fn onchain_order_filled_v2_streams_live_and_replays_matching_nats_byte_for_byte() {
+fn fills_are_archived_with_the_index_at_their_block() {
     use super::fills::order_filled_v2_topic;
     use crate::pendle::events::yt_new_interest_index_topic;
-    use monte_core::Side;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -885,10 +682,9 @@ fn onchain_order_filled_v2_streams_live_and_replays_matching_nats_byte_for_byte(
         (200, json!({"jsonrpc": "2.0", "id": id, "result": result}))
     }));
 
-    let (nats_url, payloads) = capturing_nats();
     with_recorder_env(
-        "pendle_lob_fills_live_replay",
-        &[json!({"chain_id":143,"market_address":SUSDE_MARKET,"kind":"both"})],
+        "pendle_lob_fills",
+        &[json!({"chain_id":143,"market_address":SUSDE_MARKET})],
         &[
             ("PENDLE_LOB_REST_URL", Some(&rest)),
             ("PENDLE_LOB_WS_URL", Some(&ws_url)),
@@ -896,88 +692,69 @@ fn onchain_order_filled_v2_streams_live_and_replays_matching_nats_byte_for_byte(
             ("PENDLE_LOB_FILLS_POLL_MS", Some("50")),
             ("RPC_URL", Some(&rpc_url)),
             ("RPC_WEBSOCKET_URL", None),
-            ("MARKET_DATA_NATS_URL", Some(&nats_url)),
             ("RUN_SECONDS", Some("1")),
         ],
         |root| {
-            let before_ns = (now_timestamp_ns().unwrap() - 60_000_000_000) as u64;
             run_until_done(&runtime, run_from_env).unwrap();
-            let after_ns = (now_timestamp_ns().unwrap() + 60_000_000_000) as u64;
 
-            let reader = HistoricalMarketDataReader::new(Some(root.join("market_data"))).unwrap();
+            let rows = rows(root);
+            let sequences: Vec<_> = rows.iter().map(|row| &row["sequenceNumber"]).collect();
+            assert_eq!(
+                sequences,
+                [0, 1, 2, 3],
+                "one book and three fills: {rows:#?}"
+            );
+            let times: Vec<_> = rows
+                .iter()
+                .map(|row| row["receivedTimestampNs"].as_i64().unwrap())
+                .collect();
+            assert!(times.is_sorted());
+            let filled: Vec<_> = rows
+                .iter()
+                .filter(|row| row["eventType"] == "Fill")
+                .collect();
+            let block_times: Vec<_> = filled.iter().map(|row| &row["timestampNs"]).collect();
+            assert_eq!(
+                block_times,
+                [101_000_000_000u64, 102_000_000_000, 103_000_000_000]
+            );
+            // Blocks 102 and 103 arrived in one poll.
+            assert_eq!(
+                filled[1]["receivedTimestampNs"],
+                filled[2]["receivedTimestampNs"]
+            );
 
-            for (inst_name, expected_trades) in [
-                (
-                    SUSDE_PT,
-                    vec![
-                        (Side::Sell, 0.99_f64),
-                        (Side::Buy, 0.96_f64),
-                        (Side::Buy, 0.96_f64),
-                    ],
-                ),
-                (
-                    SUSDE_YT,
-                    vec![
-                        (Side::Buy, 0.01_f64),
-                        (Side::Sell, 0.04_f64),
-                        (Side::Sell, 0.04_f64),
-                    ],
-                ),
-            ] {
-                let instrument = InstrumentId::from(inst_name);
-                let replayed = reader
-                    .load_packets(&instrument, before_ns, after_ns)
-                    .unwrap();
-                let live_packets: Vec<_> =
-                    crate::test_env::captured_envelopes(&payloads, inst_name, replayed.len())
-                        .into_iter()
-                        .filter_map(|env| env.packet)
-                        .collect();
-                assert_eq!(
-                    live_packets, replayed,
-                    "{inst_name}: live envelopes must match Avro replay byte for byte"
-                );
-                let block_times: Vec<_> = replayed
-                    .iter()
-                    .flat_map(|p| p.updates())
-                    .filter(|u| u.as_trade_update().is_some())
-                    .map(|u| {
-                        assert!(u.timestamp() >= before_ns);
-                        u.header.venue_timestamp_ns
-                    })
-                    .collect();
-                assert_eq!(
-                    block_times,
-                    [
-                        Some(101_000_000_000),
-                        Some(102_000_000_000),
-                        Some(103_000_000_000)
-                    ]
-                );
-                let trades: Vec<_> = replayed
-                    .iter()
-                    .flat_map(|p| p.updates())
-                    .filter_map(|u| u.as_trade_update())
-                    .collect();
-                assert_eq!(
-                    trades.len(),
-                    expected_trades.len(),
-                    "{inst_name}: expected {} replayed fills, got {trades:?}",
-                    expected_trades.len()
-                );
-                assert_eq!(trades[1].timestamp, trades[2].timestamp);
-                for (trade, (expected_side, expected_price)) in
-                    trades.iter().zip(expected_trades.iter())
-                {
-                    assert_eq!(trade.side, *expected_side);
-                    assert!(
-                        (trade.price - *expected_price).abs() < 1e-12,
-                        "{inst_name}: got {}, expected {expected_price}",
-                        trade.price
-                    );
-                    assert!((trade.size - 1000.0).abs() < 1e-9);
-                }
-            }
+            let fill = |kind, net_in, net_out, index, block, log, tx: &str| {
+                json!({
+                    "orderHash": format!("0x{:064x}", 1),
+                    "orderType": kind,
+                    "token": "0xd1279361528c3c4588506e1746f81175dfa5f64e",
+                    "netInputFromMaker": net_in,
+                    "netOutputToMaker": net_out,
+                    "feeAmount": "0",
+                    "notionalVolume": if kind == 0 { net_in } else { net_out },
+                    "maker": "0x1111111111111111111111111111111111111111",
+                    "taker": "0x888888888889758f76e7103c6cbf23abbf58f946",
+                    "pyIndex": index,
+                    "blockNumber": block,
+                    "transactionIndex": 0,
+                    "logIndex": log,
+                    "transactionHash": format!("0x{}", tx.repeat(64)),
+                })
+            };
+            let (pt, sy_900, sy_800) = (
+                "1000000000000000000000",
+                "900000000000000000000",
+                "800000000000000000000",
+            );
+            assert_eq!(
+                fills(root),
+                [
+                    fill(0, sy_900, pt, "1100000000000000000", 101, 4, "a"),
+                    fill(1, pt, sy_800, "1200000000000000000", 102, 1, "b"),
+                    fill(1, pt, sy_800, "1200000000000000000", 103, 1, "c"),
+                ]
+            );
         },
     );
 }
@@ -1003,7 +780,7 @@ fn fill_watcher_fails_closed_on_chain_id_mismatch() {
     }));
     with_recorder_env(
         "pendle_lob_bad_chain",
-        &[json!({"chain_id":143,"market_address":SUSDE_MARKET,"kind":"pt"})],
+        &[json!({"chain_id":143,"market_address":SUSDE_MARKET})],
         &[
             ("PENDLE_LOB_REST_URL", Some(&rest)),
             ("PENDLE_LOB_WS_URL", Some(&ws_url)),
@@ -1087,7 +864,23 @@ fn make_susde_index_log(
     })
 }
 
-fn recorder_with_flushed_snapshot() -> (std::path::PathBuf, super::App, i64, i64) {
+/// Record a fill that `received_ns` says arrived then.
+fn record_late_fill(app: &mut super::App, received_ns: i64) {
+    let log = make_susde_fill_log("0x65", "0x1", "0x2", "0x4", 0, 900, 1_000, 900);
+    let min_received_ns = app.last_rotation_ns;
+    app.instruments[0].record(
+        received_ns,
+        min_received_ns,
+        Some(101_000_000_000),
+        Payload::Fill {
+            fill: super::fills::decode_order_filled_v2(&serde_json::from_value(log).unwrap())
+                .unwrap(),
+            py_index: 1_000_000_000_000_000_000u64.into(),
+        },
+    );
+}
+
+fn recorder_with_archived_book() -> (std::path::PathBuf, super::App, i64, i64) {
     let tmp = std::env::temp_dir().join(format!(
         "monte_pendle_lob_rotation_clamp_{}",
         now_timestamp_ns().unwrap()
@@ -1098,10 +891,9 @@ fn recorder_with_flushed_snapshot() -> (std::path::PathBuf, super::App, i64, i64
             .unwrap(),
     ));
     let def = MarketDefinition {
-        schema_version: 1,
-        instrument: SUSDE_PT.to_owned(),
+        schema_version: 2,
+        instrument: SUSDE.to_owned(),
         chain_id: 143,
-        token_kind: monte_venues::pendle::definition::PendleTokenKind::Pt,
         market_address: SUSDE_MARKET.to_owned(),
         sy_address: "0xd1279361528c3c4588506e1746f81175dfa5f64e".to_owned(),
         pt_address: "0x39148079bca3abf3f3b40f6f1c1b1ae1f2927d13".to_owned(),
@@ -1127,59 +919,39 @@ fn recorder_with_flushed_snapshot() -> (std::path::PathBuf, super::App, i64, i64
         instruments: vec![inst_cfg],
         fill_chains: Vec::new(),
     };
-    let mut app = super::App::from_config_with_publisher(
-        cfg,
-        schema,
-        crate::live_publish::BestEffortNatsPublisher::disabled(),
-    )
-    .unwrap();
+    let mut app = super::App::from_config(cfg, schema).unwrap();
     let base_ns = (now_timestamp_ns().unwrap() / 1_000_000_000 + 2) * 1_000_000_000;
     let snap_ts = base_ns + 100_000_000;
-    super::record_snapshot(
-        &mut app.instruments[0],
+    let min_received_ns = app.last_rotation_ns;
+    app.instruments[0].record(
         snap_ts,
-        app.last_rotation_ns,
-        vec![crate::level_events::Level {
-            price: 0.99,
-            size: 100.0,
-        }],
-        vec![crate::level_events::Level {
-            price: 0.995,
-            size: 100.0,
-        }],
+        min_received_ns,
+        None,
+        Payload::Book(Book {
+            long_yield_entries: Some(Vec::new()),
+            short_yield_entries: None,
+        }),
     );
-    app.flush_all().unwrap();
+    app.release_all().unwrap();
     (tmp, app, base_ns, snap_ts)
 }
 
 #[test]
 fn delayed_fill_across_segment_rotation_does_not_reopen_finalized_segment() {
-    use super::fills::{NormalizedFill, order_filled_v2_topic};
+    use super::fills::order_filled_v2_topic;
     use crate::pendle::events::yt_new_interest_index_topic;
-    use monte_core::Side;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    // Part 1: Deterministic lower-bound check on App::record_trade after
+    // Part 1: Deterministic lower-bound check on InstrumentRuntime::record after
     // close_expired_writers finalizes a segment.
-    let (tmp, mut app, base_ns, _) = recorder_with_flushed_snapshot();
+    let (tmp, mut app, base_ns, _) = recorder_with_archived_book();
     let stale_fill_ts = base_ns + 900_000_000; // inside segment [base, base+1s)
     let rotation_ts = base_ns + 1_050_000_000; // finalizes [base, base+1s)
     app.close_expired_writers(rotation_ts).unwrap();
     // Stale fill from before the rotation must be clamped to >= rotation_ts,
     // landing in the next segment rather than reopening the finalized file.
-    super::record_trade(
-        &mut app.instruments[0],
-        stale_fill_ts,
-        app.last_rotation_ns,
-        stale_fill_ts,
-        NormalizedFill {
-            side: Side::Sell,
-            price: 0.99,
-            size: 50.0,
-            trade_id: "0xstale:0".to_owned(),
-        },
-    );
-    app.flush_all().unwrap();
+    record_late_fill(&mut app, stale_fill_ts);
+    app.release_all().unwrap();
     app.close_writers().unwrap();
     let files = segment_files(&tmp.join("pendlelob").join("events"));
     assert_eq!(
@@ -1187,25 +959,12 @@ fn delayed_fill_across_segment_rotation_does_not_reopen_finalized_segment() {
         2,
         "expected 2 distinct finalized segments: {files:?}"
     );
-    let reader = HistoricalMarketDataReader::new(Some(tmp.clone())).unwrap();
-    let replayed = reader
-        .load_packets(
-            &InstrumentId::from(SUSDE_PT),
-            (base_ns - 1_000_000_000) as u64,
-            (base_ns + 5_000_000_000) as u64,
-        )
-        .unwrap();
-    let trades: Vec<_> = replayed
-        .iter()
-        .flat_map(|p| p.updates())
-        .filter_map(|u| u.as_trade_update())
-        .collect();
-    assert_eq!(trades.len(), 1, "{trades:?}");
-    assert!(
-        trades[0].timestamp >= rotation_ts as u64,
-        "clamped fill timestamp {} must be >= rotation cutoff {}",
-        trades[0].timestamp,
-        rotation_ts
+    let late = &archived_rows(&files[1])[0];
+    assert_eq!(late["eventType"], "Fill");
+    assert_eq!(late["receivedTimestampNs"], rotation_ts);
+    assert_eq!(
+        late["timestampNs"], 101_000_000_000u64,
+        "the block time is kept"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 
@@ -1286,7 +1045,7 @@ fn delayed_fill_across_segment_rotation_does_not_reopen_finalized_segment() {
     }));
     with_recorder_env(
         "pendle_lob_delayed_index_rotation",
-        &[json!({"chain_id":143,"market_address":SUSDE_MARKET,"kind":"pt"})],
+        &[json!({"chain_id":143,"market_address":SUSDE_MARKET})],
         &[
             ("PENDLE_LOB_REST_URL", Some(&rest)),
             ("PENDLE_LOB_WS_URL", Some(&ws_url)),
@@ -1301,24 +1060,14 @@ fn delayed_fill_across_segment_rotation_does_not_reopen_finalized_segment() {
             ("RUN_SECONDS", Some("2")),
         ],
         |root| {
-            let before_ns = (now_timestamp_ns().unwrap() - 60_000_000_000) as u64;
             run_until_done(&runtime, run_from_env).unwrap();
-            let after_ns = (now_timestamp_ns().unwrap() + 60_000_000_000) as u64;
-            let reader = HistoricalMarketDataReader::new(Some(root.join("market_data"))).unwrap();
-            let replayed = reader
-                .load_packets(&InstrumentId::from(SUSDE_PT), before_ns, after_ns)
-                .unwrap();
-            let trades: Vec<_> = replayed
-                .iter()
-                .flat_map(|p| p.updates())
-                .filter_map(|u| u.as_trade_update())
-                .collect();
+            let fills = fills(root);
             assert_eq!(
-                trades.len(),
+                fills.len(),
                 1,
-                "expected delayed fill across rotation: {trades:?}"
+                "expected delayed fill across rotation: {fills:?}"
             );
-            assert!((trades[0].price - 0.98).abs() < 1e-12);
+            assert_eq!(fills[0]["notionalVolume"], "980000000000000000000");
         },
     );
 }
@@ -1433,7 +1182,7 @@ fn unacknowledged_ws_subscribe_falls_back_to_http_polling_without_stalling_fills
 
     with_recorder_env(
         "pendle_lob_unack_ws_sub",
-        &[json!({"chain_id":143,"market_address":SUSDE_MARKET,"kind":"pt"})],
+        &[json!({"chain_id":143,"market_address":SUSDE_MARKET})],
         &[
             ("PENDLE_LOB_REST_URL", Some(&rest)),
             ("PENDLE_LOB_WS_URL", Some(&ws_url)),
@@ -1445,24 +1194,14 @@ fn unacknowledged_ws_subscribe_falls_back_to_http_polling_without_stalling_fills
             ("RUN_SECONDS", Some("2")),
         ],
         |root| {
-            let before_ns = (now_timestamp_ns().unwrap() - 60_000_000_000) as u64;
             run_until_done(&runtime, run_from_env).unwrap();
-            let after_ns = (now_timestamp_ns().unwrap() + 60_000_000_000) as u64;
-            let reader = HistoricalMarketDataReader::new(Some(root.join("market_data"))).unwrap();
-            let replayed = reader
-                .load_packets(&InstrumentId::from(SUSDE_PT), before_ns, after_ns)
-                .unwrap();
-            let trades: Vec<_> = replayed
-                .iter()
-                .flat_map(|p| p.updates())
-                .filter_map(|u| u.as_trade_update())
-                .collect();
+            let fills = fills(root);
             assert_eq!(
-                trades.len(),
+                fills.len(),
                 1,
-                "HTTP fallback must deliver fills when WS subscribe hangs: {trades:?}"
+                "HTTP fallback must deliver fills when WS subscribe hangs: {fills:?}"
             );
-            assert!((trades[0].price - 0.97).abs() < 1e-12);
+            assert_eq!(fills[0]["notionalVolume"], "970000000000000000000");
         },
     );
 }
@@ -1566,7 +1305,7 @@ fn same_height_replacement_block_rescans_canonical_fills_and_deduplicates() {
 
     with_recorder_env(
         "pendle_lob_same_height_reorg",
-        &[json!({"chain_id":143,"market_address":SUSDE_MARKET,"kind":"pt"})],
+        &[json!({"chain_id":143,"market_address":SUSDE_MARKET})],
         &[
             ("PENDLE_LOB_REST_URL", Some(&rest)),
             ("PENDLE_LOB_WS_URL", Some(&ws_url)),
@@ -1577,26 +1316,16 @@ fn same_height_replacement_block_rescans_canonical_fills_and_deduplicates() {
             ("RUN_SECONDS", Some("1")),
         ],
         |root| {
-            let before_ns = (now_timestamp_ns().unwrap() - 60_000_000_000) as u64;
             run_until_done(&runtime, run_from_env).unwrap();
-            let after_ns = (now_timestamp_ns().unwrap() + 60_000_000_000) as u64;
-            let reader = HistoricalMarketDataReader::new(Some(root.join("market_data"))).unwrap();
-            let replayed = reader
-                .load_packets(&InstrumentId::from(SUSDE_PT), before_ns, after_ns)
-                .unwrap();
-            let trades: Vec<_> = replayed
-                .iter()
-                .flat_map(|p| p.updates())
-                .filter_map(|u| u.as_trade_update())
-                .collect();
+            let fills = fills(root);
             assert_eq!(
-                trades.len(),
+                fills.len(),
                 3,
-                "replacement block fill must be captured and duplicate tx_a skipped: {trades:?}"
+                "replacement block fill must be captured and duplicate tx_a skipped: {fills:?}"
             );
-            assert!((trades[0].price - 0.99).abs() < 1e-12);
-            assert!((trades[1].price - 0.99).abs() < 1e-12);
-            assert!((trades[2].price - 0.97).abs() < 1e-12);
+            assert_eq!(fills[0]["notionalVolume"], "990000000000000000000");
+            assert_eq!(fills[1]["notionalVolume"], "990000000000000000000");
+            assert_eq!(fills[2]["notionalVolume"], "970000000000000000000");
         },
     );
 }
@@ -1745,7 +1474,7 @@ fn ws_ahead_of_http_empty_logs_does_not_skip_block() {
 
     with_recorder_env(
         "pendle_lob_ws_http_skew_empty",
-        &[json!({"chain_id":143,"market_address":SUSDE_MARKET,"kind":"pt"})],
+        &[json!({"chain_id":143,"market_address":SUSDE_MARKET})],
         &[
             ("PENDLE_LOB_REST_URL", Some(&rest)),
             ("PENDLE_LOB_WS_URL", Some(&ws_url)),
@@ -1756,25 +1485,15 @@ fn ws_ahead_of_http_empty_logs_does_not_skip_block() {
             ("RUN_SECONDS", Some("1")),
         ],
         |root| {
-            let before_ns = (now_timestamp_ns().unwrap() - 60_000_000_000) as u64;
             run_until_done(&runtime, run_from_env).unwrap();
             assert_eq!(block101_calls.load(Ordering::SeqCst), 2);
-            let after_ns = (now_timestamp_ns().unwrap() + 60_000_000_000) as u64;
-            let reader = HistoricalMarketDataReader::new(Some(root.join("market_data"))).unwrap();
-            let replayed = reader
-                .load_packets(&InstrumentId::from(SUSDE_PT), before_ns, after_ns)
-                .unwrap();
-            let trades: Vec<_> = replayed
-                .iter()
-                .flat_map(|p| p.updates())
-                .filter_map(|u| u.as_trade_update())
-                .collect();
+            let fills = fills(root);
             assert_eq!(
-                trades.len(),
+                fills.len(),
                 1,
-                "block 101 fill must not be skipped during WS/HTTP empty-logs skew: {trades:?}"
+                "block 101 fill must not be skipped during WS/HTTP empty-logs skew: {fills:?}"
             );
-            assert!((trades[0].price - 0.98).abs() < 1e-12);
+            assert_eq!(fills[0]["notionalVolume"], "980000000000000000000");
         },
     );
 }
@@ -1837,10 +1556,7 @@ async fn advancing_http_cursor_stays_live_behind_ws_then_times_out_when_stalled(
         ws_subscribe_timeout: Duration::from_secs(1),
         targets: vec![WatchedTarget {
             target_index: 0,
-            sy_address: "0xd1279361528c3c4588506e1746f81175dfa5f64e".to_owned(),
             yt_address: "0xd0d72f0a23031dd3c7994fe340aa8551736c4efd".to_owned(),
-            pt_decimals: 18,
-            token_kind: monte_venues::pendle::definition::PendleTokenKind::Pt,
         }],
     }])
     .unwrap();
@@ -1992,10 +1708,7 @@ async fn run_probe(case: Probe) {
         max_block_range: 100,
         targets: vec![WatchedTarget {
             target_index: 0,
-            sy_address: "0xd1279361528c3c4588506e1746f81175dfa5f64e".into(),
             yt_address: "0xd0d72f0a23031dd3c7994fe340aa8551736c4efd".into(),
-            pt_decimals: 18,
-            token_kind: monte_venues::pendle::definition::PendleTokenKind::Pt,
         }],
     }])
     .unwrap();
@@ -2010,7 +1723,11 @@ async fn run_probe(case: Probe) {
                 })
                 .unwrap()
                 .unwrap();
-            assert_eq!(batch[0].fill.price, 0.9);
+            assert_eq!(
+                batch[0].py_index,
+                1_000_000_000_000_000_000u64.into(),
+                "the index must come from the fill's own fork"
+            );
         }
         Probe::Stall => assert!(
             matches!(msg, Ok(Some(Err(_)))),
@@ -2039,53 +1756,28 @@ async fn quiet_ws_allows_http_poll_after_silence_limit() {
     run_probe(Probe::Quiet).await
 }
 #[test]
-fn separately_flushed_snapshot_and_delayed_trade_replay_separately() {
-    use super::fills::NormalizedFill;
-
-    use monte_core::Side;
-
-    let (tmp, mut app, base_ns, snap_ts) = recorder_with_flushed_snapshot();
-    let stale_fill_ts = snap_ts - 1;
-    super::record_trade(
-        &mut app.instruments[0],
-        stale_fill_ts,
-        app.last_rotation_ns,
-        stale_fill_ts,
-        NormalizedFill {
-            side: Side::Sell,
-            price: 0.99,
-            size: 50.0,
-            trade_id: "0xstale:0".to_owned(),
-        },
-    );
-    app.flush_all().unwrap();
+fn a_fill_received_before_the_last_book_keeps_rows_in_order() {
+    let (tmp, mut app, _, snap_ts) = recorder_with_archived_book();
+    record_late_fill(&mut app, snap_ts - 1);
+    app.release_all().unwrap();
     app.close_writers().unwrap();
-    let reader = HistoricalMarketDataReader::new(Some(tmp.clone())).unwrap();
-    let replayed = reader
-        .load_packets(
-            &InstrumentId::from(SUSDE_PT),
-            (base_ns - 1_000_000_000) as u64,
-            (base_ns + 5_000_000_000) as u64,
-        )
-        .unwrap();
+    let files = segment_files(&tmp.join("pendlelob").join("events"));
+    let rows = archived_rows(&files[0]);
     let _ = std::fs::remove_dir_all(&tmp);
-    assert_eq!(app.instruments[0].live.sequences_taken(), 2);
-    assert_eq!(
-        replayed.len(),
-        2,
-        "two separately flushed envelopes should replay as two packets"
-    );
+    assert_eq!(rows.len(), 2);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row["sequenceNumber"], index);
+        assert_eq!(row["receivedTimestampNs"], snap_ts);
+    }
 }
 
 #[test]
-fn multichain_expand_entries_and_resolve_fill_chains_cover_all_nine_chains() {
+fn market_requests_and_fill_chains_cover_all_nine_chains() {
     use super::config::{InstrumentConfig, resolve_fill_chains};
     use crate::test_env::with_env;
     use monte_venues::evm::chains::MONAD_CHAIN_ID;
-    use monte_venues::pendle::definition::PendleTokenKind;
 
-    // Same market_address across all 9 chains with different precision_decimal per chain
-    // is allowed; conflicting precision on the same (chain_id, market_address) is refused.
+    // The same address on two chains is two markets, each with its own precision.
     let precisions = [0_i8, 1, 2, 3, 0, 1, 2, 3, 3];
     let entries: Vec<RecordedMarket> = monte_venues::pendle_lob::SUPPORTED_CHAINS
         .iter()
@@ -2093,47 +1785,19 @@ fn multichain_expand_entries_and_resolve_fill_chains_cover_all_nine_chains() {
         .map(|(&chain_id, precision_decimal)| RecordedMarket {
             chain_id,
             market_address: SUSDE_MARKET.to_owned(),
-            kind: RecordedKind::Both,
             precision_decimal,
             expected_instrument: None,
-            expected_pt_instrument: None,
-            expected_yt_instrument: None,
         })
         .collect();
-    assert_eq!(expand_entries(entries).unwrap().len(), 18);
-
-    assert!(
-        expand_entries(vec![
-            RecordedMarket {
-                chain_id: 196,
-                market_address: SUSDE_MARKET.to_owned(),
-                kind: RecordedKind::Pt,
-                precision_decimal: 3,
-                expected_instrument: None,
-                expected_pt_instrument: None,
-                expected_yt_instrument: None,
-            },
-            RecordedMarket {
-                chain_id: 196,
-                market_address: SUSDE_MARKET.to_ascii_uppercase(),
-                kind: RecordedKind::Yt,
-                precision_decimal: 2,
-                expected_instrument: None,
-                expected_pt_instrument: None,
-                expected_yt_instrument: None,
-            },
-        ])
-        .is_err()
-    );
+    assert_eq!(market_requests(entries).unwrap().len(), 9);
 
     let instruments: Vec<InstrumentConfig> = monte_venues::pendle_lob::SUPPORTED_CHAINS
         .iter()
         .map(|&chain_id| {
             let def = MarketDefinition {
-                schema_version: 1,
-                instrument: format!("PENDLELOB.{chain_id}.PT_SUSDE_28JAN2027_9BF15C"),
+                schema_version: 2,
+                instrument: format!("PENDLELOB.{chain_id}.SUSDE_28JAN2027_9BF15C"),
                 chain_id,
-                token_kind: PendleTokenKind::Pt,
                 market_address: SUSDE_MARKET.to_owned(),
                 sy_address: "0xd1279361528c3c4588506e1746f81175dfa5f64e".to_owned(),
                 pt_address: "0x39148079bca3abf3f3b40f6f1c1b1ae1f2927d13".to_owned(),
@@ -2189,77 +1853,4 @@ fn multichain_expand_entries_and_resolve_fill_chains_cover_all_nine_chains() {
             }
         },
     );
-}
-
-#[test]
-fn normalize_fill_handles_mixed_sy_pt_decimals_and_routed_settlements() {
-    use super::fills::{LimitOrderType, RawOrderFilledV2, normalize_fill};
-    use monte_core::Side;
-    use monte_venues::pendle::definition::PendleTokenKind;
-    use num_bigint::BigUint;
-
-    let sy_addr = "0x3333333333333333333333333333333333333333";
-    let usdc_addr = "0x4444444444444444444444444444444444444444";
-    let yt_addr = "0x2222222222222222222222222222222222222222";
-
-    // X Layer SY-sUSDat: sy=18, pt=6, pyIndex ~ 1.0534e6. Direct-SY YT_FOR_SY + routed non-SY.
-    let py_index = BigUint::from(1_053_400u64);
-    let py_raw = BigUint::from(100_000_000u64); // 100.0 PT/YT (6 dec)
-    let yt_direct = RawOrderFilledV2 {
-        block_number: 1,
-        transaction_index: 0,
-        log_index: 0,
-        tx_hash: "0xabc".to_owned(),
-        order_type: LimitOrderType::YtForSy,
-        yt_address: yt_addr.to_owned(),
-        token: sy_addr.to_owned(),
-        net_input_from_maker: py_raw.clone(),
-        net_output_to_maker: BigUint::from(4_746_535_029_428_517_182u128),
-        notional_volume: BigUint::ZERO,
-    };
-    let yt_fill = normalize_fill(&yt_direct, &py_index, sy_addr, 6, PendleTokenKind::Yt)
-        .unwrap()
-        .unwrap();
-    assert_eq!(yt_fill.side, Side::Buy);
-    assert!((yt_fill.size - 100.0).abs() < 1e-9);
-    assert!((yt_fill.price - 0.05).abs() < 1e-9);
-
-    let routed = RawOrderFilledV2 {
-        block_number: 2,
-        transaction_index: 0,
-        log_index: 0,
-        tx_hash: "0xrouted".to_owned(),
-        order_type: LimitOrderType::YtForSy,
-        yt_address: yt_addr.to_owned(),
-        token: usdc_addr.to_owned(),
-        net_input_from_maker: py_raw,
-        net_output_to_maker: BigUint::from(5_000_000u64),
-        notional_volume: BigUint::from(90_184_165_559_141_826_467u128),
-    };
-    let routed_yt = normalize_fill(&routed, &py_index, sy_addr, 6, PendleTokenKind::Yt)
-        .unwrap()
-        .unwrap();
-    assert_eq!(routed_yt.side, Side::Buy);
-    assert!((routed_yt.price - 0.05).abs() < 1e-9);
-
-    // Inverse sy=6 / pt=18 (pyIndex = 10^30).
-    let py_index_inv = BigUint::from(1_000_000_000_000_000_000_000_000_000_000u128);
-    let inv_yt = RawOrderFilledV2 {
-        block_number: 3,
-        transaction_index: 0,
-        log_index: 0,
-        tx_hash: "0xinv".to_owned(),
-        order_type: LimitOrderType::SyForYt,
-        yt_address: yt_addr.to_owned(),
-        token: sy_addr.to_owned(),
-        net_input_from_maker: BigUint::from(5_000_000u64),
-        net_output_to_maker: BigUint::from(100_000_000_000_000_000_000u128),
-        notional_volume: BigUint::ZERO,
-    };
-    let inv_fill = normalize_fill(&inv_yt, &py_index_inv, sy_addr, 18, PendleTokenKind::Yt)
-        .unwrap()
-        .unwrap();
-    assert_eq!(inv_fill.side, Side::Sell);
-    assert!((inv_fill.size - 100.0).abs() < 1e-9);
-    assert!((inv_fill.price - 0.05).abs() < 1e-12);
 }

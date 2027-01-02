@@ -1,128 +1,129 @@
 {
   "type": "record",
   "name": "MarketEvent",
-  "namespace": "com.pendlelob.marketdata.v1",
-  "doc": "Pendle Limit Order Book (PENDLELOB) market data event row (Socket.IO order-book snapshots and on-chain PendleLimitRouter OrderFilledV2 fills) stored in an Avro Object Container File.",
+  "namespace": "com.pendlelob.marketdata.v2",
+  "doc": "One Pendle Limit Order Book (PENDLELOB) market event as Pendle reported it: a Socket.IO order-book message, or an on-chain PendleLimitRouter OrderFilledV2 fill. Nothing is converted to a PT or YT price. Namespace v1 held normalized PT or YT books.",
   "fields": [
     {
       "name": "eventType",
       "type": {
         "type": "enum",
         "name": "EventType",
-        "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade"]
+        "symbols": ["Reserved0", "Book", "Fill"]
       },
-      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3. Reserved0 is invalid."
+      "doc": "Valid binary enum codes are Book=1, Fill=2. Reserved0 is invalid."
     },
     {
       "name": "sequenceNumber",
       "type": "long",
-      "doc": "Writer-local monotonic publisher sequence number per instrument."
+      "doc": "Row number within one recorder run and market, from 0."
     },
     {
       "name": "timestampNs",
       "type": "long",
-      "doc": "Event timestamp in Unix epoch nanoseconds. Socket.IO snapshots use receivedTimestampNs. OrderFilledV2 fills use the block timestamp for price conversion. Replay schedules both by receivedTimestampNs."
+      "doc": "Event timestamp in Unix epoch nanoseconds. Fills use the block timestamp. Book messages carry no time of their own, so they use receivedTimestampNs."
     },
     {
       "name": "receivedTimestampNs",
       "type": "long",
-      "doc": "Local receive time in Unix epoch nanoseconds, held monotonic per instrument across book snapshots and on-chain fills."
+      "doc": "Local receive time in Unix epoch nanoseconds, never decreasing within a market across books and fills."
     },
     {
       "name": "symbol",
       "type": "string",
-      "doc": "Normalized instrument symbol after the PENDLELOB. prefix (for example 143.PT_SUSDE_28JAN2027_9BF15C)."
+      "doc": "Instrument symbol after the PENDLELOB. prefix (for example 143.SUSDE_28JAN2027_9BF15C)."
     },
     {
       "name": "precisionDecimal",
       "type": "int",
-      "doc": "Pendle order-book implied-APY precision bucket (-3..=3, default 3 = 0.001% APY)."
+      "doc": "Precision of the subscribed room: Pendle rounds impliedApy to this many decimals of a percent (0..=3, default 3 = 0.001% APY)."
     },
     {
       "name": "payload",
       "type": [
         {
           "type": "record",
-          "name": "SnapshotPayload",
+          "name": "BookPayload",
+          "doc": "The full book. Entries keep Pendle's order. A side is null when the message left it out, and empty when Pendle sent an empty array.",
           "fields": [
             {
-              "name": "bids",
-              "type": {
-                "type": "array",
-                "items": {
-                  "type": "record",
-                  "name": "SnapshotBidLevel",
-                  "fields": [
-                    { "name": "price", "type": "double" },
-                    { "name": "size", "type": "double" }
-                  ]
-                }
-              }
-            },
-            {
-              "name": "asks",
-              "type": {
-                "type": "array",
-                "items": {
-                  "type": "record",
-                  "name": "SnapshotAskLevel",
-                  "fields": [
-                    { "name": "price", "type": "double" },
-                    { "name": "size", "type": "double" }
-                  ]
-                }
-              }
-            }
-          ]
-        },
-        {
-          "type": "record",
-          "name": "L2UpdatePayload",
-          "fields": [
-            {
-              "name": "changes",
-              "type": {
-                "type": "array",
-                "items": {
-                  "type": "record",
-                  "name": "LevelChange",
-                  "fields": [
-                    {
-                      "name": "side",
-                      "type": {
-                        "type": "enum",
-                        "name": "BookSide",
-                        "symbols": ["Reserved0", "Buy", "Sell"]
+              "name": "longYieldEntries",
+              "type": [
+                "null",
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "record",
+                    "name": "BookEntry",
+                    "fields": [
+                      {
+                        "name": "impliedApy",
+                        "type": ["null", "double"],
+                        "doc": "Implied APY as a fraction (0.05 = 5%), rounded by Pendle to the room's precision: down for long yield, up for short yield."
+                      },
+                      {
+                        "name": "pySize",
+                        "type": "string",
+                        "doc": "PT or YT amount in raw units (pt_decimals)."
+                      },
+                      {
+                        "name": "notionalSize",
+                        "type": "string",
+                        "doc": "Value of the PT amount at the orders' own rates, in raw accounting asset units. notionalSize / pySize is the entry's average PT price when Pendle sent the message."
+                      },
+                      {
+                        "name": "incentiveQualifiedPySize",
+                        "type": ["null", "string"],
+                        "doc": "Part of pySize that Pendle counts toward maker incentives, in raw units."
                       }
-                    },
-                    { "name": "price", "type": "double" },
-                    {
-                      "name": "size",
-                      "type": "double",
-                      "doc": "Updated aggregate quantity at the price level. Zero removes the level."
-                    }
-                  ]
+                    ]
+                  }
                 }
-              }
+              ],
+              "doc": "Makers who sell PT or buy YT."
+            },
+            {
+              "name": "shortYieldEntries",
+              "type": ["null", { "type": "array", "items": "BookEntry" }],
+              "doc": "Makers who buy PT or sell YT."
             }
           ]
         },
         {
           "type": "record",
-          "name": "TradePayload",
+          "name": "FillPayload",
+          "doc": "One OrderFilledV2 log. Amounts are raw uint256 values as decimal strings.",
           "fields": [
+            { "name": "orderHash", "type": "string" },
             {
-              "name": "side",
-              "type": {
-                "type": "enum",
-                "name": "TradeSide",
-                "symbols": ["Reserved0", "Buy", "Sell"]
-              },
-              "doc": "Aggressor (taker) side for an on-chain PendleLimitRouter OrderFilledV2 fill."
+              "name": "orderType",
+              "type": "int",
+              "doc": "The maker's order: 0 SY_FOR_PT (buys PT), 1 PT_FOR_SY (sells PT), 2 SY_FOR_YT (buys YT), 3 YT_FOR_SY (sells YT)."
             },
-            { "name": "price", "type": "double" },
-            { "name": "size", "type": "double" },
-            { "name": "tradeId", "type": "string" }
+            {
+              "name": "token",
+              "type": "string",
+              "doc": "Token the maker paid or received against PT or YT. Not always SY: the router can convert."
+            },
+            { "name": "netInputFromMaker", "type": "string" },
+            { "name": "netOutputToMaker", "type": "string" },
+            { "name": "feeAmount", "type": "string", "doc": "In raw SY units." },
+            {
+              "name": "notionalVolume",
+              "type": "string",
+              "doc": "Value of the PT amount in raw SY units."
+            },
+            { "name": "maker", "type": "string" },
+            { "name": "taker", "type": "string" },
+            {
+              "name": "pyIndex",
+              "type": "string",
+              "doc": "The YT contract's stored index at this fill. SY amount * pyIndex / 1e18 is the accounting asset amount. Read from NewInterestIndex logs or pyIndexCurrent(), not from the fill log."
+            },
+            { "name": "blockNumber", "type": "long" },
+            { "name": "transactionIndex", "type": "long" },
+            { "name": "logIndex", "type": "long" },
+            { "name": "transactionHash", "type": "string" }
           ]
         }
       ],

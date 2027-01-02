@@ -146,7 +146,7 @@ Beyond backfilled rows, these stay on block time:
   would look fresh. Block time catches a recorder that has fallen behind the
   chain. See [Feed Validity](../architecture/feed-validity.md#stale).
 - **PENDLELOB fills:** each fill stores its block time in `timestampNs`, and
-  live and replay updates expose it as `venue_timestamp_ns` when it differs
+  replay exposes it as `venue_timestamp_ns` when it differs
   from receive time. `PENDLELOB` book snapshots stay on receive time.
 
 ## Where This Lives In Code

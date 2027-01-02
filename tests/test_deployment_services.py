@@ -1217,14 +1217,17 @@ class DeploymentServicesTests(unittest.TestCase):
         errors = validate_deployment(config, repo_root=Path(__file__).resolve().parents[1])
         self.assertTrue(any("both record KRAKEN" in error for error in errors), errors)
 
-    def test_pendle_lob_split_sides_share_precision(self) -> None:
+    def test_pendle_lob_market_has_one_entry_and_one_precision(self) -> None:
         from monte.deployment.recorded_instruments import parse_instruments
 
-        pt = {"chain_id": 143, "market_address": "0x" + "ab" * 20, "kind": "pt"}
-        yt = {**pt, "market_address": "0x" + "AB" * 20, "kind": "yt", "precision_decimal": 3}
-        self.assertEqual(len(parse_instruments("lob", "pendle_lob_recorder", [pt, yt])), 2)
-        with self.assertRaisesRegex(ValueError, "precision_decimal"):
-            parse_instruments("lob", "pendle_lob_recorder", [pt, {**yt, "precision_decimal": 1}])
+        market = {"chain_id": 143, "market_address": "0x" + "ab" * 20}
+        again = {**market, "market_address": "0x" + "AB" * 20, "precision_decimal": 1}
+        with self.assertRaisesRegex(ValueError, "listed twice"):
+            parse_instruments("lob", "pendle_lob_recorder", [market, again])
+        # Entries written for the old PT and YT books must be updated.
+        for key in ("kind", "expected_pt_instrument", "expected_yt_instrument"):
+            with self.assertRaisesRegex(ValueError, "invalid instrument"):
+                parse_instruments("lob", "pendle_lob_recorder", [{**market, key: "pt"}])
 
     def test_pendle_lob_recorder_validates_multichain_precision_and_expected(self) -> None:
         susde = {
@@ -1235,8 +1238,7 @@ class DeploymentServicesTests(unittest.TestCase):
             "chain_id": 42161,
             "market_address": "0xf86119a39f8654f38acbbd5488bd83f3f51983c8",
             "precision_decimal": 2,
-            "kind": "pt",
-            "expected_instrument": "PENDLELOB.42161.PT_SUSDAI_25JUN2026_F86119",
+            "expected_instrument": "PENDLELOB.42161.SUSDAI_25JUN2026_F86119",
         }
         config = DeploymentConfig.from_dict(
             {
@@ -1249,35 +1251,29 @@ class DeploymentServicesTests(unittest.TestCase):
                         "instruments": [
                             {
                                 **susde,
-                                "kind": "both",
                                 "precision_decimal": 3,
-                                "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
-                                "expected_yt_instrument": "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
+                                "expected_instrument": "PENDLELOB.143.SUSDE_28JAN2027_9BF15C",
                             },
                             arb,
                             {
                                 "chain_id": 56,
                                 "market_address": "0x3974b474f33e00fe177b54206726a8d33fc87a57",
-                                "expected_pt_instrument": "PENDLELOB.56.PT_CLISBNB_15APR2027_3974B4",
-                                "expected_yt_instrument": "PENDLELOB.56.YT_CLISBNB_15APR2027_3974B4",
+                                "expected_instrument": "PENDLELOB.56.CLISBNB_15APR2027_3974B4",
                             },
                             {
                                 "chain_id": 196,
                                 "market_address": "0x56d13f02c0b6610c84f0306a074eb00a79de567a",
-                                "expected_pt_instrument": "PENDLELOB.196.PT_SUSDAT_24JUN2027_56D13F",
-                                "expected_yt_instrument": "PENDLELOB.196.YT_SUSDAT_24JUN2027_56D13F",
+                                "expected_instrument": "PENDLELOB.196.SUSDAT_24JUN2027_56D13F",
                             },
                             {
                                 "chain_id": 4663,
                                 "market_address": "0xc2b89e6eca583e2c232201ac557e9be58af55f4c",
-                                "expected_pt_instrument": "PENDLELOB.4663.PT_USDG_25MAR2027_C2B89E",
-                                "expected_yt_instrument": "PENDLELOB.4663.YT_USDG_25MAR2027_C2B89E",
+                                "expected_instrument": "PENDLELOB.4663.USDG_25MAR2027_C2B89E",
                             },
                             {
                                 "chain_id": 9745,
                                 "market_address": "0xdb96b529d19ff4a7d711e6e082172c77cfe88ed8",
-                                "expected_pt_instrument": "PENDLELOB.9745.PT_SUSDE_28JAN2027_DB96B5",
-                                "expected_yt_instrument": "PENDLELOB.9745.YT_SUSDE_28JAN2027_DB96B5",
+                                "expected_instrument": "PENDLELOB.9745.SUSDE_28JAN2027_DB96B5",
                             },
                         ],
                     },
@@ -1307,7 +1303,7 @@ class DeploymentServicesTests(unittest.TestCase):
                         {
                             "name": "pendle-lob-dup",
                             "binary": "pendle_lob_recorder",
-                            "instruments": [susde, {**susde, "kind": "yt"}],
+                            "instruments": [susde, {**susde, "precision_decimal": 1}],
                         }
                     ],
                 }
@@ -1329,7 +1325,7 @@ class DeploymentServicesTests(unittest.TestCase):
                             {
                                 "chain_id": cid,
                                 "market_address": ("0x" + shared_addr[2:].upper()) if idx % 2 else shared_addr,
-                                "precision_decimal": -3 + (idx % 7),
+                                "precision_decimal": idx % 4,
                             }
                             for idx, cid in enumerate(all_9)
                         ],
@@ -1351,31 +1347,31 @@ class DeploymentServicesTests(unittest.TestCase):
             ({**susde, "chain_id": 10143}, r"chain_id must be one of 1, 56, 143, 196, 999, 4663, 8453, 9745, 42161"),
             ({**susde, "chain_id": 99901}, r"chain_id must be one of 1, 56, 143, 196, 999, 4663, 8453, 9745, 42161"),
             (
-                {**susde, "chain_id": 196, "expected_pt_instrument": "PENDLELOB.4663.PT_SUSDE_28JAN2027_9BF15C"},
-                r"expected_pt_instrument must match PENDLELOB\.196\.PT_",
+                {**susde, "chain_id": 196, "expected_instrument": "PENDLELOB.4663.SUSDE_28JAN2027_9BF15C"},
+                r"expected_instrument must match PENDLELOB\.196\.",
             ),
-            ({**susde, "precision_decimal": 4}, r"precision_decimal must be an integer between -3 and 3"),
-            ({**susde, "precision_decimal": -4}, r"precision_decimal must be an integer between -3 and 3"),
-            ({**susde, "precision_decimal": True}, r"precision_decimal must be an integer between -3 and 3"),
+            ({**susde, "precision_decimal": 4}, r"precision_decimal must be an integer between 0 and 3"),
+            ({**susde, "precision_decimal": -1}, r"precision_decimal must be an integer between 0 and 3"),
+            ({**susde, "precision_decimal": True}, r"precision_decimal must be an integer between 0 and 3"),
             (
-                {**susde, "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
-                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
-            ),
-            (
-                {**susde, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28XYZ2027_9BF15C"},
-                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+                {**susde, "expected_instrument": "PENDLE.143.SUSDE_28JAN2027_9BF15C"},
+                r"expected_instrument must match PENDLELOB\.143\.",
             ),
             (
-                {**susde, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_２８JAN2027_9BF15C"},
-                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+                {**susde, "expected_instrument": "PENDLELOB.143.SUSDE_28XYZ2027_9BF15C"},
+                r"expected_instrument must match PENDLELOB\.143\.",
             ),
             (
-                {**susde, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28JAN2027_ABCDEF"},
-                r"expected_pt_instrument must match PENDLELOB\.143\.PT_",
+                {**susde, "expected_instrument": "PENDLELOB.143.SUSDE_２８JAN2027_9BF15C"},
+                r"expected_instrument must match PENDLELOB\.143\.",
             ),
             (
-                {**susde, "kind": "pt", "expected_yt_instrument": "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C"},
-                r"kind='pt' cannot set expected_yt_instrument",
+                {**susde, "expected_instrument": "PENDLELOB.143.SUSDE_28JAN2027_ABCDEF"},
+                r"expected_instrument must match PENDLELOB\.143\.",
+            ),
+            (
+                {**susde, "expected_instrument": "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C"},
+                r"expected_instrument must match PENDLELOB\.143\.<ASSET>",
             ),
         ):
             with self.assertRaisesRegex(ValueError, expected_msg):
