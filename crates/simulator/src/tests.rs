@@ -9094,18 +9094,87 @@ mod pendle_lob_priority {
         );
     }
 
+    /// A bid of ours alone at `rate`, with nothing to tell when Pendle priced
+    /// the image, and a print there `above` APY steps better.
+    fn fill_at_an_undated_level(instrument: &str, side: Side, above: f64) -> f64 {
+        let price = |rate: f64, at: Timestamp| {
+            let pt = libm::pow(1.0 + rate, -((EXPIRY - at) as f64) / (365.0 * 86400e9));
+            if instrument == PT { pt } else { 1.0 - pt }
+        };
+        // Near the end of its APY step, so a better print can share the step.
+        let rate = 0.070_999_3;
+        let mut sim = OrderBookExchangeSimulator::new(
+            instrument,
+            OrderBookExchangeSimulatorConfig::new(0, 0)
+                .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+        );
+        let own = vec![monte_core::BookLevel::new(price(rate, T), 1000.0).into()];
+        let other = vec![monte_core::BookLevel::new(price(0.069_003_7, T), 1000.0).into()];
+        let (bids, asks) = if side == Side::Buy {
+            (own, other)
+        } else {
+            (other, own)
+        };
+        sim.on_book_snapshot(&BookSnapshot {
+            instrument: InstrumentId::from(instrument),
+            timestamp: T,
+            bids,
+            asks,
+            curves: None,
+        });
+        let mut request = submit_request("maker", instrument, side);
+        request.timestamp = T + 1;
+        request.price = price(rate, T);
+        request.quantity = 50.0;
+        request.post_only = true;
+        sim.submit(request).unwrap();
+        sim.advance_to(T + 1);
+        sim.poll_order_events();
+        // Takes the 1,000 ahead of us, then ours.
+        let at = T + SEC;
+        sim.on_trade_update(
+            &InstrumentId::from(instrument),
+            &TradeUpdate::new(
+                at,
+                opposite_side(side),
+                price(rate - above * 1e-5, at),
+                1050.0,
+            ),
+        );
+        fills(&mut sim).iter().map(|(_, quantity)| quantity).sum()
+    }
+
+    /// Pendle can have priced the image up to 200 s before we got it, which
+    /// here is 0.6 of an APY step.
+    #[test]
+    fn a_print_that_the_age_of_our_level_explains_fills_us() {
+        for (instrument, side) in [(PT, Side::Buy), (YT, Side::Sell)] {
+            assert_eq!(fill_at_an_undated_level(instrument, side, 0.3), 50.0);
+        }
+    }
+
+    #[test]
+    fn a_print_too_good_for_the_age_of_our_level_does_not_fill_us() {
+        for (instrument, side) in [(PT, Side::Buy), (YT, Side::Sell)] {
+            assert_eq!(fill_at_an_undated_level(instrument, side, 0.8), 0.0);
+        }
+    }
+
     #[test]
     fn nonmarketable_print_does_not_advance_queue() {
         let mut sim = simulator();
+        let price = |rate: f64, at: Timestamp| {
+            libm::pow(1.0 + rate, -((EXPIRY - at) as f64) / (365.0 * 86400e9))
+        };
         // Off the APY grid, so the receive time stands in for its clock.
-        let worse = 0.99467013;
-        image(&mut sim, T, worse, 0.99475);
-        join(&mut sim, T + 1, "maker", worse);
-        sell(&mut sim, T + SEC, 0.9946702);
-        let print = libm::pow(worse, (EXPIRY - T - 2 * SEC) as f64 / (EXPIRY - T) as f64);
+        let worse = 0.070_999_3;
+        image(&mut sim, T, price(worse, T), 0.99475);
+        join(&mut sim, T + 1, "maker", price(worse, T));
+        // Better than ours by more than the unknown clock explains.
+        sell(&mut sim, T + SEC, price(worse - 0.8e-5, T + SEC));
         sim.on_trade_update(
             &InstrumentId::from(PT),
-            &TradeUpdate::new(T + 2 * SEC, Side::Sell, print, 1000.0),
+            &TradeUpdate::new(T + 2 * SEC, Side::Sell, price(worse, T + 2 * SEC), 1000.0),
         );
         assert!(fills(&mut sim).is_empty());
     }

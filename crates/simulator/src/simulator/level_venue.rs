@@ -461,13 +461,15 @@ impl OrderBookExchangeSimulator {
                 // that rate when the trade settles.
                 let projected = self.pendle_price_at(order, fill_ts);
                 let limit = match (self.queue_model, pendle_print) {
-                    (QueueModel::PendleLob(_), Some(print)) => {
-                        let error = if print.slice.is_some()
-                            && print.slice == order.pendle_rest.map(|rest| rest.price)
-                        {
-                            print.error
-                        } else {
-                            f64::EPSILON
+                    (QueueModel::PendleLob(model), Some(print)) => {
+                        // A print matched to our own level is at our rate if
+                        // the unknown age of the displayed price explains the
+                        // gap. Its public quantity is taken either way.
+                        let error = match order.pendle_rest {
+                            Some(rest) if print.slice == Some(rest.price) => {
+                                print.error + model.drift(projected, fill_ts, rest.slack)
+                            }
+                            _ => f64::EPSILON,
                         };
                         if (projected - print.price).abs() <= error {
                             print.price
