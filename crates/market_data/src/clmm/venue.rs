@@ -471,6 +471,7 @@ impl<P: ClmmProtocol> OnchainVenue for PoolVenue<P> {
         let Some(oldest) = oldest else {
             return Ok(None);
         };
+        self.rpc.ensure_past_state(oldest).await?;
         let mut books = Vec::with_capacity(self.pools.len());
         let mut held = vec![false; self.pools.len()];
         let mut ahead = Vec::new();

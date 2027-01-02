@@ -171,6 +171,9 @@ How each venue rebuilds its book:
 | UNIV4 | The chain: the pool manager's storage | As PENDLE |
 | SLIPSTREAM | The chain: each pool's storage, whose layout differs by chain (slots 6, 16, 17, 18 on Base; 6, 13, 14, 15 on Elysium), plus its current `fee()` and `unstakedFee()` | As UNIV3 |
 
+PENDLE and the pool venues refuse an RPC that answers for a past block with its
+newest state, as HyperEVM's public one does.
+
 **Markets can be at different blocks.** Recording resumes from the oldest one. A
 market that is already ahead is **held**: its events are skipped until recording
 reaches its block. That is safe only because its files for those blocks already

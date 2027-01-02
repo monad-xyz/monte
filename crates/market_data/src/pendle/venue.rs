@@ -389,6 +389,7 @@ impl OnchainVenue for PendleVenue {
         let Some(oldest) = frontiers.iter().flatten().min().copied() else {
             return Ok(None);
         };
+        self.rpc.ensure_past_state(oldest).await?;
         let mut pool_state_cache: BTreeMap<_, PendlePoolState> = BTreeMap::new();
 
         let mut books = Vec::with_capacity(self.pools.len());

@@ -317,7 +317,14 @@ where
     std_listener.set_nonblocking(true).unwrap();
     let addr = std_listener.local_addr().unwrap();
     let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
-    let handler = std::sync::Arc::new(handler);
+    let handler = std::sync::Arc::new(move |method: &str, params: &serde_json::Value| {
+        // Init code that asks for the block time.
+        if method == "eth_call" && params[0]["to"].is_null() {
+            let block = serde_json::json!([params[1], false]);
+            return handler("eth_getBlockByNumber", &block)["timestamp"].clone();
+        }
+        handler(method, params)
+    });
     let handle = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let h = std::sync::Arc::clone(&handler);

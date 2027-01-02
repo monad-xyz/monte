@@ -1145,6 +1145,37 @@ async fn seed_and_verify_keep_router_specific_fees() {
 }
 
 #[tokio::test]
+async fn an_rpc_with_only_its_newest_state_seeds_no_past_block() {
+    let mut chain = FakeChain::new(100, BLOCK_TS_S, 110);
+    populate_fake_chain(&mut chain, &sample_state());
+    chain.views.insert(
+        (String::new(), "0x4260005260206000f3".to_owned()),
+        format!("0x{:064x}", BLOCK_TS_S + 10),
+    );
+    let definition = sample_definition(PendleTokenKind::Pt);
+    let venue = PendleVenue::new(
+        MONAD_CHAIN_ID,
+        vec![PendleMarket::from_definition(&definition).unwrap()],
+        vec![String::new()],
+        EvmRpcClient::new(chain.serve(), None, 5).unwrap(),
+        false,
+    );
+    let block = |number: u64| BlockRef {
+        number,
+        hash: format!("0x{number:064x}"),
+        timestamp_ns: (BLOCK_TS_S + number - 100) as i64 * 1_000_000_000,
+    };
+    let (past, newest) = (block(100), block(110));
+    for target in [SeedTarget::At(&past), SeedTarget::ResumeOr(&past)] {
+        let seed = venue.seed(Path::new("."), target).await;
+        let error = seed.map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("newest state"), "{error}");
+    }
+    let target = SeedTarget::At(&newest);
+    venue.seed(Path::new("."), target).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn pruned_historical_read_does_not_delay_other_fee_repairs() {
     let pt = sample_definition(PendleTokenKind::Pt);
     let mut yt = sample_definition(PendleTokenKind::Yt);

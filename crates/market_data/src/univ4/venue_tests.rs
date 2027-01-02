@@ -3,7 +3,7 @@ use super::*;
 use crate::clmm::book::PoolBook;
 use crate::clmm::math::sqrt_price_x96_at_tick;
 use crate::clmm::venue::{PoolStates, PoolVenue};
-use crate::onchain::{BlockRef, HeldMarkets, OnchainVenue};
+use crate::onchain::{BlockRef, HeldMarkets, OnchainVenue, SeedTarget};
 use crate::univ4::store::{StoredSnapshot, from_stored_event};
 use monte_engine::MarketDataUpdate;
 
@@ -83,6 +83,27 @@ fn mon_usdc() -> Univ4Market {
 fn venue() -> PoolVenue<Univ4> {
     let rpc = EvmRpcClient::new("http://127.0.0.1:1".to_owned(), None, 1).unwrap();
     PoolVenue::<Univ4>::new(143, vec![mon_usdc()], vec!["{}".to_owned()], rpc)
+}
+
+#[tokio::test]
+async fn an_rpc_with_only_its_newest_state_seeds_no_past_block() {
+    let mut chain = crate::onchain::test_chain::FakeChain::new(100, 1_797_346_800, 110);
+    chain.views.insert(
+        (String::new(), "0x4260005260206000f3".to_owned()),
+        format!("0x{:064x}", 1_797_346_810),
+    );
+    let rpc = EvmRpcClient::new(chain.serve(), None, 5).unwrap();
+    let venue = PoolVenue::<Univ4>::new(143, vec![mon_usdc()], vec!["{}".to_owned()], rpc);
+    let past = BlockRef {
+        number: 100,
+        hash: format!("0x{:064x}", 100),
+        timestamp_ns: 1_797_346_800_000_000_000,
+    };
+    for target in [SeedTarget::At(&past), SeedTarget::ResumeOr(&past)] {
+        let seed = venue.seed(std::path::Path::new("."), target).await;
+        let error = seed.map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("newest state"), "{error}");
+    }
 }
 
 fn seeded() -> PoolStates {

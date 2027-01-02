@@ -342,7 +342,7 @@ Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/reco
   | Plasma | `9745` | `0x84a240fa784e7f03cb99ba3716065961c5d0d531` | `V5` | `0x888888888889758f76e7103c6cbf23abbf58f946` | `PLASMA_RPC_URL` (`https://rpc.plasma.to`) | `PLASMA_RPC_WEBSOCKET_URL` (none) |
   | Arbitrum One | `42161` | `0x49f2f7002669e0e4425fa0203975625ab4af3143` | `V5`, `V4`, `V3`, `V1` | `0x888888888889758f76e7103c6cbf23abbf58f946` | `ARBITRUM_RPC_URL` (`https://arb1.arbitrum.io/rpc`) | `ARBITRUM_RPC_WEBSOCKET_URL` (none) |
 
-  Public endpoints that prune historical state ahead of `finalized` (such as Ethereum or Robinhood Chain) require pointing `<CHAIN>_RPC_URL` at an archive RPC for `pendle_recorder` seeding, verification, and backfills.
+  Public endpoints that prune historical state ahead of `finalized` (such as Ethereum or Robinhood Chain), or answer for past blocks with their newest state (HyperEVM), require pointing `<CHAIN>_RPC_URL` at an archive RPC for `pendle_recorder` seeding, verification, and backfills.
 
   In follow mode `pendle_recorder` also accepts the shared event-stream variables `ONCHAIN_EVENT_STREAM_URL` and `ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS`; see [Chain Event Stream Integration](../../operations/recorder-setup/chain-event-stream.md).
 

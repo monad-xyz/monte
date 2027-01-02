@@ -110,6 +110,11 @@ impl FakeChain {
                     .to_ascii_lowercase();
                 match (self.views.get(&(to, data)), self.missing_view_error) {
                     (Some(value), _) => json!(value),
+                    // Init code that asks for the block time.
+                    (None, _) if params[0]["to"].is_null() => {
+                        let number = params[1].as_str().unwrap().trim_start_matches("0x");
+                        self.block(u64::from_str_radix(number, 16).unwrap())["timestamp"].clone()
+                    }
                     (None, Some(message)) => {
                         return json!({
                             "jsonrpc": "2.0", "id": request["id"],
