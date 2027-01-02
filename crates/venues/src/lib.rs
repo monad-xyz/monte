@@ -37,15 +37,20 @@ pub use live_session::{
 mod market_rest;
 pub mod okx;
 pub mod ondo;
+mod recovery;
+#[cfg(test)]
+mod recovery_conformance;
+// No venue sends through it yet. The first one to must remove this `expect`.
+#[cfg_attr(not(test), expect(dead_code))]
+mod order_sender;
+#[cfg(test)]
+mod order_sender_tests;
 pub mod pendle;
 pub mod pendle_lob;
 pub mod phoenix;
 pub mod polymarket;
 pub mod pyth;
 pub mod qfex;
-mod recovery;
-#[cfg(test)]
-mod recovery_conformance;
 pub mod resting_at_startup;
 pub mod signing;
 pub mod slipstream;

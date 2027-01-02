@@ -25,6 +25,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 goldilocks-crypto.workspace = true
 hex.workspace = true
+httparse = "1"
 libc.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
@@ -32,23 +33,34 @@ poseidon-hash.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 ring.workspace = true
+# TLS for order requests (`order_sender`), with the versions and features reqwest already uses.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 secp256k1.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha3.workspace = true
 sha2.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
 starknet-curve.workspace = true
 starknet-types-core.workspace = true
 subtle.workspace = true
 ed25519-dalek.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite.workspace = true
+webpki-roots = "1"
 zeroize.workspace = true
 
 [dev-dependencies]
 monte-actors.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
+# Issues the certificate of the local TLS servers `order_sender` is tested against.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+# `tests/order_send_latency.rs` compares `order_sender` with hyper.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [lints]
 workspace = true
